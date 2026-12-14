@@ -28,7 +28,7 @@ interface ConnectModalProps {
   connected: boolean;
   initialConfig: ImapConfig;
   onClose: () => void;
-  onConnected: (config: ImapConfig, remember: boolean) => void;
+  onConnected: (config: ImapConfig, remember: boolean) => void | Promise<void>;
   remember?: boolean;
 }
 
@@ -147,7 +147,7 @@ export default function ConnectModal({
 
 
       // Открываем основной интерфейс.
-      onConnected(normalizedConfig, rememberPassword);
+      await onConnected(normalizedConfig, rememberPassword);
 
       // Удаляем пароль из состояния формы.
       setConfig({
@@ -386,7 +386,7 @@ export default function ConnectModal({
             <LockKeyhole size={12} />
 
             {rememberPassword
-              ? "Пароль будет сохранён в localStorage без шифрования"
+              ? "Пароль будет сохранён в связке ключей macOS"
               : "Пароль не будет сохранён"}
           </div>
         </form>
