@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 
+import { useState } from "react";
 import type { Email } from "./EmailList";
 import type { Folder } from "./Sidebar";
 
@@ -33,6 +34,7 @@ export default function EmailView({
   onMove,
   onReply,
 }: EmailViewProps) {
+  const [textMode, setTextMode] = useState(false);
   if (!email) {
     return (
       <section className="flex h-full items-center justify-center bg-[#111216]">
@@ -158,7 +160,8 @@ export default function EmailView({
           </div>
 
           <div className="max-w-[720px] whitespace-pre-wrap break-words py-8 text-[15px] leading-7 text-zinc-300">
-            {email.body}
+            {email.html && <button className="mb-3 block text-xs text-blue-400" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
+            {email.html && !textMode ? <iframe title="HTML письма" sandbox="" referrerPolicy="no-referrer" className="h-[65vh] w-full rounded bg-white" srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html} /> : email.body || "Текстовая версия отсутствует"}
           </div>
 
           <div className="flex flex-wrap gap-2 border-t border-[#2b2d36] pt-6">
