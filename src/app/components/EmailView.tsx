@@ -4,6 +4,7 @@ import {
   MailOpen,
   Paperclip,
   Download,
+  Eye,
   Reply,
   ReplyAll,
   Forward,
@@ -27,7 +28,7 @@ interface EmailViewProps {
   onClose: () => void;
   isSpam: boolean;
   folders: RemoteFolder[];
-  onExportRemote: (email: Email, section: string) => Promise<boolean>;
+  onExportRemote: (email: Email, section: string, preview?: boolean) => Promise<boolean>;
   onStar: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
   onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
@@ -48,10 +49,10 @@ export default function EmailView({
 }: EmailViewProps) {
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
-  const exportFile=async(file: NonNullable<Email["attachments"]>[number])=>{
+  const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
     setExporting(String(file.id ?? file.section));setExportError("");
-    try { if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id}); else if(email && file.section) await onExportRemote(email,file.section); }
-    catch { setExportError("Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
+    try { if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id,preview}); else if(email && file.section) await onExportRemote(email,file.section,preview); }
+    catch { setExportError(preview ? "Не удалось открыть предварительный просмотр." : "Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
     finally { setExporting(null); }
   };
   const [moveOpen,setMoveOpen]=useState(false);
@@ -202,9 +203,10 @@ export default function EmailView({
               {email.attachments.map(file => <div key={file.id ?? file.section} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
                 <Paperclip size={18} className="shrink-0 text-zinc-500"/>
                 <div className="min-w-0 flex-1">
-                  <p className="break-all text-sm text-zinc-200">{file.filename}{!file.stored && <span className="ml-2 text-xs text-zinc-500">На сервере</span>}</p>
+                  <p className="break-all text-sm text-zinc-200"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button>{!file.stored && <span className="ml-2 text-xs text-zinc-500">На сервере</span>}</p>
                   <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
                 </div>
+                <button title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}><Eye size={18}/></button>
                 <button title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
               </div>)}
             </div>
