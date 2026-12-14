@@ -38,11 +38,14 @@ pub fn find_inns(text: &str) -> Vec<String> {
         }
         let mut candidate = String::new();
         let mut end = start;
+        let mut last_digit = start;
         while end < chars.len() && candidate.len() < 12 {
             let ch = chars[end];
             if ch.is_ascii_digit() {
                 candidate.push(ch);
+                last_digit = end;
             } else if (ch == ' ' || ch == '\u{00a0}' || ch == '-')
+                && end > start && chars[end - 1].is_ascii_digit()
                 && end + 1 < chars.len() && chars[end + 1].is_ascii_digit()
             {
                 // A formatting separator is only valid between digits.
@@ -51,8 +54,12 @@ pub fn find_inns(text: &str) -> Vec<String> {
             }
             end += 1;
             if matches!(candidate.len(), 10 | 12)
-                && (end == chars.len() || !chars[end].is_ascii_alphanumeric())
+                && (end == chars.len()
+                    || (!chars[end].is_ascii_alphanumeric()
+                        && !(matches!(chars[end], ' ' | '\u{00a0}' | '-')
+                            && end + 1 < chars.len() && chars[end + 1].is_ascii_digit())))
                 && is_valid_inn(&candidate)
+                && last_digit + 1 == end
             {
                 found.insert(candidate.clone());
             }
