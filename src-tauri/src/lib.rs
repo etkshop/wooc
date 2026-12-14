@@ -298,6 +298,11 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).map_err(|e| e.to_string())?;
         db.execute("INSERT INTO storage_migrations VALUES(3)", []).map_err(|e| e.to_string())?;
     }
+    let migrated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=4)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if !migrated {
+        db.execute_batch(include_str!("../migrations/0004_organizations_invoices.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO storage_migrations VALUES(4)", []).map_err(|e| e.to_string())?;
+    }
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
