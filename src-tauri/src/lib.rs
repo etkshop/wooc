@@ -57,7 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -452,6 +452,21 @@ const RECLAIMABLE_RAW: &str = "FROM mail_messages m WHERE
 
 #[derive(Serialize)]
 struct StorageUsage { database_bytes:u64, wal_bytes:u64, reusable_bytes:u64, raw_bytes:i64, attachment_bytes:i64, reclaimable_messages:i64, reclaimable_bytes:i64 }
+
+// Explicit maintenance only: never compact automatically on startup or folder changes.
+#[tauri::command]
+async fn compact_storage(app_handle:tauri::AppHandle)->Result<(),String>{
+    let path=cache_path(&app_handle)?;
+    tokio::task::spawn_blocking(move || {
+        let db=open_cache(&path)?;
+        let (busy,_,_):(i64,i64,i64)=db.query_row("PRAGMA wal_checkpoint(TRUNCATE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
+        if busy!=0{return Err("Database busy; retry later".into());}
+        db.execute_batch("VACUUM").map_err(|e|e.to_string())?;
+        let (busy,_,_):(i64,i64,i64)=db.query_row("PRAGMA wal_checkpoint(TRUNCATE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
+        if busy!=0{return Err("Compaction completed but WAL is busy".into());}
+        Ok(())
+    }).await.map_err(|e|e.to_string())?
+}
 
 #[tauri::command]
 fn storage_usage(app_handle:tauri::AppHandle)->Result<StorageUsage,String>{
