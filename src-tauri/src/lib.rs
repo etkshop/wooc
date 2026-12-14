@@ -140,7 +140,21 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         seen.clear();
                     }
                     last_policy = Some(keep_content);
-                    let ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
+                    let mut ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
+                    // Search pending originals independently of the normal history window.
+                    for message_id in pending_message_ids(&db_path,&account_key,&folder)? {
+                        let candidates=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
+                        for candidate in candidates {
+                            let mut stream=session.uid_fetch(candidate.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
+                            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                                if item.uid==Some(candidate) {
+                                    if let Some(raw)=item.body() {
+                                        if reconcile_pending_original(&db_path,&account_key,&folder,validity,candidate,raw)? {ids.insert(candidate);}
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     pending.sort_unstable();
                     for uid in pending {
@@ -789,6 +803,37 @@ async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool
         drop(db);
         save_exported_file(&app_handle, &filename, &content)
     }).await.map_err(|e|e.to_string())?
+}
+
+fn reconcile_pending_original(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<bool,String>{
+ use rusqlite::OptionalExtension;
+ let mut db=open_cache(path)?;
+ let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+ let id:Option<String>=tx.query_row("SELECT p.message_id FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2 AND m.account=p.account AND m.raw=?3 LIMIT 1",params![account,folder,raw],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+ if let Some(id)=id {
+   tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
+   tx.execute("DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",params![account,folder,id]).map_err(|e|e.to_string())?;
+   tx.commit().map_err(|e|e.to_string())?;
+   return Ok(true);
+ }
+ Ok(false)
+}
+
+fn pending_message_ids(path:&std::path::Path,account:&str,folder:&str)->Result<Vec<String>,String>{
+ use mailparse::MailHeaderMap;
+ let db=open_cache(path)?;
+ let mut stmt=db.prepare("SELECT DISTINCT m.raw FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2").map_err(|e|e.to_string())?;
+ let rows=stmt.query_map(params![account,folder],|r|r.get::<_,Vec<u8>>(0)).map_err(|e|e.to_string())?;
+ let mut ids=Vec::new();
+ for row in rows {
+   let raw=row.map_err(|e|e.to_string())?;
+   if let Ok(parsed)=mailparse::parse_mail(&raw) {
+     if let Some(id)=parsed.headers.get_first_value("Message-ID") {
+       if !id.is_empty() && id.len()<998 && id.bytes().all(|b|b.is_ascii_graphic() && b!=b'"' && b!=b'\\') {ids.push(id);}
+     }
+   }
+ }
+ Ok(ids)
 }
 
 fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
