@@ -614,7 +614,7 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  let account=serde_json::json!([host,port,login]).to_string();
  let tx=db.transaction().map_err(|e|e.to_string())?;
  tx.execute("DELETE FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
- for table in ["headers","bodies","raw_messages"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
+ for table in ["headers","bodies","raw_messages","remote_message_structure","remote_mime_parts"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
  tx.commit().map_err(|e|e.to_string())
 }
 
@@ -636,8 +636,15 @@ mod persistent_processing_tests {
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
         assert_eq!(count("attachments"),0);
+        assert!(!folder_keeps_content(&path,account,"INBOX").unwrap());
+        let store=serde_json::json!([{"account":account,"folder":"INBOX","mode":"store"},{"account":account,"folder":"Archive","mode":"unknown"}]).to_string();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[store]).unwrap();
+        assert!(folder_keeps_content(&path,account,"INBOX").unwrap());
+        assert!(!folder_keeps_content(&path,account,"Archive").unwrap());
+        process_selected_folders(&path).unwrap();
+        assert_eq!(count("attachments"),0);
         let selection=serde_json::json!([{"account":account,"folder":"INBOX"}]).to_string();
-        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[selection]).unwrap();
+        db.execute("UPDATE settings SET payload=?1 WHERE key='processing-folders'",[selection]).unwrap();
         process_selected_folders(&path).unwrap();
         process_selected_folders(&path).unwrap();
         assert_eq!(count("attachments"),1);
