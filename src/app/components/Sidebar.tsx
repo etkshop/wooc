@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { folderName } from "./folderNames";
 import { useState, useEffect } from "react";
 import {
+  GripVertical,
   Star,
   Inbox,
   Settings,
@@ -53,6 +54,23 @@ export default function Sidebar({
   accounts = [], collapsed = false, onAddAccount,
 }: SidebarProps) {
   const scope = "all-accounts-v2";
+  const sectionLabels = {inbox:"Объединённая почта",favorites:"Избранное",groups:"Мои группы",accounts:"Аккаунты",hidden:"Скрытые папки"} as const;
+  type Section = keyof typeof sectionLabels;
+  const defaults: Section[] = ["inbox","favorites","groups","accounts","hidden"];
+  const isSection = (value: unknown): value is Section => typeof value==="string" && Object.prototype.hasOwnProperty.call(sectionLabels,value);
+  const [sectionOrder,setSectionOrder]=useState<Section[]>(defaults);
+  useEffect(()=>{
+    try {
+      const raw: unknown=JSON.parse(localStorage.getItem("imap-section-order:"+scope)||"[]");
+      if(Array.isArray(raw))setSectionOrder([...new Set([...raw.filter(isSection),...defaults])]);
+    } catch {}
+  },[]);
+  function reorderSection(section:Section,index:number){
+    const next=sectionOrder.filter(s=>s!==section);
+    next.splice(Math.max(0,Math.min(index,next.length)),0,section);
+    setSectionOrder(next);
+    try{localStorage.setItem("imap-section-order:"+scope,JSON.stringify(next));}catch{}
+  }
   const [favorites, setFavorites] = useState<string[]>([]);
   useEffect(() => {
     try { const saved = JSON.parse(localStorage.getItem("imap-favorites:" + scope) || "[]"); setFavorites(Array.isArray(saved) ? saved.filter(v => typeof v === "string") : []); } catch { setFavorites([]); }
@@ -160,11 +178,18 @@ export default function Sidebar({
 
       {/* Папки */}
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-3">
-        <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-zinc-300 hover:bg-white/5" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
         <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку · Ctrl+K" className="my-2 w-full rounded border border-zinc-700 bg-transparent px-2 py-1 text-xs"/>
-        {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): <>
-        {favorites.length>0&&<div className="mt-3"><div className="px-2 text-xs text-zinc-500">Избранное</div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}</div>}
-        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500">Мои группы<button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
+        {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=><section key={section} className="mb-2 rounded" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
+          <div className="group flex items-center gap-1 px-2 py-1 text-[11px] text-zinc-500">
+            <span draggable onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-section",section);e.dataTransfer.effectAllowed="move";}} className="flex flex-1 cursor-grab items-center gap-1 active:cursor-grabbing" title="Перетащить раздел"><GripVertical size={13}/>{sectionLabels[section]}</span>
+            <button title="Переместить раздел вверх" aria-label="Переместить раздел вверх" disabled={index===0} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index-1)}>↑</button>
+            <button title="Переместить раздел вниз" aria-label="Переместить раздел вниз" disabled={index===sectionOrder.length-1} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index+1)}>↓</button>
+          </div>
+          {section==="inbox"&&<>        <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-zinc-300 hover:bg-white/5" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
+</>}
+          {section==="favorites"&&<>        <div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}</div>
+</>}
+          {section==="groups"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500"><span/><button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
         {layout.groups.map(g=><div key={g.id} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(drag)addTo(g.id,drag);else if(groupDrag&&groupDrag!==g.id){const items=layout.groups.filter(x=>x.id!==groupDrag);const source=layout.groups.find(x=>x.id===groupDrag);if(source){items.splice(items.findIndex(x=>x.id===g.id),0,source);save({...layout,groups:items});}}setDrag(null);setGroupDrag(null);}}>
           <div className="flex items-center gap-1" draggable onDragStart={e=>{setGroupDrag(g.id);e.dataTransfer.setData("text/plain",g.id);}} onDragEnd={()=>setGroupDrag(null)}>
             <button className="h-[30px] flex-1 truncate text-left text-[13px]" onClick={()=>save({...layout,groups:layout.groups.map(x=>x.id===g.id?{...x,collapsed:!x.collapsed}:x)})}>{g.collapsed?"▸":"▾"} {g.name}</button>
@@ -174,10 +199,13 @@ export default function Sidebar({
           {!g.collapsed&&<div className="pl-3">{g.folders.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),g.id))}</div>}
         </div>)}
 
-        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500">Аккаунты<button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
+</>}
+          {section==="accounts"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500"><span/><button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
         {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-zinc-300">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
-        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-zinc-500">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
-        </>}
+</>}
+          {section==="hidden"&&<>        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-zinc-500">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
+</>}
+        </section>)}
       </nav>
 
       {/* Нижняя навигация */}
