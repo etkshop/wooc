@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import type { Email } from "./EmailList";
 import type { Folder } from "./Sidebar";
 
@@ -35,6 +35,7 @@ export default function EmailView({
   onReply,
 }: EmailViewProps) {
   const [textMode, setTextMode] = useState(false);
+  useEffect(() => { setTextMode(false); }, [email?.id]);
   if (!email) {
     return (
       <section className="flex h-full items-center justify-center bg-[#111216]">
