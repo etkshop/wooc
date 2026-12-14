@@ -306,7 +306,7 @@ fn mime_body(part: &mailparse::ParsedMail<'_>, mime: &str) -> Option<String> {
 }
 
 async fn fetch_indexed_text<T>(session: &mut async_imap::Session<T>, path: &std::path::Path, account: &str, folder: &str, validity:u32, uid:u32) -> Result<MailBody,String>
-where T: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin + Send {
+where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Send {
         let sections:Vec<(String,String)>={
             let db=open_cache(path)?;
             let mut stmt=db.prepare("SELECT section,mime_type FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=0 AND mime_type IN ('text/plain','text/html') ORDER BY length(section),section").map_err(|e|e.to_string())?;
