@@ -12,8 +12,10 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
+      - run: npx next typegen
       - run: npx tsc --noEmit
       - run: cargo check
+        if: always()
         working-directory: src-tauri
       - run: cargo test --lib
         working-directory: src-tauri
