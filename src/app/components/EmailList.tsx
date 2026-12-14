@@ -173,7 +173,7 @@ export default function EmailList({
     <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
         <h1 className="truncate text-base font-semibold">
-          {folderTitles[folder] ?? (folder.startsWith("account:") ? folder.slice(8) : folderName(folder.slice(5)))}
+          {folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return (name.toUpperCase()==="INBOX"?"Входящие":folderName(name))+" · "+login;})() : folder.startsWith("account:") ? folder.slice(8) : folderName(folder.slice(5)))}
         </h1>
 
         <span className="text-xs tabular-nums text-zinc-500">
