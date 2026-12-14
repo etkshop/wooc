@@ -4,7 +4,7 @@ import {invoke} from "@tauri-apps/api/core";
 import {Mail,Settings,X,Plus,Pencil,Trash2,FolderCog} from "lucide-react";
 import type {ImapConfig} from "./ConnectModal";
 type ProcessingFolder={account:string;folder:string};
-type FolderOption={account:string;name:string;attributes:string[]};
+type FolderOption={account?:string;name:string;attributes:string[]};
 type Props={onProcessingSaved:(folders:ProcessingFolder[])=>void;open:boolean;folders:FolderOption[];accounts:ImapConfig[];active:string[];onClose:()=>void;onAdd:()=>void;onEdit:(a:ImapConfig)=>void;onRemove:(login:string)=>void};
 export default function SettingsModal({open,folders,accounts,active,onProcessingSaved,onClose,onAdd,onEdit,onRemove}:Props){
  const [section,setSection]=useState<"mail"|"processing">("mail");
