@@ -95,7 +95,7 @@ export default function MailPage() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [searchMatches,setSearchMatches]=useState<{query:string;keys:Set<string>}|null>(null);
-  useEffect(()=>{let active=true;const query=debouncedSearch.trim();if(!query){setSearchMatches(null);return;}void Promise.all(savedAccounts.map(async ({host,port,login})=>{const rows=await invoke<IncomingHeader[]>("search_cache",{host,port,login,query});return rows.map(h=>JSON.stringify([login,h.folder,h.validity,h.uid]));})).then(rows=>{if(active)setSearchMatches({query,keys:new Set(rows.flat())});}).catch(console.error);return()=>{active=false;};},[debouncedSearch,savedAccounts]);
+  useEffect(()=>{let active=true;const query=debouncedSearch.trim();if(!query){setSearchMatches(null);return;}void Promise.all(savedAccounts.map(async ({host,port,login})=>{const rows=await invoke<IncomingHeader[]>("search_cache",{host,port,login,query});return rows.map(h=>({login,h}));})).then(rows=>{if(active){const matches=rows.flat();setSearchMatches({query,keys:new Set(matches.map(({login,h})=>JSON.stringify([login,h.folder,h.validity,h.uid])))});const additions=matches.map(({login,h})=>fromHeader(h,login,++nextId.current));setEmails(old=>{const keys=new Set(old.filter(e=>e.remote).map(e=>JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid])));return [...old,...additions.filter(e=>{const key=JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(keys.has(key))return false;keys.add(key);return true;})];});}}).catch(console.error);return()=>{active=false;};},[debouncedSearch,savedAccounts]);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [initialDraft, setInitialDraft] =
@@ -250,7 +250,7 @@ export default function MailPage() {
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
-      .filter((email) => folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login))
+      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
         if(email.remote&&searchMatches?.query===debouncedSearch.trim()&&searchMatches.keys.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid])))return true;
