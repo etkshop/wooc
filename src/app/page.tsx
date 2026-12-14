@@ -309,22 +309,25 @@ export default function MailPage() {
     );
   }, [emails,accounts]);
 
-  const handleMove = useCallback(
-    (id: number, targetFolder: Folder) => {
-      setEmails((previous) =>
-        previous.map((email) =>
-          email.id === id
-            ? { ...email, folder: targetFolder }
-            : email
-        )
-      );
-
-      setSelectedId((previous) =>
-        previous === id ? null : previous
-      );
-    },
-    []
-  );
+  const handleMove = useCallback(async (id:number,targetFolder:Folder)=>{
+    const email=emails.find(e=>e.id===id);
+    if(!email)return;
+    if(targetFolder==="trash"){window.alert("Удаление временно отключено для защиты писем на сервере.");return;}
+    if(!email.remote){window.alert("Перемещение локальных черновиков пока недоступно.");return;}
+    const owner=accounts.find(a=>a.login===email.account);
+    if(!owner){window.alert("Для перемещения подключите аккаунт.");return;}
+    const scoped=targetFolder.startsWith("mailbox:")?JSON.parse(targetFolder.slice(8)) as [string,string]:null;
+    if(scoped&&scoped[0]!==owner.login){window.alert("Перемещение между аккаунтами пока недоступно.");return;}
+    const special:Record<string,string>={archive:"archive",sent:"sent",drafts:"drafts",spam:"junk"};
+    const target=scoped?.[1]??(targetFolder==="inbox"?"INBOX":remoteFolders.find(f=>f.account===owner.login&&f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")===special[targetFolder]))?.name);
+    if(!target){window.alert("Папка назначения не найдена на сервере.");return;}
+    if(target===email.remote.folder)return;
+    try{
+      await invoke("move_mail",{...owner,...email.remote,target});
+      setEmails(old=>old.filter(e=>e.id!==id));
+      setSelectedId(old=>old===id?null:old);
+    }catch(e){window.alert("Не удалось переместить письмо: "+String(e));}
+  },[emails,accounts,remoteFolders]);
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
