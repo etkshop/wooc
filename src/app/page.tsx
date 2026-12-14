@@ -25,6 +25,7 @@ import EmailView from "./components/EmailView";
 import ConnectModal from "./components/ConnectModal";
 import type { ImapConfig } from "./components/ConnectModal";
 
+import SettingsModal from "./components/SettingsModal";
 import ComposeModal from "./components/ComposeModal";
 import type { Draft } from "./components/ComposeModal";
 
@@ -60,6 +61,10 @@ export default function MailPage() {
 
   const [session, setSession] = useState<ImapConfig | null>(null);
   const [accounts,setAccounts] = useState<ImapConfig[]>([]);
+  const [savedAccounts,setSavedAccounts] = useState<ImapConfig[]>([]);
+  const [settingsOpen,setSettingsOpen] = useState(false);
+  const [editing,setEditing] = useState<string|null>(null);
+  const [remember,setRemember] = useState(false);
   const [collapsed,setCollapsed] = useState(false);
   const nextId = useRef(0);
   const [historyDays, setHistoryDays] = useState(7);
@@ -104,104 +109,45 @@ export default function MailPage() {
     return () => observer.disconnect();
   }, [initializing]);
 
-  // Восстановление настроек и автоматическое подключение.
-useEffect(() => {
-  let cancelled = false;
-
-  async function restoreConnection() {
-    try {
-      const host =
-        localStorage.getItem("imap_host") || "";
-
-      const port = Number(
-        localStorage.getItem("imap_port") || "993"
-      );
-
-      const login =
-        localStorage.getItem("imap_login") || "";
-
-      const password =
-        localStorage.getItem("imap_password") || "";
-
-      const savedConfig: ImapConfig = {
-        host,
-        port:
-          Number.isInteger(port) &&
-          port >= 1 &&
-          port <= 65535
-            ? port
-            : 993,
-        login,
-        password,
-      };
-
-      if (cancelled) return;
-
-      // Заполняем форму сохранёнными настройками.
-      setConfig(savedConfig);
-
-      // Если пароль не сохранён, открываем форму.
-      if (!host || !login || !password) {
-        setConnectOpen(true);
-        return;
-      }
-
-      // Проверяем сохранённые данные через Tauri.
-      const result = await invoke<unknown>(
-        "test_imap_connection",
-        {
-          host: savedConfig.host,
-          port: savedConfig.port,
-          login: savedConfig.login,
-          password: savedConfig.password,
-        }
-      );
-
-      if (
-        result === false ||
-        (
-          typeof result === "object" &&
-          result !== null &&
-          "success" in result &&
-          result.success === false
-        )
-      ) {
-        throw new Error(
-          "Не удалось восстановить подключение."
-        );
-      }
-
-      if (cancelled) return;
-
-      // Подключение успешно.
-      setConfig({
-        ...savedConfig,
-        password: "",
-      });
-
-      setSession(savedConfig);
-      setAccounts([savedConfig]);
-      setConnected(true);
-      setConnectOpen(false);
-    } catch {
-      if (cancelled) return;
-
-      // Сервер недоступен или данные устарели.
-      setConnected(false);
-      setConnectOpen(true);
-    } finally {
-      if (!cancelled) {
-        setInitializing(false);
-      }
+  useEffect(()=>{
+    let cancelled=false;
+    async function restore(){
+      try {
+        const raw=localStorage.getItem("imap_accounts_v1");
+        const legacy={host:localStorage.getItem("imap_host")||"",port:Number(localStorage.getItem("imap_port")||993),login:localStorage.getItem("imap_login")||"",password:localStorage.getItem("imap_password")||""};
+        const saved:ImapConfig[]=raw?JSON.parse(raw):legacy.host&&legacy.login?[legacy]:[];
+        if(!Array.isArray(saved))throw Error("Invalid accounts");
+        setSavedAccounts(saved);
+        const results=await Promise.all(saved.filter(a=>a.password).map(async a=>{
+          try{const r=await invoke<unknown>("test_imap_connection",{...a});return r===false||(typeof r==="object"&&r!==null&&"success" in r&&r.success===false)?null:a;}catch{return null;}
+        }));
+        if(cancelled)return;
+        const live=results.filter((a):a is ImapConfig=>a!==null);
+        setAccounts(live);setSession(live[0]??null);setConnected(live.length>0);setFolder("all-inbox");
+        if(!live.length)setSettingsOpen(true);
+      }catch{if(!cancelled)setSettingsOpen(true);}
+      finally{if(!cancelled)setInitializing(false);}
     }
+    void restore();return()=>{cancelled=true;};
+  },[]);
+  function persistAccounts(next:ImapConfig[]){
+    localStorage.setItem("imap_accounts_v1",JSON.stringify(next));
+    for(const key of ["imap_host","imap_port","imap_login","imap_password"])localStorage.removeItem(key);
+    setSavedAccounts(next);
   }
-
-  void restoreConnection();
-
-  return () => {
-    cancelled = true;
-  };
-}, []);
+  function editAccount(a?:ImapConfig){
+    setEditing(a?.login??null);
+    setRemember(Boolean(a?.password));
+    setConfig(a?{...a,password:accounts.find(x=>x.login===a.login)?.password||a.password}:INITIAL_CONFIG);
+    setConnectOpen(true);
+  }
+  function removeAccount(login:string){
+    persistAccounts(savedAccounts.filter(a=>a.login!==login));
+    const live=accounts.filter(a=>a.login!==login);
+    setAccounts(live);setSession(live[0]??null);setConnected(live.length>0);
+    setEmails(old=>old.filter(e=>e.account!==login));setRemoteFolders(old=>old.filter(f=>f.account!==login));
+    setFolder("all-inbox");setSelectedId(null);
+  }
 
   useEffect(() => {
     if (!connected || !accounts.length) return;
@@ -355,20 +301,14 @@ useEffect(() => {
     setDebouncedSearch("");
   }
 
-  function handleConnected(nextConfig: ImapConfig) {
-  setSession(nextConfig);
-  setAccounts(old => [...old.filter(a => a.login !== nextConfig.login || a.host !== nextConfig.host),nextConfig]);
-  setConfig({
-    host: nextConfig.host,
-    port: nextConfig.port,
-    login: nextConfig.login,
-    password: "",
-  });
-
-  setConnected(true);
-  setConnectOpen(false);
-  setInitializing(false);
-}
+  function handleConnected(nextConfig:ImapConfig, rememberPassword:boolean){
+    if(savedAccounts.some(a=>a.login===nextConfig.login&&a.login!==editing))throw Error("Аккаунт уже добавлен");
+    persistAccounts([...savedAccounts.filter(a=>a.login!==editing&&a.login!==nextConfig.login),{...nextConfig,password:rememberPassword?nextConfig.password:""}]);
+    setAccounts(old=>[...old.filter(a=>a.login!==editing&&a.login!==nextConfig.login),nextConfig]);
+    if(editing&&editing!==nextConfig.login){setEmails(old=>old.filter(e=>e.account!==editing));setRemoteFolders(old=>old.filter(f=>f.account!==editing));}
+    setSession(nextConfig);setConnected(true);setConnectOpen(false);setFolder("all-inbox");setSelectedId(null);
+    setConfig(INITIAL_CONFIG);setEditing(null);
+  }
 
   const handleCompose = useCallback(() => {
     setInitialDraft({ ...EMPTY_DRAFT });
@@ -441,7 +381,7 @@ useEffect(() => {
   // от текущей языковой раскладки.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (!connected || connectOpen || composeOpen) return;
+      if (!connected || connectOpen || settingsOpen || composeOpen) return;
 
       if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
@@ -552,6 +492,7 @@ useEffect(() => {
   }, [
     connected,
     connectOpen,
+    settingsOpen,
     composeOpen,
     filteredEmails,
     selectedId,
@@ -614,7 +555,7 @@ useEffect(() => {
                 <Sidebar
                   activeFolder={folder}
                   onFolderChange={handleFolderChange}
-                  onSettings={() => setConnectOpen(true)}
+                  onSettings={() => setSettingsOpen(true)}
                   onCompose={handleCompose}
                   account={session?.login ?? config.login}
                   connected={connected}
@@ -622,7 +563,7 @@ useEffect(() => {
                   remoteFolders={remoteFolders}
                   accounts={accounts.map(a=>a.login)}
                   collapsed={collapsed}
-                  onAddAccount={()=>{setConfig(INITIAL_CONFIG);setConnectOpen(true);}}
+                  onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
                 />
               </Panel>
 
@@ -675,17 +616,17 @@ useEffect(() => {
             </PanelGroup>
           ) : (
             <div className="flex h-full items-center justify-center">
-              <div className="text-2xl font-semibold tracking-tight text-zinc-700">
-                Barabachka
-              </div>
+              <button onClick={()=>setSettingsOpen(true)} className="rounded bg-[#5271ff] px-5 py-3 text-white">Настроить почту</button>
             </div>
           )}
         </div>
       </div>
 
+      <SettingsModal open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
       <ConnectModal
         open={connectOpen}
-        connected={connected}
+        connected={true}
+        remember={remember}
         initialConfig={config}
         onClose={() => setConnectOpen(false)}
         onConnected={handleConnected}
