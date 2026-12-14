@@ -181,13 +181,13 @@ export default function EmailView({
             <h2 className="mb-3 text-sm font-medium text-zinc-300">Вложения ({email.attachments.length})</h2>
             {exportError && <p role="alert" className="mb-2 text-xs text-red-400">{exportError}</p>}
             <div className="grid gap-2">
-              {email.attachments.map(file => <div key={file.id} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
+              {email.attachments.map(file => <div key={file.id ?? file.section} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
                 <Paperclip size={18} className="shrink-0 text-zinc-500"/>
                 <div className="min-w-0 flex-1">
-                  <p className="break-all text-sm text-zinc-200">{file.filename}</p>
+                  <p className="break-all text-sm text-zinc-200">{file.filename}{!file.stored && <span className="ml-2 text-xs text-zinc-500">На сервере</span>}</p>
                   <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
                 </div>
-                <button title="Сохранить вложение" aria-label="Сохранить вложение" disabled={exporting!==null} onClick={()=>void exportFile(file.id)} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
+                <button title={file.stored?"Сохранить вложение":"На сервере — загрузка пока недоступна"} aria-label="Сохранить вложение" disabled={exporting!==null || file.id===null} onClick={()=>{if(file.id!==null)void exportFile(file.id);}} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
               </div>)}
             </div>
           </section>}
