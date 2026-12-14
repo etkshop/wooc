@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -327,4 +327,32 @@ fn cached_folders(login: String, app_handle: tauri::AppHandle) -> Result<Vec<Rem
     let db = open_cache(&cache_path(&app_handle)?)?;
     let raw: Option<String> = db.query_row("SELECT payload FROM folder_cache WHERE account=?1",params![login],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
     raw.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).transpose().map(|v|v.unwrap_or_default())
+}
+
+#[tauri::command]
+fn store_password(login: String, password: String) -> Result<(), String> {
+    #[cfg(target_os="macos")]
+    { security_framework::passwords::set_generic_password("Barabachka.IMAP", &login, password.as_bytes()).map_err(|e| e.to_string()) }
+    #[cfg(not(target_os="macos"))]
+    { let _ = (login,password); Err("Persistent credentials require macOS Keychain".into()) }
+}
+#[tauri::command]
+fn load_password(login: String) -> Result<Option<String>, String> {
+    #[cfg(target_os="macos")]
+    { match security_framework::passwords::get_generic_password("Barabachka.IMAP", &login) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|e|e.to_string()),
+        Err(e) if e.code() == -25300 => Ok(None),
+        Err(e) => Err(e.to_string()),
+    } }
+    #[cfg(not(target_os="macos"))]
+    { let _ = login; Ok(None) }
+}
+#[tauri::command]
+fn forget_password(login: String) -> Result<(), String> {
+    #[cfg(target_os="macos")]
+    { match security_framework::passwords::delete_generic_password("Barabachka.IMAP", &login) {
+        Ok(()) => Ok(()), Err(e) if e.code() == -25300 => Ok(()), Err(e) => Err(e.to_string()),
+    } }
+    #[cfg(not(target_os="macos"))]
+    { let _ = login; Ok(()) }
 }
