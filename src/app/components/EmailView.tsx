@@ -3,6 +3,7 @@
 import {
   MailOpen,
   Paperclip,
+  Download,
   Reply,
   ReplyAll,
   Forward,
@@ -13,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 
+import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect } from "react";
 import type { Email } from "./EmailList";
 import type { Folder } from "./Sidebar";
@@ -35,6 +37,14 @@ export default function EmailView({
   onMove,
   onReply,
 }: EmailViewProps) {
+  const [exporting,setExporting]=useState<number|null>(null);
+  const [exportError,setExportError]=useState("");
+  const exportFile=async(id:number)=>{
+    setExporting(id);setExportError("");
+    try { await invoke<boolean>("export_attachment",{id}); }
+    catch { setExportError("Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
+    finally { setExporting(null); }
+  };
   const [textMode, setTextMode] = useState(false);
   useEffect(() => { setTextMode(false); }, [email?.id]);
   if (!email) {
@@ -169,6 +179,7 @@ export default function EmailView({
           {email.attachmentError && <p className="mb-4 text-sm text-amber-400">Не удалось обработать вложения. Откройте письмо повторно.</p>}
           {!!email.attachments?.length && <section className="mb-6 border-t border-[#2b2d36] pt-4">
             <h2 className="mb-3 text-sm font-medium text-zinc-300">Вложения ({email.attachments.length})</h2>
+            {exportError && <p role="alert" className="mb-2 text-xs text-red-400">{exportError}</p>}
             <div className="grid gap-2">
               {email.attachments.map(file => <div key={file.id} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
                 <Paperclip size={18} className="shrink-0 text-zinc-500"/>
@@ -176,6 +187,7 @@ export default function EmailView({
                   <p className="break-all text-sm text-zinc-200">{file.filename}</p>
                   <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
                 </div>
+                <button title="Сохранить вложение" aria-label="Сохранить вложение" disabled={exporting!==null} onClick={()=>void exportFile(file.id)} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
               </div>)}
             </div>
           </section>}
