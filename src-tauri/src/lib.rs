@@ -144,7 +144,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     pending.sort_unstable();
                     for uid in pending {
-                        let query = if keep_content { "(UID ENVELOPE FLAGS BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS)" };
+                        let query = if keep_content { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
@@ -160,6 +160,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 starred: item.flags().any(|f| f == async_imap::types::Flag::Flagged),
                                 folder: folder.clone(), uid, validity,
                             };
+                            if let Some(structure) = item.bodystructure() {
+                                save_remote_structure(&db_path,&account_key,&folder,validity,uid,&format!("{structure:?}"))?;
+                            }
                             save_header(&db_path, &account_key, &payload)?;
                             if let Some(raw)=item.body() {
                                 if folder_keeps_content(&db_path,&account_key,&folder)? {
@@ -316,6 +319,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         db.execute_batch(include_str!("../migrations/0004_organizations_invoices.sql")).map_err(|e| e.to_string())?;
         db.execute("INSERT INTO storage_migrations VALUES(4)", []).map_err(|e| e.to_string())?;
     }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS remote_message_structure(account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, structure TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(5);").map_err(|e|e.to_string())?;
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -450,6 +454,12 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
 }
 
 // Only explicitly selected processing folders may persist full MIME messages.
+fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, structure: &str) -> Result<(), String> {
+    let db = open_cache(path)?;
+    db.execute("INSERT OR REPLACE INTO remote_message_structure(account,folder,validity,uid,structure) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,structure]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
 fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
     let db = open_cache(path)?;
     db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2)", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
@@ -611,7 +621,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),4);
+        assert_eq!(count("storage_migrations"),5);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
         assert_eq!(count("attachments"),0);
