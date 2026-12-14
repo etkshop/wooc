@@ -881,6 +881,25 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn compaction_preserves_retained_original_and_attachment() {
+        let path=std::env::temp_dir().join(format!("barabachka-vacuum-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        save_raw(&path,"account","INBOX",1,1,RAW).unwrap();
+        let mut db=open_cache(&path).unwrap();
+        let id:String=db.query_row("SELECT id FROM mail_messages",[],|r|r.get(0)).unwrap();
+        process_mime(&mut db,&id).unwrap();
+        db.execute_batch("CREATE TABLE vacuum_fixture(data BLOB); INSERT INTO vacuum_fixture VALUES(zeroblob(1048576)); DROP TABLE vacuum_fixture;").unwrap();
+        let before:i64=db.query_row("PRAGMA freelist_count",[],|r|r.get(0)).unwrap();
+        assert!(before>0);
+        db.execute_batch("VACUUM").unwrap();
+        assert_eq!(db.query_row("PRAGMA freelist_count",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT raw FROM mail_messages WHERE id=?1",[&id],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
+        assert_eq!(db.query_row("SELECT content FROM attachments WHERE message_id=?1",[&id],|r|r.get::<_,Vec<u8>>(0)).unwrap(),b"abc");
+        assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn legacy_database_upgrade_preserves_originals_and_settings() {
         let path=std::env::temp_dir().join(format!("barabachka-upgrade-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         {
