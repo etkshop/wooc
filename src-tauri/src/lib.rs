@@ -881,6 +881,28 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn legacy_database_upgrade_preserves_originals_and_settings() {
+        let path=std::env::temp_dir().join(format!("barabachka-upgrade-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let db=Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE raw_messages(account TEXT,folder TEXT,validity INTEGER,uid INTEGER,raw BLOB NOT NULL,PRIMARY KEY(account,folder,validity,uid)); CREATE TABLE settings(key TEXT PRIMARY KEY,payload TEXT NOT NULL); INSERT INTO settings VALUES('test-setting','preserved');").unwrap();
+            db.execute("INSERT INTO raw_messages VALUES('account','INBOX',1,1,?1)",[RAW]).unwrap();
+            db.execute("INSERT INTO raw_messages VALUES('account','Archive',1,2,?1)",[RAW]).unwrap();
+        }
+        for _ in 0..2 {
+            let db=open_cache(&path).unwrap();
+            for (table,expected) in [("storage_migrations",8),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+                assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
+            }
+            assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
+            assert_eq!(db.query_row("SELECT payload FROM settings WHERE key='test-setting'",[],|r|r.get::<_,String>(0)).unwrap(),"preserved");
+            assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn moved_original_reconciles_after_database_reopen() {
         let path=std::env::temp_dir().join(format!("barabachka-move-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let account=r#"["example.test",993,"sender@example.test"]"#;
