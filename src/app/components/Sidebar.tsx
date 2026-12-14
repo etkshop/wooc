@@ -91,7 +91,7 @@ export default function Sidebar({
     else save({...layout,order:reorder([...new Set([...layout.order,...remoteFolders.map(f=>JSON.stringify([f.account||account,f.name]))])])});
   }
   const keyOf=(f:RemoteFolder)=>JSON.stringify([f.account||account,f.name]);
-  const label=(f:RemoteFolder)=>layout.aliases[keyOf(f)]||folderName(f.delimiter?f.name.split(f.delimiter).at(-1)||f.name:f.name);
+  const label=(f:RemoteFolder)=>layout.aliases[keyOf(f)]||(f.name.toUpperCase()==="INBOX"?"Входящие":folderName(f.delimiter?f.name.split(f.delimiter).at(-1)||f.name:f.name));
   const byName=new Map(remoteFolders.map(f=>[keyOf(f),f]));
   const ordered=[...remoteFolders].sort((a,b)=>(layout.order.indexOf(keyOf(a))<0?Infinity:layout.order.indexOf(keyOf(a)))-(layout.order.indexOf(keyOf(b))<0?Infinity:layout.order.indexOf(keyOf(b))));
   type Node={label:string;folder?:RemoteFolder;children:Map<string,Node>};
@@ -108,7 +108,7 @@ export default function Sidebar({
   }
   function row(f:RemoteFolder,title=label(f),group?:string){
     const key=keyOf(f);
-    return <div key={key} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();e.stopPropagation();if(drag)move(drag,key,group);setDrag(null);}}>
+    return <div key={key} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();e.stopPropagation();if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);localStorage.setItem("imap-favorites:"+scope,JSON.stringify(next));}else move(drag,key,group);}setDrag(null);}}>
       <div className="flex items-center gap-1">
         <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`h-[30px] min-w-0 flex-1 truncate rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-blue-500/15 text-blue-300":"text-zinc-400 hover:bg-white/5"}`}>{title}</button>
         <button title="Избранное" onClick={()=>toggle(key)} className="p-1 text-zinc-500"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
@@ -118,13 +118,15 @@ export default function Sidebar({
         {layout.groups.map(g=><button key={g.id} className="block w-full p-1 text-left hover:bg-white/10" onClick={()=>{addTo(g.id,key);setMenu(null);}}>В группу: {g.name}</button>)}
         <button className="block p-1" onClick={()=>{const name=window.prompt("Отображаемое имя",label(f));if(name!==null)save({...layout,aliases:{...layout.aliases,[key]:name.trim()}});setMenu(null);}}>Переименовать в интерфейсе</button>
         <button className="block p-1" onClick={()=>{save({...layout,hidden:layout.hidden.includes(key)?layout.hidden.filter(n=>n!==key):[...layout.hidden,key]});setMenu(null);}}>{layout.hidden.includes(key)?"Показать в дереве":"Скрыть из дерева"}</button>
-        {group&&<button className="block p-1" onClick={()=>{save({...layout,groups:layout.groups.map(g=>g.id===group?{...g,folders:g.folders.filter(n=>n!==key)}:g)});setMenu(null);}}>Убрать из группы</button>}
+        {group&&group!=="__favorites"&&<button className="block p-1" onClick={()=>{save({...layout,groups:layout.groups.map(g=>g.id===group?{...g,folders:g.folders.filter(n=>n!==key)}:g)});setMenu(null);}}>Убрать из группы</button>}
       </div>}
     </div>;
   }
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
   function tree(node:Node,key:string):React.ReactNode{
     if(!node.children.size)return node.folder?row(node.folder):null;
-    return <details key={key} className="pl-2"><summary className="cursor-pointer truncate py-1 text-xs text-zinc-400">{node.folder?label(node.folder):node.label}</summary>{node.folder&&row(node.folder,"Открыть папку")}{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</details>;
+    const open=expanded[key]??false;
+    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-zinc-500" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>setExpanded(old=>({...old,[key]:!open}))}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>setExpanded(old=>({...old,[key]:!open}))}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
   }
   if(collapsed)return <aside className="flex h-full flex-col items-center gap-4 bg-[#15161b] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
   return (
@@ -159,11 +161,9 @@ export default function Sidebar({
       {/* Папки */}
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-3">
         <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-zinc-300 hover:bg-white/5" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
-        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500">Аккаунты<button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
-        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-zinc-300">{a}</summary><button className="block h-[30px] w-full truncate px-3 text-left text-xs" onClick={()=>onFolderChange(`account:${a}`)}>Входящие</button><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
         <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку · Ctrl+K" className="my-2 w-full rounded border border-zinc-700 bg-transparent px-2 py-1 text-xs"/>
         {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): <>
-        {favorites.length>0&&<div className="mt-3"><div className="px-2 text-xs text-zinc-500">Избранное</div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</div>}
+        {favorites.length>0&&<div className="mt-3"><div className="px-2 text-xs text-zinc-500">Избранное</div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}</div>}
         <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500">Мои группы<button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
         {layout.groups.map(g=><div key={g.id} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(drag)addTo(g.id,drag);else if(groupDrag&&groupDrag!==g.id){const items=layout.groups.filter(x=>x.id!==groupDrag);const source=layout.groups.find(x=>x.id===groupDrag);if(source){items.splice(items.findIndex(x=>x.id===g.id),0,source);save({...layout,groups:items});}}setDrag(null);setGroupDrag(null);}}>
           <div className="flex items-center gap-1" draggable onDragStart={e=>{setGroupDrag(g.id);e.dataTransfer.setData("text/plain",g.id);}} onDragEnd={()=>setGroupDrag(null)}>
@@ -174,6 +174,8 @@ export default function Sidebar({
           {!g.collapsed&&<div className="pl-3">{g.folders.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),g.id))}</div>}
         </div>)}
 
+        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500">Аккаунты<button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
+        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-zinc-300">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
         {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-zinc-500">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
         </>}
       </nav>
