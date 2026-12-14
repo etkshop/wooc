@@ -550,3 +550,38 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  for table in ["headers","bodies","raw_messages"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
  tx.commit().map_err(|e|e.to_string())
 }
+
+#[cfg(test)]
+mod persistent_processing_tests {
+    use super::*;
+    const RAW: &[u8] = b"From: sender@example.test\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/plain\r\n\r\nHello\r\n--test\r\nContent-Type: application/octet-stream; name=sample.bin\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--test--\r\n";
+
+    #[test]
+    fn selected_folder_processing_is_persistent_and_idempotent() {
+        let path = std::env::temp_dir().join(format!("barabachka-test-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let account = r#"["example.test",993,"sender@example.test"]"#;
+        save_raw(&path,account,"INBOX",1,1,RAW).unwrap();
+        save_raw(&path,account,"Archive",1,2,RAW).unwrap();
+        process_selected_folders(&path).unwrap();
+        let db=open_cache(&path).unwrap();
+        let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
+        assert_eq!(count("storage_migrations"),4);
+        assert_eq!(count("mail_messages"),1);
+        assert_eq!(count("mail_locations"),2);
+        assert_eq!(count("attachments"),0);
+        let selection=serde_json::json!([{"account":account,"folder":"INBOX"}]).to_string();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[selection]).unwrap();
+        process_selected_folders(&path).unwrap();
+        process_selected_folders(&path).unwrap();
+        assert_eq!(count("attachments"),1);
+        assert_eq!(count("documents"),1);
+        let bytes:Vec<u8>=db.query_row("SELECT content FROM attachments",[],|r|r.get(0)).unwrap();
+        assert_eq!(bytes,b"abc");
+        let attempts:i64=db.query_row("SELECT attempts FROM processing_jobs WHERE kind='mime'",[],|r|r.get(0)).unwrap();
+        assert_eq!(attempts,1);
+        let violations:i64=db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get(0)).unwrap();
+        assert_eq!(violations,0);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}
