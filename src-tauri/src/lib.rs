@@ -657,6 +657,24 @@ mod persistent_processing_tests {
     const RAW: &[u8] = b"From: sender@example.test\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/plain\r\n\r\nHello\r\n--test\r\nContent-Type: application/octet-stream; name=sample.bin\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--test--\r\n";
 
     #[test]
+    fn remote_mime_index_uses_server_section_numbers() {
+        let response = b"* 1 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 5 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"order.pdf\") NIL NIL \"BASE64\" 100 NIL (\"ATTACHMENT\" (\"FILENAME\" \"order.pdf\"))) \"MIXED\"))\r\n";
+        let (_, parsed) = imap_proto::Response::from_bytes(response).unwrap();
+        let imap_proto::Response::Fetch(_, attrs) = parsed else { panic!("expected FETCH"); };
+        let structure = attrs.iter().find_map(|a| match a { imap_proto::AttributeValue::BodyStructure(s) => Some(s), _ => None }).unwrap();
+        let path = std::env::temp_dir().join(format!("barabachka-mime-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        save_remote_structure(&path,"account","INBOX",1,1,structure).unwrap();
+        save_remote_structure(&path,"account","INBOX",1,1,structure).unwrap();
+        let db=open_cache(&path).unwrap();
+        let row:(String,String,i64)=db.query_row("SELECT section,filename,encoded_size FROM remote_mime_parts WHERE is_attachment=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row,("2".into(),"order.pdf".into(),100));
+        assert_eq!(db.query_row("SELECT count(*) FROM remote_mime_parts",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(db.query_row("SELECT count(*) FROM raw_messages",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn selected_folder_processing_is_persistent_and_idempotent() {
         let path = std::env::temp_dir().join(format!("barabachka-test-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let account = r#"["example.test",993,"sender@example.test"]"#;
