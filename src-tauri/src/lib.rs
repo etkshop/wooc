@@ -57,7 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -438,7 +438,7 @@ fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<Stri
 }
 // Only report reclaimable originals with a complete remote index and no dependent records.
 const RECLAIMABLE_RAW: &str = "FROM mail_messages m WHERE
- EXISTS(SELECT 1 FROM mail_locations l WHERE l.message_id=m.id)
+ (SELECT count(*) FROM mail_locations l WHERE l.message_id=m.id)=1
  AND NOT EXISTS(SELECT 1 FROM mail_locations l WHERE l.message_id=m.id AND (
  NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1')
  OR EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))))
@@ -466,6 +466,52 @@ async fn compact_storage(app_handle:tauri::AppHandle)->Result<(),String>{
         if busy!=0{return Err("Compaction completed but WAL is busy".into());}
         Ok(())
     }).await.map_err(|e|e.to_string())?
+}
+
+// Verify byte-for-byte recoverability before removing an unprocessed local original.
+#[tauri::command]
+async fn reclaim_storage(app_handle:tauri::AppHandle)->Result<u64,String>{
+    let path=cache_path(&app_handle)?;
+    let candidates:Vec<(String,String,String,u32,u32)>={
+        let db=open_cache(&path)?;
+        let mut stmt=db.prepare(&format!("SELECT m.id,l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE m.id IN (SELECT m.id {RECLAIMABLE_RAW}) ORDER BY m.id LIMIT 20")).map_err(|e|e.to_string())?;
+        let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(|e|e.to_string())?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+    };
+    let mut reclaimed=0u64;
+    for (id,account,folder,validity,uid) in candidates {
+        let (host,port,login):(String,u16,String)=serde_json::from_str(&account).map_err(|e|e.to_string())?;
+        let Some(password)=load_password(login.clone())? else {continue;};
+        let verified:Result<Vec<u8>,String>=async {
+            let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
+            let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+            let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+            let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
+            if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+            let raw={
+                let mut stream=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
+                let mut raw=None;
+                while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                    if item.uid==Some(uid){if let Some(bytes)=item.body(){raw=Some(bytes.to_vec());}}
+                }
+                raw.ok_or("Original unavailable")?
+            };
+            let _=session.logout().await;
+            Ok(raw)
+        }.await;
+        let Ok(raw)=verified else {continue;};
+        let mut db=open_cache(&path)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+        // Restrict to a single location: shared originals require verification of every location.
+        let eligible:bool=tx.query_row(&format!("SELECT EXISTS(SELECT 1 {RECLAIMABLE_RAW} AND m.id=?1 AND m.raw=?2 AND (SELECT count(*) FROM mail_locations WHERE message_id=m.id)=1 AND EXISTS(SELECT 1 FROM mail_locations WHERE message_id=m.id AND account=?3 AND folder=?4 AND validity=?5 AND uid=?6))"),params![id,raw,account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !eligible{continue;}
+        tx.execute("DELETE FROM processing_jobs WHERE message_id=?1",[&id]).map_err(|e|e.to_string())?;
+        tx.execute("DELETE FROM mail_locations WHERE message_id=?1",[&id]).map_err(|e|e.to_string())?;
+        tx.execute("DELETE FROM mail_messages WHERE id=?1",[&id]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
+        reclaimed+=1;
+    }
+    Ok(reclaimed)
 }
 
 #[tauri::command]
