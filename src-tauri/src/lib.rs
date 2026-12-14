@@ -78,6 +78,8 @@ struct Incoming {
     #[serde(default)]
     thread_metadata_indexed: bool,
     #[serde(default)]
+    thread_metadata_version: u8,
+    #[serde(default)]
     references: String,
     #[serde(default)]
     message_id: String,
@@ -122,7 +124,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
                 let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-                if item.thread_metadata_indexed && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
+                if item.thread_metadata_version >= 1 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -191,7 +193,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
                             let payload = Incoming {
-                                thread_metadata_indexed: false, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
+                                thread_metadata_indexed: false, thread_metadata_version: 0, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
                                 sender: if name.is_empty() { address.clone() } else { name },
                                 address, subject: decode(env.subject.as_deref()), date: decode(env.date.as_deref()),
@@ -227,6 +229,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 }
                             }
                             payload.thread_metadata_indexed=true;
+                            payload.thread_metadata_version=1;
                             if !keep_content && cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
