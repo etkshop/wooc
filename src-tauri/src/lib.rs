@@ -111,7 +111,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
                 let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-                if !keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
+                if has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -161,7 +161,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 folder: folder.clone(), uid, validity,
                             };
                             if let Some(structure) = item.bodystructure() {
-                                save_remote_structure(&db_path,&account_key,&folder,validity,uid,&format!("{structure:?}"))?;
+                                save_remote_structure(&db_path,&account_key,&folder,validity,uid,structure)?;
                             }
                             save_header(&db_path, &account_key, &payload)?;
                             if let Some(raw)=item.body() {
@@ -462,10 +462,43 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
 }
 
 // Only explicitly selected processing folders may persist full MIME messages.
-fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, structure: &str) -> Result<(), String> {
-    let db = open_cache(path)?;
-    db.execute("INSERT OR REPLACE INTO remote_message_structure(account,folder,validity,uid,structure) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,structure]).map_err(|e|e.to_string())?;
+fn index_remote_parts(tx: &rusqlite::Transaction<'_>, account: &str, folder: &str, validity: u32, uid: u32, section: &str, part: &imap_proto::BodyStructure<'_>) -> Result<(), String> {
+    use imap_proto::{BodyStructure, ContentEncoding};
+    fn param<'a>(params: &'a imap_proto::BodyParams<'_>, key: &str) -> Option<&'a str> {
+        params.as_ref()?.iter().find(|(k,_)| k.eq_ignore_ascii_case(key)).map(|(_,v)|v.as_ref())
+    }
+    let (common, other) = match part {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, child) in bodies.iter().enumerate() {
+                let next = if section.is_empty() { (i+1).to_string() } else { format!("{section}.{}",i+1) };
+                index_remote_parts(tx,account,folder,validity,uid,&next,child)?;
+            }
+            return Ok(());
+        }
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } | BodyStructure::Message { common, other, .. } => (common,other),
+    };
+    let section = if section.is_empty() { "1" } else { section };
+    let filename = common.disposition.as_ref().and_then(|d|param(&d.params,"filename")).or_else(||param(&common.ty.params,"name"));
+    let disposition = common.disposition.as_ref().map(|d|d.ty.as_ref());
+    let attachment = filename.is_some() || disposition.is_some_and(|d|d.eq_ignore_ascii_case("attachment")) || matches!(part,BodyStructure::Message { .. });
+    let encoding = match &other.transfer_encoding {
+        ContentEncoding::SevenBit => "7bit", ContentEncoding::EightBit => "8bit", ContentEncoding::Binary => "binary", ContentEncoding::Base64 => "base64", ContentEncoding::QuotedPrintable => "quoted-printable", ContentEncoding::Other(v) => v.as_ref(),
+    };
+    let mime_type = format!("{}/{}",common.ty.ty,common.ty.subtype).to_ascii_lowercase();
+    tx.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,transfer_encoding,charset,encoded_size,is_attachment) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![account,folder,validity,uid,section,mime_type,filename,disposition,encoding,param(&common.ty.params,"charset"),other.octets,attachment]).map_err(|e|e.to_string())?;
     Ok(())
+}
+fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, structure: &imap_proto::BodyStructure<'_>) -> Result<(), String> {
+    let mut db = open_cache(path)?;
+    let tx = db.transaction().map_err(|e|e.to_string())?;
+    tx.execute("DELETE FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
+    index_remote_parts(&tx,account,folder,validity,uid,"",structure)?;
+    tx.execute("INSERT OR REPLACE INTO remote_message_structure(account,folder,validity,uid,structure) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,"indexed-v1"]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
+}
+fn has_remote_index(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<bool,String> {
+    let db=open_cache(path)?;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM remote_message_structure WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND structure='indexed-v1')",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
 }
 
 fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
