@@ -10,7 +10,8 @@ import {
   Archive,
   Trash2,
   Star,
-  MoreHorizontal,
+  ShieldAlert,
+  ShieldCheck,
   X,
 } from "lucide-react";
 
@@ -22,6 +23,7 @@ import type { Folder } from "./Sidebar";
 interface EmailViewProps {
   email: Email | null;
   onClose: () => void;
+  isSpam: boolean;
   onExportRemote: (email: Email, section: string) => Promise<boolean>;
   onStar: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
@@ -34,6 +36,7 @@ const iconButton =
 export default function EmailView({
   email,
   onClose,
+  isSpam,
   onExportRemote,
   onStar,
   onMove,
@@ -211,11 +214,12 @@ export default function EmailView({
             </button>
 
             <button
-              title="Отметить как спам"
-              onClick={() => onMove(email.id, "spam")}
-              className="rounded-lg border border-[#30313b] px-3 text-zinc-400 hover:bg-white/5"
+              title={isSpam ? "Вернуть во входящие" : "Отметить как спам"}
+              onClick={() => onMove(email.id, isSpam ? "inbox" : "spam")}
+              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-3 text-sm text-zinc-400 hover:bg-white/5"
             >
-              <MoreHorizontal size={17} />
+              {isSpam ? <ShieldCheck size={17} /> : <ShieldAlert size={17} />}
+              {isSpam ? "Не спам — вернуть" : "Спам"}
             </button>
           </div>
         </article>
