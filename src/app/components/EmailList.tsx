@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Search, Star, Inbox, Paperclip } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
@@ -172,6 +172,24 @@ export default function EmailList({
 }: EmailListProps) {
   const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
   useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
+  const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
+  const suppressClick=useRef(false);
+  const [ghost,setGhost]=useState<{x:number;y:number;subject:string;valid:boolean}|null>(null);
+  useEffect(()=>{
+    let highlighted:HTMLElement|null=null;
+    const targetAt=(x:number,y:number,d:NonNullable<typeof pointerDrag.current>)=>{
+      const el=document.elementFromPoint(x,y)?.closest<HTMLElement>("[data-mail-drop-target]");
+      const target=el?.dataset.mailDropTarget;
+      if(!target)return null;
+      try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
+    };
+    const clear=()=>{highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
+    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
+    const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)onMove(d.id,target as Folder);};
+    const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
+    window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
+    return()=>{window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
+  },[onMove]);
   const groups = [
     "Важные",
     "Сегодня",
@@ -241,12 +259,12 @@ export default function EmailList({
                 return (
                   <div
                     key={email.id}
-                    draggable={!!email.remote}
-                    onDragStart={e=>{e.dataTransfer.setData("text/plain","barabachka-email:"+email.id);e.dataTransfer.setData("application/x-barabachka-email",String(email.id));e.dataTransfer.effectAllowed="move";setMenu(null);}}
+                    draggable={false}
+                    onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
                     tabIndex={0}
-                    onClick={() => onSelect(email)}
+                    onClick={() => {if(!suppressClick.current)onSelect(email);}}
                     onKeyDown={(e) => {
                       if (
                         e.target === e.currentTarget &&
@@ -353,6 +371,7 @@ export default function EmailList({
         })}
       </div>
 
+      {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
       {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[#30313b] bg-[#18191f] p-1 shadow-xl">
         <div className="px-3 py-2 text-xs text-zinc-500">Переместить в папку</div>
         {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-white/10" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
