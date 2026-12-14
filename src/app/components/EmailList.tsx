@@ -1,8 +1,9 @@
 "use client";
 
+import { useState, useEffect } from "react";
 import { Search, Star, Inbox, Paperclip } from "lucide-react";
 import { folderName } from "./folderNames";
-import type { Folder } from "./Sidebar";
+import type { Folder, RemoteFolder } from "./Sidebar";
 
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
@@ -148,6 +149,8 @@ const folderTitles: Partial<Record<Folder, string>> = {
 
 interface EmailListProps {
   emails: Email[];
+  folders: RemoteFolder[];
+  onMove: (id:number,folder:Folder)=>void;
   folder: Folder;
   selectedId: number | null;
   search: string;
@@ -158,6 +161,8 @@ interface EmailListProps {
 
 export default function EmailList({
   emails,
+  folders,
+  onMove,
   folder,
   selectedId,
   search,
@@ -165,6 +170,8 @@ export default function EmailList({
   onSelect,
   onStar,
 }: EmailListProps) {
+  const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
+  useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
   const groups = [
     "Важные",
     "Сегодня",
@@ -234,6 +241,9 @@ export default function EmailList({
                 return (
                   <div
                     key={email.id}
+                    draggable={!!email.remote}
+                    onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-email",String(email.id));e.dataTransfer.effectAllowed="move";setMenu(null);}}
+                    onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
                     tabIndex={0}
                     onClick={() => onSelect(email)}
@@ -343,6 +353,10 @@ export default function EmailList({
         })}
       </div>
 
+      {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[#30313b] bg-[#18191f] p-1 shadow-xl">
+        <div className="px-3 py-2 text-xs text-zinc-500">Переместить в папку</div>
+        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-white/10" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
+      </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[#2b2d36] px-4 text-[11px] text-zinc-600">
         {emails.length} писем
       </footer>
