@@ -213,6 +213,32 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
     Ok(())
 }
 
+// Decode only encoded words; preserve already decoded Unicode filenames.
+fn decode_filename(value: &str) -> String {
+    if value.contains("=?") && value.contains("?=") {
+        decode_header(value.as_bytes())
+    } else {
+        value.to_owned()
+    }
+}
+
+fn repair_encoded_filenames(db: &Connection) -> Result<(), String> {
+    for table in ["attachments", "remote_mime_parts"] {
+        let rows = {
+            let mut stmt = db.prepare(&format!("SELECT rowid,filename FROM {table} WHERE instr(filename,'=?')>0 AND instr(filename,'?=')>0")).map_err(|e|e.to_string())?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+        };
+        for (id, old) in rows {
+            let decoded = decode_filename(&old);
+            if decoded != old {
+                db.execute(&format!("UPDATE {table} SET filename=?1 WHERE rowid=?2"), params![decoded,id]).map_err(|e|e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn decode_header(raw: &[u8]) -> String {
     let mut line = b"Subject: ".to_vec();
     line.extend(raw.iter().copied().filter(|b| *b != b'\r' && *b != b'\n'));
@@ -333,6 +359,12 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
 mod tests {
     use super::*;
     #[test]
+    fn attachment_filename_encoding() {
+        assert_eq!(decode_filename("=?UTF-8?B?0KLQtdGB0YI=?= =?UTF-8?B?LmRvYw==?="), "Тест.doc");
+        assert_eq!(decode_filename("=?windows-1251?B?0uXx8g==?=.doc"), "Тест.doc");
+        assert_eq!(decode_filename("Счёт №1.xlsx"), "Счёт №1.xlsx");
+    }
+    #[test]
     fn mime_headers() {
         assert_eq!(decode_header(b"=?UTF-8?B?0KLQtdGB0YI=?="), "Тест");
         assert_eq!(decode_header(b"=?windows-1251?B?0uXx8g==?="), "Тест");
@@ -407,6 +439,11 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         INSERT INTO storage_migrations VALUES(7);").map_err(|e|e.to_string())?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS pending_mail_moves(account TEXT NOT NULL, source_folder TEXT NOT NULL, source_validity INTEGER NOT NULL, source_uid INTEGER NOT NULL, target_folder TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES mail_messages(id), moved_at INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(account,source_folder,source_validity,source_uid)); INSERT OR IGNORE INTO storage_migrations VALUES(8);").map_err(|e|e.to_string())?;
+    let repaired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=9)", [], |r| r.get(0)).map_err(|e|e.to_string())?;
+    if !repaired {
+        repair_encoded_filenames(&db)?;
+        db.execute("INSERT INTO storage_migrations VALUES(9)", []).map_err(|e|e.to_string())?;
+    }
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -649,7 +686,7 @@ fn index_remote_parts(tx: &rusqlite::Transaction<'_>, account: &str, folder: &st
         BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } | BodyStructure::Message { common, other, .. } => (common,other),
     };
     let section = if section.is_empty() { "1" } else { section };
-    let filename = common.disposition.as_ref().and_then(|d|param(&d.params,"filename")).or_else(||param(&common.ty.params,"name"));
+    let filename = common.disposition.as_ref().and_then(|d|param(&d.params,"filename")).or_else(||param(&common.ty.params,"name")).map(decode_filename);
     let disposition = common.disposition.as_ref().map(|d|d.ty.as_ref());
     let attachment = filename.is_some() || disposition.is_some_and(|d|d.eq_ignore_ascii_case("attachment")) || matches!(part,BodyStructure::Message { .. });
     let encoding = match &other.transfer_encoding {
@@ -698,7 +735,7 @@ fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqli
     if filename.is_some() || disposition.disposition == mailparse::DispositionType::Attachment {
         let bytes = part.get_body_raw().map_err(|e| e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
-            params![id,path,filename.map(String::as_str).unwrap_or("attachment"),part.ctype.mimetype,bytes]).map_err(|e| e.to_string())?;
+            params![id,path,decode_filename(filename.map(String::as_str).unwrap_or("attachment")),part.ctype.mimetype,bytes]).map_err(|e| e.to_string())?;
         return Ok(());
     }
     for (index, child) in part.subparts.iter().enumerate() {
@@ -1015,7 +1052,7 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",8),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",9),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
@@ -1088,7 +1125,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),8);
+        assert_eq!(count("storage_migrations"),9);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
