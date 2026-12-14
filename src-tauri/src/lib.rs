@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -238,7 +238,7 @@ mod tests {
 struct MailBody { text: String, html: Option<String> }
 
 #[tauri::command]
-async fn mark_read(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<(), String> {
+async fn mark_read(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32, app_handle: tauri::AppHandle) -> Result<(), String> {
     let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
     let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
     let mut session = Client::new(tls).login(&login, &password).await.map_err(|e| e.0.to_string())?;
@@ -249,7 +249,7 @@ async fn mark_read(host: String, port: u16, login: String, password: String, fol
         while results.try_next().await.map_err(|e| e.to_string())?.is_some() {}
     }
     let _ = session.logout().await;
-    Ok(())
+    cache_flags(host,port,login,folder,uid,validity,Some(false),None,app_handle)
 }
 
 fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -355,4 +355,28 @@ fn forget_password(login: String) -> Result<(), String> {
     } }
     #[cfg(not(target_os="macos"))]
     { let _ = login; Ok(()) }
+}
+
+#[tauri::command]
+fn cache_flags(host:String,port:u16,login:String,folder:String,uid:u32,validity:u32,unread:Option<bool>,starred:Option<bool>,app_handle:tauri::AppHandle)->Result<(),String>{
+    let mut db=open_cache(&cache_path(&app_handle)?)?;
+    let tx=db.transaction().map_err(|e|e.to_string())?;
+    let account=serde_json::json!([host,port,login]).to_string();
+    let raw:String=tx.query_row("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let mut item:Incoming=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+    if let Some(v)=unread {item.unread=v;}
+    if let Some(v)=starred {item.starred=v;}
+    tx.execute("UPDATE headers SET payload=?5 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,serde_json::to_string(&item).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn backup_cache(app_handle:tauri::AppHandle)->Result<String,String>{
+    let path=cache_path(&app_handle)?;
+    let dir=path.parent().ok_or("Missing cache directory")?.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+    let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis();
+    let target=dir.join(format!("mail-{stamp}.sqlite3"));
+    let db=open_cache(&path)?;
+    db.execute("VACUUM INTO ?1",params![target.to_string_lossy().as_ref()]).map_err(|e|e.to_string())?;
+    Ok(target.to_string_lossy().into_owned())
 }
