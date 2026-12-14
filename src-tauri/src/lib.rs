@@ -827,10 +827,15 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
  let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
  let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+ let mut source_junk=false;
+ let mut target_junk=false;
  {
  let mut names=session.list(Some(""),Some("*")).await.map_err(|e|e.to_string())?;
  let mut allowed=false;
  while let Some(name)=names.try_next().await.map_err(|e|e.to_string())? {
+ let junk=name.attributes().iter().any(|a|format!("{:?}",a).to_lowercase().contains("junk"));
+ if name.name()==folder {source_junk=junk;}
+ if name.name()==target {target_junk=junk;}
  if name.name()==target && !name.attributes().iter().any(|a|{let s=format!("{:?}",a).to_lowercase();s.contains("trash")||s.contains("noselect")}) {allowed=true;}
  }
  if !allowed{return Err("Destination unavailable or protected".into());}
@@ -847,6 +852,15 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  {
      let db=open_cache(&cache_path(&app_handle)?)?;
      db.execute("INSERT OR REPLACE INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) SELECT account,folder,validity,uid,?5,message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,target]).map_err(|e|e.to_string())?;
+ }
+ if source_junk != target_junk {
+     // Keywords are optional on IMAP servers; never replace other flags.
+     let (remove,add)=if target_junk {("-FLAGS.SILENT ($NotJunk)","+FLAGS.SILENT ($Junk)")} else {("-FLAGS.SILENT ($Junk)","+FLAGS.SILENT ($NotJunk)")};
+     for command in [remove,add] {
+         if let Ok(mut results)=session.uid_store(uid.to_string(),command).await {
+             while let Ok(Some(_))=results.try_next().await {}
+         }
+     }
  }
  session.uid_mv(uid.to_string(),&target).await.map_err(|e|e.to_string())?;
  let _=session.logout().await;
