@@ -50,7 +50,7 @@ const EMPTY_DRAFT: Draft = {
 type IncomingHeader={sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
- return {id,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:"",body:"Откройте письмо для загрузки."};
+ return {id,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:"",body:"Откройте письмо для загрузки."};
 }
 export default function MailPage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -271,7 +271,8 @@ export default function MailPage() {
           return Number(b.starred) - Number(a.starred);
         }
 
-        return 0;
+        const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
+        return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
       });
   }, [emails, folder, debouncedSearch, session, searchMatches]);
 
@@ -412,6 +413,7 @@ export default function MailPage() {
   async function handleSaveDraft(draft: Draft) {
     const newEmail: Email = {
       id: Date.now(),
+      timestamp: Date.now(),
       sender: draft.to || "Без получателя",
       address: draft.to,
       subject: draft.subject || "Без темы",
