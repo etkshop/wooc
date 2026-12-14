@@ -48,7 +48,9 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 use futures_util::TryStreamExt;
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
+use tauri::Manager;
+use rusqlite::{Connection, params};
 use std::{collections::HashSet, sync::Mutex, time::Duration};
 use tauri::{Emitter, State};
 use tauri::async_runtime::JoinHandle;
@@ -56,7 +58,7 @@ use tauri::async_runtime::JoinHandle;
 #[derive(Default)]
 struct Listener(Mutex<Option<(String, JoinHandle<()>)>>);
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Incoming {
     account: String,
     key: String,
@@ -92,6 +94,16 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
     let task_token = token.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut seen = HashSet::new();
+        let account_key = serde_json::json!([host, port, login]).to_string();
+        let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
+        match cached_headers(&db_path, &account_key, &folder) {
+            Ok(items) => for mut item in items {
+                seen.insert((item.validity, item.uid));
+                item.account = task_token.clone();
+                let _ = app_handle.emit("new-email", item);
+            },
+            Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; }
+        }
         loop {
             let result: Result<(), String> = async {
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
@@ -100,6 +112,14 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
                 let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
+                if seen.iter().any(|(v, _)| *v != validity) {
+                    {
+                    let db = open_cache(&db_path)?;
+                    db.execute("DELETE FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3", params![account_key, folder, validity]).map_err(|e| e.to_string())?;
+                    }
+                    seen.retain(|(v, _)| *v == validity);
+                    let _ = app_handle.emit("imap-cache-reset", &task_token);
+                }
                 loop {
                     let ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
@@ -120,6 +140,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 starred: item.flags().any(|f| f == async_imap::types::Flag::Flagged),
                                 folder: folder.clone(), uid, validity,
                             };
+                            save_header(&db_path, &account_key, &payload)?;
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                         }
@@ -181,7 +202,10 @@ fn mime_body(part: &mailparse::ParsedMail<'_>, mime: &str) -> Option<String> {
 }
 
 #[tauri::command]
-async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<MailBody, String> {
+async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32, app_handle: tauri::AppHandle) -> Result<MailBody, String> {
+    let path = cache_path(&app_handle)?;
+    let account = serde_json::json!([host, port, login]).to_string();
+    if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? { return Ok(body); }
     let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
     let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
     let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
@@ -195,6 +219,7 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
         MailBody { text: mime_body(&parsed, "text/plain").unwrap_or_default(), html: mime_body(&parsed, "text/html") }
     };
     let _ = session.logout().await;
+    save_body(&path, &account, &folder, validity, uid, &result)?;
     Ok(result)
 }
 
@@ -209,7 +234,7 @@ mod tests {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct MailBody { text: String, html: Option<String> }
 
 #[tauri::command]
@@ -224,5 +249,40 @@ async fn mark_read(host: String, port: u16, login: String, password: String, fol
         while results.try_next().await.map_err(|e| e.to_string())?.is_some() {}
     }
     let _ = session.logout().await;
+    Ok(())
+}
+
+fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("mail-cache.sqlite3"))
+}
+fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
+    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
+    CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));").map_err(|e| e.to_string())?;
+    Ok(db)
+}
+fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
+    let db = open_cache(path)?;
+    let mut stmt = db.prepare("SELECT payload FROM headers WHERE account=?1 AND folder=?2 ORDER BY uid").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![account,folder], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+    rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+}
+fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(), String> {
+    let db = open_cache(path)?;
+    db.execute("INSERT OR REPLACE INTO headers VALUES (?1,?2,?3,?4,?5)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn cached_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<Option<MailBody>, String> {
+    use rusqlite::OptionalExtension;
+    let db = open_cache(path)?;
+    let raw: Option<String> = db.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    raw.map(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).transpose()
+}
+fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, body: &MailBody) -> Result<(), String> {
+    let db = open_cache(path)?;
+    db.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
     Ok(())
 }
