@@ -110,12 +110,14 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
-                if cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) { seen.insert((item.validity, item.uid)); }
+                let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(true);
+                if !keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
             Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; }
         }
+        let mut last_policy = None;
         loop {
             let result: Result<(), String> = async {
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
@@ -133,11 +135,15 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let _ = app_handle.emit("imap-cache-reset", &task_token);
                 }
                 loop {
+                    let keep_content = folder_keeps_content(&db_path,&account_key,&folder)?;
+                    if last_policy.is_some_and(|previous| previous != keep_content) {
+                        seen.clear();
+                    }
+                    last_policy = Some(keep_content);
                     let ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     pending.sort_unstable();
                     for uid in pending {
-                        let keep_content = folder_keeps_content(&db_path,&account_key,&folder)?;
                         let query = if keep_content { "(UID ENVELOPE FLAGS BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
@@ -156,7 +162,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             };
                             save_header(&db_path, &account_key, &payload)?;
                             if let Some(raw)=item.body() {
-                                save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
+                                if folder_keeps_content(&db_path,&account_key,&folder)? {
+                                    save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
+                                }
                                 if let Ok(parsed)=mailparse::parse_mail(raw) {
                                     let body=MailBody{text:mime_body(&parsed,"text/plain").unwrap_or_default(),html:mime_body(&parsed,"text/html")};
                                     save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
