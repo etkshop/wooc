@@ -191,19 +191,10 @@ export default function MailPage() {
     const tokens = new Map<string,{config:ImapConfig;folder:Folder}>();
     const ids = new Map<string,number>();
     const jobs: {config:ImapConfig;name:string;folder:Folder}[] = accounts.map(config=>({config,name:"INBOX",folder:"inbox"}));
-    if(folder!=="inbox" && folder!=="all-inbox" && !folder.startsWith("account:") && session){
-      const scoped=folder.startsWith("mailbox:") ? JSON.parse(folder.slice(8)) as [string,string] : null;
-      const owner=scoped ? accounts.find(a=>a.login===scoped[0]) : accounts.find(a=>a.login===session.login);
-      const name=scoped ? scoped[1] : folder.startsWith("imap:")?folder.slice(5):remoteFolders.find(f=>f.account===session.login && f.attributes.some(a=>a.toLowerCase()===({sent:"sent",drafts:"drafts",archive:"archive",trash:"trash",spam:"junk"} as Record<string,string>)[folder]))?.name;
-      if(owner && name && name.toUpperCase()!=="INBOX")jobs.push({config:owner,name,folder});
-    }
-
     for(const config of accounts){
-      const account=JSON.stringify([config.host,config.port,config.login]);
-      for(const entry of processingFolders.filter(f=>f.account===account)){
-        if(!jobs.some(j=>j.config===config&&(j.name===entry.folder||(j.name.toUpperCase()==="INBOX"&&entry.folder.toUpperCase()==="INBOX")))){
-          jobs.push({config,name:entry.folder,folder:`mailbox:${JSON.stringify([config.login,entry.folder])}`});
-        }
+      for(const entry of remoteFolders.filter(f=>f.account===config.login&&!f.attributes.some(a=>a.toLowerCase().includes("noselect")))){
+        if(entry.name.toUpperCase()==="INBOX"||jobs.some(j=>j.config===config&&j.name===entry.name))continue;
+        jobs.push({config,name:entry.name,folder:`mailbox:${JSON.stringify([config.login,entry.name])}`});
       }
     }
 
@@ -216,7 +207,7 @@ export default function MailPage() {
         const id=--nextId.current;ids.set(key,id);
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
-        const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
+        const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
         setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred}:e) : [email,...old];});
       });
       if(cancelled){off();return;}unsubscribe=off;
@@ -230,7 +221,7 @@ export default function MailPage() {
     }
     void start().catch(console.error);
     return ()=>{cancelled=true;unsubscribe?.();for(const token of tokens.keys())void invoke("stop_listening",{token}).catch(console.error);};
-  },[connected,accounts,session,folder,remoteFolders,historyDays,processingFolders]);
+  },[connected,accounts,remoteFolders,historyDays]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
