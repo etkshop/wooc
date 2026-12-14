@@ -183,12 +183,12 @@ export default function EmailList({
       if(!target)return null;
       try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
     };
-    const clear=()=>{highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
-    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
+    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
+    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
     const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)onMove(d.id,target as Folder);};
     const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
-    window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
-    return()=>{window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
+    const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
+    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
   },[onMove]);
   const groups = [
     "Важные",
@@ -260,7 +260,7 @@ export default function EmailList({
                   <div
                     key={email.id}
                     draggable={false}
-                    onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
+                    onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
                     tabIndex={0}
