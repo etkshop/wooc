@@ -70,7 +70,7 @@ export default function EmailView({
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
   useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id]);
   if(email && mode==="dialog"){
-    const ids=(e:Email)=>[...(e.messageId??"").matchAll(/<[^>]+>/g),...(e.inReplyTo??"").matchAll(/<[^>]+>/g)].map(m=>m[0]);
+    const ids=(e:Email)=>[...(e.messageId??"").matchAll(/<[^>]+>/g),...(e.inReplyTo??"").matchAll(/<[^>]+>/g),...(e.references??"").matchAll(/<[^>]+>/g)].map(m=>m[0]);
     const known=new Set(ids(email)), members=new Map<number,Email>([[email.id,email]]);
     let changed=true;
     while(changed){changed=false;for(const e of allEmails){if(e.account!==email.account||members.has(e.id))continue;const keys=ids(e);if(keys.some(k=>known.has(k))){members.set(e.id,e);keys.forEach(k=>known.add(k));changed=true;}}}
