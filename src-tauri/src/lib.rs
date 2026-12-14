@@ -1,3 +1,4 @@
+mod inn;
 use async_imap::Client;
 use async_native_tls::TlsConnector;
 use tokio::net::TcpStream;
