@@ -5,6 +5,7 @@ import type { Folder } from "./Sidebar";
 
 export interface Email {
   id: number;
+  html?: string | null;
   remote?: { folder: string; uid: number; validity: number };
   sender: string;
   address: string;
