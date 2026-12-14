@@ -1,0 +1,193 @@
+"use client";
+
+import {
+  MailOpen,
+  Reply,
+  ReplyAll,
+  Forward,
+  Archive,
+  Trash2,
+  Star,
+  MoreHorizontal,
+  X,
+} from "lucide-react";
+
+import type { Email } from "./EmailList";
+import type { Folder } from "./Sidebar";
+
+interface EmailViewProps {
+  email: Email | null;
+  onClose: () => void;
+  onStar: (id: number) => void;
+  onMove: (id: number, folder: Folder) => void;
+  onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
+}
+
+const iconButton =
+  "rounded-lg p-2 text-zinc-400 transition-colors hover:bg-white/5 hover:text-white";
+
+export default function EmailView({
+  email,
+  onClose,
+  onStar,
+  onMove,
+  onReply,
+}: EmailViewProps) {
+  if (!email) {
+    return (
+      <section className="flex h-full items-center justify-center bg-[#111216]">
+        <div className="flex flex-col items-center gap-4 text-center">
+          <div className="flex h-20 w-20 items-center justify-center rounded-2xl border border-[#292b34] bg-[#18191f]">
+            <MailOpen
+              size={34}
+              strokeWidth={1.2}
+              className="text-zinc-600"
+            />
+          </div>
+
+          <p className="text-sm text-zinc-400">
+            Выберите письмо для чтения
+          </p>
+
+          <span className="text-xs text-zinc-600">
+            Используйте J и K для навигации
+          </span>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="flex h-full min-w-0 flex-col bg-[#111216]">
+      {/* Панель действий */}
+      <header className="flex h-16 shrink-0 items-center gap-1 border-b border-[#2b2d36] px-4">
+        <button
+          title="Ответить (R)"
+          className={iconButton}
+          onClick={() => onReply(email, "reply")}
+        >
+          <Reply size={18} />
+        </button>
+
+        <button
+          title="Ответить всем (A)"
+          className={iconButton}
+          onClick={() => onReply(email, "all")}
+        >
+          <ReplyAll size={18} />
+        </button>
+
+        <button
+          title="Переслать (F)"
+          className={iconButton}
+          onClick={() => onReply(email, "forward")}
+        >
+          <Forward size={18} />
+        </button>
+
+        <div className="mx-2 h-5 w-px bg-[#2b2d36]" />
+
+        <button
+          title="Архивировать (E)"
+          className={iconButton}
+          onClick={() => onMove(email.id, "archive")}
+        >
+          <Archive size={18} />
+        </button>
+
+        <button
+          title="Удалить"
+          className={iconButton}
+          onClick={() => onMove(email.id, "trash")}
+        >
+          <Trash2 size={18} />
+        </button>
+
+        <button
+          title="Важное"
+          className={`${iconButton} ${
+            email.starred ? "!text-amber-400" : ""
+          }`}
+          onClick={() => onStar(email.id)}
+        >
+          <Star
+            size={18}
+            fill={email.starred ? "currentColor" : "none"}
+          />
+        </button>
+
+        <div className="flex-1" />
+
+        <button
+          title="Закрыть письмо"
+          onClick={onClose}
+          className={iconButton}
+        >
+          <X size={18} />
+        </button>
+      </header>
+
+      {/* Содержимое */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <article className="mx-auto max-w-[800px] px-8 py-8">
+          <h1 className="mb-7 text-xl font-semibold leading-relaxed tracking-tight text-zinc-100">
+            {email.subject}
+          </h1>
+
+          <div className="flex items-center gap-3 border-b border-[#2b2d36] pb-6">
+            <div
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white"
+              style={{ backgroundColor: email.color }}
+            >
+              {email.avatar}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium text-zinc-100">
+                {email.sender}
+              </p>
+
+              <p className="mt-1 truncate text-xs text-zinc-500">
+                {email.address}
+              </p>
+            </div>
+
+            <span className="shrink-0 text-xs text-zinc-500">
+              {email.date}
+            </span>
+          </div>
+
+          <div className="max-w-[720px] whitespace-pre-wrap break-words py-8 text-[15px] leading-7 text-zinc-300">
+            {email.body}
+          </div>
+
+          <div className="flex flex-wrap gap-2 border-t border-[#2b2d36] pt-6">
+            <button
+              onClick={() => onReply(email, "reply")}
+              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-4 py-2.5 text-sm text-zinc-300 hover:bg-white/5"
+            >
+              <Reply size={16} />
+              Ответить
+            </button>
+
+            <button
+              onClick={() => onReply(email, "forward")}
+              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-4 py-2.5 text-sm text-zinc-300 hover:bg-white/5"
+            >
+              <Forward size={16} />
+              Переслать
+            </button>
+
+            <button
+              title="Отметить как спам"
+              onClick={() => onMove(email.id, "spam")}
+              className="rounded-lg border border-[#30313b] px-3 text-zinc-400 hover:bg-white/5"
+            >
+              <MoreHorizontal size={17} />
+            </button>
+          </div>
+        </article>
+      </div>
+    </section>
+  );
+}

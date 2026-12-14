@@ -1,100 +1,615 @@
 "use client";
 
-import { useState } from "react";
+import {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback,
+} from "react";
+
+import {
+  PanelGroup,
+  Panel,
+  PanelResizeHandle,
+} from "react-resizable-panels";
+
+import Sidebar from "./components/Sidebar";
+import type { Folder } from "./components/Sidebar";
+
+import EmailList, { MOCK_EMAILS } from "./components/EmailList";
+import type { Email } from "./components/EmailList";
+
+import EmailView from "./components/EmailView";
+
+import ConnectModal from "./components/ConnectModal";
+import type { ImapConfig } from "./components/ConnectModal";
+
+import ComposeModal from "./components/ComposeModal";
+import type { Draft } from "./components/ComposeModal";
+
 import { invoke } from "@tauri-apps/api/core";
 
-export default function Home() {
-  const [host, setHost] = useState("mail.example.com");
-  const [port, setPort] = useState("993");
-  const [login, setLogin] = useState("");
-  const [password, setPassword] = useState("");
-  const [status, setStatus] = useState<{ type: "success" | "error" | "loading" | null; message: string }>({ type: null, message: "" });
+const INITIAL_CONFIG: ImapConfig = {
+  host: "",
+  port: 993,
+  login: "",
+  password: "",
+};
 
-  const handleTestConnection = async () => {
-    setStatus({ type: "loading", message: "Подключение..." });
+const EMPTY_DRAFT: Draft = {
+  to: "",
+  cc: "",
+  bcc: "",
+  subject: "",
+  body: "",
+};
+
+export default function MailPage() {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const [containerWidth, setContainerWidth] = useState(1920);
+
+  const [connected, setConnected] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [initializing, setInitializing] = useState(true);
+
+  const [config, setConfig] =
+    useState<ImapConfig>(INITIAL_CONFIG);
+
+  const [folder, setFolder] = useState<Folder>("inbox");
+  const [emails, setEmails] = useState<Email[]>(MOCK_EMAILS);
+
+  const [selectedId, setSelectedId] =
+    useState<number | null>(null);
+
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [initialDraft, setInitialDraft] =
+    useState<Draft>(EMPTY_DRAFT);
+
+  // Измерение доступной ширины панелей.
+  useEffect(() => {
+    if (initializing) return;
+
+    const element = containerRef.current;
+
+    if (!element) return;
+
+    const observer = new ResizeObserver(([entry]) => {
+      setContainerWidth(
+        Math.max(entry.contentRect.width - 2, 1)
+      );
+    });
+
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [initializing]);
+
+  // Восстановление настроек и автоматическое подключение.
+useEffect(() => {
+  let cancelled = false;
+
+  async function restoreConnection() {
     try {
-      // Вызываем нашу Rust-команду
-      const response = await invoke<string>("test_imap_connection", {
+      const host =
+        localStorage.getItem("imap_host") || "";
+
+      const port = Number(
+        localStorage.getItem("imap_port") || "993"
+      );
+
+      const login =
+        localStorage.getItem("imap_login") || "";
+
+      const password =
+        localStorage.getItem("imap_password") || "";
+
+      const savedConfig: ImapConfig = {
         host,
-        port: parseInt(port, 10),
+        port:
+          Number.isInteger(port) &&
+          port >= 1 &&
+          port <= 65535
+            ? port
+            : 993,
         login,
         password,
+      };
+
+      if (cancelled) return;
+
+      // Заполняем форму сохранёнными настройками.
+      setConfig(savedConfig);
+
+      // Если пароль не сохранён, открываем форму.
+      if (!host || !login || !password) {
+        setConnectOpen(true);
+        return;
+      }
+
+      // Проверяем сохранённые данные через Tauri.
+      const result = await invoke<unknown>(
+        "test_imap_connection",
+        {
+          host: savedConfig.host,
+          port: savedConfig.port,
+          login: savedConfig.login,
+          password: savedConfig.password,
+        }
+      );
+
+      if (
+        result === false ||
+        (
+          typeof result === "object" &&
+          result !== null &&
+          "success" in result &&
+          result.success === false
+        )
+      ) {
+        throw new Error(
+          "Не удалось восстановить подключение."
+        );
+      }
+
+      if (cancelled) return;
+
+      // Подключение успешно.
+      setConfig({
+        ...savedConfig,
+        password: "",
       });
-      setStatus({ type: "success", message: response });
-    } catch (error) {
-      setStatus({ type: "error", message: error as string });
+
+      setConnected(true);
+      setConnectOpen(false);
+    } catch {
+      if (cancelled) return;
+
+      // Сервер недоступен или данные устарели.
+      setConnected(false);
+      setConnectOpen(true);
+    } finally {
+      if (!cancelled) {
+        setInitializing(false);
+      }
     }
+  }
+
+  void restoreConnection();
+
+  return () => {
+    cancelled = true;
   };
+}, []);
+
+  // Поиск с debounce 200 мс.
+  useEffect(() => {
+    const timeout = window.setTimeout(() => {
+      setDebouncedSearch(search);
+    }, 200);
+    return () => window.clearTimeout(timeout);
+  }, [search]);
+
+  // react-resizable-panels v2 использует проценты.
+  // Переводим минимальные размеры из px в проценты.
+  const sidebarMinSize = (150 / containerWidth) * 100;
+  const listMinSize = (250 / containerWidth) * 100;
+  const viewMinSize = (300 / containerWidth) * 100;
+
+  const filteredEmails = useMemo(() => {
+    const query = debouncedSearch.trim().toLowerCase();
+
+    return emails
+      .filter((email) => email.folder === folder)
+      .filter((email) => {
+        if (!query) return true;
+
+        return [
+          email.sender,
+          email.address,
+          email.subject,
+          email.preview,
+          email.body,
+          email.date,
+        ].some((value) =>
+          value.toLowerCase().includes(query)
+        );
+      })
+      .sort((a, b) => {
+        if (a.starred !== b.starred) {
+          return Number(b.starred) - Number(a.starred);
+        }
+
+        return 0;
+      });
+  }, [emails, folder, debouncedSearch]);
+
+  const selectedEmail =
+    emails.find((email) => email.id === selectedId) ?? null;
+
+  const unreadCount = emails.filter(
+    (email) => email.folder === "inbox" && email.unread
+  ).length;
+
+  const handleSelect = useCallback((email: Email) => {
+    setSelectedId(email.id);
+
+    setEmails((previous) =>
+      previous.map((item) =>
+        item.id === email.id
+          ? { ...item, unread: false }
+          : item
+      )
+    );
+  }, []);
+
+  const handleStar = useCallback((id: number) => {
+    setEmails((previous) =>
+      previous.map((email) =>
+        email.id === id
+          ? { ...email, starred: !email.starred }
+          : email
+      )
+    );
+  }, []);
+
+  const handleMove = useCallback(
+    (id: number, targetFolder: Folder) => {
+      setEmails((previous) =>
+        previous.map((email) =>
+          email.id === id
+            ? { ...email, folder: targetFolder }
+            : email
+        )
+      );
+
+      setSelectedId((previous) =>
+        previous === id ? null : previous
+      );
+    },
+    []
+  );
+
+  function handleFolderChange(nextFolder: Folder) {
+    setFolder(nextFolder);
+    setSelectedId(null);
+    setSearch("");
+    setDebouncedSearch("");
+  }
+
+  function handleConnected(nextConfig: ImapConfig) {
+  setConfig({
+    host: nextConfig.host,
+    port: nextConfig.port,
+    login: nextConfig.login,
+    password: "",
+  });
+
+  setConnected(true);
+  setConnectOpen(false);
+  setInitializing(false);
+}
+
+  const handleCompose = useCallback(() => {
+    setInitialDraft({ ...EMPTY_DRAFT });
+    setComposeOpen(true);
+  }, []);
+
+  const handleReply = useCallback(
+    (
+      email: Email,
+      mode: "reply" | "all" | "forward"
+    ) => {
+      const forward = mode === "forward";
+
+      const prefix = forward ? "Fwd:" : "Re:";
+
+      const subject = email.subject
+        .replace(/^(?:(?:Re|Fwd):\s*)+/i, "")
+        .trim();
+
+      setInitialDraft({
+        to: forward ? "" : email.address,
+        cc: "",
+        bcc: "",
+        subject: `${prefix} ${subject}`,
+        body:
+          `\n\n` +
+          `---------- Исходное сообщение ----------\n` +
+          `От: ${email.sender} <${email.address}>\n` +
+          `Тема: ${email.subject}\n\n` +
+          email.body
+            .split("\n")
+            .map((line) => `> ${line}`)
+            .join("\n"),
+      });
+
+      setComposeOpen(true);
+    },
+    []
+  );
+
+  function handleSaveDraft(draft: Draft) {
+    const newEmail: Email = {
+      id: Date.now(),
+      sender: draft.to || "Без получателя",
+      address: draft.to,
+      subject: draft.subject || "Без темы",
+      preview: draft.body.slice(0, 160),
+      body: draft.body,
+      date: new Intl.DateTimeFormat("ru-RU", {
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(new Date()),
+      group: "Сегодня",
+      avatar: "Ч",
+      color: "#57677e",
+      unread: false,
+      starred: false,
+      folder: "drafts",
+    };
+
+    setEmails((previous) => [newEmail, ...previous]);
+    setComposeOpen(false);
+    setFolder("drafts");
+    setSearch("");
+    setDebouncedSearch("");
+    setSelectedId(newEmail.id);
+  }
+
+  // Keyboard-first. event.code работает независимо
+  // от текущей языковой раскладки.
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (!connected || connectOpen || composeOpen) return;
+
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+
+      const target = event.target as HTMLElement | null;
+
+      if (
+        target?.closest(
+          "input, textarea, select, [contenteditable=true]"
+        )
+      ) {
+        return;
+      }
+
+      const currentIndex = filteredEmails.findIndex(
+        (email) => email.id === selectedId
+      );
+
+      switch (event.code) {
+        case "KeyJ": {
+          event.preventDefault();
+
+          const next = filteredEmails[
+            Math.min(
+              currentIndex + 1,
+              filteredEmails.length - 1
+            )
+          ];
+
+          if (next) handleSelect(next);
+          break;
+        }
+
+        case "KeyK": {
+          event.preventDefault();
+
+          const previous = filteredEmails[
+            Math.max(currentIndex - 1, 0)
+          ];
+
+          if (previous) handleSelect(previous);
+          break;
+        }
+
+        case "KeyC":
+          event.preventDefault();
+          handleCompose();
+          break;
+
+        case "KeyR":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleReply(selectedEmail, "reply");
+          }
+          break;
+
+        case "KeyA":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleReply(selectedEmail, "all");
+          }
+          break;
+
+        case "KeyF":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleReply(selectedEmail, "forward");
+          }
+          break;
+
+        case "KeyE":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleMove(selectedEmail.id, "archive");
+          }
+          break;
+
+        case "KeyS":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleStar(selectedEmail.id);
+          }
+          break;
+
+        case "Backspace":
+          if (selectedEmail) {
+            event.preventDefault();
+            handleMove(selectedEmail.id, "trash");
+          }
+          break;
+
+        case "Slash":
+          event.preventDefault();
+          document.getElementById("mail-search")?.focus();
+          break;
+
+        case "Escape":
+          setSelectedId(null);
+          break;
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+
+    return () =>
+      window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    connected,
+    connectOpen,
+    composeOpen,
+    filteredEmails,
+    selectedId,
+    selectedEmail,
+    handleSelect,
+    handleCompose,
+    handleReply,
+    handleMove,
+    handleStar,
+  ]);
+
+  if (initializing) {
+    return (
+      <main className="flex h-screen w-screen items-center justify-center bg-[#111216]">
+        <div className="flex flex-col items-center gap-5">
+          <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-[#5271ff] text-2xl font-bold text-white">
+            B
+          </div>
+
+          <h1 className="text-xl font-semibold text-zinc-200">
+            Barabachka
+          </h1>
+
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#30313b] border-t-[#5271ff]" />
+
+          <p className="text-xs text-zinc-500">
+            Подключение к почтовому серверу...
+          </p>
+        </div>
+      </main>
+    );
+  }
 
   return (
-    <main className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-8">
-      <div className="bg-gray-800 p-8 rounded-xl shadow-2xl w-full max-w-md">
-        <h1 className="text-2xl font-bold mb-6 text-center">Настройка IMAP</h1>
-        
-        <div className="space-y-4">
-          <div>
-            <label className="block text-sm font-medium mb-1">IMAP Сервер (хост)</label>
-            <input
-              type="text"
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-              className="w-full bg-gray-700 rounded-lg p-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Порт</label>
-            <input
-              type="number"
-              value={port}
-              onChange={(e) => setPort(e.target.value)}
-              className="w-full bg-gray-700 rounded-lg p-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Логин (Email)</label>
-            <input
-              type="text"
-              value={login}
-              onChange={(e) => setLogin(e.target.value)}
-              className="w-full bg-gray-700 rounded-lg p-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-
-          <div>
-            <label className="block text-sm font-medium mb-1">Пароль</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full bg-gray-700 rounded-lg p-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-
-          <button
-            onClick={handleTestConnection}
-            disabled={status.type === "loading"}
-            className="w-full bg-blue-600 hover:bg-blue-500 disabled:bg-blue-800 text-white font-bold py-3 px-4 rounded-lg transition-colors mt-4"
-          >
-            {status.type === "loading" ? "Проверка..." : "Проверить подключение"}
-          </button>
-
-          {status.type && (
-            <div
-              className={`mt-4 p-3 rounded-lg text-sm ${
-                status.type === "success"
-                  ? "bg-green-900/50 text-green-300 border border-green-700"
-                  : status.type === "error"
-                  ? "bg-red-900/50 text-red-300 border border-red-700"
-                  : "bg-gray-700 text-gray-300"
-              }`}
+    <main className="h-screen w-screen overflow-hidden bg-[#111216]">
+      {/* Минимальная рабочая ширина 800px */}
+      <div className="h-full w-full overflow-x-auto">
+        <div
+          ref={containerRef}
+          className="h-full w-full min-w-[800px]"
+        >
+          {connected ? (
+            <PanelGroup
+              direction="horizontal"
+              autoSaveId="barabachka-mail-layout-v1"
+              className="h-full w-full"
             >
-              {status.message}
+              {/* Левая панель */}
+              <Panel
+                id="sidebar"
+                order={1}
+                defaultSize={20}
+                minSize={sidebarMinSize}
+                maxSize={30}
+              >
+                <Sidebar
+                  activeFolder={folder}
+                  onFolderChange={handleFolderChange}
+                  onSettings={() => setConnectOpen(true)}
+                  onCompose={handleCompose}
+                  account={config.login}
+                  connected={connected}
+                  unreadCount={unreadCount}
+                />
+              </Panel>
+
+              <PanelResizeHandle
+                className="resize-handle"
+                aria-label="Изменить ширину боковой панели"
+              />
+
+              {/* Центральная панель */}
+              <Panel
+                id="email-list"
+                order={2}
+                defaultSize={30}
+                minSize={listMinSize}
+                maxSize={50}
+              >
+                <EmailList
+                  emails={filteredEmails}
+                  folder={folder}
+                  selectedId={selectedId}
+                  search={search}
+                  onSearch={setSearch}
+                  onSelect={handleSelect}
+                  onStar={handleStar}
+                />
+              </Panel>
+
+              <PanelResizeHandle
+                className="resize-handle"
+                aria-label="Изменить ширину списка писем"
+              />
+
+              {/* Правая панель */}
+              <Panel
+                id="email-view"
+                order={3}
+                defaultSize={50}
+                minSize={viewMinSize}
+              >
+                <EmailView
+                  email={selectedEmail}
+                  onClose={() => setSelectedId(null)}
+                  onStar={handleStar}
+                  onMove={handleMove}
+                  onReply={handleReply}
+                />
+              </Panel>
+            </PanelGroup>
+          ) : (
+            <div className="flex h-full items-center justify-center">
+              <div className="text-2xl font-semibold tracking-tight text-zinc-700">
+                Barabachka
+              </div>
             </div>
           )}
         </div>
       </div>
+
+      <ConnectModal
+        open={connectOpen}
+        connected={connected}
+        initialConfig={config}
+        onClose={() => setConnectOpen(false)}
+        onConnected={handleConnected}
+      />
+
+      <ComposeModal
+        open={composeOpen}
+        initialDraft={initialDraft}
+        onClose={() => setComposeOpen(false)}
+        onSave={handleSaveDraft}
+      />
     </main>
   );
 }

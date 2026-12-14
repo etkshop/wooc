@@ -1,0 +1,342 @@
+"use client";
+
+import { Search, Star, Inbox, Paperclip } from "lucide-react";
+import type { Folder } from "./Sidebar";
+
+export interface Email {
+  id: number;
+  sender: string;
+  address: string;
+  subject: string;
+  preview: string;
+  body: string;
+  date: string;
+  group: string;
+  avatar: string;
+  color: string;
+  unread: boolean;
+  starred: boolean;
+  attachment?: boolean;
+  folder: Folder;
+}
+
+export const MOCK_EMAILS: Email[] = [
+  {
+    id: 1,
+    sender: "ООО Промснаб",
+    address: "sales@promsnab.example",
+    subject: "Запрос на поставку оборудования",
+    preview:
+      "Добрый день! Просим уточнить стоимость и сроки поставки крановых панелей.",
+    body:
+      "Добрый день!\n\nПросим уточнить стоимость и сроки поставки крановых панелей ДТА-160 У3.\n\nКоличество: 2 шт.\n\nОжидаем коммерческое предложение.\n\nС уважением,\nОтдел снабжения",
+    date: "11:42",
+    group: "Сегодня",
+    avatar: "ПС",
+    color: "#4568a8",
+    unread: true,
+    starred: false,
+    attachment: true,
+    folder: "inbox",
+  },
+  {
+    id: 2,
+    sender: "Александр Петров",
+    address: "petrov@example.com",
+    subject: "Re: Счёт №1245",
+    preview:
+      "Счёт получили. Передали документы в бухгалтерию на оплату.",
+    body:
+      "Добрый день!\n\nСчёт получили. Передали документы в бухгалтерию на оплату.\n\nПосле оплаты направим платёжное поручение.",
+    date: "10:18",
+    group: "Сегодня",
+    avatar: "АП",
+    color: "#7256a8",
+    unread: true,
+    starred: true,
+    folder: "inbox",
+  },
+  {
+    id: 3,
+    sender: "Техресурс",
+    address: "info@techresource.example",
+    subject: "Уточнение комплектации",
+    preview:
+      "Подскажите, входит ли шкаф управления в указанную комплектацию?",
+    body:
+      "Здравствуйте!\n\nПодскажите, входит ли шкаф управления в указанную комплектацию?\n\nСпасибо.",
+    date: "09:51",
+    group: "Сегодня",
+    avatar: "ТР",
+    color: "#327e79",
+    unread: false,
+    starred: false,
+    folder: "inbox",
+  },
+  {
+    id: 4,
+    sender: "Деловые Линии",
+    address: "delivery@example.com",
+    subject: "Уведомление о доставке",
+    preview:
+      "Ваш груз принят к перевозке. Информация о доставке доступна в личном кабинете.",
+    body:
+      "Ваш груз принят к перевозке.\n\nИнформация о доставке доступна в личном кабинете.",
+    date: "16:24",
+    group: "Вчера",
+    avatar: "ДЛ",
+    color: "#a47739",
+    unread: false,
+    starred: false,
+    attachment: true,
+    folder: "inbox",
+  },
+  {
+    id: 5,
+    sender: "ООО Энергомонтаж",
+    address: "office@energomontage.example",
+    subject: "Карточка предприятия",
+    preview:
+      "Направляем реквизиты нашей организации для выставления счёта.",
+    body:
+      "Добрый день!\n\nНаправляем реквизиты нашей организации для выставления счёта.",
+    date: "14:10",
+    group: "Вчера",
+    avatar: "ЭМ",
+    color: "#9b5268",
+    unread: false,
+    starred: false,
+    attachment: true,
+    folder: "inbox",
+  },
+  {
+    id: 6,
+    sender: "Иван Смирнов",
+    address: "ivan@example.com",
+    subject: "Коммерческое предложение",
+    preview:
+      "Направляем коммерческое предложение согласно вашему запросу.",
+    body:
+      "Здравствуйте!\n\nНаправляем коммерческое предложение согласно вашему запросу.",
+    date: "12 дек.",
+    group: "Ранее",
+    avatar: "ИС",
+    color: "#57677e",
+    unread: false,
+    starred: false,
+    folder: "sent",
+  },
+];
+
+const folderTitles: Record<Folder, string> = {
+  inbox: "Входящие",
+  sent: "Отправленные",
+  drafts: "Черновики",
+  archive: "Архив",
+  trash: "Удалённые",
+  spam: "Спам",
+};
+
+interface EmailListProps {
+  emails: Email[];
+  folder: Folder;
+  selectedId: number | null;
+  search: string;
+  onSearch: (value: string) => void;
+  onSelect: (email: Email) => void;
+  onStar: (id: number) => void;
+}
+
+export default function EmailList({
+  emails,
+  folder,
+  selectedId,
+  search,
+  onSearch,
+  onSelect,
+  onStar,
+}: EmailListProps) {
+  const groups = [
+    "Важные",
+    "Сегодня",
+    "Вчера",
+    "На этой неделе",
+    "Ранее",
+  ];
+
+  return (
+    <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
+      <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
+        <h1 className="truncate text-base font-semibold">
+          {folderTitles[folder]}
+        </h1>
+
+        <span className="text-xs tabular-nums text-zinc-500">
+          {emails.length}
+        </span>
+      </header>
+
+      {/* Поиск */}
+      <div className="shrink-0 border-b border-[#2b2d36] p-3">
+        <div className="flex items-center gap-2 rounded-lg border border-[#30313b] bg-[#111216] px-3">
+          <Search size={16} className="shrink-0 text-zinc-500" />
+
+          <input
+            id="mail-search"
+            value={search}
+            onChange={(e) => onSearch(e.target.value)}
+            placeholder="Поиск писем..."
+            className="h-10 min-w-0 flex-1 bg-transparent text-sm placeholder:text-zinc-600"
+          />
+
+          <kbd className="rounded border border-[#30313b] px-1.5 py-0.5 text-[10px] text-zinc-500">
+            /
+          </kbd>
+        </div>
+      </div>
+
+      {/* Письма */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {emails.length === 0 && (
+          <div className="flex flex-col items-center gap-3 py-20 text-zinc-500">
+            <Inbox size={30} strokeWidth={1.3} />
+            <span className="text-sm">Нет писем</span>
+          </div>
+        )}
+
+        {groups.map((group) => {
+          const items = emails.filter((email) =>
+            group === "Важные"
+              ? email.starred
+              : !email.starred && email.group === group
+          );
+
+          if (!items.length) return null;
+
+          return (
+            <div key={group}>
+              <div className="sticky top-0 z-10 border-b border-[#2b2d36] bg-[#18191f] px-4 py-2.5 text-[11px] font-medium text-zinc-500">
+                {group}
+              </div>
+
+              {items.map((email) => {
+                const selected = selectedId === email.id;
+
+                return (
+                  <div
+                    key={email.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelect(email)}
+                    onKeyDown={(e) => {
+                      if (
+                        e.target === e.currentTarget &&
+                        (e.key === "Enter" || e.key === " ")
+                      ) {
+                        e.preventDefault();
+                        onSelect(email);
+                      }
+                    }}
+                    className={`email-row group relative flex cursor-pointer gap-3 border-b border-[#25262e] px-4 py-4 ${
+                      selected
+                        ? "bg-[#5271ff]/10"
+                        : "hover:bg-[#202129]"
+                    }`}
+                  >
+                    {selected && (
+                      <div className="absolute inset-y-0 left-0 w-0.5 bg-[#5271ff]" />
+                    )}
+
+                    <div
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                      style={{ backgroundColor: email.color }}
+                    >
+                      {email.avatar}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        {email.unread && (
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#6684ff]" />
+                        )}
+
+                        <span
+                          className={`min-w-0 flex-1 truncate text-[13px] ${
+                            email.unread
+                              ? "font-semibold text-white"
+                              : "font-medium text-zinc-300"
+                          }`}
+                        >
+                          {email.sender}
+                        </span>
+
+                        <span className="shrink-0 text-[11px] tabular-nums text-zinc-500">
+                          {email.date}
+                        </span>
+                      </div>
+
+                      <div className="mt-1 flex items-center gap-2">
+                        <span
+                          className={`min-w-0 flex-1 truncate text-[13px] ${
+                            email.unread
+                              ? "font-semibold text-zinc-100"
+                              : "text-zinc-300"
+                          }`}
+                        >
+                          {email.subject}
+                        </span>
+
+                        {email.attachment && (
+                          <Paperclip
+                            size={13}
+                            className="shrink-0 text-zinc-500"
+                          />
+                        )}
+                      </div>
+
+                      <div className="mt-1.5 flex items-end gap-2">
+                        <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[18px] text-zinc-500">
+                          {email.preview}
+                        </p>
+
+                        <button
+                          aria-label={
+                            email.starred
+                              ? "Убрать из важных"
+                              : "Отметить важным"
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onStar(email.id);
+                          }}
+                          className={`shrink-0 rounded p-1 transition-colors ${
+                            email.starred
+                              ? "text-amber-400"
+                              : "text-zinc-600 hover:text-amber-400"
+                          }`}
+                        >
+                          <Star
+                            size={15}
+                            fill={
+                              email.starred
+                                ? "currentColor"
+                                : "none"
+                            }
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+
+      <footer className="flex h-9 shrink-0 items-center border-t border-[#2b2d36] px-4 text-[11px] text-zinc-600">
+        {emails.length} писем
+      </footer>
+    </section>
+  );
+}
