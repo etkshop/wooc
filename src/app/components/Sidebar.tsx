@@ -1,5 +1,6 @@
 "use client";
 
+import { invoke } from "@tauri-apps/api/core";
 import { folderName } from "./folderNames";
 import { useState, useEffect } from "react";
 import {
@@ -18,6 +19,8 @@ import {
 } from "lucide-react";
 
 export type Folder =
+  | "all-inbox"
+  | `account:${string}`
   | "inbox"
   | "sent"
   | "drafts"
@@ -37,6 +40,9 @@ interface SidebarProps {
   connected: boolean;
   unreadCount: number;
   remoteFolders?: RemoteFolder[];
+  accounts?: string[];
+  collapsed?: boolean;
+  onAddAccount?: () => void;
 }
 
 const folders = [
@@ -57,6 +63,7 @@ export default function Sidebar({
   connected,
   unreadCount,
   remoteFolders = [],
+  accounts = [], collapsed = false, onAddAccount,
 }: SidebarProps) {
   const [favorites, setFavorites] = useState<string[]>([]);
   useEffect(() => {
@@ -78,12 +85,15 @@ export default function Sidebar({
   useEffect(() => {
     try { setLayout({...empty(), ...JSON.parse(localStorage.getItem("imap-layout:"+account)||"{}")}); } catch {setLayout(empty());}
     setMenu(null);
+    let active=true;
+    void invoke<string|null>("load_layout",{account}).then(raw=>{if(active&&raw)setLayout({...empty(),...JSON.parse(raw)});}).catch(console.error);
+    return ()=>{active=false;};
   },[account]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {if ((e.ctrlKey || e.metaKey) && e.code==="KeyK") {e.preventDefault();document.getElementById("folder-search")?.focus();}};
     window.addEventListener("keydown",key);return ()=>window.removeEventListener("keydown",key);
   },[]);
-  function save(next: Layout) {setLayout(next);try{localStorage.setItem("imap-layout:"+account,JSON.stringify(next));}catch{}}
+  function save(next: Layout) {setLayout(next);void invoke("save_layout",{account,payload:JSON.stringify(next)}).catch(console.error);try{localStorage.setItem("imap-layout:"+account,JSON.stringify(next));}catch{}}
   function addGroup() {const name=window.prompt("Название группы")?.trim();if(name)save({...layout,groups:[...layout.groups,{id:crypto.randomUUID(),name,folders:[],collapsed:false}]});}
   function addTo(id:string,name:string) {save({...layout,groups:layout.groups.map(g=>g.id===id?{...g,folders:[...new Set([...g.folders,name])]}:g)});}
   function move(name:string,target:string,group?:string) {
@@ -98,7 +108,7 @@ export default function Sidebar({
   type Node={label:string;folder?:RemoteFolder;children:Map<string,Node>};
   const root:Node={label:"",children:new Map()};
   for(const f of ordered){
-    if(f.name.toUpperCase()==="INBOX"||layout.hidden.includes(f.name))continue;
+    if(f.name.toUpperCase()==="INBOX"||layout.hidden.includes(f.name)||f.attributes.some(a=>/^(sent|drafts|archive|trash|junk)$/i.test(a)))continue;
     let node=root;
     const parts=f.delimiter?f.name.split(f.delimiter):[f.name];
     if(parts[0]?.toUpperCase()==="INBOX"&&parts.length>1)parts.shift();
@@ -124,6 +134,7 @@ export default function Sidebar({
     if(!node.children.size)return node.folder?row(node.folder):null;
     return <details key={key} className="pl-2"><summary className="cursor-pointer truncate py-1 text-xs text-zinc-400">{node.folder?label(node.folder):node.label}</summary>{node.folder&&row(node.folder,"Открыть папку")}{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</details>;
   }
+  if(collapsed)return <aside className="flex h-full flex-col items-center gap-4 bg-[#15161b] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
   return (
     <aside className="flex h-full min-w-0 flex-col bg-[#15161b]">
       {/* Логотип */}
@@ -176,6 +187,9 @@ export default function Sidebar({
 
       {/* Папки */}
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-3">
+        <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-zinc-300 hover:bg-white/5" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
+        {accounts.map(a=><button key={a} title={a} className={`block h-[30px] w-full truncate rounded px-3 text-left text-xs ${activeFolder===`account:${a}`?"bg-blue-500/15 text-blue-300":"text-zinc-400"}`} onClick={()=>onFolderChange(`account:${a}`)}>{a}</button>)}
+        <button className="px-3 py-1 text-xs text-blue-400" onClick={onAddAccount}>+ Добавить аккаунт</button>
         {folders.map(({ id, label, icon: Icon }) => {
           const active = activeFolder === id;
 
