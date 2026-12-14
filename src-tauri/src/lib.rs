@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -411,6 +411,46 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
     Ok(results)
+}
+
+fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
+    let disposition = part.get_content_disposition();
+    let filename = disposition.params.get("filename").or_else(|| part.ctype.params.get("name"));
+    if filename.is_some() || disposition.disposition == mailparse::DispositionType::Attachment {
+        let bytes = part.get_body_raw().map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
+            params![id,path,filename.map(String::as_str).unwrap_or("attachment"),part.ctype.mimetype,bytes]).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    for (index, child) in part.subparts.iter().enumerate() {
+        collect_attachments(child, &format!("{path}.{}", index+1), tx, id)?;
+    }
+    Ok(())
+}
+
+fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let raw: Vec<u8> = tx.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let parsed = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
+    collect_attachments(&parsed, "1", &tx, id)?;
+    tx.execute("UPDATE processing_jobs SET status='completed',error=NULL,attempts=attempts+1 WHERE message_id=?1 AND kind='mime' AND version=1", [id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct AttachmentInfo { id: i64, filename: String, mime_type: String, size: i64 }
+
+#[tauri::command]
+fn list_attachments(host: String, port: u16, login: String, folder: String, validity: u32, uid: u32, app_handle: tauri::AppHandle) -> Result<Vec<AttachmentInfo>, String> {
+    use rusqlite::OptionalExtension;
+    let mut db = open_cache(&cache_path(&app_handle)?)?;
+    let account = serde_json::json!([host,port,login]).to_string();
+    let id: Option<String> = db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let Some(id) = id else { return Ok(Vec::new()); };
+    process_mime(&mut db, &id)?;
+    let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content) FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([id], |r| Ok(AttachmentInfo { id:r.get(0)?,filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)? })).map_err(|e| e.to_string())?;
+    rows.map(|r| r.map_err(|e| e.to_string())).collect()
 }
 
 fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
