@@ -67,6 +67,8 @@ export default function MailPage() {
   const [session, setSession] = useState<ImapConfig | null>(null);
   const [accounts,setAccounts] = useState<ImapConfig[]>([]);
   const [savedAccounts,setSavedAccounts] = useState<ImapConfig[]>([]);
+  const [defaultView,setDefaultView]=useState<"mail"|"dialog">("mail");
+  useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"default-mail-view"}).then(value=>{if(active)setDefaultView(value==="dialog"?"dialog":"mail");}).catch(console.error);return()=>{active=false;};},[]);
   const [settingsOpen,setSettingsOpen] = useState(false);
   const [editing,setEditing] = useState<string|null>(null);
   const [remember,setRemember] = useState(false);
@@ -691,7 +693,7 @@ export default function MailPage() {
         </div>
       </div>
 
-      <SettingsModal onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
+      <SettingsModal defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
       <ConnectModal
         open={connectOpen}
         connected={true}
