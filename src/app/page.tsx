@@ -248,7 +248,7 @@ useEffect(() => {
 
   // react-resizable-panels v2 использует проценты.
   // Переводим минимальные размеры из px в проценты.
-  const sidebarMinSize = (150 / containerWidth) * 100;
+  const sidebarMinSize = (180 / containerWidth) * 100;
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
 
@@ -585,16 +585,16 @@ useEffect(() => {
           {connected ? (
             <PanelGroup
               direction="horizontal"
-              autoSaveId="barabachka-mail-layout-v1"
+              autoSaveId="barabachka-mail-layout-v2"
               className="h-full w-full"
             >
               {/* Левая панель */}
               <Panel
                 id="sidebar"
                 order={1}
-                defaultSize={20}
+                defaultSize={Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100))}
                 minSize={sidebarMinSize}
-                maxSize={30}
+                maxSize={Math.min(30, 360 / containerWidth * 100)}
               >
                 <Sidebar
                   activeFolder={folder}
@@ -643,7 +643,7 @@ useEffect(() => {
               <Panel
                 id="email-view"
                 order={3}
-                defaultSize={50}
+                defaultSize={100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize)}
                 minSize={viewMinSize}
               >
                 <EmailView
