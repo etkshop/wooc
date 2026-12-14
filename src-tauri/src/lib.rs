@@ -779,6 +779,36 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
 
+// Quick Look reads a private temporary copy; never execute the attachment.
+fn preview_file(filename: &str, content: &[u8]) -> Result<bool,String> {
+    #[cfg(target_os="macos")]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::io::Write;
+        let name: String = filename.rsplit(['/', '\\']).next().unwrap_or("attachment")
+            .chars().filter(|c| !c.is_control()).collect();
+        let name = if name.is_empty() || name=="." || name==".." { "attachment" } else { &name };
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+        let dir=std::env::temp_dir().join(format!("barabachka-preview-{}-{stamp}",std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e|e.to_string())?;
+        let path=dir.join(name);
+        let result=(|| -> Result<bool,String> {
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e|e.to_string())?;
+            file.write_all(content).map_err(|e|e.to_string())?;
+            drop(file);
+            let status=std::process::Command::new("/usr/bin/qlmanage").arg("-p").arg(&path)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .status().map_err(|e|e.to_string())?;
+            if !status.success() {return Err("Quick Look preview failed".into());}
+            Ok(true)
+        })();
+        let _=std::fs::remove_dir_all(&dir);
+        result
+    }
+    #[cfg(not(target_os="macos"))]
+    { let _=(filename,content); Err("Preview requires macOS".into()) }
+}
+
 fn save_exported_file(app_handle: &tauri::AppHandle, filename: &str, content: &[u8]) -> Result<bool,String> {
     use tauri_plugin_dialog::DialogExt;
         let name = filename.rsplit(['/', '\\']).next().unwrap_or("attachment");
@@ -798,7 +828,7 @@ fn save_exported_file(app_handle: &tauri::AppHandle, filename: &str, content: &[
 }
 
 #[tauri::command]
-async fn export_remote_attachment(host:String, port:u16, login:String, password:String, folder:String, validity:u32, uid:u32, section:String, app_handle:tauri::AppHandle) -> Result<bool,String> {
+async fn export_remote_attachment(host:String, port:u16, login:String, password:String, folder:String, validity:u32, uid:u32, section:String, preview:Option<bool>, app_handle:tauri::AppHandle) -> Result<bool,String> {
     let parts=section.split('.').map(|s|s.parse::<u32>().ok().filter(|n|*n>0).ok_or("Invalid MIME section")).collect::<Result<Vec<_>,_>>()?;
     let section=parts.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
     let account=serde_json::json!([host,port,login]).to_string();
@@ -827,11 +857,11 @@ async fn export_remote_attachment(host:String, port:u16, login:String, password:
         } else {bytes}
     };
     let _=session.logout().await;
-    tokio::task::spawn_blocking(move ||save_exported_file(&app_handle,&filename,&content)).await.map_err(|e|e.to_string())?
+    tokio::task::spawn_blocking(move ||if preview.unwrap_or(false) { preview_file(&filename,&content) } else { save_exported_file(&app_handle,&filename,&content) }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
-async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool, String> {
+async fn export_attachment(id: i64, preview: Option<bool>, app_handle: tauri::AppHandle) -> Result<bool, String> {
     tokio::task::spawn_blocking(move || {
         let db = open_cache(&cache_path(&app_handle)?)?;
         let (filename, content): (String, Vec<u8>) = db.query_row(
@@ -839,7 +869,7 @@ async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool
             |r| Ok((r.get(0)?,r.get(1)?))
         ).map_err(|e|e.to_string())?;
         drop(db);
-        save_exported_file(&app_handle, &filename, &content)
+        if preview.unwrap_or(false) { preview_file(&filename,&content) } else { save_exported_file(&app_handle, &filename, &content) }
     }).await.map_err(|e|e.to_string())?
 }
 
