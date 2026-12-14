@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -429,4 +429,27 @@ async fn mark_star(host:String,port:u16,login:String,password:String,folder:Stri
 fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)->Result<bool,String>{
  let db=open_cache(path)?;
  db.query_row("SELECT EXISTS(SELECT 1 FROM raw_messages WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4)",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+async fn move_mail(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,target:String)->Result<(),String>{
+ if target.eq_ignore_ascii_case(&folder){return Ok(());}
+ let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+ let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+ let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+ {
+ let mut names=session.list(Some(""),Some("*")).await.map_err(|e|e.to_string())?;
+ let mut allowed=false;
+ while let Some(name)=names.try_next().await.map_err(|e|e.to_string())? {
+ if name.name()==target && !name.attributes().iter().any(|a|{let s=format!("{:?}",a).to_lowercase();s.contains("trash")||s.contains("noselect")}) {allowed=true;}
+ }
+ if !allowed{return Err("Destination unavailable or protected".into());}
+ }
+ let lower=target.to_lowercase();
+ if ["trash","deleted","deleted items","корзина","удаленные","удалённые"].iter().any(|s|lower.split(['/', '.']).any(|p|p==*s)){return Err("Server trash is protected".into());}
+ let mailbox=session.select(&folder).await.map_err(|e|e.to_string())?;
+ if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+ session.uid_mv(uid.to_string(),&target).await.map_err(|e|e.to_string())?;
+ let _=session.logout().await;
+ Ok(())
 }
