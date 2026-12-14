@@ -242,7 +242,7 @@ export default function EmailList({
                   <div
                     key={email.id}
                     draggable={!!email.remote}
-                    onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-email",String(email.id));e.dataTransfer.effectAllowed="move";setMenu(null);}}
+                    onDragStart={e=>{e.dataTransfer.setData("text/plain","barabachka-email:"+email.id);e.dataTransfer.setData("application/x-barabachka-email",String(email.id));e.dataTransfer.effectAllowed="move";setMenu(null);}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
                     tabIndex={0}
@@ -256,7 +256,7 @@ export default function EmailList({
                         onSelect(email);
                       }
                     }}
-                    className={`email-row group relative flex cursor-pointer gap-3 border-b border-[#25262e] px-4 py-4 ${
+                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-3 border-b border-[#25262e] px-4 py-4 ${
                       selected
                         ? "bg-[#5271ff]/10"
                         : "hover:bg-[#202129]"
