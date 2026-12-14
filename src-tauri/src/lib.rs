@@ -75,6 +75,8 @@ struct Listener(Mutex<HashMap<String, JoinHandle<()>>>);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Incoming {
+    #[serde(default)]
+    preview: String,
     account: String,
     key: String,
     sender: String,
@@ -112,7 +114,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
                 let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-                if has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
+                if has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -169,6 +171,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     for uid in pending {
                         let query = if keep_content { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
+                        let mut indexed_payload = None;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
                             let from = env.from.as_ref().and_then(|v| v.first());
@@ -176,7 +179,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
                             let payload = Incoming {
-                                account: task_token.clone(), key: format!("{}:{}", validity, uid),
+                                preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
                                 sender: if name.is_empty() { address.clone() } else { name },
                                 address, subject: decode(env.subject.as_deref()), date: decode(env.date.as_deref()),
                                 unread: !item.flags().any(|f| f == async_imap::types::Flag::Seen),
@@ -196,6 +199,16 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                     save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
                                 }
                             }
+                            indexed_payload=Some(payload);
+                        }
+                        drop(stream);
+                        if let Some(mut payload)=indexed_payload {
+                            if !keep_content && cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
+                                let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
+                                save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
+                            }
+                            if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=body.text.chars().take(160).collect(); }
+                            save_header(&db_path,&account_key,&payload)?;
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                         }
@@ -292,33 +305,10 @@ fn mime_body(part: &mailparse::ParsedMail<'_>, mime: &str) -> Option<String> {
     part.subparts.iter().find_map(|p| mime_body(p, mime))
 }
 
-#[tauri::command]
-async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32, app_handle: tauri::AppHandle) -> Result<MailBody, String> {
-    let path = cache_path(&app_handle)?;
-    let account = serde_json::json!([host, port, login]).to_string();
-    if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? { return Ok(body); }
-    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
-    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
-    let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
-    let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
-    if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed; reopen folder".into()); }
-    if !folder_keeps_content(&path,&account,&folder)? {
-        // Refresh metadata before fetching any text, including messages not yet indexed.
-        {
-            let mut stream=session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(|e|e.to_string())?;
-            let mut indexed=false;
-            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
-                if item.uid==Some(uid) {
-                    if let Some(structure)=item.bodystructure() {
-                        save_remote_structure(&path,&account,&folder,validity,uid,structure)?;
-                        indexed=true;
-                    }
-                }
-            }
-            if !indexed {return Err("Missing message structure".into());}
-        }
+async fn fetch_indexed_text<T>(session: &mut async_imap::Session<T>, path: &std::path::Path, account: &str, folder: &str, validity:u32, uid:u32) -> Result<MailBody,String>
+where T: futures::io::AsyncRead + futures::io::AsyncWrite + Unpin + Send {
         let sections:Vec<(String,String)>={
-            let db=open_cache(&path)?;
+            let db=open_cache(path)?;
             let mut stmt=db.prepare("SELECT section,mime_type FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=0 AND mime_type IN ('text/plain','text/html') ORDER BY length(section),section").map_err(|e|e.to_string())?;
             let rows=stmt.query_map(params![account,folder,validity,uid],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
             rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
@@ -351,8 +341,37 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
             let decoded=parsed.get_body().map_err(|e|e.to_string())?;
             if kind=="text/plain"{text=Some(decoded);}else{html=Some(decoded);}
         }
+
+    Ok(MailBody{text:text.unwrap_or_default(),html})
+}
+
+#[tauri::command]
+async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32, app_handle: tauri::AppHandle) -> Result<MailBody, String> {
+    let path = cache_path(&app_handle)?;
+    let account = serde_json::json!([host, port, login]).to_string();
+    if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? { return Ok(body); }
+    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
+    let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
+    let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
+    if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed; reopen folder".into()); }
+    if !folder_keeps_content(&path,&account,&folder)? {
+        // Refresh metadata before fetching any text, including messages not yet indexed.
+        {
+            let mut stream=session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(|e|e.to_string())?;
+            let mut indexed=false;
+            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                if item.uid==Some(uid) {
+                    if let Some(structure)=item.bodystructure() {
+                        save_remote_structure(&path,&account,&folder,validity,uid,structure)?;
+                        indexed=true;
+                    }
+                }
+            }
+            if !indexed {return Err("Missing message structure".into());}
+        }
+        let result=fetch_indexed_text(&mut session,&path,&account,&folder,validity,uid).await?;
         let _=session.logout().await;
-        let result=MailBody{text:text.unwrap_or_default(),html};
         save_body(&path,&account,&folder,validity,uid,&result)?;
         return Ok(result);
     }
