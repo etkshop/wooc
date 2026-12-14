@@ -1,16 +1,18 @@
 "use client";
 import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
-import {Mail,Settings,X,Plus,Pencil,Trash2,FolderCog,Database} from "lucide-react";
+import {Mail,Settings,X,Plus,Pencil,Trash2,FolderCog,Database,Monitor} from "lucide-react";
 import {folderName} from "./folderNames";
 import type {ImapConfig} from "./ConnectModal";
 type StorageUsage={database_bytes:number;wal_bytes:number;reusable_bytes:number;raw_bytes:number;attachment_bytes:number;reclaimable_messages:number;reclaimable_bytes:number};
 function formatBytes(n:number){return n>=1073741824?(n/1073741824).toFixed(2)+" ГБ":n>=1048576?(n/1048576).toFixed(2)+" МБ":(n/1024).toFixed(1)+" КБ";}
 type ProcessingFolder={account:string;folder:string;mode?:"store"|"process"};
 type FolderOption={account?:string;name:string;attributes:string[]};
-type Props={onProcessingSaved:(folders:ProcessingFolder[])=>void;open:boolean;folders:FolderOption[];accounts:ImapConfig[];active:string[];onClose:()=>void;onAdd:()=>void;onEdit:(a:ImapConfig)=>void;onRemove:(login:string)=>void};
-export default function SettingsModal({open,folders,accounts,active,onProcessingSaved,onClose,onAdd,onEdit,onRemove}:Props){
- const [section,setSection]=useState<"mail"|"processing"|"storage">("mail");
+type Props={defaultView:"mail"|"dialog";onDefaultViewSaved:(mode:"mail"|"dialog")=>void;onProcessingSaved:(folders:ProcessingFolder[])=>void;open:boolean;folders:FolderOption[];accounts:ImapConfig[];active:string[];onClose:()=>void;onAdd:()=>void;onEdit:(a:ImapConfig)=>void;onRemove:(login:string)=>void};
+export default function SettingsModal({defaultView,onDefaultViewSaved,open,folders,accounts,active,onProcessingSaved,onClose,onAdd,onEdit,onRemove}:Props){
+ const [section,setSection]=useState<"mail"|"processing"|"storage"|"interface">("mail");
+ const [viewError,setViewError]=useState("");
+ const [viewSaving,setViewSaving]=useState(false);
  const [usage,setUsage]=useState<StorageUsage|null>(null);
  const [usageError,setUsageError]=useState("");
  const [usageLoading,setUsageLoading]=useState(false);
@@ -37,8 +39,8 @@ export default function SettingsModal({open,folders,accounts,active,onProcessing
  return <dialog ref={ref} onCancel={e=>{e.preventDefault();onClose();}} className="m-auto w-[800px] max-w-[calc(100vw-32px)] rounded-2xl border border-[#343640] bg-[#191a20] p-0 text-zinc-100 shadow-2xl backdrop:bg-black/75">
  <header className="flex items-center gap-3 border-b border-[#343640] px-5 py-4"><Settings size={19}/><h2 className="flex-1 font-semibold">Настройки Barabachka</h2><button aria-label="Закрыть" onClick={onClose}><X size={20}/></button></header>
  <div className="grid min-h-[420px] grid-cols-[180px_minmax(0,1fr)]">
- <nav className="border-r border-[#343640] p-3">{([{id:"mail",label:"Почта",Icon:Mail},{id:"processing",label:"Обработка",Icon:FolderCog},{id:"storage",label:"Хранилище",Icon:Database}] as const).map(({id,label,Icon})=><button key={id} onClick={()=>{setSection(id);if(id==="storage")void refreshUsage();}} aria-current={section===id?"page":undefined} className={`mb-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm ${section===id?"bg-[#5271ff]/15 text-[#9badff]":"text-zinc-400 hover:bg-white/5"}`}><Icon size={17}/>{label}</button>)}</nav>
- <section className="max-h-[70vh] overflow-y-auto p-5">{section==="mail"?<><h3 className="text-lg font-semibold">Почтовые аккаунты</h3><p className="mb-5 mt-1 text-xs text-zinc-500">Управление подключениями IMAP</p>
+ <nav className="border-r border-[#343640] p-3">{([{id:"mail",label:"Почта",Icon:Mail},{id:"processing",label:"Обработка",Icon:FolderCog},{id:"storage",label:"Хранилище",Icon:Database},{id:"interface",label:"Интерфейс",Icon:Monitor}] as const).map(({id,label,Icon})=><button key={id} onClick={()=>{setSection(id);if(id==="storage")void refreshUsage();}} aria-current={section===id?"page":undefined} className={`mb-1 flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm ${section===id?"bg-[#5271ff]/15 text-[#9badff]":"text-zinc-400 hover:bg-white/5"}`}><Icon size={17}/>{label}</button>)}</nav>
+ <section className="max-h-[70vh] overflow-y-auto p-5">{section==="interface"?<><h3 className="text-lg font-semibold">Интерфейс</h3><label className="mt-5 block text-sm">Режим просмотра по умолчанию<select disabled={viewSaving} value={defaultView} className="mt-2 block rounded-md border border-[#343640] bg-[#191a20] p-2" onChange={async e=>{const mode=e.target.value as "mail"|"dialog";setViewSaving(true);setViewError("");try{await invoke("save_setting",{key:"default-mail-view",payload:mode});onDefaultViewSaved(mode);}catch{setViewError("Не удалось сохранить настройку");}finally{setViewSaving(false);}}}><option value="mail">Письмо</option><option value="dialog">Диалог</option></select></label><p className="mt-2 text-xs text-zinc-400">Применяется при запуске приложения.</p>{viewError&&<p className="mt-2 text-xs text-red-400">{viewError}</p>}</>:section==="mail"?<><h3 className="text-lg font-semibold">Почтовые аккаунты</h3><p className="mb-5 mt-1 text-xs text-zinc-500">Управление подключениями IMAP</p>
  {accounts.map(a=><article key={a.login} className="mb-3 rounded-xl border border-[#343640] p-4"><div className="flex items-center gap-2"><Mail size={17} className="text-[#8197ff]"/><span className="min-w-0 flex-1 truncate text-sm font-medium">{a.login}</span></div><p className="mt-2 text-xs text-zinc-400">{a.host}:{a.port} · IMAP</p><p className="mt-2 text-xs text-zinc-400">{active.includes(a.login)?"● Подключение проверено":"○ Не подключён"} · {a.password?"Пароль сохранён":"Пароль не сохранён"}</p><div className="mt-3 flex flex-wrap gap-2 border-t border-[#343640] pt-2"><button className={action} onClick={()=>onEdit(a)}><Pencil size={14}/>Изменить / подключить</button><button className={action} onClick={()=>setConfirm(a.login)}><Trash2 size={14}/>Удалить</button></div>{confirm===a.login&&<div className="mt-2 rounded border border-red-500/30 p-3 text-xs">Удалить аккаунт из приложения? Письма на сервере останутся.<div className="mt-2 flex gap-3"><button className="text-red-400" onClick={()=>{onRemove(a.login);setConfirm(null);}}>Удалить</button><button onClick={()=>setConfirm(null)}>Отмена</button></div></div>}</article>)}
  <button onClick={onAdd} className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#5271ff] p-3 text-sm text-white"><Plus size={17}/>Добавить аккаунт</button>
  </>:section==="processing"?<><h3 className="text-lg font-semibold">Обработка</h3><p className="mb-5 mt-1 text-xs text-zinc-500">Выберите режим хранения для каждой папки. Только индекс — без автоматической загрузки файлов.</p>
