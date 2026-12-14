@@ -666,6 +666,7 @@ export default function MailPage() {
               >
                 <EmailView
                   email={selectedEmail}
+                  onExportRemote={async (email,section)=>{const owner=savedAccounts.find(a=>a.login===email.account);if(!owner||!email.remote)throw new Error("Account unavailable");return invoke<boolean>("export_remote_attachment",{...owner,...email.remote,section});}}
                   onClose={() => setSelectedId(null)}
                   onStar={handleStar}
                   onMove={handleMove}
