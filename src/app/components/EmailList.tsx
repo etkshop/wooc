@@ -20,6 +20,7 @@ export interface Email {
   preview: string;
   body: string;
   date: string;
+  timestamp?: number;
   group: string;
   avatar: string;
   color: string;
