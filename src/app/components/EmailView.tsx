@@ -8,6 +8,7 @@ import {
   ReplyAll,
   Forward,
   Archive,
+  FolderInput,
   Trash2,
   Star,
   ShieldAlert,
@@ -18,12 +19,14 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { useState, useEffect } from "react";
 import type { Email } from "./EmailList";
-import type { Folder } from "./Sidebar";
+import type { Folder, RemoteFolder } from "./Sidebar";
+import { folderName } from "./folderNames";
 
 interface EmailViewProps {
   email: Email | null;
   onClose: () => void;
   isSpam: boolean;
+  folders: RemoteFolder[];
   onExportRemote: (email: Email, section: string) => Promise<boolean>;
   onStar: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
@@ -37,6 +40,7 @@ export default function EmailView({
   email,
   onClose,
   isSpam,
+  folders,
   onExportRemote,
   onStar,
   onMove,
@@ -50,6 +54,8 @@ export default function EmailView({
     catch { setExportError("Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
     finally { setExporting(null); }
   };
+  const [moveOpen,setMoveOpen]=useState(false);
+  useEffect(()=>setMoveOpen(false),[email?.id]);
   const [textMode, setTextMode] = useState(false);
   useEffect(() => { setTextMode(false); }, [email?.id]);
   if (!email) {
@@ -114,6 +120,13 @@ export default function EmailView({
           <Archive size={18} />
         </button>
 
+        <div className="relative">
+          <button title="Переместить в папку" aria-label="Переместить в папку" aria-expanded={moveOpen} disabled={!email.remote} className={iconButton+" disabled:opacity-40"} onClick={()=>setMoveOpen(v=>!v)}><FolderInput size={18}/></button>
+          {moveOpen && <div className="absolute left-0 top-full z-30 mt-1 max-h-80 w-64 overflow-auto rounded-lg border border-[#30313b] bg-[#18191f] p-1 shadow-xl">
+            {folders.filter(f=>f.account===email.account && f.name!==email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm text-zinc-300 hover:bg-white/10" onClick={()=>{setMoveOpen(false);onMove(email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);}}>{folderName(f.name)}</button>)}
+            <button className="block w-full px-3 py-2 text-left text-xs text-zinc-500" onClick={()=>setMoveOpen(false)}>Отмена</button>
+          </div>}
+        </div>
         <button
           title="Удалить"
           className={iconButton}
