@@ -191,6 +191,7 @@ export default function EmailList({
     const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
     return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
   },[onMove]);
+  const searching = !!search.trim();
   const groups = [
     "Важные",
     "Сегодня",
@@ -203,7 +204,7 @@ export default function EmailList({
     <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
         <h1 className="truncate text-base font-semibold">
-          {folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return (name.toUpperCase()==="INBOX"?"Входящие":folderName(name))+" · "+login;})() : folder.startsWith("account:") ? folder.slice(8) : folderName(folder.slice(5)))}
+          {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
         </h1>
 
         <span className="text-xs tabular-nums text-zinc-500">
@@ -220,7 +221,7 @@ export default function EmailList({
             id="mail-search"
             value={search}
             onChange={(e) => onSearch(e.target.value)}
-            placeholder="Поиск писем..."
+            placeholder="Поиск по всей почте..."
             className="h-10 min-w-0 flex-1 bg-transparent text-sm placeholder:text-zinc-600"
           />
 
@@ -235,7 +236,7 @@ export default function EmailList({
         {emails.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-20 text-zinc-500">
             <Inbox size={30} strokeWidth={1.3} />
-            <span className="text-sm">Нет писем</span>
+            <span className="text-sm">{searching ? "Нет результатов" : "Нет писем"}</span>
           </div>
         )}
 
@@ -332,6 +333,7 @@ export default function EmailList({
                         )}
                       </div>
 
+                      {searching && <p className="mt-1 truncate text-[11px] text-blue-300/80" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
                       <div className="mt-1.5 flex items-end gap-2">
                         <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[18px] text-zinc-500">
                           {folder === "all-inbox" && email.account ? email.account + " · " : ""}{email.preview}
