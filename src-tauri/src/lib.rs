@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -262,7 +262,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
-    CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));").map_err(|e| e.to_string())?;
+    CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
+    CREATE VIRTUAL TABLE IF NOT EXISTS mail_search USING fts5(account UNINDEXED, folder UNINDEXED, validity UNINDEXED, uid UNINDEXED, subject, sender, address, body, tokenize=\'unicode61\');").map_err(|e| e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
@@ -379,4 +380,22 @@ fn backup_cache(app_handle:tauri::AppHandle)->Result<String,String>{
     let db=open_cache(&path)?;
     db.execute("VACUUM INTO ?1",params![target.to_string_lossy().as_ref()]).map_err(|e|e.to_string())?;
     Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri::AppHandle)->Result<Vec<Incoming>,String>{
+    let mut db=open_cache(&cache_path(&app_handle)?)?;
+    let account=serde_json::json!([host,port,login]).to_string();
+    let terms=query.split_whitespace().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ");
+    if terms.is_empty(){return Ok(Vec::new());}
+    let tx=db.transaction().map_err(|e|e.to_string())?;
+    tx.execute("DELETE FROM mail_search WHERE account=?1",params![account]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=?1",params![account]).map_err(|e|e.to_string())?;
+    let results={
+        let mut stmt=tx.prepare("SELECT h.payload FROM mail_search s JOIN headers h ON h.account=s.account AND h.folder=s.folder AND h.validity=s.validity AND h.uid=s.uid WHERE mail_search MATCH ?1 AND s.account=?2 ORDER BY rank LIMIT 1000").map_err(|e|e.to_string())?;
+        let rows=stmt.query_map(params![terms,account],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+        rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
+    };
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(results)
 }
