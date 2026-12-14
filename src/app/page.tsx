@@ -47,10 +47,10 @@ const EMPTY_DRAFT: Draft = {
   body: "",
 };
 
-type IncomingHeader={sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
+type IncomingHeader={preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
- return {id,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:"",body:"Откройте письмо для загрузки."};
+ return {id,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"Откройте письмо для загрузки."};
 }
 export default function MailPage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -199,7 +199,7 @@ export default function MailPage() {
     }
 
     async function start(){
-      const off=await listen<{account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
+      const off=await listen<{preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
         const job=tokens.get(payload.account);
         if(cancelled||!job)return;
         const key=JSON.stringify([job.config.host,job.config.login,payload.folder,payload.key]);
@@ -208,7 +208,7 @@ export default function MailPage() {
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
         const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
-        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred}:e) : [email,...old];});
+        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview}:e) : [email,...old];});
       });
       if(cancelled){off();return;}unsubscribe=off;
       const since=new Date();since.setDate(since.getDate()-historyDays+1);
