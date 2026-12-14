@@ -57,7 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -436,6 +436,36 @@ fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<Stri
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.query_row("SELECT payload FROM settings WHERE key=?1", params![key], |r| r.get(0)).optional().map_err(|e| e.to_string())
 }
+// Only report reclaimable originals with a complete remote index and no dependent records.
+const RECLAIMABLE_RAW: &str = "FROM mail_messages m WHERE
+ EXISTS(SELECT 1 FROM mail_locations l WHERE l.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM mail_locations l WHERE l.message_id=m.id AND (
+ NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1')
+ OR EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))))
+ AND NOT EXISTS(SELECT 1 FROM attachments a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM analysis_runs a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM organization_messages a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM organization_identification a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM sales_request_sources a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM invoice_sources a WHERE a.message_id=m.id)
+ AND NOT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.status NOT IN ('pending','failed'))";
+
+#[derive(Serialize)]
+struct StorageUsage { database_bytes:u64, wal_bytes:u64, reusable_bytes:u64, raw_bytes:i64, attachment_bytes:i64, reclaimable_messages:i64, reclaimable_bytes:i64 }
+
+#[tauri::command]
+fn storage_usage(app_handle:tauri::AppHandle)->Result<StorageUsage,String>{
+    let path=cache_path(&app_handle)?;
+    let db=open_cache(&path)?;
+    let page_size:u64=db.query_row("PRAGMA page_size",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let free:u64=db.query_row("PRAGMA freelist_count",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let raw_bytes=db.query_row("SELECT coalesce(sum(length(raw)),0) FROM mail_messages",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let attachment_bytes=db.query_row("SELECT coalesce(sum(length(content)),0) FROM attachments",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let (reclaimable_messages,reclaimable_bytes)=db.query_row(&format!("SELECT count(*),coalesce(sum(length(m.raw)),0) {RECLAIMABLE_RAW}"),[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+    let mut wal=path.as_os_str().to_os_string();wal.push("-wal");
+    Ok(StorageUsage{database_bytes:std::fs::metadata(&path).map_err(|e|e.to_string())?.len(),wal_bytes:std::fs::metadata(std::path::PathBuf::from(wal)).map(|m|m.len()).unwrap_or(0),reusable_bytes:page_size.saturating_mul(free),raw_bytes,attachment_bytes,reclaimable_messages,reclaimable_bytes})
+}
+
 #[tauri::command]
 fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
