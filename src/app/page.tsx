@@ -59,6 +59,7 @@ export default function MailPage() {
     useState<ImapConfig>(INITIAL_CONFIG);
 
   const [session, setSession] = useState<ImapConfig | null>(null);
+  const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
   const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([]);
   useEffect(() => {
@@ -224,7 +225,7 @@ useEffect(() => {
       if (cancelled) { off(); return; }
       unsubscribe = off;
       const since = new Date();
-      since.setDate(since.getDate() - 6);
+      since.setDate(since.getDate() - historyDays + 1);
       const formatted = since.toLocaleDateString("en-GB", {day:"2-digit", month:"short", year:"numeric"}).replace(/ /g,"-");
       await invoke("start_listening", {...session, since: formatted, token, folder: remoteName});
       if (cancelled) await invoke("stop_listening", {token});
@@ -235,7 +236,7 @@ useEffect(() => {
       unsubscribe?.();
       void invoke("stop_listening", {token}).catch(console.error);
     };
-  }, [connected, session, folder, remoteFolders]);
+  }, [connected, session, folder, remoteFolders, historyDays]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
@@ -289,21 +290,25 @@ useEffect(() => {
   const handleSelect = useCallback((email: Email) => {
     setSelectedId(email.id);
     if (email.remote && session) {
-      void invoke<string>("read_email", {...session, ...email.remote}).then(body => {
-        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body, preview: body.slice(0,160)} : item));
+      void invoke<{text: string; html: string | null}>("read_email", {...session, ...email.remote}).then(body => {
+        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, preview: body.text.slice(0,160)} : item));
       }).catch(() => {
         setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: "Не удалось загрузить письмо. Откройте его повторно."} : item));
       });
     }
 
-    setEmails((previous) =>
-      previous.map((item) =>
-        item.id === email.id
-          ? { ...item, unread: false }
-          : item
-      )
-    );
+
   }, [session]);
+
+  useEffect(() => {
+    if (!selectedEmail?.unread || !session) return;
+    const {id, remote} = selectedEmail;
+    const timer = window.setTimeout(() => {
+      const mark = remote ? invoke("mark_read", {...session, ...remote}) : Promise.resolve();
+      void mark.then(() => setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e))).catch(console.error);
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [selectedId, selectedEmail?.unread, session]);
 
   const handleStar = useCallback((id: number) => {
     setEmails((previous) =>
@@ -333,6 +338,7 @@ useEffect(() => {
   );
 
   function handleFolderChange(nextFolder: Folder) {
+    setHistoryDays(7);
     setFolder(nextFolder);
     setSelectedId(null);
     setSearch("");
@@ -615,6 +621,7 @@ useEffect(() => {
                 minSize={listMinSize}
                 maxSize={50}
               >
+                <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
                   emails={filteredEmails}
                   folder={folder}
@@ -624,6 +631,7 @@ useEffect(() => {
                   onSelect={handleSelect}
                   onStar={handleStar}
                 />
+                </div><button className="p-2 text-xs text-zinc-400 hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
               </Panel>
 
               <PanelResizeHandle
