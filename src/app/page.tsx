@@ -666,6 +666,7 @@ export default function MailPage() {
               >
                 <EmailView
                   email={selectedEmail}
+                  isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.remote?.folder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
                   onExportRemote={async (email,section)=>{const owner=savedAccounts.find(a=>a.login===email.account);if(!owner||!email.remote)throw new Error("Account unavailable");return invoke<boolean>("export_remote_attachment",{...owner,...email.remote,section});}}
                   onClose={() => setSelectedId(null)}
                   onStar={handleStar}
