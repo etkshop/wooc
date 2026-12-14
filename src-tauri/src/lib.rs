@@ -179,7 +179,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     pending.sort_unstable_by(|a,b| b.cmp(a));
                     let backfill_remaining = pending.len() > 100;
                     let mut completed=total-pending.len();
-                    let report=|completed:usize| { let _=app_handle.emit("mail-sync-progress",serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}})); };
+                    let report=|completed:usize| { let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
                     pending.truncate(100);
                     for uid in pending {
