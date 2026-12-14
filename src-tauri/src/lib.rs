@@ -382,6 +382,15 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         PRIMARY KEY(account,folder,validity,uid,section)
     ); CREATE INDEX IF NOT EXISTS remote_mime_filename ON remote_mime_parts(account,filename COLLATE NOCASE);
     INSERT OR IGNORE INTO storage_migrations VALUES(6);").map_err(|e|e.to_string())?;
+    // Preserve every legacy raw message before removing redundant copies.
+    let migrated:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=7)",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if !migrated {
+        db.execute_batch("INSERT OR IGNORE INTO mail_messages(account,raw) SELECT account,raw FROM raw_messages;
+        INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) SELECT r.account,r.folder,r.validity,r.uid,m.id FROM raw_messages r JOIN mail_messages m ON m.account=r.account AND m.raw=r.raw;
+        INSERT OR IGNORE INTO processing_jobs(message_id,kind) SELECT id,'mime' FROM mail_messages;
+        DELETE FROM raw_messages WHERE EXISTS(SELECT 1 FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE l.account=raw_messages.account AND l.folder=raw_messages.folder AND l.validity=raw_messages.validity AND l.uid=raw_messages.uid AND m.account=raw_messages.account AND m.raw=raw_messages.raw);
+        INSERT INTO storage_migrations VALUES(7);").map_err(|e|e.to_string())?;
+    }
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -692,7 +701,6 @@ async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool
 fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
  let mut db=open_cache(path)?;
  let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
- tx.execute("INSERT OR REPLACE INTO raw_messages VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,raw]).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR IGNORE INTO mail_messages(account,raw) VALUES (?1,?2)",params![account,raw]).map_err(|e|e.to_string())?;
  let id:String=tx.query_row("SELECT id FROM mail_messages WHERE account=?1 AND raw=?2",params![account,raw],|r|r.get(0)).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
@@ -716,7 +724,7 @@ async fn mark_star(host:String,port:u16,login:String,password:String,folder:Stri
 
 fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)->Result<bool,String>{
  let db=open_cache(path)?;
- db.query_row("SELECT EXISTS(SELECT 1 FROM raw_messages WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4)",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
+ db.query_row("SELECT EXISTS(SELECT 1 FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND m.account=l.account)",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
 }
 
 #[tauri::command]
@@ -779,7 +787,8 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),6);
+        assert_eq!(count("storage_migrations"),7);
+        assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
         assert_eq!(count("attachments"),0);
