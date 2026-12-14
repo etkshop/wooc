@@ -20,7 +20,10 @@ export type Folder =
   | "drafts"
   | "archive"
   | "trash"
-  | "spam";
+  | "spam"
+  | `imap:${string}`;
+
+export interface RemoteFolder { name: string; delimiter: string | null; attributes: string[] }
 
 interface SidebarProps {
   activeFolder: Folder;
@@ -30,6 +33,7 @@ interface SidebarProps {
   account: string;
   connected: boolean;
   unreadCount: number;
+  remoteFolders?: RemoteFolder[];
 }
 
 const folders = [
@@ -49,6 +53,7 @@ export default function Sidebar({
   account,
   connected,
   unreadCount,
+  remoteFolders = [],
 }: SidebarProps) {
   return (
     <aside className="flex h-full min-w-0 flex-col bg-[#15161b]">
@@ -101,7 +106,7 @@ export default function Sidebar({
       </div>
 
       {/* Папки */}
-      <nav className="space-y-1 px-3">
+      <nav className="min-h-0 overflow-y-auto space-y-1 px-3">
         {folders.map(({ id, label, icon: Icon }) => {
           const active = activeFolder === id;
 
@@ -129,6 +134,15 @@ export default function Sidebar({
             </button>
           );
         })}
+        <details className="mt-4" open>
+          <summary className="cursor-pointer px-3 py-2 text-xs text-zinc-500">Папки сервера</summary>
+          {remoteFolders.filter(f => f.name.toUpperCase() !== "INBOX" && !f.attributes.some(a => /noselect/i.test(a))).map(f => (
+            <button key={f.name} title={f.name} onClick={() => onFolderChange(`imap:${f.name}`)}
+              className="block w-full truncate rounded-lg px-3 py-2 text-left text-xs text-zinc-400 hover:bg-white/5">
+              {f.name}
+            </button>
+          ))}
+        </details>
       </nav>
 
       {/* Нижняя навигация */}
