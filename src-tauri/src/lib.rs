@@ -78,6 +78,8 @@ struct Incoming {
     #[serde(default)]
     thread_metadata_indexed: bool,
     #[serde(default)]
+    references: String,
+    #[serde(default)]
     message_id: String,
     #[serde(default)]
     in_reply_to: String,
@@ -189,7 +191,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
                             let payload = Incoming {
-                                thread_metadata_indexed: true, message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
+                                thread_metadata_indexed: false, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
                                 sender: if name.is_empty() { address.clone() } else { name },
                                 address, subject: decode(env.subject.as_deref()), date: decode(env.date.as_deref()),
@@ -214,6 +216,17 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         }
                         drop(stream);
                         if let Some(mut payload)=indexed_payload {
+                            {
+                                let mut headers=session.uid_fetch(uid.to_string(), "(BODY.PEEK[HEADER.FIELDS (REFERENCES)])").await.map_err(|e|e.to_string())?;
+                                while let Some(item)=headers.try_next().await.map_err(|e|e.to_string())? {
+                                    if let Some(raw)=item.header() {
+                                        if let Ok((fields,_))=mailparse::parse_headers(raw) {
+                                            for field in fields { if field.get_key().eq_ignore_ascii_case("References") { payload.references=field.get_value(); } }
+                                        }
+                                    }
+                                }
+                            }
+                            payload.thread_metadata_indexed=true;
                             if !keep_content && cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
