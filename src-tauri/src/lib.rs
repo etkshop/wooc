@@ -476,7 +476,7 @@ fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
     let mut db = open_cache(path)?;
     let ids = {
-        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
+        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
         let rows = stmt.query_map([], |r| r.get::<_,String>(0)).map_err(|e|e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
     };
