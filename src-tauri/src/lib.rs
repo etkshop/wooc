@@ -96,7 +96,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
-                seen.insert((item.validity, item.uid));
+                if cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -223,6 +223,7 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
         let item = stream.try_next().await.map_err(|e| e.to_string())?.ok_or("Message not found")?;
         let raw = item.body().ok_or("Missing message body")?;
         let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
+        save_raw(&path,&account,&folder,validity,uid,raw)?;
         MailBody { text: mime_body(&parsed, "text/plain").unwrap_or_default(), html: mime_body(&parsed, "text/html") }
     };
     let _ = session.logout().await;
@@ -272,6 +273,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE VIRTUAL TABLE IF NOT EXISTS mail_search USING fts5(account UNINDEXED, folder UNINDEXED, validity UNINDEXED, uid UNINDEXED, subject, sender, address, body, tokenize=\'unicode61\');").map_err(|e| e.to_string())?;
+    db.execute_batch("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS storage_migrations(version INTEGER PRIMARY KEY); CREATE TRIGGER IF NOT EXISTS search_headers_insert AFTER INSERT ON headers BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; CREATE TRIGGER IF NOT EXISTS search_headers_delete AFTER DELETE ON headers BEGIN DELETE FROM mail_search WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=OLD.account AND h.folder=OLD.folder AND h.validity=OLD.validity AND h.uid=OLD.uid; END; CREATE TRIGGER IF NOT EXISTS search_bodies_insert AFTER INSERT ON bodies BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; CREATE TRIGGER IF NOT EXISTS search_bodies_update AFTER UPDATE ON bodies BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; CREATE TRIGGER IF NOT EXISTS search_bodies_delete AFTER DELETE ON bodies BEGIN DELETE FROM mail_search WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=OLD.account AND h.folder=OLD.folder AND h.validity=OLD.validity AND h.uid=OLD.uid; END; DELETE FROM mail_search WHERE NOT EXISTS(SELECT 1 FROM storage_migrations WHERE version=1); INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE NOT EXISTS(SELECT 1 FROM storage_migrations WHERE version=1); INSERT OR IGNORE INTO storage_migrations VALUES(1); COMMIT;").map_err(|e|e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
@@ -392,19 +394,15 @@ fn backup_cache(app_handle:tauri::AppHandle)->Result<String,String>{
 
 #[tauri::command]
 fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri::AppHandle)->Result<Vec<Incoming>,String>{
-    let mut db=open_cache(&cache_path(&app_handle)?)?;
+    let db=open_cache(&cache_path(&app_handle)?)?;
     let account=serde_json::json!([host,port,login]).to_string();
     let terms=query.split_whitespace().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ");
     if terms.is_empty(){return Ok(Vec::new());}
-    let tx=db.transaction().map_err(|e|e.to_string())?;
-    tx.execute("DELETE FROM mail_search WHERE account=?1",params![account]).map_err(|e|e.to_string())?;
-    tx.execute("INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=?1",params![account]).map_err(|e|e.to_string())?;
     let results={
-        let mut stmt=tx.prepare("SELECT h.payload FROM mail_search s JOIN headers h ON h.account=s.account AND h.folder=s.folder AND h.validity=s.validity AND h.uid=s.uid WHERE mail_search MATCH ?1 AND s.account=?2 ORDER BY rank LIMIT 1000").map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("SELECT h.payload FROM mail_search s JOIN headers h ON h.account=s.account AND h.folder=s.folder AND h.validity=s.validity AND h.uid=s.uid WHERE mail_search MATCH ?1 AND s.account=?2 ORDER BY rank LIMIT 1000").map_err(|e|e.to_string())?;
         let rows=stmt.query_map(params![terms,account],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
-    tx.commit().map_err(|e|e.to_string())?;
     Ok(results)
 }
 
@@ -426,4 +424,9 @@ async fn mark_star(host:String,port:u16,login:String,password:String,folder:Stri
  }
  let _=session.logout().await;
  cache_flags(host,port,login,folder,uid,validity,None,Some(starred),app_handle)
+}
+
+fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)->Result<bool,String>{
+ let db=open_cache(path)?;
+ db.query_row("SELECT EXISTS(SELECT 1 FROM raw_messages WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4)",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
 }
