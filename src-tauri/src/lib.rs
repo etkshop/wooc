@@ -524,7 +524,10 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
     let account = serde_json::json!([host,port,login]).to_string();
     let id: Option<String> = db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     let Some(id) = id else { return Ok(Vec::new()); };
-    process_mime(&mut db, &id)?;
+    // Manual viewing may extract stored attachments, but must never trigger document analysis.
+    if folder_keeps_content(&cache_path(&app_handle)?, &account, &folder)? {
+        process_mime(&mut db, &id)?;
+    }
     let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content) FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
     let rows = stmt.query_map([id], |r| Ok(AttachmentInfo { id:r.get(0)?,filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)? })).map_err(|e| e.to_string())?;
     rows.map(|r| r.map_err(|e| e.to_string())).collect()
