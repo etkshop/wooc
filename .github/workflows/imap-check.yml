@@ -19,3 +19,8 @@ jobs:
         working-directory: src-tauri
       - run: cargo test --lib
         working-directory: src-tauri
+      - name: Production frontend build
+        run: npm run build
+      - name: Compile macOS desktop executable
+        working-directory: src-tauri
+        run: cargo build --release
