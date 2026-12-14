@@ -43,6 +43,19 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
+        .setup(|app| {
+            let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let p = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = process_selected_folders(&p) { log::warn!("Background MIME: {}", e); }
+                    }).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -413,6 +426,21 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
     Ok(results)
 }
 
+fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
+    let mut db = open_cache(path)?;
+    let ids = {
+        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE j.kind='mime' AND j.version=1 AND j.status='pending' LIMIT 20").map_err(|e|e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+    };
+    for id in ids {
+        if let Err(error) = process_mime(&mut db, &id) {
+            db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1",params![id,error]).map_err(|e|e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
     let disposition = part.get_content_disposition();
     let filename = disposition.params.get("filename").or_else(|| part.ctype.params.get("name"));
@@ -430,6 +458,8 @@ fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqli
 
 fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
     let tx = db.transaction().map_err(|e| e.to_string())?;
+    let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
+    if done { return Ok(()); }
     let raw: Vec<u8> = tx.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
     let parsed = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
     collect_attachments(&parsed, "1", &tx, id)?;
