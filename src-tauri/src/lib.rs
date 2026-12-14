@@ -163,10 +163,14 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             }
                         }
                     }
+                    let total=ids.len();
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     // Newest messages first. Yield between bounded batches during backfill.
                     pending.sort_unstable_by(|a,b| b.cmp(a));
                     let backfill_remaining = pending.len() > 100;
+                    let mut completed=total-pending.len();
+                    let report=|completed:usize| { let _=app_handle.emit("mail-sync-progress",serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}})); };
+                    report(completed);
                     pending.truncate(100);
                     for uid in pending {
                         let query = if keep_content { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
@@ -211,6 +215,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             save_header(&db_path,&account_key,&payload)?;
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
+                            completed+=1;
+                            report(completed);
                         }
                     }
                     if background {
@@ -232,6 +238,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             }.await;
             if let Err(error) = result {
                 log::warn!("IMAP listener: {}", error);
+                let _=app_handle.emit("mail-sync-progress",serde_json::json!({"account":login,"folder":folder,"status":"error"}));
                 let _ = app_handle.emit("imap-listener-error", "IMAP disconnected; retrying");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
