@@ -66,12 +66,14 @@ export default function MailPage() {
   const [folder, setFolder] = useState<Folder>("inbox");
   const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([]);
   useEffect(() => {
-    if (!session) return;
     let active = true;
-    setRemoteFolders([]);
-    void invoke<RemoteFolder[]>("list_folders", {...session}).then(items => { if (active) setRemoteFolders(items); }).catch(console.error);
+    for (const account of accounts) {
+      void invoke<RemoteFolder[]>("list_folders", {...account}).then(items => {
+        if (active) setRemoteFolders(old => [...old.filter(f => f.account !== account.login), ...items.map(f => ({...f, account: account.login}))]);
+      }).catch(console.error);
+    }
     return () => { active = false; };
-  }, [session]);
+  }, [accounts]);
   const [emails, setEmails] = useState<Email[]>([]);
 
   const [selectedId, setSelectedId] =
@@ -209,10 +211,12 @@ useEffect(() => {
     const ids = new Map<string,number>();
     const jobs: {config:ImapConfig;name:string;folder:Folder}[] = accounts.map(config=>({config,name:"INBOX",folder:"inbox"}));
     if(folder!=="inbox" && folder!=="all-inbox" && !folder.startsWith("account:") && session){
-      const name=folder.startsWith("imap:")?folder.slice(5):remoteFolders.find(f=>f.attributes.some(a=>a.toLowerCase()===({sent:"sent",drafts:"drafts",archive:"archive",trash:"trash",spam:"junk"} as Record<string,string>)[folder]))?.name;
-      if(name && name.toUpperCase()!=="INBOX")jobs.push({config:session,name,folder});
+      const scoped=folder.startsWith("mailbox:") ? JSON.parse(folder.slice(8)) as [string,string] : null;
+      const owner=scoped ? accounts.find(a=>a.login===scoped[0]) : session;
+      const name=scoped ? scoped[1] : folder.startsWith("imap:")?folder.slice(5):remoteFolders.find(f=>f.account===session.login && f.attributes.some(a=>a.toLowerCase()===({sent:"sent",drafts:"drafts",archive:"archive",trash:"trash",spam:"junk"} as Record<string,string>)[folder]))?.name;
+      if(owner && name && name.toUpperCase()!=="INBOX")jobs.push({config:owner,name,folder});
     }
-    setEmails(old=>old.filter(e=>!e.remote));
+
     async function start(){
       const off=await listen<{account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
         const job=tokens.get(payload.account);
@@ -223,7 +227,7 @@ useEffect(() => {
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
         const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:job.folder,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
-        setEmails(old=>[email,...old]);
+        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred}:e) : [email,...old];});
       });
       if(cancelled){off();return;}unsubscribe=off;
       const since=new Date();since.setDate(since.getDate()-historyDays+1);
@@ -341,6 +345,10 @@ useEffect(() => {
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
+    if(nextFolder.startsWith("account:") || nextFolder.startsWith("mailbox:")) {
+      const login=nextFolder.startsWith("account:")?nextFolder.slice(8):(JSON.parse(nextFolder.slice(8)) as [string,string])[0];
+      const owner=accounts.find(a=>a.login===login);if(owner)setSession(owner);
+    }
     setFolder(nextFolder);
     setSelectedId(null);
     setSearch("");
