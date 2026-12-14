@@ -613,6 +613,7 @@ export default function MailPage() {
               >
                 <Sidebar
                   activeFolder={folder}
+                  onDropEmail={handleMove}
                   onFolderChange={handleFolderChange}
                   onSettings={() => setSettingsOpen(true)}
                   onCompose={handleCompose}
@@ -642,6 +643,8 @@ export default function MailPage() {
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
                   emails={filteredEmails}
+                  folders={remoteFolders}
+                  onMove={handleMove}
                   folder={folder}
                   selectedId={selectedId}
                   search={search}
