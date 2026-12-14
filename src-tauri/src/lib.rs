@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -123,7 +123,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     pending.sort_unstable();
                     for uid in pending {
-                        let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS)").await.map_err(|e| e.to_string())?;
+                        let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS BODY.PEEK[])").await.map_err(|e| e.to_string())?;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
                             let from = env.from.as_ref().and_then(|v| v.first());
@@ -139,6 +139,13 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 folder: folder.clone(), uid, validity,
                             };
                             save_header(&db_path, &account_key, &payload)?;
+                            if let Some(raw)=item.body() {
+                                if let Ok(parsed)=mailparse::parse_mail(raw) {
+                                    let body=MailBody{text:mime_body(&parsed,"text/plain").unwrap_or_default(),html:mime_body(&parsed,"text/html")};
+                                    save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
+                                    save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
+                                }
+                            }
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                         }
@@ -263,6 +270,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
+    CREATE TABLE IF NOT EXISTS raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE VIRTUAL TABLE IF NOT EXISTS mail_search USING fts5(account UNINDEXED, folder UNINDEXED, validity UNINDEXED, uid UNINDEXED, subject, sender, address, body, tokenize=\'unicode61\');").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -398,4 +406,24 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
     };
     tx.commit().map_err(|e|e.to_string())?;
     Ok(results)
+}
+
+fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
+ let db=open_cache(path)?;
+ db.execute("INSERT OR REPLACE INTO raw_messages VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,raw]).map_err(|e|e.to_string())?;
+ Ok(())
+}
+#[tauri::command]
+async fn mark_star(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,starred:bool,app_handle:tauri::AppHandle)->Result<(),String>{
+ let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
+ let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+ let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+ let mailbox=session.select(&folder).await.map_err(|e|e.to_string())?;
+ if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+ {
+ let mut results=session.uid_store(uid.to_string(),if starred {"+FLAGS.SILENT (\\Flagged)"}else{"-FLAGS.SILENT (\\Flagged)"}).await.map_err(|e|e.to_string())?;
+ while results.try_next().await.map_err(|e|e.to_string())?.is_some(){}
+ }
+ let _=session.logout().await;
+ cache_flags(host,port,login,folder,uid,validity,None,Some(starred),app_handle)
 }
