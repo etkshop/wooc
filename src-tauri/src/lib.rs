@@ -141,7 +141,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         seen.clear();
                     }
                     last_policy = Some(keep_content);
-                    let mut ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
+                    // Index the entire mailbox; the date window is not a storage boundary.
+                    let mut ids = session.uid_search("ALL").await.map_err(|e| e.to_string())?;
                     // Search pending originals independently of the normal history window.
                     for search in pending_message_searches(&db_path,&account_key,&folder)? {
                         let candidates=session.uid_search(search).await.map_err(|e|e.to_string())?;
@@ -157,7 +158,10 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         }
                     }
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
-                    pending.sort_unstable();
+                    // Newest messages first. Yield between bounded batches during backfill.
+                    pending.sort_unstable_by(|a,b| b.cmp(a));
+                    let backfill_remaining = pending.len() > 100;
+                    pending.truncate(100);
                     for uid in pending {
                         let query = if keep_content { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
@@ -191,6 +195,10 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                         }
+                    }
+                    if backfill_remaining {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
                     let mut idle = session.idle();
                     idle.init().await.map_err(|e| e.to_string())?;
