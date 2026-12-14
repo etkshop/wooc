@@ -17,7 +17,7 @@ import {
 import Sidebar from "./components/Sidebar";
 import type { Folder } from "./components/Sidebar";
 
-import EmailList, { MOCK_EMAILS } from "./components/EmailList";
+import EmailList from "./components/EmailList";
 import type { Email } from "./components/EmailList";
 
 import EmailView from "./components/EmailView";
@@ -29,6 +29,7 @@ import ComposeModal from "./components/ComposeModal";
 import type { Draft } from "./components/ComposeModal";
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 const INITIAL_CONFIG: ImapConfig = {
   host: "",
@@ -57,8 +58,9 @@ export default function MailPage() {
   const [config, setConfig] =
     useState<ImapConfig>(INITIAL_CONFIG);
 
+  const [session, setSession] = useState<ImapConfig | null>(null);
   const [folder, setFolder] = useState<Folder>("inbox");
-  const [emails, setEmails] = useState<Email[]>(MOCK_EMAILS);
+  const [emails, setEmails] = useState<Email[]>([]);
 
   const [selectedId, setSelectedId] =
     useState<number | null>(null);
@@ -163,6 +165,7 @@ useEffect(() => {
         password: "",
       });
 
+      setSession(savedConfig);
       setConnected(true);
       setConnectOpen(false);
     } catch {
@@ -184,6 +187,45 @@ useEffect(() => {
     cancelled = true;
   };
 }, []);
+
+  useEffect(() => {
+    if (!connected || !session) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | undefined;
+    const token = crypto.randomUUID();
+    const ids = new Map<string, number>();
+    let nextId = -1;
+    setEmails([]);
+    setSelectedId(null);
+    async function start() {
+      const off = await listen<{account: string; key: string; sender: string; address: string; subject: string; date: string; unread: boolean}>("new-email", ({payload}) => {
+        if (cancelled || payload.account !== token || ids.has(payload.key)) return;
+        const id = nextId--;
+        ids.set(payload.key, id);
+        const date = new Date(payload.date);
+        const valid = !Number.isNaN(date.getTime());
+        const today = new Date();
+        const yesterday = new Date();
+        yesterday.setDate(today.getDate() - 1);
+        const group = valid && date.toDateString() === today.toDateString() ? "Сегодня" : valid && date.toDateString() === yesterday.toDateString() ? "Вчера" : "Ранее";
+        const email: Email = {id, sender: payload.sender, address: payload.address, subject: payload.subject || "Без темы", date: valid ? date.toLocaleString("ru-RU") : payload.date, group, avatar: payload.sender.slice(0,2).toUpperCase(), color: "#4568a8", unread: payload.unread, starred: false, folder: "inbox", preview: "", body: "Тело письма пока не загружено."};
+        setEmails(previous => [email, ...previous]);
+      });
+      if (cancelled) { off(); return; }
+      unsubscribe = off;
+      const since = new Date();
+      since.setDate(since.getDate() - 6);
+      const formatted = since.toLocaleDateString("en-GB", {day:"2-digit", month:"short", year:"numeric"}).replace(/ /g,"-");
+      await invoke("start_listening", {...session, since: formatted, token});
+      if (cancelled) await invoke("stop_listening", {token});
+    }
+    void start().catch(error => console.error("IMAP listener:", error));
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+      void invoke("stop_listening", {token}).catch(console.error);
+    };
+  }, [connected, session]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
@@ -281,6 +323,7 @@ useEffect(() => {
   }
 
   function handleConnected(nextConfig: ImapConfig) {
+  setSession(nextConfig);
   setConfig({
     host: nextConfig.host,
     port: nextConfig.port,
