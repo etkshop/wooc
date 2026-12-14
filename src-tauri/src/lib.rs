@@ -110,7 +110,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
-                let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(true);
+                let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
                 if !keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
@@ -470,7 +470,7 @@ fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, va
 
 fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
     let db = open_cache(path)?;
-    db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2)", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
+    db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2 AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
 }
 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
