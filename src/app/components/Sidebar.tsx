@@ -54,31 +54,36 @@ export default function Sidebar({
   accounts = [], collapsed = false, onAddAccount,
 }: SidebarProps) {
   const scope = "all-accounts-v2";
+  async function restore(key:string,fallback:string){
+    const raw=await invoke<string|null>("load_setting",{key});
+    if(raw!==null)return JSON.parse(raw);
+    const legacy=localStorage.getItem(key);
+    if(legacy!==null){const value=JSON.parse(legacy);await invoke("save_setting",{key,payload:legacy});localStorage.removeItem(key);return value;}
+    return JSON.parse(fallback);
+  }
+  function persist(key:string,value:unknown){void invoke("save_setting",{key,payload:JSON.stringify(value)}).catch(e=>window.alert("Не удалось сохранить настройки: "+String(e)));}
   const sectionLabels = {inbox:"Объединённая почта",favorites:"Избранное",groups:"Мои группы",accounts:"Аккаунты",hidden:"Скрытые папки"} as const;
   type Section = keyof typeof sectionLabels;
   const defaults: Section[] = ["inbox","favorites","groups","accounts","hidden"];
   const isSection = (value: unknown): value is Section => typeof value==="string" && Object.prototype.hasOwnProperty.call(sectionLabels,value);
   const [sectionOrder,setSectionOrder]=useState<Section[]>(defaults);
   useEffect(()=>{
-    try {
-      const raw: unknown=JSON.parse(localStorage.getItem("imap-section-order:"+scope)||"[]");
-      if(Array.isArray(raw))setSectionOrder([...new Set([...raw.filter(isSection),...defaults])]);
-    } catch {}
+    void restore("imap-section-order:"+scope,"[]").then(raw=>{if(Array.isArray(raw))setSectionOrder([...new Set([...raw.filter(isSection),...defaults])]);}).catch(console.error);
   },[]);
   function reorderSection(section:Section,index:number){
     const next=sectionOrder.filter(s=>s!==section);
     next.splice(Math.max(0,Math.min(index,next.length)),0,section);
     setSectionOrder(next);
-    try{localStorage.setItem("imap-section-order:"+scope,JSON.stringify(next));}catch{}
+    persist("imap-section-order:"+scope,next);
   }
   const [favorites, setFavorites] = useState<string[]>([]);
   useEffect(() => {
-    try { const saved = JSON.parse(localStorage.getItem("imap-favorites:" + scope) || "[]"); setFavorites(Array.isArray(saved) ? saved.filter(v => typeof v === "string") : []); } catch { setFavorites([]); }
+    void restore("imap-favorites:"+scope,"[]").then(saved=>setFavorites(Array.isArray(saved)?saved.filter(v=>typeof v==="string"):[])).catch(console.error);
   }, [scope]);
   function toggle(name: string) {
     const next = favorites.includes(name) ? favorites.filter(f => f !== name) : [...favorites, name];
     setFavorites(next);
-    try { localStorage.setItem("imap-favorites:" + scope, JSON.stringify(next)); } catch {}
+    persist("imap-favorites:"+scope,next);
   }
   type Group = { id: string; name: string; folders: string[]; collapsed: boolean };
   type Layout = { groups: Group[]; order: string[]; hidden: string[]; aliases: Record<string,string> };
@@ -89,17 +94,17 @@ export default function Sidebar({
   const [groupDrag,setGroupDrag] = useState<string|null>(null);
   const [query,setQuery] = useState("");
   useEffect(() => {
-    try { setLayout({...empty(), ...JSON.parse(localStorage.getItem("imap-layout:"+scope)||"{}")}); } catch {setLayout(empty());}
+
     setMenu(null);
     let active=true;
-    void invoke<string|null>("load_layout",{account:scope}).then(raw=>{if(active&&raw)setLayout({...empty(),...JSON.parse(raw)});}).catch(console.error);
+    void invoke<string|null>("load_layout",{account:scope}).then(async raw=>{const legacy=localStorage.getItem("imap-layout:"+scope);const value=raw??legacy;if(value&&active)setLayout({...empty(),...JSON.parse(value)});if(!raw&&legacy)await invoke("save_layout",{account:scope,payload:legacy});if(legacy)localStorage.removeItem("imap-layout:"+scope);}).catch(console.error);
     return ()=>{active=false;};
   },[scope]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {if ((e.ctrlKey || e.metaKey) && e.code==="KeyK") {e.preventDefault();document.getElementById("folder-search")?.focus();}};
     window.addEventListener("keydown",key);return ()=>window.removeEventListener("keydown",key);
   },[]);
-  function save(next: Layout) {setLayout(next);void invoke("save_layout",{account:scope,payload:JSON.stringify(next)}).catch(console.error);try{localStorage.setItem("imap-layout:"+scope,JSON.stringify(next));}catch{}}
+  function save(next: Layout) {setLayout(next);void invoke("save_layout",{account:scope,payload:JSON.stringify(next)}).catch(console.error);}
   function addGroup() {const name=window.prompt("Название группы")?.trim();if(name)save({...layout,groups:[...layout.groups,{id:crypto.randomUUID(),name,folders:[],collapsed:false}]});}
   function addTo(id:string,name:string) {save({...layout,groups:layout.groups.map(g=>g.id===id?{...g,folders:[...new Set([...g.folders,name])]}:g)});}
   function move(name:string,target:string,group?:string) {
@@ -126,7 +131,7 @@ export default function Sidebar({
   }
   function row(f:RemoteFolder,title=label(f),group?:string){
     const key=keyOf(f);
-    return <div key={key} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();e.stopPropagation();if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);localStorage.setItem("imap-favorites:"+scope,JSON.stringify(next));}else move(drag,key,group);}setDrag(null);}}>
+    return <div key={key} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();e.stopPropagation();if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);persist("imap-favorites:"+scope,next);}else move(drag,key,group);}setDrag(null);}}>
       <div className="flex items-center gap-1">
         <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`h-[30px] min-w-0 flex-1 truncate rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-blue-500/15 text-blue-300":"text-zinc-400 hover:bg-white/5"}`}>{title}</button>
         <button title="Избранное" onClick={()=>toggle(key)} className="p-1 text-zinc-500"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
@@ -141,10 +146,12 @@ export default function Sidebar({
     </div>;
   }
   const [expanded,setExpanded]=useState<Record<string,boolean>>({});
+  useEffect(()=>{void restore("expanded-folders","{}").then(setExpanded).catch(console.error);},[]);
+  function toggleExpanded(key:string,open:boolean){const next={...expanded,[key]:!open};setExpanded(next);persist("expanded-folders",next);}
   function tree(node:Node,key:string):React.ReactNode{
     if(!node.children.size)return node.folder?row(node.folder):null;
     const open=expanded[key]??false;
-    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-zinc-500" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>setExpanded(old=>({...old,[key]:!open}))}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>setExpanded(old=>({...old,[key]:!open}))}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
+    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-zinc-500" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
   }
   if(collapsed)return <aside className="flex h-full flex-col items-center gap-4 bg-[#15161b] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
   return (
