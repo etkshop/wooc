@@ -142,8 +142,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     last_policy = Some(keep_content);
                     let mut ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
                     // Search pending originals independently of the normal history window.
-                    for message_id in pending_message_ids(&db_path,&account_key,&folder)? {
-                        let candidates=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
+                    for search in pending_message_searches(&db_path,&account_key,&folder)? {
+                        let candidates=session.uid_search(search).await.map_err(|e|e.to_string())?;
                         for candidate in candidates {
                             let mut stream=session.uid_fetch(candidate.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
                             while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
@@ -819,7 +819,7 @@ fn reconcile_pending_original(path:&std::path::Path,account:&str,folder:&str,val
  Ok(false)
 }
 
-fn pending_message_ids(path:&std::path::Path,account:&str,folder:&str)->Result<Vec<String>,String>{
+fn pending_message_searches(path:&std::path::Path,account:&str,folder:&str)->Result<Vec<String>,String>{
  use mailparse::MailHeaderMap;
  let db=open_cache(path)?;
  let mut stmt=db.prepare("SELECT DISTINCT m.raw FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2").map_err(|e|e.to_string())?;
@@ -829,10 +829,14 @@ fn pending_message_ids(path:&std::path::Path,account:&str,folder:&str)->Result<V
    let raw=row.map_err(|e|e.to_string())?;
    if let Ok(parsed)=mailparse::parse_mail(&raw) {
      if let Some(id)=parsed.headers.get_first_value("Message-ID") {
-       if !id.is_empty() && id.len()<998 && id.bytes().all(|b|b.is_ascii_graphic() && b!=b'"' && b!=b'\\') {ids.push(id);}
+       if !id.is_empty() && id.len()<998 && id.bytes().all(|b|b.is_ascii_graphic() && b!=b'"' && b!=b'\\') {ids.push(format!("HEADER Message-ID \"{}\"",id));continue;}
      }
+     // Without a usable Message-ID, use the original RFC822 size as a candidate filter.
+     // Exact byte equality is still required before restoring any link.
+     ids.push(format!("LARGER {} SMALLER {}",raw.len().saturating_sub(1),raw.len().saturating_add(1)));
    }
  }
+ ids.sort();ids.dedup();
  Ok(ids)
 }
 
