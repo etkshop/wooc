@@ -870,6 +870,33 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn cleanup_preview_protects_shared_processed_and_retained_messages() {
+        let path=std::env::temp_dir().join(format!("barabachka-cleanup-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let account=r#"["example.test",993,"sender@example.test"]"#;
+        save_raw(&path,account,"INBOX",1,1,RAW).unwrap();
+        let db=open_cache(&path).unwrap();
+        let count=||db.query_row(&format!("SELECT count(*) {RECLAIMABLE_RAW}"),[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count(),0);
+        db.execute("INSERT INTO remote_message_structure VALUES(?1,'INBOX',1,1,'indexed-v1')",[account]).unwrap();
+        assert_eq!(count(),1);
+        let selection=serde_json::json!([{"account":account,"folder":"INBOX","mode":"store"}]).to_string();
+        db.execute("INSERT INTO settings VALUES('processing-folders',?1)",[selection]).unwrap();
+        assert_eq!(count(),0);
+        db.execute("DELETE FROM settings WHERE key='processing-folders'",[]).unwrap();
+        save_raw(&path,account,"Archive",1,2,RAW).unwrap();
+        assert_eq!(count(),0);
+        db.execute("DELETE FROM mail_locations WHERE folder='Archive'",[]).unwrap();
+        assert_eq!(count(),1);
+        let id:String=db.query_row("SELECT id FROM mail_messages",[],|r|r.get(0)).unwrap();
+        let mut worker=open_cache(&path).unwrap();
+        process_mime(&mut worker,&id).unwrap();
+        assert_eq!(count(),0);
+        drop(worker);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn selected_folder_processing_is_persistent_and_idempotent() {
         let path = std::env::temp_dir().join(format!("barabachka-test-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let account = r#"["example.test",993,"sender@example.test"]"#;
