@@ -240,7 +240,9 @@ export default function MailPage() {
 
   // react-resizable-panels v2 использует проценты.
   // Переводим минимальные размеры из px в проценты.
-  const sidebarMinSize = (180 / containerWidth) * 100;
+  const sidebarMinSize = Math.min(30,(180 / containerWidth) * 100);
+  const sidebarMaxSize = Math.max(sidebarMinSize,Math.min(30,360 / containerWidth * 100));
+  const sidebarDefaultSize = Math.max(sidebarMinSize,Math.min(sidebarMaxSize,panelLayout?.[0] ?? 240 / containerWidth * 100));
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
 
@@ -603,13 +605,13 @@ export default function MailPage() {
               <Panel
                 id="sidebar"
                 order={1}
-                defaultSize={panelLayout?.[0] ?? Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100))}
+                defaultSize={sidebarDefaultSize}
                 minSize={sidebarMinSize}
                 collapsible
                 collapsedSize={56/containerWidth*100}
                 onCollapse={()=>setCollapsed(true)}
                 onExpand={()=>setCollapsed(false)}
-                maxSize={Math.min(30, 360 / containerWidth * 100)}
+                maxSize={sidebarMaxSize}
               >
                 <Sidebar
                   activeFolder={folder}
