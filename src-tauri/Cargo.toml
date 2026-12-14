@@ -35,3 +35,5 @@ tokio-util = { version = "0.7", features = ["compat"] }
 # Для работы с SMTP (отправка почты)
 lettre = "0.11"
 
+
+mailparse = "0.16"
