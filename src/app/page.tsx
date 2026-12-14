@@ -15,7 +15,7 @@ import {
 } from "react-resizable-panels";
 
 import Sidebar from "./components/Sidebar";
-import type { Folder } from "./components/Sidebar";
+import type { Folder, RemoteFolder } from "./components/Sidebar";
 
 import EmailList from "./components/EmailList";
 import type { Email } from "./components/EmailList";
@@ -60,6 +60,14 @@ export default function MailPage() {
 
   const [session, setSession] = useState<ImapConfig | null>(null);
   const [folder, setFolder] = useState<Folder>("inbox");
+  const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([]);
+  useEffect(() => {
+    if (!session) return;
+    let active = true;
+    setRemoteFolders([]);
+    void invoke<RemoteFolder[]>("list_folders", {...session}).then(items => { if (active) setRemoteFolders(items); }).catch(console.error);
+    return () => { active = false; };
+  }, [session]);
   const [emails, setEmails] = useState<Email[]>([]);
 
   const [selectedId, setSelectedId] =
@@ -194,13 +202,15 @@ useEffect(() => {
     let unsubscribe: (() => void) | undefined;
     const token = crypto.randomUUID();
     const ids = new Map<string, number>();
-    let nextId = -1;
-    setEmails([]);
+    
+    setEmails(previous => previous.filter(e => e.folder !== folder || !e.remote));
     setSelectedId(null);
+    const remoteName = folder === "inbox" ? "INBOX" : folder.startsWith("imap:") ? folder.slice(5) : remoteFolders.find(f => f.attributes.some(a => a.toLowerCase() === ({sent:"sent",drafts:"drafts",archive:"archive",trash:"trash",spam:"junk"} as Record<string,string>)[folder]))?.name;
+    if (!remoteName) return;
     async function start() {
-      const off = await listen<{account: string; key: string; sender: string; address: string; subject: string; date: string; unread: boolean}>("new-email", ({payload}) => {
+      const off = await listen<{account: string; key: string; sender: string; address: string; subject: string; date: string; unread: boolean; starred: boolean; folder: string; uid: number; validity: number}>("new-email", ({payload}) => {
         if (cancelled || payload.account !== token || ids.has(payload.key)) return;
-        const id = nextId--;
+        const id = -(Date.now() * 1000 + ids.size);
         ids.set(payload.key, id);
         const date = new Date(payload.date);
         const valid = !Number.isNaN(date.getTime());
@@ -208,7 +218,7 @@ useEffect(() => {
         const yesterday = new Date();
         yesterday.setDate(today.getDate() - 1);
         const group = valid && date.toDateString() === today.toDateString() ? "Сегодня" : valid && date.toDateString() === yesterday.toDateString() ? "Вчера" : "Ранее";
-        const email: Email = {id, sender: payload.sender, address: payload.address, subject: payload.subject || "Без темы", date: valid ? date.toLocaleString("ru-RU") : payload.date, group, avatar: payload.sender.slice(0,2).toUpperCase(), color: "#4568a8", unread: payload.unread, starred: false, folder: "inbox", preview: "", body: "Тело письма пока не загружено."};
+        const email: Email = {id, sender: payload.sender, address: payload.address, subject: payload.subject || "Без темы", date: valid ? date.toLocaleString("ru-RU") : payload.date, group, avatar: payload.sender.slice(0,2).toUpperCase(), color: "#4568a8", unread: payload.unread, starred: payload.starred, folder, remote: {folder: payload.folder, uid: payload.uid, validity: payload.validity}, preview: "", body: "Откройте письмо для загрузки."};
         setEmails(previous => [email, ...previous]);
       });
       if (cancelled) { off(); return; }
@@ -216,7 +226,7 @@ useEffect(() => {
       const since = new Date();
       since.setDate(since.getDate() - 6);
       const formatted = since.toLocaleDateString("en-GB", {day:"2-digit", month:"short", year:"numeric"}).replace(/ /g,"-");
-      await invoke("start_listening", {...session, since: formatted, token});
+      await invoke("start_listening", {...session, since: formatted, token, folder: remoteName});
       if (cancelled) await invoke("stop_listening", {token});
     }
     void start().catch(error => console.error("IMAP listener:", error));
@@ -225,7 +235,7 @@ useEffect(() => {
       unsubscribe?.();
       void invoke("stop_listening", {token}).catch(console.error);
     };
-  }, [connected, session]);
+  }, [connected, session, folder, remoteFolders]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
@@ -278,6 +288,13 @@ useEffect(() => {
 
   const handleSelect = useCallback((email: Email) => {
     setSelectedId(email.id);
+    if (email.remote && session) {
+      void invoke<string>("read_email", {...session, ...email.remote}).then(body => {
+        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body, preview: body.slice(0,160)} : item));
+      }).catch(() => {
+        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: "Не удалось загрузить письмо. Откройте его повторно."} : item));
+      });
+    }
 
     setEmails((previous) =>
       previous.map((item) =>
@@ -286,7 +303,7 @@ useEffect(() => {
           : item
       )
     );
-  }, []);
+  }, [session]);
 
   const handleStar = useCallback((id: number) => {
     setEmails((previous) =>
@@ -581,6 +598,7 @@ useEffect(() => {
                   account={config.login}
                   connected={connected}
                   unreadCount={unreadCount}
+                  remoteFolders={remoteFolders}
                 />
               </Panel>
 
@@ -593,7 +611,7 @@ useEffect(() => {
               <Panel
                 id="email-list"
                 order={2}
-                defaultSize={30}
+                defaultSize={Math.max(30, listMinSize)}
                 minSize={listMinSize}
                 maxSize={50}
               >
