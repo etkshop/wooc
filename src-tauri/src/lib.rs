@@ -245,6 +245,60 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
     let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
     let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
     if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed; reopen folder".into()); }
+    if !folder_keeps_content(&path,&account,&folder)? {
+        // Refresh metadata before fetching any text, including messages not yet indexed.
+        {
+            let mut stream=session.uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)").await.map_err(|e|e.to_string())?;
+            let mut indexed=false;
+            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                if item.uid==Some(uid) {
+                    if let Some(structure)=item.bodystructure() {
+                        save_remote_structure(&path,&account,&folder,validity,uid,structure)?;
+                        indexed=true;
+                    }
+                }
+            }
+            if !indexed {return Err("Missing message structure".into());}
+        }
+        let sections:Vec<(String,String)>={
+            let db=open_cache(&path)?;
+            let mut stmt=db.prepare("SELECT section,mime_type FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=0 AND mime_type IN ('text/plain','text/html') ORDER BY length(section),section").map_err(|e|e.to_string())?;
+            let rows=stmt.query_map(params![account,folder,validity,uid],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+        };
+        let mut text=None;
+        let mut html=None;
+        for (section,kind) in sections {
+            if (kind=="text/plain" && text.is_some()) || (kind=="text/html" && html.is_some()) {continue;}
+            let parts=section.split('.').map(|s|s.parse::<u32>().ok().filter(|n|*n>0).ok_or("Invalid MIME section")).collect::<Result<Vec<_>,_>>()?;
+            let section=parts.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+            let mime_path=imap_proto::SectionPath::Part(parts.clone(),Some(imap_proto::MessageSection::Mime));
+            let body_path=imap_proto::SectionPath::Part(parts,None);
+            let mut header=None;
+            let mut body=None;
+            {
+                let mut stream=session.uid_fetch(uid.to_string(),format!("(UID BODY.PEEK[{section}.MIME] BODY.PEEK[{section}])")).await.map_err(|e|e.to_string())?;
+                while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                    if item.uid!=Some(uid){continue;}
+                    if let Some(bytes)=item.section(&mime_path){header=Some(bytes.to_vec());}
+                    if let Some(bytes)=item.section(&body_path){body=Some(bytes.to_vec());}
+                }
+            }
+            let mut raw=header.ok_or("Missing MIME header")?;
+            if !raw.ends_with(b"\r\n\r\n") {
+                if !raw.ends_with(b"\r\n"){raw.extend_from_slice(b"\r\n");}
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(&body.ok_or("Missing text section")?);
+            let parsed=mailparse::parse_mail(&raw).map_err(|e|e.to_string())?;
+            let decoded=parsed.get_body().map_err(|e|e.to_string())?;
+            if kind=="text/plain"{text=Some(decoded);}else{html=Some(decoded);}
+        }
+        let _=session.logout().await;
+        let result=MailBody{text:text.unwrap_or_default(),html};
+        save_body(&path,&account,&folder,validity,uid,&result)?;
+        return Ok(result);
+    }
     let result = {
         let mut stream = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await.map_err(|e| e.to_string())?;
         let item = stream.try_next().await.map_err(|e| e.to_string())?.ok_or("Message not found")?;
