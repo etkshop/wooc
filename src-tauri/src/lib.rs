@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -51,12 +51,12 @@ use futures_util::TryStreamExt;
 use serde::{Serialize, Deserialize};
 use tauri::Manager;
 use rusqlite::{Connection, params};
-use std::{collections::HashSet, sync::Mutex, time::Duration};
+use std::{collections::{HashSet, HashMap}, sync::Mutex, time::Duration};
 use tauri::{Emitter, State};
 use tauri::async_runtime::JoinHandle;
 
 #[derive(Default)]
-struct Listener(Mutex<Option<(String, JoinHandle<()>)>>);
+struct Listener(Mutex<HashMap<String, JoinHandle<()>>>);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Incoming {
@@ -76,9 +76,7 @@ struct Incoming {
 #[tauri::command]
 fn stop_listening(token: String, state: State<'_, Listener>) -> Result<(), String> {
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
-    if slot.as_ref().is_some_and(|(current, _)| current == &token) {
-        if let Some((_, task)) = slot.take() { task.abort(); }
-    }
+    if let Some(task) = slot.remove(&token) { task.abort(); }
     Ok(())
 }
 
@@ -90,7 +88,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         return Err("Invalid IMAP date".into());
     }
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some((_, task)) = slot.take() { task.abort(); }
+    if let Some(task) = slot.remove(&token) { task.abort(); }
     let task_token = token.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut seen = HashSet::new();
@@ -162,7 +160,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         }
     });
     // Tauri's runtime returns its own JoinHandle wrapper.
-    *slot = Some((token, task));
+    slot.insert(token, task);
     Ok(())
 }
 
@@ -260,7 +258,8 @@ fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
+    db.execute_batch("CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -284,5 +283,18 @@ fn cached_body(path: &std::path::Path, account: &str, folder: &str, validity: u3
 fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, body: &MailBody) -> Result<(), String> {
     let db = open_cache(path)?;
     db.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn load_layout(account: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    db.query_row("SELECT payload FROM navigation WHERE account=?1", params![account], |r| r.get(0)).optional().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn save_layout(account: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    db.execute("INSERT OR REPLACE INTO navigation VALUES (?1,?2)", params![account,payload]).map_err(|e| e.to_string())?;
     Ok(())
 }
