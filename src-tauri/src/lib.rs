@@ -432,7 +432,7 @@ fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)-
 }
 
 #[tauri::command]
-async fn move_mail(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,target:String)->Result<(),String>{
+async fn move_mail(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,target:String,app_handle:tauri::AppHandle)->Result<(),String>{
  if target.eq_ignore_ascii_case(&folder){return Ok(());}
  let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
  let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
@@ -451,5 +451,9 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
  session.uid_mv(uid.to_string(),&target).await.map_err(|e|e.to_string())?;
  let _=session.logout().await;
- Ok(())
+ let mut db=open_cache(&cache_path(&app_handle)?)?;
+ let account=serde_json::json!([host,port,login]).to_string();
+ let tx=db.transaction().map_err(|e|e.to_string())?;
+ for table in ["headers","bodies","raw_messages"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
+ tx.commit().map_err(|e|e.to_string())
 }
