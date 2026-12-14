@@ -137,7 +137,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     pending.sort_unstable();
                     for uid in pending {
-                        let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS BODY.PEEK[])").await.map_err(|e| e.to_string())?;
+                        let keep_content = folder_keeps_content(&db_path,&account_key,&folder)?;
+                        let query = if keep_content { "(UID ENVELOPE FLAGS BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS)" };
+                        let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
                             let from = env.from.as_ref().and_then(|v| v.first());
@@ -236,7 +238,9 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
         let mut stream = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await.map_err(|e| e.to_string())?;
         let item = stream.try_next().await.map_err(|e| e.to_string())?.ok_or("Message not found")?;
         let raw = item.body().ok_or("Missing message body")?;
-        save_raw(&path,&account,&folder,validity,uid,raw)?;
+        if folder_keeps_content(&path,&account,&folder)? {
+            save_raw(&path,&account,&folder,validity,uid,raw)?;
+        }
         let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
         MailBody { text: mime_body(&parsed, "text/plain").unwrap_or_default(), html: mime_body(&parsed, "text/html") }
     };
@@ -435,6 +439,12 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
     Ok(results)
+}
+
+// Only explicitly selected processing folders may persist full MIME messages.
+fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
+    let db = open_cache(path)?;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2)", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
 }
 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
