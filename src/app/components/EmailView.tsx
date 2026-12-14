@@ -24,6 +24,10 @@ import type { Folder, RemoteFolder } from "./Sidebar";
 import { folderName } from "./folderNames";
 
 interface EmailViewProps {
+  mode?:"mail"|"dialog";
+  onMode?:(mode:"mail"|"dialog")=>void;
+  allEmails?:Email[];
+  onLoad?:(email:Email)=>void;
   email: Email | null;
   onClose: () => void;
   isSpam: boolean;
@@ -39,6 +43,7 @@ const iconButton =
 
 export default function EmailView({
   email,
+  mode="mail",onMode,allEmails=[],onLoad,
   onClose,
   isSpam,
   folders,
@@ -59,6 +64,20 @@ export default function EmailView({
   useEffect(()=>setMoveOpen(false),[email?.id]);
   const [textMode, setTextMode] = useState(false);
   useEffect(() => { setTextMode(false); }, [email?.id]);
+  const [expanded,setExpanded]=useState<Set<number>>(new Set());
+  useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id]);
+  if(email && mode==="dialog"){
+    const ids=(e:Email)=>[...(e.messageId??"").matchAll(/<[^>]+>/g),...(e.inReplyTo??"").matchAll(/<[^>]+>/g)].map(m=>m[0]);
+    const known=new Set(ids(email)), members=new Map<number,Email>([[email.id,email]]);
+    let changed=true;
+    while(changed){changed=false;for(const e of allEmails){if(e.account!==email.account||members.has(e.id))continue;const keys=ids(e);if(keys.some(k=>known.has(k))){members.set(e.id,e);keys.forEach(k=>known.add(k));changed=true;}}}
+    const thread=[...members.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
+    const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
+    return <section className="flex h-full min-w-0 flex-col bg-[#111216]">
+      <header className="flex flex-wrap items-center gap-2 border-b border-[#2b2d36] p-3 text-sm"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[#30354b] px-3 py-2 text-white">Диалог</button><span className="text-zinc-400">{thread.length} писем</span><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-4"><h1 className="mb-4 text-lg font-semibold text-zinc-100">{email.subject}</h1>{thread.map(e=><article key={e.id} className="mb-3 overflow-hidden rounded-lg border border-[#30313b]"><button className="flex w-full flex-col gap-1 p-3 text-left" onClick={()=>toggle(e)} aria-expanded={expanded.has(e.id)}><span className="flex justify-between gap-2 text-sm text-zinc-200"><span>{e.sender}</span><span className="text-xs text-zinc-500">{e.date}</span></span><span className="text-xs text-zinc-500">{folderName(e.remote?.folder??e.folder)} · {expanded.has(e.id)?"Свернуть":e.preview||"Раскрыть"}</span></button>{expanded.has(e.id)&&<div className="h-[70vh] border-t border-[#30313b]"><EmailView email={e} onClose={()=>toggle(e)} isSpam={false} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>)}</div>
+    </section>;
+  }
   if (!email) {
     return (
       <section className="flex h-full items-center justify-center bg-[#111216]">
@@ -150,6 +169,7 @@ export default function EmailView({
         </button>
 
         <div className="flex-1" />
+        {onMode&&<div className="flex shrink-0 text-xs"><button className="rounded bg-[#30354b] px-2 py-2 text-white">Письмо</button><button className={iconButton} onClick={()=>onMode("dialog")}>Диалог</button></div>}
 
         <button
           title="Закрыть письмо"
