@@ -57,7 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -571,16 +571,8 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
 
-#[tauri::command]
-async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool, String> {
+fn save_exported_file(app_handle: &tauri::AppHandle, filename: &str, content: &[u8]) -> Result<bool,String> {
     use tauri_plugin_dialog::DialogExt;
-    tokio::task::spawn_blocking(move || {
-        let db = open_cache(&cache_path(&app_handle)?)?;
-        let (filename, content): (String, Vec<u8>) = db.query_row(
-            "SELECT filename,content FROM attachments WHERE id=?1", [id],
-            |r| Ok((r.get(0)?,r.get(1)?))
-        ).map_err(|e|e.to_string())?;
-        drop(db);
         let name = filename.rsplit(['/', '\\']).next().unwrap_or("attachment");
         let name: String = name.chars().filter(|c| !c.is_control()).collect();
         let name = if name.is_empty() || name == "." || name == ".." { "attachment" } else { &name };
@@ -589,12 +581,57 @@ async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool
         // Never silently overwrite an existing file.
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
-        if let Err(e) = file.write_all(&content).and_then(|_|file.sync_all()) {
+        if let Err(e) = file.write_all(content).and_then(|_|file.sync_all()) {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(e.to_string());
         }
         Ok(true)
+}
+
+#[tauri::command]
+async fn export_remote_attachment(host:String, port:u16, login:String, password:String, folder:String, validity:u32, uid:u32, section:String, app_handle:tauri::AppHandle) -> Result<bool,String> {
+    let parts=section.split('.').map(|s|s.parse::<u32>().ok().filter(|n|*n>0).ok_or("Invalid MIME section")).collect::<Result<Vec<_>,_>>()?;
+    let section=parts.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    let account=serde_json::json!([host,port,login]).to_string();
+    let (filename,encoding):(String,String)={
+        let db=open_cache(&cache_path(&app_handle)?)?;
+        db.query_row("SELECT coalesce(filename,'attachment-'||section),coalesce(transfer_encoding,'7bit') FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND section=?5 AND is_attachment=1",params![account,folder,validity,uid,section],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?
+    };
+    if !["7bit","8bit","binary","base64","quoted-printable"].contains(&encoding.as_str()) {return Err("Unsupported transfer encoding".into());}
+    let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
+    let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+    let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+    let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
+    if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+    let content={
+        let mut stream=session.uid_fetch(uid.to_string(),format!("(UID BODY.PEEK[{section}])")).await.map_err(|e|e.to_string())?;
+        let path=imap_proto::SectionPath::Part(parts,None);
+        let mut data=None;
+        while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+            if item.uid==Some(uid) {if let Some(bytes)=item.section(&path){data=Some(bytes.to_vec());}}
+        }
+        let bytes=data.ok_or("Attachment not found")?;
+        if encoding=="base64" || encoding=="quoted-printable" {
+            let mut mime=format!("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n").into_bytes();
+            mime.extend_from_slice(&bytes);
+            mailparse::parse_mail(&mime).map_err(|e|e.to_string())?.get_body_raw().map_err(|e|e.to_string())?
+        } else {bytes}
+    };
+    let _=session.logout().await;
+    tokio::task::spawn_blocking(move ||save_exported_file(&app_handle,&filename,&content)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = open_cache(&cache_path(&app_handle)?)?;
+        let (filename, content): (String, Vec<u8>) = db.query_row(
+            "SELECT filename,content FROM attachments WHERE id=?1", [id],
+            |r| Ok((r.get(0)?,r.get(1)?))
+        ).map_err(|e|e.to_string())?;
+        drop(db);
+        save_exported_file(&app_handle, &filename, &content)
     }).await.map_err(|e|e.to_string())?
 }
 
