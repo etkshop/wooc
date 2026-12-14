@@ -881,6 +881,32 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn moved_original_reconciles_after_database_reopen() {
+        let path=std::env::temp_dir().join(format!("barabachka-move-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let account=r#"["example.test",993,"sender@example.test"]"#;
+        save_raw(&path,account,"INBOX",1,1,RAW).unwrap();
+        let id:String={
+            let mut db=open_cache(&path).unwrap();
+            let id:String=db.query_row("SELECT id FROM mail_messages",[],|r|r.get(0)).unwrap();
+            process_mime(&mut db,&id).unwrap();
+            db.execute("INSERT INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) VALUES(?1,'INBOX',1,1,'Archive',?2)",params![account,id]).unwrap();
+            db.execute("DELETE FROM mail_locations WHERE folder='INBOX'",[]).unwrap();
+            id
+        };
+        save_raw(&path,account,"Other",2,3,RAW).unwrap();
+        let db=open_cache(&path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_mail_moves",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        save_raw(&path,account,"Archive",2,42,RAW).unwrap();
+        let actual:String=db.query_row("SELECT message_id FROM mail_locations WHERE folder='Archive' AND validity=2 AND uid=42",[],|r|r.get(0)).unwrap();
+        assert_eq!(actual,id);
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_mail_moves",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM attachments WHERE message_id=?1",[&id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn cleanup_preview_protects_shared_processed_and_retained_messages() {
         let path=std::env::temp_dir().join(format!("barabachka-cleanup-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let account=r#"["example.test",993,"sender@example.test"]"#;
