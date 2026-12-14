@@ -439,13 +439,13 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
     let mut db = open_cache(path)?;
     let ids = {
-        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE j.kind='mime' AND j.version=1 AND j.status='pending' LIMIT 20").map_err(|e|e.to_string())?;
+        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
         let rows = stmt.query_map([], |r| r.get::<_,String>(0)).map_err(|e|e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
     };
     for id in ids {
         if let Err(error) = process_mime(&mut db, &id) {
-            db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1",params![id,error]).map_err(|e|e.to_string())?;
+            db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
         }
     }
     Ok(())
@@ -467,7 +467,7 @@ fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqli
 }
 
 fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
     if done { return Ok(()); }
     let raw: Vec<u8> = tx.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -494,9 +494,14 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
 }
 
 fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
- let db=open_cache(path)?;
- db.execute("INSERT OR REPLACE INTO raw_messages VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,raw]).map_err(|e|e.to_string())?;
- Ok(())
+ let mut db=open_cache(path)?;
+ let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR REPLACE INTO raw_messages VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,raw]).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR IGNORE INTO mail_messages(account,raw) VALUES (?1,?2)",params![account,raw]).map_err(|e|e.to_string())?;
+ let id:String=tx.query_row("SELECT id FROM mail_messages WHERE account=?1 AND raw=?2",params![account,raw],|r|r.get(0)).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind) VALUES (?1,'mime')",[id]).map_err(|e|e.to_string())?;
+ tx.commit().map_err(|e|e.to_string())
 }
 #[tauri::command]
 async fn mark_star(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,starred:bool,app_handle:tauri::AppHandle)->Result<(),String>{
