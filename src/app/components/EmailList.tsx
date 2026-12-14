@@ -6,6 +6,7 @@ import type { Folder } from "./Sidebar";
 
 export interface Email {
   id: number;
+  account?: string;
   html?: string | null;
   remote?: { folder: string; uid: number; validity: number };
   sender: string;
@@ -132,6 +133,7 @@ export const MOCK_EMAILS: Email[] = [
 ];
 
 const folderTitles: Partial<Record<Folder, string>> = {
+  "all-inbox": "Все входящие",
   inbox: "Входящие",
   sent: "Отправленные",
   drafts: "Черновики",
@@ -171,7 +173,7 @@ export default function EmailList({
     <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
         <h1 className="truncate text-base font-semibold">
-          {folderTitles[folder] ?? folderName(folder.slice(5))}
+          {folderTitles[folder] ?? (folder.startsWith("account:") ? folder.slice(8) : folderName(folder.slice(5)))}
         </h1>
 
         <span className="text-xs tabular-nums text-zinc-500">
@@ -299,7 +301,7 @@ export default function EmailList({
 
                       <div className="mt-1.5 flex items-end gap-2">
                         <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[18px] text-zinc-500">
-                          {email.preview}
+                          {folder === "all-inbox" && email.account ? email.account + " · " : ""}{email.preview}
                         </p>
 
                         <button
