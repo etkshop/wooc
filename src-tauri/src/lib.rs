@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -172,11 +172,11 @@ fn decode_header(raw: &[u8]) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct RemoteFolder { name: String, delimiter: Option<String>, attributes: Vec<String> }
 
 #[tauri::command]
-async fn list_folders(host: String, port: u16, login: String, password: String) -> Result<Vec<RemoteFolder>, String> {
+async fn list_folders(host: String, port: u16, login: String, password: String, app_handle: tauri::AppHandle) -> Result<Vec<RemoteFolder>, String> {
     let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
     let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
     let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
@@ -189,6 +189,8 @@ async fn list_folders(host: String, port: u16, login: String, password: String) 
         }
     }
     let _ = session.logout().await;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    db.execute("INSERT OR REPLACE INTO folder_cache VALUES (?1,?2)", params![login,serde_json::to_string(&result).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
     Ok(result)
 }
 
@@ -258,7 +260,7 @@ fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));").map_err(|e| e.to_string())?;
     Ok(db)
@@ -297,4 +299,32 @@ fn save_layout(account: String, payload: String, app_handle: tauri::AppHandle) -
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.execute("INSERT OR REPLACE INTO navigation VALUES (?1,?2)", params![account,payload]).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    db.query_row("SELECT payload FROM settings WHERE key=?1", params![key], |r| r.get(0)).optional().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?1,?2)", params![key,payload]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[tauri::command]
+fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHandle) -> Result<Vec<Incoming>, String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let account = serde_json::json!([host,port,login]).to_string();
+    let mut stmt = db.prepare("SELECT payload FROM headers WHERE account=?1 ORDER BY uid").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![account], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+    rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+}
+#[tauri::command]
+fn cached_folders(login: String, app_handle: tauri::AppHandle) -> Result<Vec<RemoteFolder>, String> {
+    use rusqlite::OptionalExtension;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let raw: Option<String> = db.query_row("SELECT payload FROM folder_cache WHERE account=?1",params![login],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    raw.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).transpose().map(|v|v.unwrap_or_default())
 }
