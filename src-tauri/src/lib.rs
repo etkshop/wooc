@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -65,6 +65,10 @@ struct Incoming {
     subject: String,
     date: String,
     unread: bool,
+    starred: bool,
+    folder: String,
+    uid: u32,
+    validity: u32,
 }
 
 #[tauri::command]
@@ -78,7 +82,7 @@ fn stop_listening(token: String, state: State<'_, Listener>) -> Result<(), Strin
 
 #[tauri::command]
 async fn start_listening(host: String, port: u16, login: String, password: String,
-    since: String, token: String, app_handle: tauri::AppHandle,
+    since: String, token: String, folder: String, app_handle: tauri::AppHandle,
     state: State<'_, Listener>) -> Result<(), String> {
     if !since.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || since.len() > 11 {
         return Err("Invalid IMAP date".into());
@@ -94,7 +98,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
                 let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
                 let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
-                let mailbox = session.select("INBOX").await.map_err(|e| e.to_string())?;
+                let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                 loop {
                     let ids = session.uid_search(format!("SINCE {}", since)).await.map_err(|e| e.to_string())?;
@@ -105,7 +109,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
                             let from = env.from.as_ref().and_then(|v| v.first());
-                            let decode = |v: Option<&[u8]>| v.map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+                            let decode = |v: Option<&[u8]>| v.map(decode_header).unwrap_or_default();
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
                             let payload = Incoming {
@@ -113,6 +117,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 sender: if name.is_empty() { address.clone() } else { name },
                                 address, subject: decode(env.subject.as_deref()), date: decode(env.date.as_deref()),
                                 unread: !item.flags().any(|f| f == async_imap::types::Flag::Seen),
+                                starred: item.flags().any(|f| f == async_imap::types::Flag::Flagged),
+                                folder: folder.clone(), uid, validity,
                             };
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
@@ -137,4 +143,68 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
     // Tauri's runtime returns its own JoinHandle wrapper.
     *slot = Some((token, task));
     Ok(())
+}
+
+fn decode_header(raw: &[u8]) -> String {
+    let mut line = b"Subject: ".to_vec();
+    line.extend(raw.iter().copied().filter(|b| *b != b'\r' && *b != b'\n'));
+    line.extend_from_slice(b"\r\n\r\n");
+    mailparse::parse_header(&line).map(|(h, _)| h.get_value())
+        .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
+}
+
+#[derive(Serialize)]
+struct RemoteFolder { name: String, delimiter: Option<String>, attributes: Vec<String> }
+
+#[tauri::command]
+async fn list_folders(host: String, port: u16, login: String, password: String) -> Result<Vec<RemoteFolder>, String> {
+    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
+    let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
+    let mut result = Vec::new();
+    {
+        let mut names = session.list(Some(""), Some("*")).await.map_err(|e| e.to_string())?;
+        while let Some(name) = names.try_next().await.map_err(|e| e.to_string())? {
+            result.push(RemoteFolder { name: name.name().to_string(), delimiter: name.delimiter().map(str::to_string),
+                attributes: name.attributes().iter().map(|a| format!("{:?}", a)).collect() });
+        }
+    }
+    let _ = session.logout().await;
+    Ok(result)
+}
+
+fn plain_body(part: &mailparse::ParsedMail<'_>) -> Option<String> {
+    if part.ctype.mimetype.eq_ignore_ascii_case("text/plain") && part.get_content_disposition().disposition != mailparse::DispositionType::Attachment {
+        return part.get_body().ok();
+    }
+    part.subparts.iter().find_map(plain_body)
+}
+
+#[tauri::command]
+async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<String, String> {
+    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
+    let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
+    let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
+    if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed; reopen folder".into()); }
+    let result = {
+        let mut stream = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])").await.map_err(|e| e.to_string())?;
+        let item = stream.try_next().await.map_err(|e| e.to_string())?.ok_or("Message not found")?;
+        let raw = item.body().ok_or("Missing message body")?;
+        let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
+        plain_body(&parsed).unwrap_or_else(|| "Письмо не содержит текстовой версии. HTML пока не отображается.".into())
+    };
+    let _ = session.logout().await;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mime_headers() {
+        assert_eq!(decode_header(b"=?UTF-8?B?0KLQtdGB0YI=?="), "Тест");
+        assert_eq!(decode_header(b"=?windows-1251?B?0uXx8g==?="), "Тест");
+        assert_eq!(decode_header(b"Plain subject"), "Plain subject");
+    }
 }
