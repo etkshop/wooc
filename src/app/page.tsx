@@ -92,6 +92,8 @@ export default function MailPage() {
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [searchMatches,setSearchMatches]=useState<{query:string;keys:Set<string>}|null>(null);
+  useEffect(()=>{let active=true;const query=debouncedSearch.trim();if(!query){setSearchMatches(null);return;}void Promise.all(savedAccounts.map(async ({host,port,login})=>{const rows=await invoke<IncomingHeader[]>("search_cache",{host,port,login,query});return rows.map(h=>JSON.stringify([login,h.folder,h.validity,h.uid]));})).then(rows=>{if(active)setSearchMatches({query,keys:new Set(rows.flat())});}).catch(console.error);return()=>{active=false;};},[debouncedSearch,savedAccounts]);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [initialDraft, setInitialDraft] =
@@ -237,6 +239,7 @@ export default function MailPage() {
       .filter((email) => folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login))
       .filter((email) => {
         if (!query) return true;
+        if(email.remote&&searchMatches?.query===debouncedSearch.trim()&&searchMatches.keys.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid])))return true;
 
         return [
           email.sender,
@@ -256,7 +259,7 @@ export default function MailPage() {
 
         return 0;
       });
-  }, [emails, folder, debouncedSearch, session]);
+  }, [emails, folder, debouncedSearch, session, searchMatches]);
 
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
@@ -294,7 +297,7 @@ export default function MailPage() {
   const handleStar = useCallback(async (id: number) => {
     const email=emails.find(e=>e.id===id);
     const owner=savedAccounts.find(a=>a.login===email?.account);
-    if(email?.remote&&owner){try{await invoke("cache_flags",{host:owner.host,port:owner.port,login:owner.login,...email.remote,unread:null,starred:!email.starred});}catch(e){console.error(e);return;}}
+    if(email?.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred:!email.starred});}catch(e){console.error(e);return;}}
     setEmails((previous) =>
       previous.map((email) =>
         email.id === id
