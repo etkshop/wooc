@@ -75,6 +75,8 @@ export default function MailPage() {
   const [panelLayout,setPanelLayout]=useState<number[]|undefined>();
   const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
+  const [processingFolders,setProcessingFolders]=useState<{account:string;folder:string}[]>([]);
+  useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(active)setProcessingFolders(raw?JSON.parse(raw):[]);}).catch(console.error);return()=>{active=false;};},[]);
   const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([]);
   useEffect(() => {
     let active = true;
@@ -194,6 +196,15 @@ export default function MailPage() {
       if(owner && name && name.toUpperCase()!=="INBOX")jobs.push({config:owner,name,folder});
     }
 
+    for(const config of accounts){
+      const account=JSON.stringify([config.host,config.port,config.login]);
+      for(const entry of processingFolders.filter(f=>f.account===account)){
+        if(!jobs.some(j=>j.config===config&&(j.name===entry.folder||(j.name.toUpperCase()==="INBOX"&&entry.folder.toUpperCase()==="INBOX")))){
+          jobs.push({config,name:entry.folder,folder:`mailbox:${JSON.stringify([config.login,entry.folder])}`});
+        }
+      }
+    }
+
     async function start(){
       const off=await listen<{account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
         const job=tokens.get(payload.account);
@@ -217,7 +228,7 @@ export default function MailPage() {
     }
     void start().catch(console.error);
     return ()=>{cancelled=true;unsubscribe?.();for(const token of tokens.keys())void invoke("stop_listening",{token}).catch(console.error);};
-  },[connected,accounts,session,folder,remoteFolders,historyDays]);
+  },[connected,accounts,session,folder,remoteFolders,historyDays,processingFolders]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
@@ -670,7 +681,7 @@ export default function MailPage() {
         </div>
       </div>
 
-      <SettingsModal folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
+      <SettingsModal onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
       <ConnectModal
         open={connectOpen}
         connected={true}
