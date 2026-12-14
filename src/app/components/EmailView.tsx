@@ -22,6 +22,7 @@ import type { Folder } from "./Sidebar";
 interface EmailViewProps {
   email: Email | null;
   onClose: () => void;
+  onExportRemote: (email: Email, section: string) => Promise<boolean>;
   onStar: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
   onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
@@ -33,15 +34,16 @@ const iconButton =
 export default function EmailView({
   email,
   onClose,
+  onExportRemote,
   onStar,
   onMove,
   onReply,
 }: EmailViewProps) {
-  const [exporting,setExporting]=useState<number|null>(null);
+  const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
-  const exportFile=async(id:number)=>{
-    setExporting(id);setExportError("");
-    try { await invoke<boolean>("export_attachment",{id}); }
+  const exportFile=async(file: NonNullable<Email["attachments"]>[number])=>{
+    setExporting(String(file.id ?? file.section));setExportError("");
+    try { if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id}); else if(email && file.section) await onExportRemote(email,file.section); }
     catch { setExportError("Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
     finally { setExporting(null); }
   };
@@ -187,7 +189,7 @@ export default function EmailView({
                   <p className="break-all text-sm text-zinc-200">{file.filename}{!file.stored && <span className="ml-2 text-xs text-zinc-500">На сервере</span>}</p>
                   <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
                 </div>
-                <button title={file.stored?"Сохранить вложение":"На сервере — загрузка пока недоступна"} aria-label="Сохранить вложение" disabled={exporting!==null || file.id===null} onClick={()=>{if(file.id!==null)void exportFile(file.id);}} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
+                <button title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
               </div>)}
             </div>
           </section>}
