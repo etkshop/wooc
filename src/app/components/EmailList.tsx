@@ -4,7 +4,11 @@ import { Search, Star, Inbox, Paperclip } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder } from "./Sidebar";
 
+export interface AttachmentInfo { id: number; filename: string; mime_type: string; size: number }
+
 export interface Email {
+  attachments?: AttachmentInfo[];
+  attachmentError?: boolean;
   id: number;
   account?: string;
   html?: string | null;
