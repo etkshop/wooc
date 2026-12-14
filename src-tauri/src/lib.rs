@@ -926,6 +926,28 @@ mod persistent_processing_tests {
     const RAW: &[u8] = b"From: sender@example.test\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/plain\r\n\r\nHello\r\n--test\r\nContent-Type: application/octet-stream; name=sample.bin\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--test--\r\n";
 
     #[test]
+    fn pending_move_recovery_requires_exact_original_and_preserves_index_policy() {
+        let path=std::env::temp_dir().join(format!("barabachka-recovery-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        save_raw(&path,"account","INBOX",1,42,RAW).unwrap();
+        {
+            let db=open_cache(&path).unwrap();
+            db.execute("INSERT INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) SELECT account,folder,validity,uid,'Orders',message_id FROM mail_locations",[]).unwrap();
+            db.execute("DELETE FROM mail_locations",[]).unwrap();
+        }
+        assert_eq!(pending_message_searches(&path,"account","Orders").unwrap(),vec![format!("LARGER {} SMALLER {}",RAW.len()-1,RAW.len()+1)]);
+        assert!(!reconcile_pending_original(&path,"account","Other",2,7,RAW).unwrap());
+        assert!(!reconcile_pending_original(&path,"account","Orders",2,7,b"different").unwrap());
+        assert!(reconcile_pending_original(&path,"account","Orders",2,7,RAW).unwrap());
+        let db=open_cache(&path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_messages",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_mail_moves",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_locations WHERE folder='Orders' AND uid=7",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert!(!folder_keeps_content(&path,"account","Orders").unwrap());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn remote_mime_index_uses_server_section_numbers() {
         let response = b"* 1 FETCH (BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 5 1)(\"APPLICATION\" \"PDF\" (\"NAME\" \"order.pdf\") NIL NIL \"BASE64\" 100 NIL (\"ATTACHMENT\" (\"FILENAME\" \"order.pdf\"))) \"MIXED\"))\r\n";
         let (_, parsed) = imap_proto::Response::from_bytes(response).unwrap();
