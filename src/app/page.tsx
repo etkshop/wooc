@@ -67,6 +67,8 @@ export default function MailPage() {
   const [session, setSession] = useState<ImapConfig | null>(null);
   const [accounts,setAccounts] = useState<ImapConfig[]>([]);
   const [savedAccounts,setSavedAccounts] = useState<ImapConfig[]>([]);
+  const [syncProgress,setSyncProgress]=useState<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>([]);
+  useEffect(()=>{let cancelled=false;let off:(()=>void)|undefined;void listen<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}>("mail-sync-progress",({payload})=>{if(!cancelled)setSyncProgress(old=>{const previous=old.find(x=>x.account===payload.account&&x.folder===payload.folder);return [...old.filter(x=>x.account!==payload.account||x.folder!==payload.folder),{...previous,...payload}];});}).then(fn=>{if(cancelled)fn();else off=fn;}).catch(console.error);return()=>{cancelled=true;off?.();};},[]);
   const [defaultView,setDefaultView]=useState<"mail"|"dialog">("mail");
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"default-mail-view"}).then(value=>{if(active)setDefaultView(value==="dialog"?"dialog":"mail");}).catch(console.error);return()=>{active=false;};},[]);
   const [settingsOpen,setSettingsOpen] = useState(false);
@@ -684,7 +686,7 @@ export default function MailPage() {
         </div>
       </div>
 
-      <SettingsModal defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
+      <SettingsModal syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
       <ConnectModal
         open={connectOpen}
         connected={true}
