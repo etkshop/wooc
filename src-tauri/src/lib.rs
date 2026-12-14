@@ -119,8 +119,12 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; }
         }
         let mut last_policy = None;
+        // Keep INBOX listeners responsive; rotate other folders through a bounded pool.
+        static BACKGROUND_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+        let background = !folder.eq_ignore_ascii_case("INBOX");
         loop {
             let result: Result<(), String> = async {
+                let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await.map_err(|e| e.to_string())?) } else { None };
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
                     .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
                 let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
@@ -195,6 +199,10 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                         }
+                    }
+                    if background {
+                        let _ = session.logout().await;
+                        return Ok(());
                     }
                     if backfill_remaining {
                         tokio::time::sleep(Duration::from_millis(100)).await;
