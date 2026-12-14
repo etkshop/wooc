@@ -11,6 +11,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Inspect locked IMAP dependency API
+        working-directory: src-tauri
+        run: |
+          cargo fetch
+          find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/imap-proto-0.16.7/src/*.rs' -exec grep -n -A 90 -E 'pub (enum|struct) (BodyStructure|BodyContent|BodyExtension|ContentDisposition|ContentType|BodyFields)' {} +
+          find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/async-imap-0.10*/src/*.rs' -exec grep -n -A 20 -E 'pub fn (bodystructure|section)\(' {} + || true
       - run: npm ci
       - run: npx next typegen
       - run: npx tsc --noEmit
