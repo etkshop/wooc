@@ -1,6 +1,7 @@
 "use client";
 
 import { Search, Star, Inbox, Paperclip } from "lucide-react";
+import { folderName } from "./folderNames";
 import type { Folder } from "./Sidebar";
 
 export interface Email {
@@ -170,7 +171,7 @@ export default function EmailList({
     <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
         <h1 className="truncate text-base font-semibold">
-          {folderTitles[folder] ?? folder.slice(5)}
+          {folderTitles[folder] ?? folderName(folder.slice(5))}
         </h1>
 
         <span className="text-xs tabular-nums text-zinc-500">
