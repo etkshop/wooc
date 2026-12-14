@@ -128,9 +128,9 @@ export default function EmailView({
       </header>
 
       {/* Содержимое */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         <article className="mx-auto max-w-[800px] px-8 py-8">
-          <h1 className="mb-7 text-xl font-semibold leading-relaxed tracking-tight text-zinc-100">
+          <h1 className="mb-7 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-zinc-100">
             {email.subject}
           </h1>
 
