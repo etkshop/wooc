@@ -320,6 +320,14 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         db.execute("INSERT INTO storage_migrations VALUES(4)", []).map_err(|e| e.to_string())?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS remote_message_structure(account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, structure TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(5);").map_err(|e|e.to_string())?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS remote_mime_parts(
+        account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL,
+        section TEXT NOT NULL, mime_type TEXT NOT NULL, filename TEXT, disposition TEXT,
+        transfer_encoding TEXT, charset TEXT, encoded_size INTEGER CHECK(encoded_size>=0),
+        is_attachment INTEGER NOT NULL CHECK(is_attachment IN (0,1)),
+        PRIMARY KEY(account,folder,validity,uid,section)
+    ); CREATE INDEX IF NOT EXISTS remote_mime_filename ON remote_mime_parts(account,filename COLLATE NOCASE);
+    INSERT OR IGNORE INTO storage_migrations VALUES(6);").map_err(|e|e.to_string())?;
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -621,7 +629,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),5);
+        assert_eq!(count("storage_migrations"),6);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
         assert_eq!(count("attachments"),0);
