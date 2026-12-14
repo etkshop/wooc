@@ -881,6 +881,25 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn index_only_metadata_survives_reopen_without_binary_storage() {
+        let path=std::env::temp_dir().join(format!("barabachka-index-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let db=open_cache(&path).unwrap();
+            db.execute("INSERT INTO remote_message_structure VALUES('account','Orders',7,42,'indexed-v1')",[]).unwrap();
+            db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,encoded_size,is_attachment) VALUES('account','Orders',7,42,'2','application/pdf','order.pdf',1000000,1)",[]).unwrap();
+        }
+        process_selected_folders(&path).unwrap();
+        let db=open_cache(&path).unwrap();
+        for table in ["raw_messages","mail_messages","attachments","documents","processing_jobs"] {
+            assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        assert_eq!(db.query_row("SELECT filename FROM remote_mime_parts WHERE folder='Orders' AND uid=42",[],|r|r.get::<_,String>(0)).unwrap(),"order.pdf");
+        assert!(!folder_keeps_content(&path,"account","Orders").unwrap());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn compaction_preserves_retained_original_and_attachment() {
         let path=std::env::temp_dir().join(format!("barabachka-vacuum-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         save_raw(&path,"account","INBOX",1,1,RAW).unwrap();
