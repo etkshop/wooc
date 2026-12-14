@@ -136,7 +136,7 @@ export default function MailPage() {
         for(const a of saved)a.password=await invoke<string|null>("load_password",{login:a.login}).catch(()=>null)??"";
         if(cancelled)return;
         setSavedAccounts(saved);
-        setSession(saved[0]??null);setConnected(saved.length>0);
+        setSession(saved[0]??null);setConnected(saved.length>0);setFolder("all-inbox");
         const cached=await Promise.all(saved.map(async a=>{
           const {host,port,login}=a;
           const folders=await invoke<RemoteFolder[]>("cached_folders",{login}).catch(()=>[]);
@@ -174,7 +174,8 @@ export default function MailPage() {
     await invoke("forget_password",{login});
     await persistAccounts(savedAccounts.filter(a=>a.login!==login));
     const live=accounts.filter(a=>a.login!==login);
-    setAccounts(live);setSession(live[0]??null);setConnected(live.length>0);
+    const remaining=savedAccounts.filter(a=>a.login!==login);
+    setAccounts(live);setSession(live[0]??remaining[0]??null);setConnected(remaining.length>0);
     setEmails(old=>old.filter(e=>e.account!==login));setRemoteFolders(old=>old.filter(f=>f.account!==login));
     setFolder("all-inbox");setSelectedId(null);
   }
@@ -188,7 +189,7 @@ export default function MailPage() {
     const jobs: {config:ImapConfig;name:string;folder:Folder}[] = accounts.map(config=>({config,name:"INBOX",folder:"inbox"}));
     if(folder!=="inbox" && folder!=="all-inbox" && !folder.startsWith("account:") && session){
       const scoped=folder.startsWith("mailbox:") ? JSON.parse(folder.slice(8)) as [string,string] : null;
-      const owner=scoped ? accounts.find(a=>a.login===scoped[0]) : session;
+      const owner=scoped ? accounts.find(a=>a.login===scoped[0]) : accounts.find(a=>a.login===session.login);
       const name=scoped ? scoped[1] : folder.startsWith("imap:")?folder.slice(5):remoteFolders.find(f=>f.account===session.login && f.attributes.some(a=>a.toLowerCase()===({sent:"sent",drafts:"drafts",archive:"archive",trash:"trash",spam:"junk"} as Record<string,string>)[folder]))?.name;
       if(owner && name && name.toUpperCase()!=="INBOX")jobs.push({config:owner,name,folder});
     }
@@ -296,7 +297,8 @@ export default function MailPage() {
 
   const handleStar = useCallback(async (id: number) => {
     const email=emails.find(e=>e.id===id);
-    const owner=savedAccounts.find(a=>a.login===email?.account);
+    const owner=accounts.find(a=>a.login===email?.account);
+    if(email?.remote&&!owner){window.alert("Для изменения флага требуется подключение аккаунта");return;}
     if(email?.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred:!email.starred});}catch(e){console.error(e);return;}}
     setEmails((previous) =>
       previous.map((email) =>
@@ -305,7 +307,7 @@ export default function MailPage() {
           : email
       )
     );
-  }, [emails,savedAccounts]);
+  }, [emails,accounts]);
 
   const handleMove = useCallback(
     (id: number, targetFolder: Folder) => {
@@ -328,7 +330,7 @@ export default function MailPage() {
     setHistoryDays(7);
     if(nextFolder.startsWith("account:") || nextFolder.startsWith("mailbox:")) {
       const login=nextFolder.startsWith("account:")?nextFolder.slice(8):(JSON.parse(nextFolder.slice(8)) as [string,string])[0];
-      const owner=accounts.find(a=>a.login===login);if(owner)setSession(owner);
+      const owner=savedAccounts.find(a=>a.login===login);if(owner)setSession(owner);
     }
     setFolder(nextFolder);
     setSelectedId(null);
