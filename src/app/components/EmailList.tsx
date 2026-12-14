@@ -5,6 +5,7 @@ import type { Folder } from "./Sidebar";
 
 export interface Email {
   id: number;
+  remote?: { folder: string; uid: number; validity: number };
   sender: string;
   address: string;
   subject: string;
@@ -128,7 +129,7 @@ export const MOCK_EMAILS: Email[] = [
   },
 ];
 
-const folderTitles: Record<Folder, string> = {
+const folderTitles: Partial<Record<Folder, string>> = {
   inbox: "Входящие",
   sent: "Отправленные",
   drafts: "Черновики",
@@ -168,7 +169,7 @@ export default function EmailList({
     <section className="flex h-full min-w-0 flex-col bg-[#18191f]">
       <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#2b2d36] px-5">
         <h1 className="truncate text-base font-semibold">
-          {folderTitles[folder]}
+          {folderTitles[folder] ?? folder.slice(5)}
         </h1>
 
         <span className="text-xs tabular-nums text-zinc-500">
