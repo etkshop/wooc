@@ -43,7 +43,7 @@ async fn test_imap_connection(
 pub fn run() {
     tauri::Builder::default()
         .manage(Listener::default())
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -173,15 +173,15 @@ async fn list_folders(host: String, port: u16, login: String, password: String) 
     Ok(result)
 }
 
-fn plain_body(part: &mailparse::ParsedMail<'_>) -> Option<String> {
-    if part.ctype.mimetype.eq_ignore_ascii_case("text/plain") && part.get_content_disposition().disposition != mailparse::DispositionType::Attachment {
+fn mime_body(part: &mailparse::ParsedMail<'_>, mime: &str) -> Option<String> {
+    if part.ctype.mimetype.eq_ignore_ascii_case(mime) && part.get_content_disposition().disposition != mailparse::DispositionType::Attachment {
         return part.get_body().ok();
     }
-    part.subparts.iter().find_map(plain_body)
+    part.subparts.iter().find_map(|p| mime_body(p, mime))
 }
 
 #[tauri::command]
-async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<String, String> {
+async fn read_email(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<MailBody, String> {
     let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
     let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
     let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
@@ -192,7 +192,7 @@ async fn read_email(host: String, port: u16, login: String, password: String, fo
         let item = stream.try_next().await.map_err(|e| e.to_string())?.ok_or("Message not found")?;
         let raw = item.body().ok_or("Missing message body")?;
         let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
-        plain_body(&parsed).unwrap_or_else(|| "Письмо не содержит текстовой версии. HTML пока не отображается.".into())
+        MailBody { text: mime_body(&parsed, "text/plain").unwrap_or_default(), html: mime_body(&parsed, "text/html") }
     };
     let _ = session.logout().await;
     Ok(result)
@@ -207,4 +207,22 @@ mod tests {
         assert_eq!(decode_header(b"=?windows-1251?B?0uXx8g==?="), "Тест");
         assert_eq!(decode_header(b"Plain subject"), "Plain subject");
     }
+}
+
+#[derive(Serialize)]
+struct MailBody { text: String, html: Option<String> }
+
+#[tauri::command]
+async fn mark_read(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32) -> Result<(), String> {
+    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
+    let mut session = Client::new(tls).login(&login, &password).await.map_err(|e| e.0.to_string())?;
+    let mailbox = session.select(&folder).await.map_err(|e| e.to_string())?;
+    if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed".into()); }
+    {
+        let mut results = session.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Seen)").await.map_err(|e| e.to_string())?;
+        while results.try_next().await.map_err(|e| e.to_string())?.is_some() {}
+    }
+    let _ = session.logout().await;
+    Ok(())
 }
