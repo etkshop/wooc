@@ -2,6 +2,7 @@
 
 import {
   MailOpen,
+  Paperclip,
   Reply,
   ReplyAll,
   Forward,
@@ -165,6 +166,19 @@ export default function EmailView({
             {email.html && !textMode ? <iframe title="HTML письма" sandbox="" referrerPolicy="no-referrer" className="h-[65vh] w-full rounded bg-white" srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html} /> : email.body || "Текстовая версия отсутствует"}
           </div>
 
+          {email.attachmentError && <p className="mb-4 text-sm text-amber-400">Не удалось обработать вложения. Откройте письмо повторно.</p>}
+          {!!email.attachments?.length && <section className="mb-6 border-t border-[#2b2d36] pt-4">
+            <h2 className="mb-3 text-sm font-medium text-zinc-300">Вложения ({email.attachments.length})</h2>
+            <div className="grid gap-2">
+              {email.attachments.map(file => <div key={file.id} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
+                <Paperclip size={18} className="shrink-0 text-zinc-500"/>
+                <div className="min-w-0 flex-1">
+                  <p className="break-all text-sm text-zinc-200">{file.filename}</p>
+                  <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
+                </div>
+              </div>)}
+            </div>
+          </section>}
           <div className="flex flex-wrap gap-2 border-t border-[#2b2d36] pt-6">
             <button
               onClick={() => onReply(email, "reply")}
