@@ -58,7 +58,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -262,7 +262,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             }.await;
             if let Err(error) = result {
                 log::warn!("IMAP listener: {}", error);
-                let _=app_handle.emit("mail-sync-progress",serde_json::json!({"account":login,"folder":folder,"status":"error"}));
+                let payload=serde_json::json!({"account":login,"folder":folder,"status":"error"});
+                if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); }
+                let _=app_handle.emit("mail-sync-progress",payload);
                 let _ = app_handle.emit("imap-listener-error", "IMAP disconnected; retrying");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -652,6 +654,13 @@ fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> R
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.execute("INSERT OR REPLACE INTO settings VALUES (?1,?2)", params![key,payload]).map_err(|e| e.to_string())?;
     Ok(())
+}
+#[tauri::command]
+fn cached_sync_progress(app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT payload FROM settings WHERE key LIKE 'mail-sync:%'").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+    rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect()
 }
 #[tauri::command]
 fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHandle) -> Result<Vec<Incoming>, String> {
