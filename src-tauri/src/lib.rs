@@ -839,12 +839,19 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  if ["trash","deleted","deleted items","корзина","удаленные","удалённые"].iter().any(|s|lower.split(['/', '.']).any(|p|p==*s)){return Err("Server trash is protected".into());}
  let mailbox=session.select(&folder).await.map_err(|e|e.to_string())?;
  if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+ // Never emulate MOVE with COPY + STORE Deleted + EXPUNGE.
+ let capabilities=session.capabilities().await.map_err(|e|e.to_string())?;
+ if !capabilities.has_str("MOVE"){return Err("Server does not support native MOVE; no changes made".into());}
+ let account=serde_json::json!([host,port,login]).to_string();
+ // Persist intent before the network operation. On uncertain failure retain it for reconciliation.
+ {
+     let db=open_cache(&cache_path(&app_handle)?)?;
+     db.execute("INSERT OR REPLACE INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) SELECT account,folder,validity,uid,?5,message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,target]).map_err(|e|e.to_string())?;
+ }
  session.uid_mv(uid.to_string(),&target).await.map_err(|e|e.to_string())?;
  let _=session.logout().await;
  let mut db=open_cache(&cache_path(&app_handle)?)?;
- let account=serde_json::json!([host,port,login]).to_string();
- let tx=db.transaction().map_err(|e|e.to_string())?;
- tx.execute("INSERT OR REPLACE INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) SELECT account,folder,validity,uid,?5,message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,target]).map_err(|e|e.to_string())?;
+ let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
  tx.execute("DELETE FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
  for table in ["headers","bodies","raw_messages","remote_message_structure","remote_mime_parts"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
  tx.commit().map_err(|e|e.to_string())
