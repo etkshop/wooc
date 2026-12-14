@@ -72,6 +72,7 @@ export default function MailPage() {
   const [remember,setRemember] = useState(false);
   const [collapsed,setCollapsed] = useState(false);
   const nextId = useRef(0);
+  const [panelLayout,setPanelLayout]=useState<number[]|undefined>();
   const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
   const [remoteFolders, setRemoteFolders] = useState<RemoteFolder[]>([]);
@@ -118,6 +119,8 @@ export default function MailPage() {
     let cancelled=false;
     async function restore(){
       try {
+        const layout=await invoke<string|null>("load_setting",{key:"panel-layout"});
+        if(layout){const sizes=JSON.parse(layout);if(Array.isArray(sizes)&&sizes.length===3&&sizes.every(v=>typeof v==="number"&&Number.isFinite(v)&&v>=0)&&Math.abs(sizes.reduce((a,b)=>a+b,0)-100)<1)setPanelLayout(sizes);}
         const stored=await invoke<string|null>("load_setting",{key:"accounts"});
         const raw=stored??localStorage.getItem("imap_accounts_v1");
         const legacy={host:localStorage.getItem("imap_host")||"",port:Number(localStorage.getItem("imap_port")||993),login:localStorage.getItem("imap_login")||"",password:localStorage.getItem("imap_password")||""};
@@ -264,7 +267,7 @@ export default function MailPage() {
 
   const handleSelect = useCallback((email: Email) => {
     setSelectedId(email.id);
-    const owner = accounts.find(a=>a.login===email.account) ?? session;
+    const owner = savedAccounts.find(a=>a.login===email.account);
     if (email.remote && owner) {
       void invoke<{text: string; html: string | null}>("read_email", {...owner, ...email.remote}).then(body => {
         setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, preview: body.text.slice(0,160)} : item));
@@ -274,12 +277,13 @@ export default function MailPage() {
     }
 
 
-  }, [session,accounts]);
+  }, [savedAccounts]);
 
   useEffect(() => {
     if (!selectedEmail?.unread || !session) return;
     const {id, remote} = selectedEmail;
-    const owner=accounts.find(a=>a.login===selectedEmail.account) ?? session;
+    const owner=accounts.find(a=>a.login===selectedEmail.account);
+    if(remote&&!owner)return;
     const timer = window.setTimeout(() => {
       const mark = remote ? invoke("mark_read", {...owner, ...remote}) : Promise.resolve();
       void mark.then(() => setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e))).catch(console.error);
@@ -287,7 +291,10 @@ export default function MailPage() {
     return () => window.clearTimeout(timer);
   }, [selectedId, selectedEmail?.unread, session, accounts]);
 
-  const handleStar = useCallback((id: number) => {
+  const handleStar = useCallback(async (id: number) => {
+    const email=emails.find(e=>e.id===id);
+    const owner=savedAccounts.find(a=>a.login===email?.account);
+    if(email?.remote&&owner){try{await invoke("cache_flags",{host:owner.host,port:owner.port,login:owner.login,...email.remote,unread:null,starred:!email.starred});}catch(e){console.error(e);return;}}
     setEmails((previous) =>
       previous.map((email) =>
         email.id === id
@@ -295,7 +302,7 @@ export default function MailPage() {
           : email
       )
     );
-  }, []);
+  }, [emails,savedAccounts]);
 
   const handleMove = useCallback(
     (id: number, targetFolder: Folder) => {
@@ -565,14 +572,14 @@ export default function MailPage() {
           {connected ? (
             <PanelGroup
               direction="horizontal"
-              autoSaveId="barabachka-mail-layout-v2"
+              onLayout={sizes=>{void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
               className="h-full w-full"
             >
               {/* Левая панель */}
               <Panel
                 id="sidebar"
                 order={1}
-                defaultSize={Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100))}
+                defaultSize={panelLayout?.[0] ?? Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100))}
                 minSize={sidebarMinSize}
                 collapsible
                 collapsedSize={56/containerWidth*100}
@@ -604,7 +611,7 @@ export default function MailPage() {
               <Panel
                 id="email-list"
                 order={2}
-                defaultSize={Math.max(30, listMinSize)}
+                defaultSize={panelLayout?.[1] ?? Math.max(30, listMinSize)}
                 minSize={listMinSize}
                 maxSize={50}
               >
@@ -630,7 +637,7 @@ export default function MailPage() {
               <Panel
                 id="email-view"
                 order={3}
-                defaultSize={100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize)}
+                defaultSize={panelLayout?.[2] ?? (100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize))}
                 minSize={viewMinSize}
               >
                 <EmailView
