@@ -5,15 +5,15 @@ import {Mail,Settings,X,Plus,Pencil,Trash2,FolderCog} from "lucide-react";
 import type {ImapConfig} from "./ConnectModal";
 type ProcessingFolder={account:string;folder:string};
 type FolderOption={account:string;name:string;attributes:string[]};
-type Props={open:boolean;folders:FolderOption[];accounts:ImapConfig[];active:string[];onClose:()=>void;onAdd:()=>void;onEdit:(a:ImapConfig)=>void;onRemove:(login:string)=>void};
-export default function SettingsModal({open,folders,accounts,active,onClose,onAdd,onEdit,onRemove}:Props){
+type Props={onProcessingSaved:(folders:ProcessingFolder[])=>void;open:boolean;folders:FolderOption[];accounts:ImapConfig[];active:string[];onClose:()=>void;onAdd:()=>void;onEdit:(a:ImapConfig)=>void;onRemove:(login:string)=>void};
+export default function SettingsModal({open,folders,accounts,active,onProcessingSaved,onClose,onAdd,onEdit,onRemove}:Props){
  const [section,setSection]=useState<"mail"|"processing">("mail");
  const [selected,setSelected]=useState<ProcessingFolder[]>([]);
  const [ready,setReady]=useState(false);
  const [saving,setSaving]=useState(false);
  const [error,setError]=useState("");
  useEffect(()=>{if(!open)return;let active=true;setReady(false);setError("");void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(active){setSelected(raw?JSON.parse(raw):[]);setReady(true);}}).catch(()=>{if(active)setError("Не удалось загрузить настройки обработки");});return()=>{active=false;};},[open]);
- const saveProcessing=async()=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});}catch{setError("Не удалось сохранить настройки");}finally{setSaving(false);}};
+ const saveProcessing=async()=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});onProcessingSaved(selected);}catch{setError("Не удалось сохранить настройки");}finally{setSaving(false);}};
  const ref=useRef<HTMLDialogElement>(null);
  const [confirm,setConfirm]=useState<string|null>(null);
  useEffect(()=>{const d=ref.current;if(open&&!d?.open)d?.showModal();else if(!open&&d?.open)d.close();},[open]);
