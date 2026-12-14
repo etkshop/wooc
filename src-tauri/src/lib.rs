@@ -183,7 +183,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     report(completed);
                     pending.truncate(100);
                     for uid in pending {
-                        let query = if keep_content { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
+                        let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
+                        let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
                         let mut indexed_payload = None;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
