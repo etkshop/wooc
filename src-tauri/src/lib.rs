@@ -42,6 +42,7 @@ async fn test_imap_connection(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(Listener::default())
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
@@ -56,7 +57,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -491,6 +492,33 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
     let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content) FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
     let rows = stmt.query_map([id], |r| Ok(AttachmentInfo { id:r.get(0)?,filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)? })).map_err(|e| e.to_string())?;
     rows.map(|r| r.map_err(|e| e.to_string())).collect()
+}
+
+#[tauri::command]
+async fn export_attachment(id: i64, app_handle: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    tokio::task::spawn_blocking(move || {
+        let db = open_cache(&cache_path(&app_handle)?)?;
+        let (filename, content): (String, Vec<u8>) = db.query_row(
+            "SELECT filename,content FROM attachments WHERE id=?1", [id],
+            |r| Ok((r.get(0)?,r.get(1)?))
+        ).map_err(|e|e.to_string())?;
+        drop(db);
+        let name = filename.rsplit(['/', '\\']).next().unwrap_or("attachment");
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        let name = if name.is_empty() || name == "." || name == ".." { "attachment" } else { &name };
+        let Some(destination) = app_handle.dialog().file().set_file_name(name).blocking_save_file() else { return Ok(false); };
+        let path = destination.into_path().map_err(|e|e.to_string())?;
+        // Never silently overwrite an existing file.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+        if let Err(e) = file.write_all(&content).and_then(|_|file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        Ok(true)
+    }).await.map_err(|e|e.to_string())?
 }
 
 fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<(),String>{
