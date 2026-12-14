@@ -47,6 +47,11 @@ const EMPTY_DRAFT: Draft = {
   body: "",
 };
 
+type IncomingHeader={sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
+function fromHeader(h:IncomingHeader,login:string,id:number):Email{
+ const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
+ return {id,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:"",body:"Откройте письмо для загрузки."};
+}
 export default function MailPage() {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -113,26 +118,45 @@ export default function MailPage() {
     let cancelled=false;
     async function restore(){
       try {
-        const raw=localStorage.getItem("imap_accounts_v1");
+        const stored=await invoke<string|null>("load_setting",{key:"accounts"});
+        const raw=stored??localStorage.getItem("imap_accounts_v1");
         const legacy={host:localStorage.getItem("imap_host")||"",port:Number(localStorage.getItem("imap_port")||993),login:localStorage.getItem("imap_login")||"",password:localStorage.getItem("imap_password")||""};
         const saved:ImapConfig[]=raw?JSON.parse(raw):legacy.host&&legacy.login?[legacy]:[];
         if(!Array.isArray(saved))throw Error("Invalid accounts");
+        if(!stored){
+          for(const a of saved)if(a.password)await invoke("store_password",{login:a.login,password:a.password});
+          await invoke("save_setting",{key:"accounts",payload:JSON.stringify(saved.map(a=>({...a,password:""})))});
+          for(const key of ["imap_accounts_v1","imap_host","imap_port","imap_login","imap_password"])localStorage.removeItem(key);
+        }
+        for(const a of saved)a.password=await invoke<string|null>("load_password",{login:a.login}).catch(()=>null)??"";
+        if(cancelled)return;
         setSavedAccounts(saved);
+        setSession(saved[0]??null);setConnected(saved.length>0);
+        const cached=await Promise.all(saved.map(async a=>{
+          const {host,port,login}=a;
+          const folders=await invoke<RemoteFolder[]>("cached_folders",{login}).catch(()=>[]);
+          const headers=await invoke<IncomingHeader[]>("cached_mail",{host,port,login}).catch(()=>[]);
+          return {folders:folders.map(f=>({...f,account:login})),emails:headers.map(h=>fromHeader(h,login,--nextId.current))};
+        }));
+        if(cancelled)return;
+        setRemoteFolders(cached.flatMap(x=>x.folders));setEmails(cached.flatMap(x=>x.emails));
+        const drafts=await invoke<string|null>("load_setting",{key:"drafts"});
+        if(drafts&&!cancelled)setEmails(old=>[...old,...JSON.parse(drafts) as Email[]]);
+        setInitializing(false);
         const results=await Promise.all(saved.filter(a=>a.password).map(async a=>{
           try{const r=await invoke<unknown>("test_imap_connection",{...a});return r===false||(typeof r==="object"&&r!==null&&"success" in r&&r.success===false)?null:a;}catch{return null;}
         }));
         if(cancelled)return;
         const live=results.filter((a):a is ImapConfig=>a!==null);
-        setAccounts(live);setSession(live[0]??null);setConnected(live.length>0);setFolder("all-inbox");
-        if(!live.length)setSettingsOpen(true);
+        setAccounts(live);setSession(live[0]??saved[0]??null);setConnected(saved.length>0);setFolder("all-inbox");
+        if(!saved.length)setSettingsOpen(true);
       }catch{if(!cancelled)setSettingsOpen(true);}
       finally{if(!cancelled)setInitializing(false);}
     }
     void restore();return()=>{cancelled=true;};
   },[]);
-  function persistAccounts(next:ImapConfig[]){
-    localStorage.setItem("imap_accounts_v1",JSON.stringify(next));
-    for(const key of ["imap_host","imap_port","imap_login","imap_password"])localStorage.removeItem(key);
+  async function persistAccounts(next:ImapConfig[]){
+    await invoke("save_setting",{key:"accounts",payload:JSON.stringify(next.map(a=>({...a,password:""})))});
     setSavedAccounts(next);
   }
   function editAccount(a?:ImapConfig){
@@ -141,8 +165,9 @@ export default function MailPage() {
     setConfig(a?{...a,password:accounts.find(x=>x.login===a.login)?.password||a.password}:INITIAL_CONFIG);
     setConnectOpen(true);
   }
-  function removeAccount(login:string){
-    persistAccounts(savedAccounts.filter(a=>a.login!==login));
+  async function removeAccount(login:string){
+    await invoke("forget_password",{login});
+    await persistAccounts(savedAccounts.filter(a=>a.login!==login));
     const live=accounts.filter(a=>a.login!==login);
     setAccounts(live);setSession(live[0]??null);setConnected(live.length>0);
     setEmails(old=>old.filter(e=>e.account!==login));setRemoteFolders(old=>old.filter(f=>f.account!==login));
@@ -301,9 +326,11 @@ export default function MailPage() {
     setDebouncedSearch("");
   }
 
-  function handleConnected(nextConfig:ImapConfig, rememberPassword:boolean){
+  async function handleConnected(nextConfig:ImapConfig, rememberPassword:boolean){
     if(savedAccounts.some(a=>a.login===nextConfig.login&&a.login!==editing))throw Error("Аккаунт уже добавлен");
-    persistAccounts([...savedAccounts.filter(a=>a.login!==editing&&a.login!==nextConfig.login),{...nextConfig,password:rememberPassword?nextConfig.password:""}]);
+    if(rememberPassword)await invoke("store_password",{login:nextConfig.login,password:nextConfig.password});else await invoke("forget_password",{login:nextConfig.login});
+    await persistAccounts([...savedAccounts.filter(a=>a.login!==editing&&a.login!==nextConfig.login),{...nextConfig,password:rememberPassword?nextConfig.password:""}]);
+    if(editing&&editing!==nextConfig.login)await invoke("forget_password",{login:editing});
     setAccounts(old=>[...old.filter(a=>a.login!==editing&&a.login!==nextConfig.login),nextConfig]);
     if(editing&&editing!==nextConfig.login){setEmails(old=>old.filter(e=>e.account!==editing));setRemoteFolders(old=>old.filter(f=>f.account!==editing));}
     setSession(nextConfig);setConnected(true);setConnectOpen(false);setFolder("all-inbox");setSelectedId(null);
@@ -349,7 +376,7 @@ export default function MailPage() {
     []
   );
 
-  function handleSaveDraft(draft: Draft) {
+  async function handleSaveDraft(draft: Draft) {
     const newEmail: Email = {
       id: Date.now(),
       sender: draft.to || "Без получателя",
@@ -369,6 +396,7 @@ export default function MailPage() {
       folder: "drafts",
     };
 
+    await invoke("save_setting",{key:"drafts",payload:JSON.stringify([newEmail,...emails.filter(e=>e.folder==="drafts"&&!e.remote)])});
     setEmails((previous) => [newEmail, ...previous]);
     setComposeOpen(false);
     setFolder("drafts");
@@ -561,7 +589,7 @@ export default function MailPage() {
                   connected={connected}
                   unreadCount={unreadCount}
                   remoteFolders={remoteFolders}
-                  accounts={accounts.map(a=>a.login)}
+                  accounts={savedAccounts.map(a=>a.login)}
                   collapsed={collapsed}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
                 />
