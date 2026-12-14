@@ -226,7 +226,7 @@ useEffect(() => {
         const id=--nextId.current;ids.set(key,id);
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
-        const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:job.folder,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
+        const email:Email={id,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:"",body:"Откройте письмо для загрузки."};
         setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred}:e) : [email,...old];});
       });
       if(cancelled){off();return;}unsubscribe=off;
@@ -260,7 +260,7 @@ useEffect(() => {
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
-      .filter((email) => folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : email.folder === folder && (folder !== "inbox" || email.account === session?.login))
+      .filter((email) => folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login))
       .filter((email) => {
         if (!query) return true;
 
@@ -616,7 +616,7 @@ useEffect(() => {
                   onFolderChange={handleFolderChange}
                   onSettings={() => setConnectOpen(true)}
                   onCompose={handleCompose}
-                  account={config.login}
+                  account={session?.login ?? config.login}
                   connected={connected}
                   unreadCount={unreadCount}
                   remoteFolders={remoteFolders}
