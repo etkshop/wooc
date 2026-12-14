@@ -454,8 +454,8 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
     let terms=query.split_whitespace().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ");
     if terms.is_empty(){return Ok(Vec::new());}
     let results={
-        let mut stmt=db.prepare("SELECT h.payload FROM mail_search s JOIN headers h ON h.account=s.account AND h.folder=s.folder AND h.validity=s.validity AND h.uid=s.uid WHERE mail_search MATCH ?1 AND s.account=?2 ORDER BY rank LIMIT 1000").map_err(|e|e.to_string())?;
-        let rows=stmt.query_map(params![terms,account],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("WITH matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?1 AND account=?2 UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account=?2 AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account=?2 AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload FROM matches m JOIN headers h USING(account,folder,validity,uid) LIMIT 1000").map_err(|e|e.to_string())?;
+        let rows=stmt.query_map(params![terms,account,query.trim()],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
     Ok(results)
