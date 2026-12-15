@@ -135,9 +135,9 @@ export default function Sidebar({
     const key=keyOf(f);
     return <div key={key} data-mail-drop-target={!f.attributes.some(a=>/trash|noselect/i.test(a)) ? `mailbox:${key}` : undefined} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>{if((e.dataTransfer.types.includes("application/x-barabachka-email")||(!drag&&!groupDrag&&e.dataTransfer.types.includes("text/plain")))){if(f.attributes.some(a=>/trash|noselect/i.test(a)))return;e.preventDefault();e.dataTransfer.dropEffect="move";}else e.preventDefault();}} onDrop={e=>{e.preventDefault();e.stopPropagation();const plain=e.dataTransfer.getData("text/plain");const mail=e.dataTransfer.getData("application/x-barabachka-email")||(plain.startsWith("barabachka-email:")?plain.slice("barabachka-email:".length):"");if(mail){if(!f.attributes.some(a=>/trash|noselect/i.test(a)) && /^\d+$/.test(mail))onDropEmail(Number(mail),`mailbox:${key}`);return;}if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);persist("imap-favorites:"+scope,next);}else move(drag,key,group);}setDrag(null);}}>
       <div className="flex items-center gap-1">
-        <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`h-[30px] min-w-0 flex-1 truncate rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-blue-500/15 text-blue-300":"text-zinc-400 hover:bg-white/5"}`}>{title}</button>
-        <button title="Избранное" onClick={()=>toggle(key)} className="p-1 text-zinc-500"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
-        <button title="Действия" onClick={()=>setMenu(menu===key?null:key)} className="px-1 text-zinc-500">⋯</button>
+        <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`h-[30px] min-w-0 flex-1 truncate rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-blue-500/15 text-blue-300":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{title}</button>
+        <button title="Избранное" onClick={()=>toggle(key)} className="p-1 text-[var(--muted)]"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
+        <button title="Действия" onClick={()=>setMenu(menu===key?null:key)} className="px-1 text-[var(--muted)]">⋯</button>
       </div>
       {menu===key&&<div className="rounded border border-zinc-700 bg-[#23242c] p-1 text-xs">
         {layout.groups.map(g=><button key={g.id} className="block w-full p-1 text-left hover:bg-white/10" onClick={()=>{addTo(g.id,key);setMenu(null);}}>В группу: {g.name}</button>)}
@@ -153,11 +153,11 @@ export default function Sidebar({
   function tree(node:Node,key:string):React.ReactNode{
     if(!node.children.size)return node.folder?row(node.folder):null;
     const open=expanded[key]??false;
-    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-zinc-500" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
+    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-[var(--muted)]" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
   }
-  if(collapsed)return <aside className="flex h-full flex-col items-center gap-4 bg-[#15161b] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
+  if(collapsed)return <aside className="flex h-full flex-col items-center gap-4 bg-[var(--sidebar)] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
   return (
-    <aside className="flex h-full min-w-0 flex-col bg-[#15161b]">
+    <aside className="flex h-full min-w-0 flex-col bg-[var(--sidebar)]">
       {/* Логотип */}
       <div className="flex h-16 shrink-0 items-center gap-3 px-5">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#5271ff]">
@@ -181,7 +181,7 @@ export default function Sidebar({
         </button>
       </div>
 
-      <div className="px-5 pb-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
+      <div className="px-5 pb-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
         Почта
       </div>
 
@@ -189,16 +189,16 @@ export default function Sidebar({
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-3">
         <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку · Ctrl+K" className="my-2 w-full rounded border border-zinc-700 bg-transparent px-2 py-1 text-xs"/>
         {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=><section key={section} className="mb-2 rounded" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
-          <div className="group flex items-center gap-1 px-2 py-1 text-[11px] text-zinc-500">
+          <div className="group flex items-center gap-1 px-2 py-1 text-[11px] text-[var(--muted)]">
             <span draggable onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-section",section);e.dataTransfer.effectAllowed="move";}} className="flex flex-1 cursor-grab items-center gap-1 active:cursor-grabbing" title="Перетащить раздел"><GripVertical size={13}/>{sectionLabels[section]}</span>
             <button title="Переместить раздел вверх" aria-label="Переместить раздел вверх" disabled={index===0} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index-1)}>↑</button>
             <button title="Переместить раздел вниз" aria-label="Переместить раздел вниз" disabled={index===sectionOrder.length-1} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index+1)}>↓</button>
           </div>
-          {section==="inbox"&&<>        <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-zinc-300 hover:bg-white/5" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
+          {section==="inbox"&&<>        <button className="flex h-[30px] w-full items-center gap-2 rounded px-3 text-sm text-[var(--text)] hover:bg-[var(--hover)]" onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
 </>}
           {section==="favorites"&&<>        <div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}</div>
 </>}
-          {section==="groups"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500"><span/><button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
+          {section==="groups"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-[var(--muted)]"><span/><button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
         {layout.groups.map(g=><div key={g.id} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(drag)addTo(g.id,drag);else if(groupDrag&&groupDrag!==g.id){const items=layout.groups.filter(x=>x.id!==groupDrag);const source=layout.groups.find(x=>x.id===groupDrag);if(source){items.splice(items.findIndex(x=>x.id===g.id),0,source);save({...layout,groups:items});}}setDrag(null);setGroupDrag(null);}}>
           <div className="flex items-center gap-1" draggable onDragStart={e=>{setGroupDrag(g.id);e.dataTransfer.setData("text/plain",g.id);}} onDragEnd={()=>setGroupDrag(null)}>
             <button className="h-[30px] flex-1 truncate text-left text-[13px]" onClick={()=>save({...layout,groups:layout.groups.map(x=>x.id===g.id?{...x,collapsed:!x.collapsed}:x)})}>{g.collapsed?"▸":"▾"} {g.name}</button>
@@ -209,25 +209,25 @@ export default function Sidebar({
         </div>)}
 
 </>}
-          {section==="accounts"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-zinc-500"><span/><button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
-        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-zinc-300">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
+          {section==="accounts"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-[var(--muted)]"><span/><button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
+        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-[var(--text)]">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
 </>}
-          {section==="hidden"&&<>        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-zinc-500">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
+          {section==="hidden"&&<>        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-[var(--muted)]">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
 </>}
         </section>)}
       </nav>
 
       {/* Нижняя навигация */}
-      <div className="mt-auto border-t border-[#2b2d36] p-3">
+      <div className="mt-auto border-t border-[var(--border)] p-3">
         <button
           onClick={onSettings}
-          className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-zinc-400 hover:bg-white/5 hover:text-white"
+          className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-white"
         >
           <Settings size={17} />
           <span className="truncate">Настройки</span>
         </button>
 
-        <div className="mt-3 flex items-center gap-2 px-3 text-[11px] text-zinc-600">
+        <div className="mt-3 flex items-center gap-2 px-3 text-[11px] text-[var(--muted)]">
           <Command size={12} />
           <span className="truncate">Keyboard-first mail</span>
         </div>
