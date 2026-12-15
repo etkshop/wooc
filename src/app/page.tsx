@@ -310,7 +310,12 @@ export default function MailPage() {
       setEmails(previous=>{
         const locations=new Set(previous.filter(e=>e.account===owner.login&&e.remote).map(e=>JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid])));
         const missing=candidates.filter(e=>{const key=JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key))return false;locations.add(key);return true;});
-        return missing.length?[...previous,...missing]:previous;
+        const previews=new Map(headers.map(h=>[JSON.stringify([h.folder,h.validity,h.uid]),h.preview??""]));
+        return [...previous.map(e=>{
+          if(e.account!==owner.login||!e.remote)return e;
+          const preview=previews.get(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]));
+          return preview===undefined||preview===e.preview?e:{...e,preview};
+        }),...missing];
       });
       setThreadResult({seed:selectedId,keys});
     }).catch(()=>{if(!cancelled)setThreadResult(null);});
@@ -335,7 +340,7 @@ export default function MailPage() {
       void invoke<{text: string; html: string | null}>("read_email", {...owner, ...email.remote}).then(body => {
         setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, segments:undefined, preview: body.text.slice(0,160)} : item));
         void invoke<NonNullable<Email["segments"]>>("cached_mail_segments",{host:owner.host,port:owner.port,login:owner.login,...email.remote}).then(segments=>{
-          setEmails(previous=>previous.map(item=>item.id===email.id&&item.body===body.text?{...item,segments}:item));
+          setEmails(previous=>previous.map(item=>item.id===email.id&&item.body===body.text?{...item,segments,preview:segments.filter(s=>s.kind==="body").map(s=>s.text).join(" ").replace(/\s+/g," ").trim().slice(0,160)}:item));
         }).catch(console.error);
         return invoke<NonNullable<Email["attachments"]>>("list_attachments", {host:owner.host,port:owner.port,login:owner.login,...email.remote}).then(attachments => {
           setEmails(previous => previous.map(item => item.id === email.id ? {...item, attachments, attachment:attachments.length>0, attachmentError:false} : item));
