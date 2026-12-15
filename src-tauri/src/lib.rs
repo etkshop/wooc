@@ -1345,12 +1345,19 @@ struct HistoryAttachmentEntry { login:String, folder:String, validity:u32, uid:u
 fn contact_history_attachments(accounts:Vec<MailPageAccount>,locations:Vec<HistoryAttachmentLocation>,app_handle:tauri::AppHandle)->Result<Vec<HistoryAttachmentEntry>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
+    // Prefer indexed MIME metadata; local fallback is used only without a remote structure.
+    // Without MIME disposition/CID metadata, exclude images conservatively.
+    let mut local_stmt=db.prepare("SELECT a.id,a.filename,a.mime_type,length(a.content) FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND lower(a.mime_type) NOT LIKE 'image/%' AND NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1') ORDER BY a.part_path").map_err(|e|e.to_string())?;
     let mut result=Vec::new();
     for location in locations.into_iter().take(100){
         let Some(account)=accounts.iter().find(|a|a.login==location.login) else {continue};
         let key=serde_json::json!([account.host,account.port,account.login]).to_string();
         let rows=stmt.query_map(params![key,location.folder,location.validity,location.uid],|r|Ok(AttachmentInfo{id:None,section:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,stored:false})).map_err(|e|e.to_string())?;
-        let files=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let mut files=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        if files.is_empty(){
+            let local=local_stmt.query_map(params![key,location.folder,location.validity,location.uid],|r|Ok(AttachmentInfo{id:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,section:None,stored:true})).map_err(|e|e.to_string())?;
+            files=local.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        }
         result.push(HistoryAttachmentEntry{login:location.login,folder:location.folder,validity:location.validity,uid:location.uid,files});
     }
     Ok(result)
