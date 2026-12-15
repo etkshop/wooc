@@ -1996,6 +1996,23 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn flag_updates_preserve_search_index() {
+        let path=std::env::temp_dir().join(format!("barabachka-flags-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let db=open_cache(&path).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload) VALUES('a','INBOX',1,1,?1)",[r#"{"subject":"original","starred":false,"unread":true}"#]).unwrap();
+        let rowid:i64=db.query_row("SELECT rowid FROM mail_search",[],|r|r.get(0)).unwrap();
+        let changes=db.total_changes();
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.starred',json('true'),'$.unread',json('false'))",[]).unwrap();
+        assert_eq!(db.total_changes()-changes,1);
+        assert_eq!(db.query_row("SELECT rowid FROM mail_search WHERE mail_search MATCH 'original'",[],|r|r.get::<_,i64>(0)).unwrap(),rowid);
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.subject','replacement')",[]).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_search WHERE mail_search MATCH 'replacement'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_search WHERE mail_search MATCH 'original'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        drop(db);
+        let _=std::fs::remove_file(path);
+    }
+
+    #[test]
     fn selected_folder_processing_is_persistent_and_idempotent() {
         let path = std::env::temp_dir().join(format!("barabachka-test-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let account = r#"["example.test",993,"sender@example.test"]"#;
@@ -2004,7 +2021,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),13);
+        assert_eq!(count("storage_migrations"),14);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
