@@ -336,6 +336,25 @@ export default function MailPage() {
       return additions.length?[...old,...additions]:old;
     });
   },[pageEnabled,pages.items]);
+  useEffect(()=>{
+    let disposed=false;
+    let unsubscribe:(()=>void)|undefined;
+    void listen<{account:string;folder:string;validity:number;uid:number;starred:boolean;unread:boolean}>("mail-flags",({payload})=>{
+      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
+      if(disposed||!job)return;
+      setEmails(old=>{
+        let changed=false;
+        const next=old.map(e=>{
+          if(e.account!==job.config.login||e.remote?.folder!==payload.folder||e.remote.validity!==payload.validity||e.remote.uid!==payload.uid)return e;
+          if(e.starred===payload.starred&&e.unread===payload.unread)return e;
+          changed=true;
+          return {...e,starred:payload.starred,unread:payload.unread};
+        });
+        return changed?next:old;
+      });
+    }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
+    return ()=>{disposed=true;unsubscribe?.();};
+  },[]);
   const reloadPages=pages.reload;
   const refreshPages=pages.refresh;
   useEffect(()=>{
@@ -374,9 +393,6 @@ export default function MailPage() {
         );
       })
       .sort((a, b) => {
-        if (a.starred !== b.starred) {
-          return Number(b.starred) - Number(a.starred);
-        }
 
         const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
         return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
@@ -467,7 +483,7 @@ export default function MailPage() {
     };
     scheduleCounts.current=schedule;
     void refresh();
-    for(const event of ["new-email","imap-cache-reset"]){
+    for(const event of ["new-email","mail-flags","imap-cache-reset"]){
       void listen(event,schedule).then(off=>{if(active)unlisteners.push(off);else off();}).catch(console.error);
     }
     const timer=window.setInterval(()=>void refresh(),60000);
@@ -548,18 +564,19 @@ export default function MailPage() {
 
   const handleStar = useCallback(async (id: number) => {
     const email=emails.find(e=>e.id===id);
-    const owner=accounts.find(a=>a.login===email?.account);
+    if(!email)return;
+    const starred=!email.starred;
+    const owner=accounts.find(a=>a.login===email.account);
     if(email?.remote&&!owner){window.alert("Для изменения флага требуется подключение аккаунта");return;}
-    if(email?.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred:!email.starred});}catch(e){console.error(e);return;}}
+    if(email?.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred});}catch(e){console.error(e);return;}}
     setEmails((previous) =>
       previous.map((email) =>
         email.id === id
-          ? { ...email, starred: !email.starred }
+          ? { ...email, starred }
           : email
       )
     );
-    if(email?.remote)reloadPages();
-  }, [emails,accounts,reloadPages]);
+  }, [emails,accounts]);
 
   const handleMove = useCallback(async (id:number,targetFolder:Folder)=>{
     const email=emails.find(e=>e.id===id);
