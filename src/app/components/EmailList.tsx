@@ -8,6 +8,7 @@ import type { Folder, RemoteFolder } from "./Sidebar";
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
 export interface Email {
+  localDraft?: import('./ComposeModal').Draft;
   segments?: {kind:"body"|"quote"|"signature";text:string}[];
   references?:string;
   messageId?:string;
