@@ -508,7 +508,7 @@ export default function MailPage() {
   }
   async function checkInline(email:Email){
     const operationId=inlineOperations[email.id];if(!operationId)return;
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted")closeInline(email.id);}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted"){const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
     catch(e){setInlineError(String(e));}
   }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
@@ -522,17 +522,18 @@ export default function MailPage() {
     if(mode==="reply"&&email.id===selectedId){
       setInlineReplies(old=>old[email.id]?old:{...old,[email.id]:draft});
       setInlineError("");
+      setInlineStatuses(old=>{const next={...old};if(!inlineOperations[email.id])delete next[email.id];return next;});
     }else{
       setInitialDraft({...draft,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),body:"\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n")});
       setComposeOpen(true);
     }
-  },[selectedId,accounts]);
+  },[selectedId,accounts,inlineOperations]);
   const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
   const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
   const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
 
   function persistInline(draft:Draft){
-    if(!draft.id||!draft.body.trim())return Promise.resolve();
+    if(!draft.id||(!draft.body.trim()&&!inlineSaved.current.has(draft.id)))return Promise.resolve();
     const id=draft.id, snapshot=JSON.stringify(draft);
     setInlineSaveStatus("Сохранение…");
     const task=inlineQueue.current.catch(()=>{}).then(async()=>{
@@ -547,7 +548,7 @@ export default function MailPage() {
   useEffect(()=>{
     const timer=window.setTimeout(()=>{
       for(const [key,draft] of Object.entries(inlineReplies)){
-        if(!inlineOperations[Number(key)]&&draft.id&&draft.body.trim()&&inlineSaved.current.get(draft.id)!==JSON.stringify(draft))void persistInline(draft).catch(()=>{});
+        if(!inlineOperations[Number(key)]&&draft.id&&(draft.body.trim()||inlineSaved.current.has(draft.id))&&inlineSaved.current.get(draft.id)!==JSON.stringify(draft))void persistInline(draft).catch(()=>{});
       }
     },1000);
     return ()=>window.clearTimeout(timer);
@@ -601,7 +602,7 @@ export default function MailPage() {
   // от текущей языковой раскладки.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (!connected || connectOpen || settingsOpen || composeOpen) return;
+      if (!connected || connectOpen || settingsOpen || composeOpen || journalOpen) return;
 
       if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
