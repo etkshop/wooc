@@ -174,7 +174,7 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message,St
     builder.header(ContentType::TEXT_PLAIN).body(draft.body).map_err(|e|e.to_string())
 }
 #[tauri::command]
-async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, app_handle:tauri::AppHandle)->Result<String,String>{
+async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, draft_id:Option<String>, app_handle:tauri::AppHandle)->Result<String,String>{
     use lettre::Transport;
     use rusqlite::OptionalExtension;
     tokio::task::spawn_blocking(move || {
@@ -187,14 +187,26 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         let config:SmtpConfig=serde_json::from_str(&raw_config).map_err(|e|e.to_string())?;
         let password=load_smtp_password(account_key.clone())?.ok_or("SMTP password missing")?;
         let transport=smtp_transport(&config,password)?;
+        let payload=serde_json::to_string(&draft).map_err(|e|e.to_string())?;
         let message=build_outgoing(&config.login,draft)?;
         let raw=message.formatted();
+        db.execute_batch("BEGIN IMMEDIATE").map_err(|e|e.to_string())?;
+        if let Some(id)=draft_id.as_ref(){
+            let linked:Option<String>=db.query_row("SELECT operation_id FROM outgoing_drafts WHERE id=?1",params![id],|r|r.get::<_,Option<String>>(0)).optional().map_err(|e|e.to_string())?.flatten();
+            if let Some(linked)=linked{
+                let status:String=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id=?1",params![linked],|r|r.get(0)).map_err(|e|e.to_string())?;
+                db.execute_batch("ROLLBACK").map_err(|e|e.to_string())?;
+                return Ok(status);
+            }
+            db.execute("INSERT INTO outgoing_drafts(id,account_key,payload,updated_at,operation_id) VALUES(?1,?2,?3,unixepoch(),?4) ON CONFLICT(id) DO UPDATE SET account_key=excluded.account_key,payload=excluded.payload,updated_at=excluded.updated_at,operation_id=excluded.operation_id WHERE outgoing_drafts.operation_id IS NULL",params![id,account_key,payload,operation_id]).map_err(|e|e.to_string())?;
+        }
         db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES(?1,?2,?3,'sending')",params![operation_id,account_key,raw]).map_err(|e|e.to_string())?;
+        db.execute_batch("COMMIT").map_err(|e|e.to_string())?;
         let (status,error)=match transport.send(&message){
             Ok(_)=>("accepted",None),
             Err(e)=>("uncertain",Some(e.to_string())),
         };
-        if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1",params![operation_id,status,error]).is_err(){return Ok("uncertain".into());}
+        if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok("uncertain".into());}
         Ok(status.into())
     }).await.map_err(|e|e.to_string())?
 }
