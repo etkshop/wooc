@@ -148,3 +148,8 @@ textarea:focus-visible {
 }
 :root[data-theme="light"] ::selection { background: #dce2ff; color: #25283b; }
 :root[data-theme="light"] ::-webkit-scrollbar-thumb { background: #c4c8d3; }
+
+/* Navigation retains its own contrast in both appearances. */
+.mail-navigation { --sidebar:#202334; --text:#e9eaf2; --muted:#a9afc2; --border:#35394c; --hover:#ffffff12; --selected:#424961; --surface:#292d40; color:var(--text); }
+:root[data-theme="dark"] .mail-navigation { --sidebar:#1b1b26; --selected:#38354b; }
+.mail-navigation button:focus-visible { outline-color:#aab8ff; }
