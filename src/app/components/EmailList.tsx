@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
 import { Search, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
@@ -168,125 +168,14 @@ interface EmailListProps {
   onUnread: (id: number) => void;
 }
 
-export default function EmailList({
-  emails,
-  pagination,
-  folders,
-  onMove,
-  folder,
-  selectedId,
-  search,
-  onSearch,
-  onSelect,
-  onStar,
-  onUnread,
-}: EmailListProps) {
-  const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
-  useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
-  const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
-  const suppressClick=useRef(false);
-  const [ghost,setGhost]=useState<{x:number;y:number;subject:string;valid:boolean}|null>(null);
-  useEffect(()=>{
-    let highlighted:HTMLElement|null=null;
-    const targetAt=(x:number,y:number,d:NonNullable<typeof pointerDrag.current>)=>{
-      const el=document.elementFromPoint(x,y)?.closest<HTMLElement>("[data-mail-drop-target]");
-      const target=el?.dataset.mailDropTarget;
-      if(!target)return null;
-      try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
-    };
-    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
-    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
-    const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)onMove(d.id,target as Folder);};
-    const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
-    const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
-    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
-  },[onMove]);
-  const searching = !!search.trim();
-  const viewport=useRef<HTMLDivElement>(null);
-  const [scrollTop,setScrollTop]=useState(0);
-  const [viewportHeight,setViewportHeight]=useState(600);
-  const rowHeight=searching?88:68;
-  const rows=useMemo(()=>{
-    const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
-    let top=0;
-    for(const group of ["Важные","Сегодня","Вчера","На этой неделе","Ранее"]){
-      const items=emails.filter(e=>group==="Важные"?e.starred:!e.starred&&e.group===group);
-      if(!items.length)continue;
-      result.push({kind:"group",name:group,top,height:30});top+=30;
-      for(const email of items){result.push({kind:"email",email,top,height:rowHeight});top+=rowHeight;}
-    }
-    return {items:result,height:top};
-  },[emails,rowHeight]);
-  useEffect(()=>{
-    const el=viewport.current;if(!el)return;
-    const observer=new ResizeObserver(()=>setViewportHeight(el.clientHeight));
-    observer.observe(el);setViewportHeight(el.clientHeight);
-    return()=>observer.disconnect();
-  },[]);
-  useEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
-  useEffect(()=>{
-    const el=viewport.current;if(!el||selectedId===null)return;
-    const row=rows.items.find(r=>r.kind==="email"&&r.email.id===selectedId);
-    if(!row)return;
-    if(row.top<el.scrollTop)el.scrollTop=row.top;
-    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
-  },[selectedId,folder]);
-  useEffect(()=>{
-    if(!pagination?.hasMore||pagination.loading||pagination.error)return;
-    if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
-  },[pagination,searching,rows.height,scrollTop,viewportHeight]);
-  const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
-
+type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove">;
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>}){
+  const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
+  const {onStar,onUnread,onMove}=actions;
   return (
-    <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-5">
-        <h1 className="truncate text-base font-semibold">
-          {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
-        </h1>
-
-        <span className="text-xs tabular-nums text-[var(--muted)]">
-          {emails.length}
-        </span>
-      </header>
-
-      {/* Поиск */}
-      <div className="shrink-0 border-b border-[var(--border)] px-3 py-2">
-        <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3">
-          <Search size={16} className="shrink-0 text-[var(--muted)]" />
-
-          <input
-            id="mail-search"
-            value={search}
-            onChange={(e) => onSearch(e.target.value)}
-            placeholder="Поиск по всей почте..."
-            className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
-          />
-
-          <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-            /
-          </kbd>
-        </div>
-      </div>
-
-      {/* Письма */}
-      <div ref={viewport} onScroll={e=>setScrollTop(e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto">
-        {emails.length === 0 && (
-          <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
-            <Inbox size={30} strokeWidth={1.3} />
-            <span className="text-sm">{searching ? "Нет результатов" : "Нет писем"}</span>
-          </div>
-        )}
-
-        <div className="relative" style={{height:rows.height}}>
-          {visible.map(row=>{
-            if(row.kind==="group")return <div key={row.name} style={{position:"absolute",top:row.top,height:row.height,left:0,right:0}} className="border-b border-[var(--border)] bg-[var(--list)] px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">{row.name}</div>;
-            const email=row.email;
-                const selected = selectedId === email.id;
-
-                return (
                   <div
-                    key={email.id}
-                    style={{position:"absolute",top:row.top,height:row.height,left:0,right:0,overflow:"hidden"}}
+                    
+                    style={{position:"absolute",top:top,height:height,left:0,right:0,overflow:"hidden"}}
                     draggable={false}
                     onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
@@ -396,6 +285,127 @@ export default function EmailList({
                     </div>
                   </div>
                 );
+});
+
+export default function EmailList({
+  emails,
+  pagination,
+  folders,
+  onMove,
+  folder,
+  selectedId,
+  search,
+  onSearch,
+  onSelect,
+  onStar,
+  onUnread,
+}: EmailListProps) {
+  const actionsRef=useRef<RowActions>({onSelect,onStar,onUnread,onMove});
+  actionsRef.current={onSelect,onStar,onUnread,onMove};
+  const stableActions=useMemo<RowActions>(()=>({onSelect:e=>actionsRef.current.onSelect(e),onStar:id=>actionsRef.current.onStar(id),onUnread:id=>actionsRef.current.onUnread(id),onMove:(id,f)=>actionsRef.current.onMove(id,f)}),[]);
+  const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
+  useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
+  const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
+  const suppressClick=useRef(false);
+  const [ghost,setGhost]=useState<{x:number;y:number;subject:string;valid:boolean}|null>(null);
+  useEffect(()=>{
+    let highlighted:HTMLElement|null=null;
+    const targetAt=(x:number,y:number,d:NonNullable<typeof pointerDrag.current>)=>{
+      const el=document.elementFromPoint(x,y)?.closest<HTMLElement>("[data-mail-drop-target]");
+      const target=el?.dataset.mailDropTarget;
+      if(!target)return null;
+      try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
+    };
+    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
+    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
+    const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)stableActions.onMove(d.id,target as Folder);};
+    const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
+    const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
+    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
+  },[stableActions]);
+  const searching = !!search.trim();
+  const viewport=useRef<HTMLDivElement>(null);
+  const [scrollTop,setScrollTop]=useState(0);
+  const [viewportHeight,setViewportHeight]=useState(600);
+  const rowHeight=searching?88:68;
+  const rows=useMemo(()=>{
+    const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
+    let top=0;
+    for(const group of ["Сегодня","Вчера","На этой неделе","Ранее"]){
+      const items=emails.filter(e=>e.group===group);
+      if(!items.length)continue;
+      result.push({kind:"group",name:group,top,height:30});top+=30;
+      for(const email of items){result.push({kind:"email",email,top,height:rowHeight});top+=rowHeight;}
+    }
+    return {items:result,height:top};
+  },[emails,rowHeight]);
+  useEffect(()=>{
+    const el=viewport.current;if(!el)return;
+    const observer=new ResizeObserver(()=>setViewportHeight(el.clientHeight));
+    observer.observe(el);setViewportHeight(el.clientHeight);
+    return()=>observer.disconnect();
+  },[]);
+  useEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
+  useEffect(()=>{
+    const el=viewport.current;if(!el||selectedId===null)return;
+    const row=rows.items.find(r=>r.kind==="email"&&r.email.id===selectedId);
+    if(!row)return;
+    if(row.top<el.scrollTop)el.scrollTop=row.top;
+    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
+  },[selectedId,folder]);
+  useEffect(()=>{
+    if(!pagination?.hasMore||pagination.loading||pagination.error)return;
+    if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
+  },[pagination,searching,rows.height,scrollTop,viewportHeight]);
+  const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
+
+  return (
+    <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-5">
+        <h1 className="truncate text-base font-semibold">
+          {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
+        </h1>
+
+        <span className="text-xs tabular-nums text-[var(--muted)]">
+          {emails.length}
+        </span>
+      </header>
+
+      {/* Поиск */}
+      <div className="shrink-0 border-b border-[var(--border)] px-3 py-2">
+        <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3">
+          <Search size={16} className="shrink-0 text-[var(--muted)]" />
+
+          <input
+            id="mail-search"
+            value={search}
+            onChange={(e) => onSearch(e.target.value)}
+            placeholder="Поиск по всей почте..."
+            className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
+          />
+
+          <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+            /
+          </kbd>
+        </div>
+      </div>
+
+      {/* Письма */}
+      <div ref={viewport} onScroll={e=>setScrollTop(e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto">
+        {emails.length === 0 && (
+          <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
+            <Inbox size={30} strokeWidth={1.3} />
+            <span className="text-sm">{searching ? "Нет результатов" : "Нет писем"}</span>
+          </div>
+        )}
+
+        <div className="relative" style={{height:rows.height}}>
+          {visible.map(row=>{
+            if(row.kind==="group")return <div key={row.name} style={{position:"absolute",top:row.top,height:row.height,left:0,right:0}} className="border-b border-[var(--border)] bg-[var(--list)] px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">{row.name}</div>;
+            const email=row.email;
+                const selected = selectedId === email.id;
+
+                return <MailRow key={email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu}/>;
           })}
         </div>
       </div>
