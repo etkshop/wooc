@@ -124,7 +124,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
                 let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-                if item.thread_metadata_version >= 1 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
+                if item.thread_metadata_version >= 2 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -220,17 +220,26 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         drop(stream);
                         if let Some(mut payload)=indexed_payload {
                             {
-                                let mut headers=session.uid_fetch(uid.to_string(), "(BODY.PEEK[HEADER.FIELDS (REFERENCES)])").await.map_err(|e|e.to_string())?;
+                                let mut headers=session.uid_fetch(uid.to_string(), "(BODY.PEEK[HEADER])").await.map_err(|e|e.to_string())?;
+                                let mut received=false;
                                 while let Some(item)=headers.try_next().await.map_err(|e|e.to_string())? {
                                     if let Some(raw)=item.header() {
-                                        if let Ok((fields,_))=mailparse::parse_headers(raw) {
-                                            for field in fields { if field.get_key().eq_ignore_ascii_case("References") { payload.references=field.get_value(); } }
+                                        let (fields,_)=mailparse::parse_headers(raw).map_err(|e|e.to_string())?;
+                                        for field in fields {
+                                            match field.get_key().to_ascii_lowercase().as_str() {
+                                                "message-id" => payload.message_id=field.get_value(),
+                                                "in-reply-to" => payload.in_reply_to=field.get_value(),
+                                                "references" => payload.references=field.get_value(),
+                                                _ => {}
+                                            }
                                         }
+                                        received=true;
                                     }
                                 }
+                                if !received { return Err(format!("Missing IMAP header for UID {uid}")); }
                             }
                             payload.thread_metadata_indexed=true;
-                            payload.thread_metadata_version=1;
+                            payload.thread_metadata_version=2;
                             if !keep_content && cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
