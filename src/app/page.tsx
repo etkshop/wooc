@@ -173,15 +173,14 @@ export default function MailPage() {
         setSavedAccounts(saved);
         setSession(saved[0]??null);setConnected(saved.length>0);setFolder("all-inbox");
         const cached=await Promise.all(saved.map(async a=>{
-          const {host,port,login}=a;
+          const {login}=a;
           const folders=await invoke<RemoteFolder[]>("cached_folders",{login}).catch(()=>[]);
-          const headers=await invoke<IncomingHeader[]>("cached_mail",{host,port,login}).catch(()=>[]);
-          return {folders:folders.map(f=>({...f,account:login})),emails:headers.map(h=>fromHeader(h,login,--nextId.current))};
+          return folders.map(f=>({...f,account:login}));
         }));
         if(cancelled)return;
-        setRemoteFolders(cached.flatMap(x=>x.folders));setEmails(cached.flatMap(x=>x.emails));
+        setRemoteFolders(cached.flat());
         const drafts=await invoke<{id:string;updated_at:number;account_key:string|null;draft:{to:string[];cc:string[];bcc:string[];subject:string;body:string;in_reply_to?:string;references?:string};operation_id:string|null}[]>("list_outgoing_drafts");
-        if(!cancelled)setEmails(old=>[...old,...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,inReplyTo:d.draft.in_reply_to,references:d.draft.references},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
+        if(!cancelled)setEmails(old=>[...old.filter(e=>!e.localDraft),...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,inReplyTo:d.draft.in_reply_to,references:d.draft.references},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
         setInitializing(false);
         const results=await Promise.all(saved.filter(a=>a.password).map(async a=>{
           try{const r=await invoke<unknown>("test_imap_connection",{...a});return r===false||(typeof r==="object"&&r!==null&&"success" in r&&r.success===false)?null:a;}catch{return null;}
