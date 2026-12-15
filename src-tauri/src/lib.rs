@@ -451,7 +451,32 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                     loop {
                         let ids=session.uid_search("ALL").await.map_err(|e|e.to_string())?;
-                        if background {mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;}
+                        mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
+                        // Publish only a bounded set of unknown headers, newest first.
+                        let known:HashSet<u32>={
+                            let db=open_cache(&db_path)?;
+                            let mut stmt=db.prepare("SELECT uid FROM headers WHERE account=?1 AND folder=?2 AND validity=?3").map_err(|e|e.to_string())?;
+                            let rows=stmt.query_map(params![account_key,folder,validity],|r|r.get::<_,u32>(0)).map_err(|e|e.to_string())?;
+                            rows.collect::<Result<HashSet<_>,_>>().map_err(|e|e.to_string())?
+                        };
+                        let mut pending:Vec<u32>=ids.difference(&known).copied().collect();
+                        pending.sort_unstable_by(|a,b|b.cmp(a));
+                        pending.truncate(10);
+                        for uid in pending {
+                            let mut stream=session.uid_fetch(uid.to_string(),"(UID ENVELOPE FLAGS)").await.map_err(|e|e.to_string())?;
+                            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                                if item.uid!=Some(uid){continue;}
+                                let Some(env)=item.envelope() else{continue;};
+                                let from=env.from.as_ref().and_then(|v|v.first());
+                                let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
+                                let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
+                                let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
+                                let payload=Incoming{to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let db=open_cache(&db_path)?;
+                                let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
+                                if changed>0{let _=app_handle.emit("new-email",payload);}
+                            }
+                        }
                         retry=5;
                         if caps.has_str("IDLE") {
                             let mut idle=session.idle();
