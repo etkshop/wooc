@@ -367,6 +367,24 @@ export default function MailPage() {
     }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
     return ()=>{disposed=true;unsubscribe?.();};
   },[]);
+  // Hide disappeared locations immediately, even while a page refresh is pending.
+  const [missingLocations,setMissingLocations]=useState<Set<string>>(()=>new Set());
+  useEffect(()=>{
+    let disposed=false;let unsubscribe:(()=>void)|undefined;
+    void listen<{account:string;folder:string;validity:number;changes:{uid:number;present:boolean}[]}>("mail-locations-changed",({payload})=>{
+      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
+      if(disposed||!job)return;
+      setMissingLocations(old=>{
+        const next=new Set(old);
+        for(const change of payload.changes){
+          const key=JSON.stringify([job.config.login,payload.folder,payload.validity,change.uid]);
+          if(change.present)next.delete(key);else next.add(key);
+        }
+        return next;
+      });
+    }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
+    return()=>{disposed=true;unsubscribe?.();};
+  },[]);
   const reloadPages=pages.reload;
   const refreshPages=pages.refresh;
   useEffect(()=>{
@@ -414,7 +432,7 @@ export default function MailPage() {
       });
   }, [emails, folder, debouncedSearch, session, pageLocations]);
 
-  const visibleEmails=pageEnabled&&!pages.error?filteredEmails.filter(e=>!e.remote||pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))):filteredEmails;
+  const visibleEmails=filteredEmails.filter(e=>{if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
 
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
