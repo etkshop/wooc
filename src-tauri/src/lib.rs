@@ -116,6 +116,7 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message,St
 #[tauri::command]
 async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, app_handle:tauri::AppHandle)->Result<String,String>{
     use lettre::Transport;
+    use rusqlite::OptionalExtension;
     tokio::task::spawn_blocking(move || {
         let path=cache_path(&app_handle)?;
         let db=open_cache(&path)?;
