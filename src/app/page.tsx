@@ -73,6 +73,9 @@ export default function MailPage() {
   useEffect(()=>{let cancelled=false;let off:(()=>void)|undefined;void listen<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}>("mail-sync-progress",({payload})=>{if(!cancelled)setSyncProgress(old=>{const previous=old.find(x=>x.account===payload.account&&x.folder===payload.folder);return [...old.filter(x=>x.account!==payload.account||x.folder!==payload.folder),{...previous,...payload}];});}).then(fn=>{if(cancelled)fn();else off=fn;}).catch(console.error);return()=>{cancelled=true;off?.();};},[]);
   useEffect(()=>{let active=true;void invoke<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>("cached_sync_progress").then(rows=>{if(active)setSyncProgress(old=>[...old,...rows.filter(r=>!old.some(x=>x.account===r.account&&x.folder===r.folder))]);}).catch(console.error);return()=>{active=false;};},[]);
   const [contactOpen,setContactOpen]=useState(false);
+  const [contactWidth,setContactWidth]=useState(280);
+  useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-width"}).then(v=>{const n=Number(v);if(active&&n>=220&&n<=440)setContactWidth(n);}).catch(console.error);return()=>{active=false;};},[]);
+  const saveContactWidth=(n:number)=>{setContactWidth(n);void invoke("save_setting",{key:"contact-panel-width",payload:String(n)}).catch(console.error);};
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-open"}).then(v=>{if(active)setContactOpen(v==="true");}).catch(console.error);return()=>{active=false;};},[]);
   const toggleContact=(open:boolean)=>{setContactOpen(open);void invoke("save_setting",{key:"contact-panel-open",payload:String(open)}).catch(console.error);};
   const [mailView,setMailView]=useState<"mail"|"dialog">("mail");
@@ -757,7 +760,7 @@ export default function MailPage() {
                 id="email-view"
                 order={3}
                 defaultSize={panelLayout?.[2] ?? (100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize))}
-                minSize={viewMinSize}
+                minSize={contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
               >
                 <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
                 <EmailView
@@ -771,7 +774,7 @@ export default function MailPage() {
                   onMove={handleMove}
                   onReply={handleReply}
                 />
-                </div></div>{contactOpen&&<ContactPanel email={selectedEmail} emails={emails} onClose={()=>toggleContact(false)} onSelect={handleSelect}/>}</div>
+                </div></div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactWidth,maxWidth:"45%"}}><ContactPanel email={selectedEmail} emails={emails} onClose={()=>toggleContact(false)} onSelect={handleSelect}/></div></>}</div>
               </Panel>
             </PanelGroup>
           ) : (
