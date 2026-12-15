@@ -46,9 +46,16 @@ export default function ComposeModal({
     try{
       await saveQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
-      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
+      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
+      const status=submission.status;setOperation(submission.operation_id);
       if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
-    }catch(e){setNotice("Отправка не подтверждена: "+String(e));}
+    }catch(e){
+      try{
+        const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
+        if(saved){setOperation(saved.operation_id);setNotice("Проверьте статус в журнале отправки.");}
+        else{setOperation(null);setNotice("Отправка не начата: "+String(e));}
+      }catch{setNotice("Статус неизвестен. Проверьте журнал отправки.");}
+    }
     finally{lock.current=false;setBusy(false);}
   }
   async function check(){
@@ -76,7 +83,8 @@ export default function ComposeModal({
     return ()=>window.clearTimeout(timer);
   },[open,dirty,draft,account,busy,operation]);
   async function closeEditor(){
-    if(lock.current||operation)return;
+    if(lock.current)return;
+    if(operation){if(draft.id)onSubmitted(draft.id);onClose();return;}
     lock.current=true;setBusy(true);
     try{if(dirty)await persist(true);else await saveQueue.current;onClose();}
     catch{}finally{lock.current=false;setBusy(false);}
@@ -131,7 +139,7 @@ export default function ComposeModal({
         <span className="font-semibold">Новое письмо</span>
 
         <button
-          disabled={busy||!!operation} onClick={()=>void closeEditor()}
+          disabled={busy} onClick={()=>void closeEditor()}
           className="rounded p-2 text-[var(--muted)] hover:bg-white/5"
         >
           <X size={18} />
