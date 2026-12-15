@@ -453,6 +453,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             Ok(items) => for mut item in items {
                 if item.thread_metadata_version >= 3 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
+                item.preview.clear();
                 let _ = app_handle.emit("new-email", item);
             },
             Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; }
@@ -579,6 +580,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             }
                             if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=mail_preview(&body.text); }
                             save_header(&db_path,&account_key,&payload)?;
+                            payload.preview.clear();
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                             completed+=1;
@@ -1115,7 +1117,7 @@ fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHan
     let account = serde_json::json!([host,port,login]).to_string();
     let mut stmt = db.prepare("SELECT payload FROM headers WHERE account=?1 ORDER BY uid").map_err(|e| e.to_string())?;
     let rows = stmt.query_map(params![account], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
-    rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
+    rows.map(|r| { let mut item:Incoming=serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?; item.preview.clear(); Ok(item) }).collect()
 }
 fn thread_ids(value: &str) -> Vec<String> {
     let bracketed: Vec<String> = value.split('<').skip(1)
