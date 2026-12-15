@@ -341,7 +341,10 @@ export default function MailPage() {
     (email) => email.folder === "inbox" && email.unread
   ).length;
 
+  const manualUnread=useRef<number|null>(null);
+  const readInFlight=useRef(new Map<number,Promise<unknown>>());
   const handleSelect = useCallback((email: Email) => {
+    manualUnread.current=null;
     setSelectedId(email.id);
     loadMail(email);
   }, [savedAccounts]);
@@ -368,16 +371,31 @@ export default function MailPage() {
   }
 
   useEffect(() => {
-    if (!selectedEmail?.unread || !session) return;
+    if (!selectedEmail?.unread || !session || manualUnread.current===selectedEmail.id) return;
     const {id, remote} = selectedEmail;
     const owner=accounts.find(a=>a.login===selectedEmail.account);
     if(remote&&!owner)return;
     const timer = window.setTimeout(() => {
+      if(manualUnread.current===id)return;
       const mark = remote ? invoke("mark_read", {...owner, ...remote}) : Promise.resolve();
-      void mark.then(() => setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e))).catch(console.error);
+      readInFlight.current.set(id,mark);
+      void mark.then(() => {if(manualUnread.current!==id)setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e));}).catch(console.error).finally(()=>{if(readInFlight.current.get(id)===mark)readInFlight.current.delete(id);});
     }, 2000);
     return () => window.clearTimeout(timer);
   }, [selectedId, selectedEmail?.unread, session, accounts]);
+
+  const handleUnread=async(id:number)=>{
+    const email=emails.find(e=>e.id===id);
+    if(!email)return;
+    const owner=accounts.find(a=>a.login===email.account);
+    if(email.remote&&!owner){window.alert("Подключите почтовый аккаунт");return;}
+    if(selectedId===id)manualUnread.current=id;
+    try{
+      await readInFlight.current.get(id)?.catch(()=>{});
+      if(email.remote&&owner)await invoke("mark_unread",{...owner,...email.remote});
+      setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
+    }catch(error){if(manualUnread.current===id)manualUnread.current=null;window.alert("Не удалось отметить письмо непрочитанным: "+String(error));}
+  };
 
   const handleStar = useCallback(async (id: number) => {
     const email=emails.find(e=>e.id===id);
@@ -719,7 +737,7 @@ export default function MailPage() {
                   search={search}
                   onSearch={setSearch}
                   onSelect={handleSelect}
-                  onStar={handleStar}
+                  onStar={handleStar} onUnread={handleUnread}
                 />
                 </div><button className="p-2 text-xs text-[var(--muted)] hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
               </Panel>
@@ -743,7 +761,7 @@ export default function MailPage() {
                   isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.remote?.folder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
                   onExportRemote={async (email,section,preview)=>{const owner=savedAccounts.find(a=>a.login===email.account);if(!owner||!email.remote)throw new Error("Account unavailable");return invoke<boolean>("export_remote_attachment",{...owner,...email.remote,section,preview:preview??false});}}
                   onClose={() => setSelectedId(null)}
-                  onStar={handleStar}
+                  onStar={handleStar} onUnread={handleUnread}
                   onMove={handleMove}
                   onReply={handleReply}
                 />
