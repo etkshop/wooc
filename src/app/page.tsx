@@ -472,7 +472,10 @@ export default function MailPage() {
   const [inlineError,setInlineError]=useState("");
   const [inlineSaving,setInlineSaving]=useState(false);
   const inlineSendLock=useRef(false);
-  const [inlineAccount,setInlineAccount]=useState("");
+  const inlineAccount=selectedId!==null?inlineReplies[selectedId]?.accountKey?.replace(/^smtp:/,"")??"":"";
+  const inlineQueue=useRef<Promise<void>>(Promise.resolve());
+  const inlineSaved=useRef(new Map<string,string>());
+  const [inlineSaveStatus,setInlineSaveStatus]=useState("");
   const [inlineOperations,setInlineOperations]=useState<Record<number,string>>({});
   const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
   async function sendInline(email:Email,draft:Draft){
@@ -499,7 +502,7 @@ export default function MailPage() {
   }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
     const forward=mode==="forward";
-    const draft:Draft={to:forward?"":email.address,cc:"",bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
+    const draft:Draft={id:crypto.randomUUID(),inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),to:forward?"":email.address,cc:"",bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
     if(mode==="reply"&&email.id===selectedId){
       setInlineReplies(old=>old[email.id]?old:{...old,[email.id]:draft});
       setInlineError("");
@@ -511,6 +514,38 @@ export default function MailPage() {
   const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
   const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
   const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
+
+  function persistInline(draft:Draft){
+    if(!draft.id||!draft.body.trim())return Promise.resolve();
+    const id=draft.id, snapshot=JSON.stringify(draft);
+    setInlineSaveStatus("Сохранение…");
+    const task=inlineQueue.current.catch(()=>{}).then(async()=>{
+      if(inlineSaved.current.get(id)!==snapshot){
+        await handleSaveDraft(draft,true);
+        inlineSaved.current.set(id,snapshot);
+      }
+    });
+    inlineQueue.current=task;
+    return task.then(()=>setInlineSaveStatus("Сохранено")).catch(e=>{setInlineSaveStatus("Ошибка сохранения");setInlineError(String(e));throw e;});
+  }
+  useEffect(()=>{
+    const timer=window.setTimeout(()=>{
+      for(const [key,draft] of Object.entries(inlineReplies)){
+        if(!inlineOperations[Number(key)]&&draft.id&&draft.body.trim()&&inlineSaved.current.get(draft.id)!==JSON.stringify(draft))void persistInline(draft).catch(()=>{});
+      }
+    },1000);
+    return ()=>window.clearTimeout(timer);
+  },[inlineReplies,inlineOperations]);
+  async function transferInline(email:Email,draft:Draft,expand:boolean){
+    if(inlineSendLock.current||inlineOperations[email.id])return;
+    inlineSendLock.current=true;setInlineSaving(true);
+    try{
+      await persistInline(draft);
+      closeInline(email.id);
+      if(expand){setInitialDraft(draft);setComposeOpen(true);}
+    }catch(e){setInlineError(String(e));}
+    finally{inlineSendLock.current=false;setInlineSaving(false);}
+  }
 
   async function handleSaveDraft(draft: Draft, stay=false) {
     const storedDraft={...draft,id:draft.id??crypto.randomUUID()};
@@ -792,10 +827,10 @@ export default function MailPage() {
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
                   {inlineStatuses[selectedEmail.id]&&<div className="mb-2 text-xs" role="status">{["accepted","synced"].includes(inlineStatuses[selectedEmail.id])?"Письмо принято сервером":"Результат отправки не подтверждён. Не отправляйте повторно."}<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button></div>}{!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving}/><button disabled={inlineSaving} className="text-xs text-[var(--accent)]" onClick={()=>{setInitialDraft({...inlineDraft,inReplyTo:selectedEmail.messageId,references:[selectedEmail.references,selectedEmail.messageId].filter(Boolean).join(" ")});setComposeOpen(true);}}>Развернуть</button></div>
-                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>setInlineAccount(e.target.value)}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
-                    <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving}/>
-                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={async()=>{const id=selectedEmail.id;setInlineSaving(true);setInlineError("");try{await handleSaveDraft(inlineDraft,true);closeInline(id);}catch(e){setInlineError(String(e));}finally{setInlineSaving(false);}}}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving} className="text-xs text-[var(--muted)]" onClick={()=>{if(!inlineDraft.body.trim()||window.confirm("Закрыть редактор без сохранения?"))closeInline(selectedEmail.id);}}>Закрыть</button><span className="text-xs text-[var(--muted)]">Локальный черновик</span></div>
+                    <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--accent)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,true)}>Развернуть</button></div>
+                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>updateInline("accountKey",e.target.value?"smtp:"+e.target.value:"")}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
+                    <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/>
+                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--muted)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>Закрыть</button><span className="text-xs text-[var(--muted)]">{inlineSaveStatus||"Локальный черновик"}</span></div>
                     {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
                   </div>}
                 </div>}
