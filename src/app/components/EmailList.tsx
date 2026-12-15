@@ -208,7 +208,7 @@ export default function EmailList({
 
   return (
     <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
-      <header className="flex h-16 shrink-0 items-center justify-between border-b border-[var(--border)] px-5">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-5">
         <h1 className="truncate text-base font-semibold">
           {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
         </h1>
@@ -219,8 +219,8 @@ export default function EmailList({
       </header>
 
       {/* Поиск */}
-      <div className="shrink-0 border-b border-[var(--border)] p-3">
-        <div className="flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--background)] px-3">
+      <div className="shrink-0 border-b border-[var(--border)] px-3 py-2">
+        <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3">
           <Search size={16} className="shrink-0 text-[var(--muted)]" />
 
           <input
@@ -228,7 +228,7 @@ export default function EmailList({
             value={search}
             onChange={(e) => onSearch(e.target.value)}
             placeholder="Поиск по всей почте..."
-            className="h-10 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
+            className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
           />
 
           <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
@@ -257,7 +257,7 @@ export default function EmailList({
 
           return (
             <div key={group}>
-              <div className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--list)] px-4 py-2.5 text-[11px] font-medium text-[var(--muted)]">
+              <div className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--list)] px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
                 {group}
               </div>
 
@@ -282,7 +282,7 @@ export default function EmailList({
                         onSelect(email);
                       }
                     }}
-                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-3 border-b border-[#25262e] px-4 py-4 ${
+                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2.5 border-b border-[var(--border)] px-3 py-2.5 ${
                       selected
                         ? "bg-[#5271ff]/10"
                         : "hover:bg-[#202129]"
@@ -293,7 +293,7 @@ export default function EmailList({
                     )}
 
                     <div
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
                       style={{ backgroundColor: email.color }}
                     >
                       {email.avatar}
@@ -339,9 +339,9 @@ export default function EmailList({
                         )}
                       </div>
 
-                      {searching && <p className="mt-1 truncate text-[11px] text-blue-300/80" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
-                      <div className="mt-1.5 flex items-end gap-2">
-                        <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[18px] text-[var(--muted)]">
+                      {searching && <p className="mt-1 truncate text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
+                      <div className="mt-1 flex items-end gap-2">
+                        <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[16px] text-[var(--muted)]">
                           {folder === "all-inbox" && email.account ? email.account + " · " : ""}{email.preview}
                         </p>
 
@@ -383,7 +383,7 @@ export default function EmailList({
       {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
       {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
         <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button><div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
-        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-white/10" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
+        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">
         {emails.length} писем
