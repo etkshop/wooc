@@ -634,19 +634,19 @@ export default function MailPage() {
 
   if (initializing) {
     return (
-      <main className="flex h-screen w-screen items-center justify-center bg-[#111216]">
+      <main className="flex h-screen w-screen items-center justify-center bg-[var(--background)]">
         <div className="flex flex-col items-center gap-5">
           <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-[#5271ff] text-2xl font-bold text-white">
             B
           </div>
 
-          <h1 className="text-xl font-semibold text-zinc-200">
+          <h1 className="text-xl font-semibold text-[var(--text)]">
             Barabachka
           </h1>
 
-          <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#30313b] border-t-[#5271ff]" />
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-[var(--border)] border-t-[#5271ff]" />
 
-          <p className="text-xs text-zinc-500">
+          <p className="text-xs text-[var(--muted)]">
             Подключение к почтовому серверу...
           </p>
         </div>
@@ -655,7 +655,7 @@ export default function MailPage() {
   }
 
   return (
-    <main className="h-screen w-screen overflow-hidden bg-[#111216]">
+    <main className="h-screen w-screen overflow-hidden bg-[var(--background)]">
       {/* Минимальная рабочая ширина 800px */}
       <div className="h-full w-full overflow-x-auto">
         <div
@@ -721,7 +721,7 @@ export default function MailPage() {
                   onSelect={handleSelect}
                   onStar={handleStar}
                 />
-                </div><button className="p-2 text-xs text-zinc-400 hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
+                </div><button className="p-2 text-xs text-[var(--muted)] hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
               </Panel>
 
               <PanelResizeHandle
