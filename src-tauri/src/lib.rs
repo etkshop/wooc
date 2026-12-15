@@ -278,7 +278,19 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
 // Decode only encoded words; preserve already decoded Unicode filenames.
 fn decode_filename(value: &str) -> String {
     if value.contains("=?") && value.contains("?=") {
-        decode_header(value.as_bytes())
+        let decoded = decode_header(value.as_bytes());
+        if !decoded.contains("=?") { return decoded; }
+        let mut output = String::new();
+        let mut rest = value;
+        while let Some(start) = rest.find("=?") {
+            output.push_str(&rest[..start]);
+            let word = &rest[start..];
+            let Some(end) = word[2..].find("?=").map(|i| i + 4) else { output.push_str(word); return output; };
+            output.push_str(&decode_header(word[..end].as_bytes()));
+            rest = &word[end..];
+        }
+        output.push_str(rest);
+        output
     } else {
         value.to_owned()
     }
@@ -1302,7 +1314,7 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",9),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",11),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
@@ -1375,7 +1387,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),9);
+        assert_eq!(count("storage_migrations"),11);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
