@@ -317,6 +317,18 @@ export default function MailPage() {
     const owner=savedAccounts.find(a=>a.login===login);
     return owner?{kind:"folder" as const,owner,name}:null;
   },[folder,session?.login,savedAccounts]);
+  // One extra live connection for the selected non-INBOX mailbox.
+  const priorityKey=pageTarget?.kind==="folder"&&pageTarget.name.toUpperCase()!=="INBOX"
+    ?JSON.stringify([pageTarget.owner.host,pageTarget.owner.port,pageTarget.owner.login,pageTarget.name]):"";
+  useEffect(()=>{
+    const job=priorityKey&&connected&&syncListenerReady?syncJobs.current.get(priorityKey):undefined;
+    if(!job){void invoke("clear_priority_mail_folder").catch(console.error);return;}
+    const name=(JSON.parse(priorityKey) as [string,number,string,string])[3];
+    const timer=window.setTimeout(()=>{
+      void invoke("prioritize_mail_folder",{...job.config,folder:name,token:job.token}).catch(console.error);
+    },350);
+    return ()=>{window.clearTimeout(timer);void invoke("clear_priority_mail_folder").catch(console.error);};
+  },[priorityKey,connected,syncListenerReady,accounts,remoteFolders]);
   const searchQuery=debouncedSearch.trim();
   const pageEnabled=!!searchQuery||!!pageTarget&&!search.trim();
   const pageKey=JSON.stringify([pageEnabled,searchQuery,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
