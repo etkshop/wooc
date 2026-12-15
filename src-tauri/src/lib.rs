@@ -380,7 +380,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -436,21 +436,8 @@ fn stop_listening(token: String, state: State<'_, Listener>) -> Result<(), Strin
     Ok(())
 }
 
-#[tauri::command]
-async fn start_listening(host: String, port: u16, login: String, password: String,
-    since: String, token: String, folder: String, app_handle: tauri::AppHandle,
-    state: State<'_, Listener>) -> Result<(), String> {
-    if !since.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || since.len() > 11 {
-        return Err("Invalid IMAP date".into());
-    }
-    let mut slot = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(task) = slot.remove(&token) { task.abort(); }
-    // A separate, read-only INBOX connection keeps flags responsive during archive backfill.
-    let live_key=format!("live:{}",token);
-    if let Some(task)=slot.remove(&live_key){task.abort();}
-    if folder.eq_ignore_ascii_case("INBOX") {
-        let (host,login,password,folder,task_token,app_handle)=(host.clone(),login.clone(),password.clone(),folder.clone(),token.clone(),app_handle.clone());
-        let live=tauri::async_runtime::spawn(async move {
+fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:String,task_token:String,app_handle:tauri::AppHandle)->JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
             let account_key=serde_json::json!([host,port,login]).to_string();
             let db_path=match cache_path(&app_handle){Ok(p)=>p,Err(e)=>{log::warn!("Live IMAP cache: {}",e);return;}};
             let mut retry=5u64;
@@ -481,7 +468,38 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 tokio::time::sleep(Duration::from_secs(retry)).await;
                 retry=(retry*2).min(120);
             }
-        });
+    })
+}
+#[tauri::command]
+fn prioritize_mail_folder(host:String,port:u16,login:String,password:String,folder:String,token:String,app_handle:tauri::AppHandle,state:State<'_,Listener>)->Result<(),String>{
+    let mut slot=state.0.lock().map_err(|e|e.to_string())?;
+    if let Some(task)=slot.remove("active-folder-live"){task.abort();}
+    if !folder.eq_ignore_ascii_case("INBOX") && slot.contains_key(&token){
+        slot.insert("active-folder-live".into(),spawn_live_flags(host,port,login,password,folder,token,app_handle));
+    }
+    Ok(())
+}
+#[tauri::command]
+fn clear_priority_mail_folder(state:State<'_,Listener>)->Result<(),String>{
+    let mut slot=state.0.lock().map_err(|e|e.to_string())?;
+    if let Some(task)=slot.remove("active-folder-live"){task.abort();}
+    Ok(())
+}
+#[tauri::command]
+async fn start_listening(host: String, port: u16, login: String, password: String,
+    since: String, token: String, folder: String, app_handle: tauri::AppHandle,
+    state: State<'_, Listener>) -> Result<(), String> {
+    if !since.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || since.len() > 11 {
+        return Err("Invalid IMAP date".into());
+    }
+    let mut slot = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(task) = slot.remove(&token) { task.abort(); }
+    // A separate, read-only INBOX connection keeps flags responsive during archive backfill.
+    let live_key=format!("live:{}",token);
+    if let Some(task)=slot.remove(&live_key){task.abort();}
+    if folder.eq_ignore_ascii_case("INBOX") {
+        let (host,login,password,folder,task_token,app_handle)=(host.clone(),login.clone(),password.clone(),folder.clone(),token.clone(),app_handle.clone());
+        let live=spawn_live_flags(host,port,login,password,folder,task_token,app_handle);
         slot.insert(live_key,live);
     }
     let task_token = token.clone();
