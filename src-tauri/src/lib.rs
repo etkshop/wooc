@@ -1817,9 +1817,11 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",12),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",13),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
+            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),13);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('headers') WHERE name='date_utc'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
             assert_eq!(db.query_row("SELECT payload FROM settings WHERE key='test-setting'",[],|r|r.get::<_,String>(0)).unwrap(),"preserved");
             assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0)).unwrap(),"ok");
