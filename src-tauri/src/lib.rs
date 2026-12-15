@@ -1,5 +1,27 @@
 mod inn;
 
+fn migrate_legacy_drafts(db:&Connection)->Result<(),String>{
+    use rusqlite::OptionalExtension;
+    let done:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=12)",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if done{return Ok(());}
+    let legacy:Option<String>=db.query_row("SELECT payload FROM settings WHERE key='drafts'",[],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    if let Some(raw)=legacy{
+        let rows:Vec<serde_json::Value>=serde_json::from_str(&raw).map_err(|e|format!("Legacy drafts: {}",e))?;
+        for (index,row) in rows.iter().enumerate(){
+            let field=|key:&str|row.get(key).and_then(|v|v.as_str()).unwrap_or("").to_owned();
+            let split=|value:String|value.split([';',',']).map(str::trim).filter(|v|!v.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+            let to=field("to");
+            let draft=OutgoingDraft{to:split(if to.is_empty(){field("address")}else{to}),cc:split(field("cc")),bcc:split(field("bcc")),subject:field("subject"),body:field("body"),in_reply_to:row.get("inReplyTo").and_then(|v|v.as_str()).map(str::to_owned),references:row.get("references").and_then(|v|v.as_str()).map(str::to_owned)};
+            let id=format!("legacy-{}-{}",row.get("id").and_then(|v|v.as_i64()).unwrap_or(0),index);
+            let updated=row.get("timestamp").and_then(|v|v.as_i64()).or_else(||row.get("id").and_then(|v|v.as_i64())).unwrap_or(0)/1000;
+            db.execute("INSERT OR IGNORE INTO outgoing_drafts(id,payload,updated_at) VALUES(?1,?2,?3)",params![id,serde_json::to_string(&draft).map_err(|e|e.to_string())?,updated]).map_err(|e|e.to_string())?;
+        }
+    }
+    db.execute("INSERT INTO storage_migrations VALUES(12)",[]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StoredDraft {
     id: String,
@@ -787,6 +809,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         db.execute("INSERT INTO storage_migrations VALUES(10)",[]).map_err(|e|e.to_string())?;
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS mail_body_segments(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,parser_version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,folder,validity,uid),FOREIGN KEY(account,folder,validity,uid) REFERENCES bodies(account,folder,validity,uid) ON DELETE CASCADE ON UPDATE CASCADE); INSERT OR IGNORE INTO storage_migrations VALUES(11);").map_err(|e|e.to_string())?;
+    migrate_legacy_drafts(&db)?;
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -1588,7 +1611,7 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",11),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",12),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
@@ -1661,7 +1684,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),11);
+        assert_eq!(count("storage_migrations"),12);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
