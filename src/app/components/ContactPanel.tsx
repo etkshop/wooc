@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { X, Paperclip, Mail, UserRound } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMailPages } from "../useMailPages";
@@ -46,28 +46,35 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
   const name=email&&address===email.address.trim().toLowerCase()?email.sender:address;
   type FileEntry={login:string;folder:string;validity:number;uid:number;files:AttachmentInfo[]};
   const [indexedFiles,setIndexedFiles]=useState<Record<string,AttachmentInfo[]>>({});
+  const fileCache=useRef<Record<string,AttachmentInfo[]>>({});
   const [filesLoading,setFilesLoading]=useState(false);
   const [filesError,setFilesError]=useState("");
   const locationKey=JSON.stringify(pages.items.map(({login,header})=>({login,folder:header.folder,validity:header.validity,uid:header.uid})));
   const accountKey=JSON.stringify(accounts);
   const scope=JSON.stringify([address,accountKey]);
   useEffect(()=>{
+    fileCache.current={};
     setIndexedFiles({});
+    setFilesLoading(false);
+    setFilesError("");
   },[scope]);
   useEffect(()=>{
-    if(!expanded||tab!=="files"||!address)return;
+    if(!expanded||tab!=="files"||!address){setFilesLoading(false);return;}
     let active=true;
-    const locations=JSON.parse(locationKey) as Omit<FileEntry,"files">[];
+    const locations=(JSON.parse(locationKey) as Omit<FileEntry,"files">[]).filter(e=>!Object.prototype.hasOwnProperty.call(fileCache.current,JSON.stringify([e.login,e.folder,e.validity,e.uid])));
     const load=async()=>{
-      setFilesLoading(true);setFilesError("");
+      setFilesError("");
+      if(!locations.length){setFilesLoading(false);return;}
+      setFilesLoading(true);
       try{
-        const result:Record<string,AttachmentInfo[]>={};
+
         for(let i=0;i<locations.length;i+=100){
           const entries=await invoke<FileEntry[]>("contact_history_attachments",{accounts:JSON.parse(accountKey),locations:locations.slice(i,i+100)});
           if(!active)return;
-          for(const e of entries)result[JSON.stringify([e.login,e.folder,e.validity,e.uid])]=e.files;
+          for(const e of entries)fileCache.current[JSON.stringify([e.login,e.folder,e.validity,e.uid])]=e.files;
+          setIndexedFiles({...fileCache.current});
         }
-        if(active)setIndexedFiles(result);
+
       }catch(error){if(active)setFilesError(String(error));}
       finally{if(active)setFilesLoading(false);}
     };
