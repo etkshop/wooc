@@ -888,13 +888,13 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e|e.to_string())?;
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if version==13{return Ok(db);}
-    if version>13{return Err("Unsupported newer cache schema".into());}
+    if version==14{return Ok(db);}
+    if version>14{return Err("Unsupported newer cache schema".into());}
     static MIGRATION_LOCK:std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _migration_guard=MIGRATION_LOCK.lock().map_err(|e|e.to_string())?;
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if version==13{return Ok(db);}
-    if version>13{return Err("Unsupported newer cache schema".into());}
+    if version==14{return Ok(db);}
+    if version>14{return Err("Unsupported newer cache schema".into());}
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -972,7 +972,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         }
     }
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_chronological ON headers(account,folder,validity,coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(13);").map_err(|e|e.to_string())?;
-    db.execute_batch("PRAGMA user_version=13; COMMIT;").map_err(|e| e.to_string())?;
+    db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject') OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender') OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address') BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; INSERT OR IGNORE INTO storage_migrations VALUES(14);").map_err(|e|e.to_string())?;
+    db.execute_batch("PRAGMA user_version=14; COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
@@ -1925,10 +1926,10 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",13),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",14),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
-            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),13);
+            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),14);
             assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('headers') WHERE name='date_utc'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
             assert_eq!(db.query_row("SELECT payload FROM settings WHERE key='test-setting'",[],|r|r.get::<_,String>(0)).unwrap(),"preserved");
