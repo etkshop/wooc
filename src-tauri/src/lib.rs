@@ -1378,6 +1378,14 @@ fn cached_mail_thread(host: String, port: u16, login: String, folder: String, va
         if let Some(body)=body.and_then(|raw|serde_json::from_str::<MailBody>(&raw).ok()) { item.preview=mail_preview(&body.text); }
     }
     tx.commit().map_err(|e|e.to_string())?;
+    // Prefer a live location over an archived copy when deduplicating thread display.
+    let mut missing=HashSet::new();
+    {
+        let mut stmt=db.prepare("SELECT folder,validity,uid FROM missing_mail_locations WHERE account=?1").map_err(|e|e.to_string())?;
+        let rows=stmt.query_map([&account],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?))).map_err(|e|e.to_string())?;
+        for row in rows{missing.insert(row.map_err(|e|e.to_string())?);}
+    }
+    queue.sort_by_key(|item|missing.contains(&(item.folder.clone(),item.validity,item.uid)));
     let mut unique=HashSet::new();
     Ok(queue.into_iter().filter(|item| {
         thread_ids(&item.message_id).into_iter().next().map_or(true,|id|unique.insert(id))
@@ -1494,7 +1502,7 @@ fn contact_history_page(accounts:Vec<MailPageAccount>,address:String,cursor:Opti
     let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
     let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
     let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND (lower(trim(json_extract(h.payload,'$.address')))=lower(trim(?2)) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(trim(value))=lower(trim(?2))) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(trim(value))=lower(trim(?2)))) AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7)) ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND (lower(trim(json_extract(h.payload,'$.address')))=lower(trim(?2)) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(trim(value))=lower(trim(?2))) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(trim(value))=lower(trim(?2)))) AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid AND EXISTS(SELECT 1 FROM mail_locations old JOIN mail_locations current ON current.account=old.account AND current.message_id=old.message_id JOIN headers active ON active.account=current.account AND active.folder=current.folder AND active.validity=current.validity AND active.uid=current.uid WHERE old.account=h.account AND old.folder=h.folder AND old.validity=h.validity AND old.uid=h.uid AND NOT EXISTS(SELECT 1 FROM missing_mail_locations gone WHERE gone.account=current.account AND gone.folder=current.folder AND gone.validity=current.validity AND gone.uid=current.uid))) AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7)) ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![keys_json,address,cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
     let mut items=Vec::new();let mut last=None;let mut more=false;
     for row in rows{
