@@ -58,7 +58,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -670,6 +670,51 @@ fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHan
     let rows = stmt.query_map(params![account], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
     rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
 }
+fn thread_ids(value: &str) -> Vec<String> {
+    let bracketed: Vec<String> = value.split('<').skip(1)
+        .filter_map(|part| part.split_once('>').map(|(id, _)| id))
+        .filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c == '<'))
+        .map(str::to_owned).collect();
+    if !bracketed.is_empty() { return bracketed; }
+    value.split_whitespace().filter(|id| id.contains('@') && !id.contains('<') && !id.contains('>'))
+        .map(str::to_owned).collect()
+}
+
+fn incoming_thread_ids(item: &Incoming) -> Vec<String> {
+    [&item.message_id, &item.in_reply_to, &item.references].into_iter()
+        .flat_map(|value| thread_ids(value)).collect()
+}
+
+#[tauri::command]
+fn cached_mail_thread(host: String, port: u16, login: String, folder: String, validity: u32, uid: u32, app_handle: tauri::AppHandle) -> Result<Vec<Incoming>, String> {
+    let items = cached_mail(host, port, login, app_handle)?;
+    let seed = items.iter().position(|item| item.folder == folder && item.validity == validity && item.uid == uid)
+        .ok_or_else(|| "Selected message is not indexed".to_string())?;
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        for id in incoming_thread_ids(item) { index.entry(id).or_default().push(i); }
+    }
+    let mut queue = vec![seed];
+    let mut members = HashSet::from([seed]);
+    let mut visited = HashSet::new();
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        for id in incoming_thread_ids(&items[queue[cursor]]) {
+            if !visited.insert(id.clone()) { continue; }
+            if let Some(indices) = index.get(&id) {
+                for &i in indices { if members.insert(i) { queue.push(i); } }
+            }
+        }
+        cursor += 1;
+    }
+    let mut unique = HashSet::new();
+    Ok(queue.into_iter().filter_map(|i| {
+        let item = &items[i];
+        let key = thread_ids(&item.message_id).into_iter().next();
+        if key.is_some_and(|id| !unique.insert(id)) { None } else { Some(item.clone()) }
+    }).collect())
+}
+
 #[tauri::command]
 fn cached_folders(login: String, app_handle: tauri::AppHandle) -> Result<Vec<RemoteFolder>, String> {
     use rusqlite::OptionalExtension;
