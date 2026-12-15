@@ -438,24 +438,42 @@ export default function MailPage() {
   },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount]);
 
   const [cachedUnread,setCachedUnread]=useState<number|null>(null);
+  const unreadSignature=useMemo(()=>JSON.stringify(emails.filter(e=>e.remote&&e.remote.folder.toUpperCase()==="INBOX").map(e=>[e.id,e.unread])),[emails]);
+  const scheduleCounts=useRef<()=>void>(()=>{});
   useEffect(()=>{
     let active=true;
     let running=false;
+    let dirty=false;
+    let pending:number|undefined;
+    const unlisteners:(()=>void)[]=[];
     setCachedUnread(null);
     const refresh=async()=>{
-      if(running)return;
+      if(!active)return;
+      if(running){dirty=true;return;}
       running=true;
       try{
         const counts=await fetchFolderCounts(savedAccounts);
         if(active)setCachedUnread(counts.reduce((sum,account)=>sum+account.folders.reduce((n,f)=>n+(f.folder.toUpperCase()==="INBOX"?f.unread:0),0),0));
       }catch(error){
-        if(active){setCachedUnread(null);console.error("Folder counts unavailable",error);}
-      }finally{running=false;}
+        if(active)console.error("Folder counts unavailable",error);
+      }finally{
+        running=false;
+        if(active&&dirty){dirty=false;schedule();}
+      }
     };
+    const schedule=()=>{
+      if(!active||pending!==undefined)return;
+      pending=window.setTimeout(()=>{pending=undefined;void refresh();},5000);
+    };
+    scheduleCounts.current=schedule;
     void refresh();
-    const timer=window.setInterval(()=>void refresh(),5000);
-    return()=>{active=false;window.clearInterval(timer);};
+    for(const event of ["new-email","imap-cache-reset"]){
+      void listen(event,schedule).then(off=>{if(active)unlisteners.push(off);else off();}).catch(console.error);
+    }
+    const timer=window.setInterval(()=>void refresh(),60000);
+    return()=>{active=false;scheduleCounts.current=()=>{};window.clearInterval(timer);if(pending!==undefined)window.clearTimeout(pending);unlisteners.forEach(off=>off());};
   },[savedAccounts]);
+  useEffect(()=>{scheduleCounts.current();},[unreadSignature]);
   const unreadCount = cachedUnread ?? emails.filter(
     (email) => email.folder === "inbox" && email.unread
   ).length;
