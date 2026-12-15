@@ -542,7 +542,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             events.push(item);
                         }
                         tx.commit().map_err(|e|e.to_string())?;
-                        for item in events {let _=app_handle.emit("new-email",item);}
+                        for item in events {let _=app_handle.emit("mail-flags",item);}
                     }
                     let total=ids.len();
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
@@ -891,13 +891,13 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e|e.to_string())?;
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if version==14{return Ok(db);}
-    if version>14{return Err("Unsupported newer cache schema".into());}
+    if version==15{return Ok(db);}
+    if version>15{return Err("Unsupported newer cache schema".into());}
     static MIGRATION_LOCK:std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _migration_guard=MIGRATION_LOCK.lock().map_err(|e|e.to_string())?;
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if version==14{return Ok(db);}
-    if version>14{return Err("Unsupported newer cache schema".into());}
+    if version==15{return Ok(db);}
+    if version>15{return Err("Unsupported newer cache schema".into());}
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -976,7 +976,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     }
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_chronological ON headers(account,folder,validity,coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(13);").map_err(|e|e.to_string())?;
     db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject') OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender') OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address') BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; INSERT OR IGNORE INTO storage_migrations VALUES(14);").map_err(|e|e.to_string())?;
-    db.execute_batch("PRAGMA user_version=14; COMMIT;").map_err(|e| e.to_string())?;
+    db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); PRAGMA user_version=15; COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
@@ -1205,7 +1205,7 @@ fn cached_mail_page(host:String,port:u16,login:String,folder:String,cursor:Optio
     let validity:Option<u32>=db.query_row("SELECT MAX(validity) FROM headers WHERE account=?1 AND folder=?2",params![account,folder],|r|r.get(0)).map_err(|e|e.to_string())?;
     let Some(validity)=validity else{return Ok(MailPage{items:Vec::new(),next_cursor:None});};
     if cursor.as_ref().is_some_and(|c|c.validity!=validity){return Err("Mailbox generation changed; reload first page".into());}
-    let mut stmt=db.prepare("SELECT payload,coalesce(json_extract(payload,'$.starred'),0),date_utc,uid FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND (?4 IS NULL OR (coalesce(json_extract(payload,'$.starred'),0),date_utc,uid)<(?4,?5,?6)) ORDER BY coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC LIMIT ?7").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT payload,0+0,date_utc,uid FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND (?4 IS NULL OR (0+0,date_utc,uid)<(?4,?5,?6)) ORDER BY 0+0 DESC,date_utc DESC,uid DESC LIMIT ?7").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![account,folder,validity,cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,u32>(3)?))).map_err(|e|e.to_string())?;
     let mut items=Vec::new();
     let mut last=None;
@@ -1249,7 +1249,7 @@ fn cached_inbox_page(accounts:Vec<MailPageAccount>,cursor:Option<UnifiedMailCurs
     let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
     let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
     let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND upper(h.folder)='INBOX' AND h.validity=(SELECT MAX(v.validity) FROM headers v WHERE v.account=h.account AND v.folder=h.folder) AND (?2 IS NULL OR (coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc,h.account,h.folder,h.validity,h.uid)<(?2,?3,?4,?5,?6,?7)) ORDER BY coalesce(json_extract(h.payload,'$.starred'),0) DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND upper(h.folder)='INBOX' AND h.validity=(SELECT MAX(v.validity) FROM headers v WHERE v.account=h.account AND v.folder=h.folder) AND (?2 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?2,?3,?4,?5,?6,?7)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![keys_json,cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
     let mut items=Vec::new();let mut last=None;let mut more=false;
     for row in rows{
@@ -1549,7 +1549,7 @@ fn search_cache_page(accounts:Vec<MailPageAccount>,query:String,cursor:Option<Un
     let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
     let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
     let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload,h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE (?4 IS NULL OR (coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY coalesce(json_extract(h.payload,'$.starred'),0) DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![keys_json,terms,query.trim(),cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
     let mut items=Vec::new();let mut last=None;let mut more=false;
     for row in rows{
@@ -1929,10 +1929,10 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",14),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",15),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
-            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),14);
+            assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),15);
             assert_eq!(db.query_row("SELECT count(*) FROM pragma_table_info('headers') WHERE name='date_utc'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert_eq!(db.query_row("SELECT raw FROM mail_messages",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),RAW);
             assert_eq!(db.query_row("SELECT payload FROM settings WHERE key='test-setting'",[],|r|r.get::<_,String>(0)).unwrap(),"preserved");
@@ -2021,7 +2021,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),14);
+        assert_eq!(count("storage_migrations"),15);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
