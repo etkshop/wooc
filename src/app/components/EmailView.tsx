@@ -63,8 +63,8 @@ export default function EmailView({
   };
   const [moveOpen,setMoveOpen]=useState(false);
   useEffect(()=>setMoveOpen(false),[email?.id]);
-  const [textMode, setTextMode] = useState(false);
-  useEffect(() => { setTextMode(false); }, [email?.id]);
+  const [textMode, setTextMode] = useState(compact);
+  useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
   const [showQuote,setShowQuote]=useState(false);
   useEffect(()=>setShowQuote(false),[email?.id]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
@@ -127,7 +127,7 @@ export default function EmailView({
   return (
     <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[#111216]`}>
       {/* Панель действий */}
-      <header className="flex h-16 shrink-0 items-center gap-1 border-b border-[#2b2d36] px-4">
+      <header className={`flex ${compact?"h-10":"h-16"} shrink-0 items-center gap-1 border-b border-[#2b2d36] px-4`}>
         <button
           title="Ответить (R)"
           className={iconButton}
@@ -204,7 +204,8 @@ export default function EmailView({
 
       {/* Содержимое */}
       <div className={compact?"min-w-0":"min-h-0 flex-1 overflow-y-auto overflow-x-hidden"}>
-        <article className="mx-auto max-w-[800px] px-8 py-8">
+        <article className={compact?"min-w-0 px-4 py-2":"mx-auto max-w-[800px] px-8 py-8"}>
+          {!compact && <>
           <h1 className="mb-7 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-zinc-100">
             {email.subject}
           </h1>
@@ -232,7 +233,8 @@ export default function EmailView({
             </span>
           </div>
 
-          <div className="max-w-[720px] whitespace-pre-wrap break-words py-8 text-[15px] leading-7 text-zinc-300">
+          </>}
+          <div className={`max-w-[720px] whitespace-pre-wrap [overflow-wrap:anywhere] ${compact?"py-3":"py-8"} text-[15px] leading-7 text-zinc-300`}>
             {email.html && <button className="mb-3 block text-xs text-blue-400" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
             {email.html && !textMode ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button></div><iframe title="HTML письма" sandbox="" referrerPolicy="no-referrer" className="h-[65vh] w-full rounded bg-[#111216]" srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + `<style>html,body{color-scheme:dark;background:#111216!important;color:#d4d4d8!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:#93b4ff!important;} img{max-width:100%;height:auto;} table{max-width:100%;} td,th{border-color:#52525b!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";const lines=body.split("\n");const at=compact?lines.findIndex(l=>/^\s*>/.test(l)):-1;return at<0?body:<>{lines.slice(0,at).join("\n")}<button className="my-2 block text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитату":"Показать цитату"}</button>{showQuote&&lines.slice(at).join("\n")}</>;})()}
           </div>
@@ -253,7 +255,7 @@ export default function EmailView({
               </div>)}
             </div>
           </section>}
-          <div className="flex flex-wrap gap-2 border-t border-[#2b2d36] pt-6">
+          <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[#2b2d36] pt-6`}>
             <button
               onClick={() => onReply(email, "reply")}
               className="flex items-center gap-2 rounded-lg border border-[#30313b] px-4 py-2.5 text-sm text-zinc-300 hover:bg-white/5"
