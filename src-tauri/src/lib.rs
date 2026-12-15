@@ -1134,14 +1134,34 @@ fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHan
     let rows = stmt.query_map(params![account], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
     rows.map(|r| { let mut item:Incoming=serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?; item.preview.clear(); Ok(item) }).collect()
 }
-// Folder-scoped keyset pagination. UID order is mailbox order, not Date order.
+#[derive(Serialize,Deserialize)]
+struct MailPageCursor { validity:u32, starred:i64, date_utc:i64, uid:u32 }
+#[derive(Serialize)]
+struct MailPage { items:Vec<Incoming>, next_cursor:Option<MailPageCursor> }
+
+// Stable descending order within a mailbox generation.
 #[tauri::command]
-fn cached_mail_page(host:String,port:u16,login:String,folder:String,before_uid:Option<u32>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<Vec<Incoming>,String>{
+fn cached_mail_page(host:String,port:u16,login:String,folder:String,cursor:Option<MailPageCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<MailPage,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let account=serde_json::json!([host,port,login]).to_string();
-    let mut stmt=db.prepare("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=(SELECT MAX(validity) FROM headers WHERE account=?1 AND folder=?2) AND (?3 IS NULL OR uid<?3) ORDER BY uid DESC LIMIT ?4").map_err(|e|e.to_string())?;
-    let rows=stmt.query_map(params![account,folder,before_uid,limit.unwrap_or(100).clamp(1,500)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
-    rows.map(|r|{let mut item:Incoming=serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;item.preview.clear();Ok(item)}).collect()
+    let size=limit.unwrap_or(100).clamp(1,500) as usize;
+    let validity:Option<u32>=db.query_row("SELECT MAX(validity) FROM headers WHERE account=?1 AND folder=?2",params![account,folder],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let Some(validity)=validity else{return Ok(MailPage{items:Vec::new(),next_cursor:None});};
+    if cursor.as_ref().is_some_and(|c|c.validity!=validity){return Err("Mailbox generation changed; reload first page".into());}
+    let mut stmt=db.prepare("SELECT payload,coalesce(json_extract(payload,'$.starred'),0),date_utc,uid FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND (?4 IS NULL OR (coalesce(json_extract(payload,'$.starred'),0),date_utc,uid)<(?4,?5,?6)) ORDER BY coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC LIMIT ?7").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![account,folder,validity,cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,u32>(3)?))).map_err(|e|e.to_string())?;
+    let mut items=Vec::new();
+    let mut last=None;
+    let mut has_more=false;
+    for row in rows {
+        let (payload,starred,date_utc,uid)=row.map_err(|e|e.to_string())?;
+        if items.len()==size{has_more=true;break;}
+        let mut item:Incoming=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+        item.preview.clear();
+        items.push(item);
+        last=Some(MailPageCursor{validity,starred,date_utc,uid});
+    }
+    Ok(MailPage{items,next_cursor:if has_more{last}else{None}})
 }
 
 fn thread_ids(value: &str) -> Vec<String> {
