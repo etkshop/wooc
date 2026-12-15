@@ -50,10 +50,10 @@ const EMPTY_DRAFT: Draft = {
   body: "",
 };
 
-type IncomingHeader={references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
+type IncomingHeader={to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
- return {id,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"Откройте письмо для загрузки."};
+ return {id,to:h.to,cc:h.cc,replyTo:h.reply_to,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"Откройте письмо для загрузки."};
 }
 export default function MailPage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -218,14 +218,14 @@ export default function MailPage() {
     let cancelled=false;
     let unsubscribe:(()=>void)|undefined;
     async function subscribe(){
-      const off=await listen<{references?:string;message_id?:string;in_reply_to?:string;preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
+      const off=await listen<{to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
         const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
         if(cancelled||!job)return;
         const id=--nextId.current;
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
-        const email:Email={id,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
-        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo}:e) : [email,...old];});
+        const email:Email={id,to:payload.to,cc:payload.cc,replyTo:payload.reply_to,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
+        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo}:e) : [email,...old];});
       });
 
       if(cancelled){off();return;}
@@ -513,7 +513,12 @@ export default function MailPage() {
   }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
     const forward=mode==="forward";
-    const draft:Draft={id:crypto.randomUUID(),inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),to:forward?"":email.address,cc:"",bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
+    const own=new Set(accounts.map(a=>a.login.trim().toLowerCase()));
+    const unique=(values:string[])=>[...new Map(values.filter(v=>v.trim()&&!own.has(v.trim().toLowerCase())).map(v=>[v.trim().toLowerCase(),v.trim()])).values()];
+    const outgoing=own.has(email.address.trim().toLowerCase());
+    const primary=unique(outgoing?(email.to??[]):email.replyTo?.length?email.replyTo:[email.address]);
+    const copies=mode==="all"?unique([...(email.to??[]),...(email.cc??[])]).filter(v=>!primary.some(p=>p.toLowerCase()===v.toLowerCase())):[];
+    const draft:Draft={id:crypto.randomUUID(),inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),to:forward?"":primary.join(", "),cc:forward?"":copies.join(", "),bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
     if(mode==="reply"&&email.id===selectedId){
       setInlineReplies(old=>old[email.id]?old:{...old,[email.id]:draft});
       setInlineError("");
@@ -521,7 +526,7 @@ export default function MailPage() {
       setInitialDraft({...draft,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),body:"\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n")});
       setComposeOpen(true);
     }
-  },[selectedId]);
+  },[selectedId,accounts]);
   const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
   const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
   const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
