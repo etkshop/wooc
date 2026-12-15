@@ -473,6 +473,27 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
                 let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
                 let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
+                // Discover negotiated capabilities once per listener, without downloading messages.
+                if last_progress.is_none() {
+                    match session.capabilities().await {
+                        Ok(caps) => {
+                            let supported=serde_json::json!({
+                                "idle":caps.has_str("IDLE"),
+                                "condstore":caps.has_str("CONDSTORE"),
+                                "qresync":caps.has_str("QRESYNC"),
+                                "notify":caps.has_str("NOTIFY"),
+                                "move":caps.has_str("MOVE"),
+                                "uidplus":caps.has_str("UIDPLUS")
+                            });
+                            if let Ok(db)=open_cache(&db_path) {
+                                let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("imap-capabilities:{}",account_key),supported.to_string()]);
+                            }
+                            log::info!("IMAP capabilities [{}]: {}",login,supported);
+                            let _=app_handle.emit("imap-capabilities",serde_json::json!({"account":login,"capabilities":supported}));
+                        }
+                        Err(error)=>log::warn!("IMAP CAPABILITY [{}]: {}",login,error),
+                    }
+                }
                 let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                 if seen.iter().any(|(v, _)| *v != validity) || { let db=open_cache(&db_path)?; db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3)",params![account_key,folder,validity],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? } {
