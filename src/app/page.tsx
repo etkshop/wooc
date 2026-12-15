@@ -337,6 +337,7 @@ export default function MailPage() {
     });
   },[pageEnabled,pages.items]);
   const reloadPages=pages.reload;
+  const refreshPages=pages.refresh;
   useEffect(()=>{
     if(!pageEnabled||searchQuery)return;
     let timer:number|undefined;
@@ -347,11 +348,11 @@ export default function MailPage() {
       if(!job||!pageTarget)return;
       if(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name)return;
       if(disposed||timer!==undefined)return;
-      timer=window.setTimeout(()=>{timer=undefined;reloadPages();},3000);
+      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},10000);
     };
     void listen<{account:string;folder:string}>("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
-  },[pageEnabled,pageKey,reloadPages,pageTarget,searchQuery]);
+  },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
