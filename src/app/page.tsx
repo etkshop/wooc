@@ -289,7 +289,15 @@ export default function MailPage() {
     if(!owner)return;
     let cancelled=false;
     const refresh=()=>void invoke<IncomingHeader[]>("cached_mail_thread",{host:owner.host,port:owner.port,login:owner.login,folder:threadFolder,uid:threadUid,validity:threadValidity}).then(headers=>{
-      if(!cancelled)setThreadResult({seed:selectedId,keys:new Set(headers.map(h=>JSON.stringify([h.folder,h.validity,h.uid])))});
+      if(cancelled)return;
+      const keys=new Set(headers.map(h=>JSON.stringify([h.folder,h.validity,h.uid])));
+      const candidates=headers.map(h=>fromHeader(h,owner.login,--nextId.current));
+      setEmails(previous=>{
+        const locations=new Set(previous.filter(e=>e.account===owner.login&&e.remote).map(e=>JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid])));
+        const missing=candidates.filter(e=>{const key=JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key))return false;locations.add(key);return true;});
+        return missing.length?[...previous,...missing]:previous;
+      });
+      setThreadResult({seed:selectedId,keys});
     }).catch(()=>{if(!cancelled)setThreadResult(null);});
     refresh();
     const timer=window.setInterval(refresh,5000);
