@@ -338,6 +338,19 @@ export default function MailPage() {
       return additions.length?[...old,...additions]:old;
     });
   },[pageEnabled,pages.items]);
+  const reloadPages=pages.reload;
+  useEffect(()=>{
+    if(!pageEnabled)return;
+    let timer:number|undefined;
+    let disposed=false;
+    const unlisteners:(()=>void)[]=[];
+    const schedule=()=>{
+      if(disposed||timer!==undefined)return;
+      timer=window.setTimeout(()=>{timer=undefined;reloadPages();},3000);
+    };
+    void listen("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
+    return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
+  },[pageEnabled,pageKey,reloadPages]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -509,7 +522,8 @@ export default function MailPage() {
           : email
       )
     );
-  }, [emails,accounts]);
+    if(email?.remote)reloadPages();
+  }, [emails,accounts,reloadPages]);
 
   const handleMove = useCallback(async (id:number,targetFolder:Folder)=>{
     const email=emails.find(e=>e.id===id);
@@ -528,8 +542,9 @@ export default function MailPage() {
       await invoke("move_mail",{...owner,...email.remote,target});
       setEmails(old=>old.filter(e=>e.id!==id));
       setSelectedId(old=>old===id?null:old);
+      reloadPages();
     }catch(e){window.alert("Не удалось переместить письмо: "+String(e));}
-  },[emails,accounts,remoteFolders]);
+  },[emails,accounts,remoteFolders,reloadPages]);
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
@@ -707,7 +722,7 @@ export default function MailPage() {
         return;
       }
 
-      const currentIndex = filteredEmails.findIndex(
+      const currentIndex = visibleEmails.findIndex(
         (email) => email.id === selectedId
       );
 
@@ -715,10 +730,10 @@ export default function MailPage() {
         case "KeyJ": {
           event.preventDefault();
 
-          const next = filteredEmails[
+          const next = visibleEmails[
             Math.min(
               currentIndex + 1,
-              filteredEmails.length - 1
+              visibleEmails.length - 1
             )
           ];
 
@@ -729,7 +744,7 @@ export default function MailPage() {
         case "KeyK": {
           event.preventDefault();
 
-          const previous = filteredEmails[
+          const previous = visibleEmails[
             Math.max(currentIndex - 1, 0)
           ];
 
@@ -804,7 +819,7 @@ export default function MailPage() {
     connectOpen,
     settingsOpen,
     composeOpen,
-    filteredEmails,
+    visibleEmails,
     selectedId,
     selectedEmail,
     handleSelect,
