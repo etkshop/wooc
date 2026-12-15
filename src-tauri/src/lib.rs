@@ -379,7 +379,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1119,6 +1119,16 @@ fn cached_mail(host: String, port: u16, login: String, app_handle: tauri::AppHan
     let rows = stmt.query_map(params![account], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
     rows.map(|r| { let mut item:Incoming=serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?; item.preview.clear(); Ok(item) }).collect()
 }
+// Folder-scoped keyset pagination. UID order is mailbox order, not Date order.
+#[tauri::command]
+fn cached_mail_page(host:String,port:u16,login:String,folder:String,before_uid:Option<u32>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<Vec<Incoming>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let account=serde_json::json!([host,port,login]).to_string();
+    let mut stmt=db.prepare("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=(SELECT MAX(validity) FROM headers WHERE account=?1 AND folder=?2) AND (?3 IS NULL OR uid<?3) ORDER BY uid DESC LIMIT ?4").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![account,folder,before_uid,limit.unwrap_or(100).clamp(1,500)],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+    rows.map(|r|{let mut item:Incoming=serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;item.preview.clear();Ok(item)}).collect()
+}
+
 fn thread_ids(value: &str) -> Vec<String> {
     let bracketed: Vec<String> = value.split('<').skip(1)
         .filter_map(|part| part.split_once('>').map(|(id, _)| id))
