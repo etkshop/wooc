@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { Search, Star, Inbox, Paperclip } from "lucide-react";
+import { Search, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
 
@@ -284,8 +284,8 @@ export default function EmailList({
                     }}
                     className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2.5 border-b border-[var(--border)] px-3 py-2.5 ${
                       selected
-                        ? "bg-[#5271ff]/10"
-                        : "hover:bg-[#202129]"
+                        ? "bg-[var(--selected)]"
+                        : "hover:bg-[var(--hover)]"
                     }`}
                   >
                     {selected && (
@@ -308,7 +308,7 @@ export default function EmailList({
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
-                              ? "font-semibold text-white"
+                              ? "font-semibold text-[var(--text)]"
                               : "font-medium text-[var(--text)]"
                           }`}
                         >
@@ -345,6 +345,12 @@ export default function EmailList({
                           {folder === "all-inbox" && email.account ? email.account + " · " : ""}{email.preview}
                         </p>
 
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {email.remote&&<div className="flex items-center gap-0.5 hidden group-hover:flex group-focus-within:flex">
+                            <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onUnread(email.id);}}><Mail size={15}/></button>
+                            <button title="Архивировать" aria-label="Архивировать" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onMove(email.id,"archive");}}><Archive size={15}/></button>
+                            <button title="Переместить в папку" aria-label="Переместить в папку" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setMenu({email,x:Math.max(0,Math.min(rect.left,window.innerWidth-260)),y:Math.max(0,Math.min(rect.bottom,window.innerHeight-340))});}}><FolderInput size={15}/></button>
+                          </div>}
                         <button
                           aria-label={
                             email.starred
@@ -369,7 +375,7 @@ export default function EmailList({
                                 : "none"
                             }
                           />
-                        </button>
+                        </button></div>
                       </div>
                     </div>
                   </div>
