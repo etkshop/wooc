@@ -173,7 +173,18 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
         session.select(&sent[0]).await.map_err(|e|e.to_string())?;
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
-        if ids.is_empty() && status=="accepted" && save_mode=="client" {
+        let mut exact=false;
+        for uid in ids {
+            let mut headers=session.uid_fetch(uid.to_string(),"(BODY.PEEK[HEADER])").await.map_err(|e|e.to_string())?;
+            while let Some(item)=headers.try_next().await.map_err(|e|e.to_string())?{
+                if let Some(raw)=item.header(){
+                    let (fields,_)=mailparse::parse_headers(raw).map_err(|e|e.to_string())?;
+                    if fields.get_first_value("Message-ID").is_some_and(|id|id.trim()==message_id.trim()){exact=true;}
+                }
+            }
+            if exact{break;}
+        }
+        if !exact && status=="accepted" && save_mode=="client" {
             let claimed={
                 let db=open_cache(&path)?;
                 db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
@@ -185,7 +196,7 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
             }
         }
         let _=session.logout().await;
-        Ok::<bool,String>(!ids.is_empty())
+        Ok::<bool,String>(exact)
     }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
     if found{
         let db=open_cache(&path)?;
