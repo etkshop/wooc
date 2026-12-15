@@ -467,41 +467,25 @@ export default function MailPage() {
     setComposeOpen(true);
   }, []);
 
-  const handleReply = useCallback(
-    (
-      email: Email,
-      mode: "reply" | "all" | "forward"
-    ) => {
-      const forward = mode === "forward";
-
-      const prefix = forward ? "Fwd:" : "Re:";
-
-      const subject = email.subject
-        .replace(/^(?:(?:Re|Fwd):\s*)+/i, "")
-        .trim();
-
-      setInitialDraft({
-        to: forward ? "" : email.address,
-        cc: "",
-        bcc: "",
-        subject: `${prefix} ${subject}`,
-        body:
-          `\n\n` +
-          `---------- Исходное сообщение ----------\n` +
-          `От: ${email.sender} <${email.address}>\n` +
-          `Тема: ${email.subject}\n\n` +
-          email.body
-            .split("\n")
-            .map((line) => `> ${line}`)
-            .join("\n"),
-      });
-
+  const [inlineReplies,setInlineReplies]=useState<Record<number,Draft>>({});
+  const [inlineError,setInlineError]=useState("");
+  const [inlineSaving,setInlineSaving]=useState(false);
+  const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
+    const forward=mode==="forward";
+    const draft:Draft={to:forward?"":email.address,cc:"",bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
+    if(mode==="reply"&&email.id===selectedId){
+      setInlineReplies(old=>old[email.id]?old:{...old,[email.id]:draft});
+      setInlineError("");
+    }else{
+      setInitialDraft({...draft,body:"\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n")});
       setComposeOpen(true);
-    },
-    []
-  );
+    }
+  },[selectedId]);
+  const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
+  const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
+  const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
 
-  async function handleSaveDraft(draft: Draft) {
+  async function handleSaveDraft(draft: Draft, stay=false) {
     const newEmail: Email = {
       id: Date.now(),
       timestamp: Date.now(),
@@ -524,6 +508,7 @@ export default function MailPage() {
 
     await invoke("save_setting",{key:"drafts",payload:JSON.stringify([newEmail,...emails.filter(e=>e.folder==="drafts"&&!e.remote)])});
     setEmails((previous) => [newEmail, ...previous]);
+    if(stay)return;
     setComposeOpen(false);
     setFolder("drafts");
     setSearch("");
@@ -774,7 +759,16 @@ export default function MailPage() {
                   onMove={handleMove}
                   onReply={handleReply}
                 />
-                </div></div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactWidth,maxWidth:"45%"}}><ContactPanel email={selectedEmail} emails={emails} onClose={()=>toggleContact(false)} onSelect={handleSelect}/></div></>}</div>
+                </div>
+                {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
+                  {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
+                    <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving}/><button disabled={inlineSaving} className="text-xs text-[var(--accent)]" onClick={()=>{setInitialDraft(inlineDraft);setComposeOpen(true);}}>Развернуть</button></div>
+                    <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving}/>
+                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={async()=>{const id=selectedEmail.id;setInlineSaving(true);setInlineError("");try{await handleSaveDraft(inlineDraft,true);closeInline(id);}catch(e){setInlineError(String(e));}finally{setInlineSaving(false);}}}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving} className="text-xs text-[var(--muted)]" onClick={()=>{if(!inlineDraft.body.trim()||window.confirm("Закрыть редактор без сохранения?"))closeInline(selectedEmail.id);}}>Закрыть</button><span className="text-xs text-[var(--muted)]">Локальный черновик</span></div>
+                    {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
+                  </div>}
+                </div>}
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactWidth,maxWidth:"45%"}}><ContactPanel email={selectedEmail} emails={emails} onClose={()=>toggleContact(false)} onSelect={handleSelect}/></div></>}</div>
               </Panel>
             </PanelGroup>
           ) : (
