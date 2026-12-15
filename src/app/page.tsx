@@ -492,10 +492,18 @@ export default function MailPage() {
       await inlineQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
       const references=[email.references,email.messageId].filter(Boolean).join(" ");
-      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
+      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
+      const status=submission.status;
+      setInlineOperations(old=>({...old,[email.id]:submission.operation_id}));
       setInlineStatuses(old=>({...old,[email.id]:status}));
       if(status==="accepted"||status==="synced"){setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
-    }catch(e){setInlineStatuses(old=>({...old,[email.id]:"uncertain"}));setInlineError("Отправка не подтверждена: "+String(e));}
+    }catch(e){
+      try{
+        const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
+        if(saved){setInlineOperations(old=>({...old,[email.id]:saved.operation_id}));setInlineStatuses(old=>({...old,[email.id]:saved.status}));}
+        else {setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});setInlineError("Отправка не начата: "+String(e));}
+      }catch{setInlineError("Статус неизвестен. Проверьте журнал отправки.");}
+    }
     finally{inlineSendLock.current=false;setInlineSaving(false);}
   }
   async function checkInline(email:Email){
