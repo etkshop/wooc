@@ -156,6 +156,7 @@ const folderTitles: Partial<Record<Folder, string>> = {
 
 interface EmailListProps {
   emails: Email[];
+  pagination?: { hasMore:boolean; loading:boolean; error:string|null; loadMore:()=>void };
   folders: RemoteFolder[];
   onMove: (id:number,folder:Folder)=>void;
   folder: Folder;
@@ -169,6 +170,7 @@ interface EmailListProps {
 
 export default function EmailList({
   emails,
+  pagination,
   folders,
   onMove,
   folder,
@@ -229,6 +231,10 @@ export default function EmailList({
     if(row.top<el.scrollTop)el.scrollTop=row.top;
     else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
   },[selectedId,folder]);
+  useEffect(()=>{
+    if(!pagination?.hasMore||pagination.loading||pagination.error||searching)return;
+    if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
+  },[pagination,searching,rows.height,scrollTop,viewportHeight]);
   const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
 
   return (
@@ -400,7 +406,10 @@ export default function EmailList({
         {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">
-        {emails.length} писем
+        <span>{emails.length} {pagination?"загружено":"писем"}</span>
+        {pagination?.loading && <span className="ml-auto" role="status">Загрузка…</span>}
+        {pagination?.error && <button title={pagination.error} className="ml-auto underline" onClick={pagination.loadMore}>Повторить загрузку</button>}
+        {pagination?.hasMore && !pagination.loading && !pagination.error && <button className="ml-auto underline" onClick={pagination.loadMore}>Ещё письма</button>}
       </footer>
     </section>
   );
