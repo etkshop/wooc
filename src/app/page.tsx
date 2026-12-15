@@ -190,43 +190,58 @@ export default function MailPage() {
     setFolder("all-inbox");setSelectedId(null);
   }
 
-  useEffect(() => {
-    if (!connected || !accounts.length) return;
-    let cancelled = false;
-    let unsubscribe: (() => void) | undefined;
-    const tokens = new Map<string,{config:ImapConfig;folder:Folder}>();
-    const ids = new Map<string,number>();
-    const jobs: {config:ImapConfig;name:string;folder:Folder}[] = accounts.map(config=>({config,name:"INBOX",folder:"inbox"}));
-    for(const config of accounts){
-      for(const entry of remoteFolders.filter(f=>f.account===config.login&&!f.attributes.some(a=>a.toLowerCase().includes("noselect")))){
-        if(entry.name.toUpperCase()==="INBOX"||jobs.some(j=>j.config===config&&j.name===entry.name))continue;
-        jobs.push({config,name:entry.name,folder:`mailbox:${JSON.stringify([config.login,entry.name])}`});
-      }
-    }
-
-    async function start(){
+  const syncJobs=useRef(new Map<string,{token:string;config:ImapConfig;folder:Folder}>());
+  const [syncListenerReady,setSyncListenerReady]=useState(false);
+  useEffect(()=>{
+    let cancelled=false;
+    let unsubscribe:(()=>void)|undefined;
+    async function subscribe(){
       const off=await listen<{references?:string;message_id?:string;in_reply_to?:string;preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
-        const job=tokens.get(payload.account);
+        const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
         if(cancelled||!job)return;
-        const key=JSON.stringify([job.config.host,job.config.login,payload.folder,payload.key]);
-        const id=ids.get(key)??--nextId.current;ids.set(key,id);
+        const id=--nextId.current;
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
         const email:Email={id,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
         setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo}:e) : [email,...old];});
       });
-      if(cancelled){off();return;}unsubscribe=off;
-      const since=new Date();since.setDate(since.getDate()-historyDays+1);
-      const formatted=since.toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"}).replace(/ /g,"-");
-      await Promise.all(jobs.map(async job=>{
-        const token=crypto.randomUUID();tokens.set(token,job);
-        await invoke("start_listening",{...job.config,since:formatted,token,folder:job.name});
-        if(cancelled)await invoke("stop_listening",{token});
-      }));
+
+      if(cancelled){off();return;}
+      unsubscribe=off;
+      setSyncListenerReady(true);
     }
-    void start().catch(console.error);
-    return ()=>{cancelled=true;unsubscribe?.();for(const token of tokens.keys())void invoke("stop_listening",{token}).catch(console.error);};
-  },[connected,accounts,remoteFolders,historyDays]);
+    void subscribe().catch(console.error);
+    return ()=>{
+      cancelled=true;
+      unsubscribe?.();
+      for(const job of syncJobs.current.values())void invoke("stop_listening",{token:job.token}).catch(console.error);
+      syncJobs.current.clear();
+    };
+  },[]);
+  useEffect(()=>{
+    if(!syncListenerReady)return;
+    const desired=new Map<string,{config:ImapConfig;name:string;folder:Folder}>();
+    if(connected)for(const config of accounts){
+      const names=new Set(["INBOX",...remoteFolders.filter(f=>f.account===config.login&&!f.attributes.some(a=>a.toLowerCase().includes("noselect"))&&f.name.toUpperCase()!=="INBOX").map(f=>f.name)]);
+      for(const name of names)desired.set(JSON.stringify([config.host,config.port,config.login,name]),{config,name,folder:name==="INBOX"?"inbox":`mailbox:${JSON.stringify([config.login,name])}`});
+    }
+    for(const [key,job] of syncJobs.current){
+      if(desired.get(key)?.config.password===job.config.password)continue;
+      syncJobs.current.delete(key);
+      void invoke("stop_listening",{token:job.token}).catch(console.error);
+    }
+    for(const [key,job] of desired){
+      if(syncJobs.current.has(key))continue;
+      const token=crypto.randomUUID();
+      syncJobs.current.set(key,{token,config:job.config,folder:job.folder});
+      void invoke("start_listening",{...job.config,since:"01-Jan-1970",token,folder:job.name}).then(()=>{
+        if(syncJobs.current.get(key)?.token!==token)return invoke("stop_listening",{token});
+      }).catch(error=>{
+        if(syncJobs.current.get(key)?.token===token)syncJobs.current.delete(key);
+        console.error(error);
+      });
+    }
+  },[syncListenerReady,connected,accounts,remoteFolders]);
 
   // Поиск с debounce 200 мс.
   useEffect(() => {
