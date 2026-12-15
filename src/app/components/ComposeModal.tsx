@@ -5,6 +5,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { X, Save, Send } from "lucide-react";
 
 export interface Draft {
+  id?: string;
+  accountKey?: string;
   to: string;
   cc: string;
   bcc: string;
@@ -61,8 +63,8 @@ export default function ComposeModal({
     const dialog = dialogRef.current;
 
     if (open && dialog && !dialog.open) {
-      setDraft(initialDraft);
-      setOperation(null);setNotice("");setAccount("");
+      setDraft({...initialDraft,id:initialDraft.id??crypto.randomUUID()});
+      setOperation(null);setNotice("");setAccount(initialDraft.accountKey?.replace(/^smtp:/,"")??"");
       setShowCc(Boolean(initialDraft.cc));
       setShowBcc(Boolean(initialDraft.bcc));
       dialog.showModal();
@@ -189,7 +191,7 @@ export default function ComposeModal({
         <button disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded bg-[var(--accent)] px-3 py-2 text-white disabled:opacity-50"><Send size={16}/>Отправить</button>
         {operation&&<button disabled={busy} onClick={()=>void check()}>Проверить статус</button>}
         <button disabled={busy||!!operation}
-          onClick={() => onSave(draft)}
+          onClick={() => onSave({...draft,accountKey:account?"smtp:"+account:undefined})}
           className="flex items-center gap-2 rounded-lg bg-[#5271ff] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#6480ff]"
         >
           <Save size={16} />
