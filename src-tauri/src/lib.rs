@@ -709,31 +709,33 @@ fn incoming_thread_ids(item: &Incoming) -> Vec<String> {
 
 #[tauri::command]
 fn cached_mail_thread(host: String, port: u16, login: String, folder: String, validity: u32, uid: u32, app_handle: tauri::AppHandle) -> Result<Vec<Incoming>, String> {
-    let items = cached_mail(host, port, login, app_handle)?;
-    let seed = items.iter().position(|item| item.folder == folder && item.validity == validity && item.uid == uid)
-        .ok_or_else(|| "Selected message is not indexed".to_string())?;
-    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, item) in items.iter().enumerate() {
-        for id in incoming_thread_ids(item) { index.entry(id).or_default().push(i); }
-    }
+    let account = serde_json::json!([host,port,login]).to_string();
+    let mut db = open_cache(&cache_path(&app_handle)?)?;
+    let tx = db.transaction().map_err(|e|e.to_string())?;
+    let payload: String = tx.query_row("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let seed: Incoming = serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+    let mut members = HashSet::from([(seed.folder.clone(),seed.validity,seed.uid)]);
     let mut queue = vec![seed];
-    let mut members = HashSet::from([seed]);
     let mut visited = HashSet::new();
-    let mut cursor = 0;
-    while cursor < queue.len() {
-        for id in incoming_thread_ids(&items[queue[cursor]]) {
-            if !visited.insert(id.clone()) { continue; }
-            if let Some(indices) = index.get(&id) {
-                for &i in indices { if members.insert(i) { queue.push(i); } }
+    {
+        let mut stmt = tx.prepare("SELECT h.payload FROM mail_thread_keys k JOIN headers h USING(account,folder,validity,uid) WHERE k.account=?1 AND k.thread_key=?2 ORDER BY h.folder,h.validity,h.uid").map_err(|e|e.to_string())?;
+        let mut cursor=0;
+        while cursor<queue.len() {
+            for id in incoming_thread_ids(&queue[cursor]) {
+                if !visited.insert(id.clone()) { continue; }
+                let rows=stmt.query_map(params![account,id],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+                for row in rows {
+                    let item:Incoming=serde_json::from_str(&row.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+                    if members.insert((item.folder.clone(),item.validity,item.uid)) { queue.push(item); }
+                }
             }
+            cursor+=1;
         }
-        cursor += 1;
     }
-    let mut unique = HashSet::new();
-    Ok(queue.into_iter().filter_map(|i| {
-        let item = &items[i];
-        let key = thread_ids(&item.message_id).into_iter().next();
-        if key.is_some_and(|id| !unique.insert(id)) { None } else { Some(item.clone()) }
+    tx.commit().map_err(|e|e.to_string())?;
+    let mut unique=HashSet::new();
+    Ok(queue.into_iter().filter(|item| {
+        thread_ids(&item.message_id).into_iter().next().map_or(true,|id|unique.insert(id))
     }).collect())
 }
 
