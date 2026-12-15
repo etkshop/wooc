@@ -21,7 +21,7 @@ interface ComposeModalProps {
   open: boolean;
   initialDraft: Draft;
   onClose: () => void;
-  onSave: (draft: Draft) => void;
+  onSave: (draft: Draft, stay?: boolean) => Promise<void>;
 }
 
 export default function ComposeModal({
@@ -55,6 +55,34 @@ export default function ComposeModal({
     catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const [draft, setDraft] = useState(initialDraft);
+  const [dirty,setDirty]=useState(false);
+  const [saveStatus,setSaveStatus]=useState("");
+  const saveQueue=useRef<Promise<void>>(Promise.resolve());
+  const revision=useRef(0);
+  function persist(stay:boolean){
+    const snapshot={...draft,accountKey:account?"smtp:"+account:undefined};
+    const version=revision.current;
+    setSaveStatus("Сохранение…");
+    const task=saveQueue.current.catch(()=>{}).then(()=>onSave(snapshot,stay));
+    saveQueue.current=task;
+    return task.then(()=>{if(revision.current===version){setDirty(false);setSaveStatus("Сохранено");}}).catch(e=>{setSaveStatus("Ошибка сохранения: "+String(e));throw e;});
+  }
+  useEffect(()=>{
+    if(!open||!dirty||!draft.id||busy||operation)return;
+    const timer=window.setTimeout(()=>{void persist(true).catch(()=>{});},1000);
+    return ()=>window.clearTimeout(timer);
+  },[open,dirty,draft,account,busy,operation]);
+  async function closeEditor(){
+    if(lock.current||operation)return;
+    lock.current=true;setBusy(true);
+    try{if(dirty)await persist(true);else await saveQueue.current;onClose();}
+    catch{}finally{lock.current=false;setBusy(false);}
+  }
+  async function saveEditor(){
+    if(lock.current||operation)return;
+    lock.current=true;setBusy(true);
+    try{await persist(false);}catch{}finally{lock.current=false;setBusy(false);}
+  }
   const [showCc, setShowCc] = useState(false);
   const [showBcc, setShowBcc] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -64,6 +92,7 @@ export default function ComposeModal({
 
     if (open && dialog && !dialog.open) {
       setDraft({...initialDraft,id:initialDraft.id??crypto.randomUUID()});
+      revision.current++;setDirty(false);setSaveStatus("");
       setOperation(null);setNotice("");setAccount(initialDraft.accountKey?.replace(/^smtp:/,"")??"");
       setShowCc(Boolean(initialDraft.cc));
       setShowBcc(Boolean(initialDraft.bcc));
@@ -76,6 +105,7 @@ export default function ComposeModal({
   }, [open, initialDraft]);
 
   function update(key: keyof Draft, value: string) {
+    revision.current++;setDirty(true);
     setDraft((previous) => ({
       ...previous,
       [key]: value,
@@ -90,7 +120,7 @@ export default function ComposeModal({
       ref={dialogRef}
       onCancel={(event) => {
         event.preventDefault();
-        if(!lock.current&&!operation)onClose();
+        void closeEditor();
       }}
       className="fixed bottom-6 left-auto right-6 top-auto m-0 w-[640px] max-w-[calc(100vw-48px)] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/40"
     >
@@ -98,7 +128,7 @@ export default function ComposeModal({
         <span className="font-semibold">Новое письмо</span>
 
         <button
-          disabled={busy||!!operation} onClick={onClose}
+          disabled={busy||!!operation} onClick={()=>void closeEditor()}
           className="rounded p-2 text-[var(--muted)] hover:bg-white/5"
         >
           <X size={18} />
@@ -106,7 +136,7 @@ export default function ComposeModal({
       </header>
 
       <fieldset disabled={busy||!!operation} className="px-5">
-        <label className="flex items-center gap-3 py-2 text-xs">От<select className="min-w-0 flex-1 bg-[var(--input)] p-2" value={account} onChange={e=>setAccount(e.target.value)}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
+        <label className="flex items-center gap-3 py-2 text-xs">От<select className="min-w-0 flex-1 bg-[var(--input)] p-2" value={account} onChange={e=>{revision.current++;setDirty(true);setAccount(e.target.value);}}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
         <div className="flex items-center gap-3 border-b border-[var(--border)]">
           <label htmlFor="compose-to" className="w-12 text-xs text-[var(--muted)]">
             Кому
@@ -191,7 +221,7 @@ export default function ComposeModal({
         <button disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded bg-[var(--accent)] px-3 py-2 text-white disabled:opacity-50"><Send size={16}/>Отправить</button>
         {operation&&<button disabled={busy} onClick={()=>void check()}>Проверить статус</button>}
         <button disabled={busy||!!operation}
-          onClick={() => onSave({...draft,accountKey:account?"smtp:"+account:undefined})}
+          onClick={()=>void saveEditor()}
           className="flex items-center gap-2 rounded-lg bg-[#5271ff] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#6480ff]"
         >
           <Save size={16} />
@@ -199,7 +229,7 @@ export default function ComposeModal({
         </button>
 
         <span className="text-xs text-[var(--muted)]">
-          Локальный черновик
+          {saveStatus||"Локальный черновик"}
         </span>
       </footer>
     </dialog>
