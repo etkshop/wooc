@@ -32,7 +32,7 @@ struct OutgoingOperationSummary {
     subject:String,
     recipient:String,
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn list_outgoing_operations(app_handle:tauri::AppHandle)->Result<Vec<OutgoingOperationSummary>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT operation_id,account_key,status,created_at,error,raw FROM outgoing_operations ORDER BY created_at DESC,operation_id LIMIT 500").map_err(|e|e.to_string())?;
@@ -89,7 +89,7 @@ fn save_outgoing_draft(id:String, account_key:Option<String>, draft:OutgoingDraf
     if changed==0{return Err("Draft is linked to a submission".into());}
     Ok(())
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn list_outgoing_drafts(app_handle:tauri::AppHandle)->Result<Vec<StoredDraft>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT id,account_key,payload,updated_at,operation_id FROM outgoing_drafts ORDER BY updated_at DESC,id").map_err(|e|e.to_string())?;
@@ -854,6 +854,11 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
     if version==13{return Ok(db);}
     if version>13{return Err("Unsupported newer cache schema".into());}
+    static MIGRATION_LOCK:std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _migration_guard=MIGRATION_LOCK.lock().map_err(|e|e.to_string())?;
+    let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if version==13{return Ok(db);}
+    if version>13{return Err("Unsupported newer cache schema".into());}
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -918,6 +923,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     migrate_legacy_drafts(&db)?;
     let has_date:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('headers') WHERE name='date_utc')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
     if !has_date {
+        db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE OF payload,account,folder,validity,uid ON headers BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END;").map_err(|e|e.to_string())?;
         db.execute_batch("ALTER TABLE headers ADD COLUMN date_utc INTEGER NOT NULL DEFAULT 0;").map_err(|e|e.to_string())?;
         let rows:Vec<(String,String,u32,u32,String)>={
             let mut stmt=db.prepare("SELECT account,folder,validity,uid,payload FROM headers").map_err(|e|e.to_string())?;
@@ -1013,7 +1019,7 @@ fn cached_mail_segments(host:String,port:u16,login:String,folder:String,validity
     Ok(segments)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_layout(account: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     use rusqlite::OptionalExtension;
     let db = open_cache(&cache_path(&app_handle)?)?;
@@ -1026,7 +1032,7 @@ fn save_layout(account: String, payload: String, app_handle: tauri::AppHandle) -
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
     use rusqlite::OptionalExtension;
     let db = open_cache(&cache_path(&app_handle)?)?;
@@ -1111,7 +1117,7 @@ async fn reclaim_storage(app_handle:tauri::AppHandle)->Result<u64,String>{
     Ok(reclaimed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn storage_usage(app_handle:tauri::AppHandle)->Result<StorageUsage,String>{
     let path=cache_path(&app_handle)?;
     let db=open_cache(&path)?;
@@ -1130,7 +1136,7 @@ fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> R
     db.execute("INSERT OR REPLACE INTO settings VALUES (?1,?2)", params![key,payload]).map_err(|e| e.to_string())?;
     Ok(())
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn cached_sync_progress(app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT payload FROM settings WHERE key LIKE 'mail-sync:%'").map_err(|e|e.to_string())?;
@@ -1151,7 +1157,7 @@ struct MailPageCursor { validity:u32, starred:i64, date_utc:i64, uid:u32 }
 struct MailPage { items:Vec<Incoming>, next_cursor:Option<MailPageCursor> }
 
 // Stable descending order within a mailbox generation.
-#[tauri::command]
+#[tauri::command(async)]
 fn cached_mail_page(host:String,port:u16,login:String,folder:String,cursor:Option<MailPageCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<MailPage,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let account=serde_json::json!([host,port,login]).to_string();
@@ -1178,7 +1184,7 @@ fn cached_mail_page(host:String,port:u16,login:String,folder:String,cursor:Optio
 #[derive(Serialize)]
 struct MailFolderCount { folder:String, total:i64, unread:i64 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cached_mail_counts(host:String,port:u16,login:String,app_handle:tauri::AppHandle)->Result<Vec<MailFolderCount>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let account=serde_json::json!([host,port,login]).to_string();
@@ -1196,7 +1202,7 @@ struct UnifiedMailItem { account_key:String, login:String, header:Incoming }
 #[derive(Serialize)]
 struct UnifiedMailPage { items:Vec<UnifiedMailItem>,next_cursor:Option<UnifiedMailCursor> }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cached_inbox_page(accounts:Vec<MailPageAccount>,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let size=limit.unwrap_or(100).clamp(1,500) as usize;
@@ -1270,7 +1276,7 @@ fn cached_mail_thread(host: String, port: u16, login: String, folder: String, va
     }).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn cached_folders(login: String, app_handle: tauri::AppHandle) -> Result<Vec<RemoteFolder>, String> {
     use rusqlite::OptionalExtension;
     let db = open_cache(&cache_path(&app_handle)?)?;
@@ -1351,7 +1357,7 @@ struct HistoryAttachmentLocation { login:String, folder:String, validity:u32, ui
 struct HistoryAttachmentEntry { login:String, folder:String, validity:u32, uid:u32, files:Vec<AttachmentInfo> }
 
 // Metadata only: do not parse MIME, fetch remote data or read attachment content.
-#[tauri::command]
+#[tauri::command(async)]
 fn contact_history_attachments(accounts:Vec<MailPageAccount>,locations:Vec<HistoryAttachmentLocation>,app_handle:tauri::AppHandle)->Result<Vec<HistoryAttachmentEntry>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
@@ -1373,7 +1379,7 @@ fn contact_history_attachments(accounts:Vec<MailPageAccount>,locations:Vec<Histo
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn contact_history_page(accounts:Vec<MailPageAccount>,address:String,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let size=limit.unwrap_or(100).clamp(1,500) as usize;
@@ -1494,7 +1500,7 @@ fn inline_image_paths(part: &mailparse::ParsedMail<'_>, path: &str, paths: &mut 
 }
 
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_cache_page(accounts:Vec<MailPageAccount>,query:String,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let size=limit.unwrap_or(100).clamp(1,500) as usize;
