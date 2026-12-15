@@ -507,19 +507,19 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     }
                     // Reconcile mutable flags independently of immutable message indexing.
                     let mut flag_changes=Vec::new();
-                    for (flag,field,invert) in [("FLAGGED","starred",false),("UNSEEN","unread",false)] {
-                        let remote=session.uid_search(flag).await.map_err(|e|e.to_string())?;
+                    let flagged=session.uid_search("FLAGGED").await.map_err(|e|e.to_string())?;
+                    let unseen=session.uid_search("UNSEEN").await.map_err(|e|e.to_string())?;
+                    {
                         let db=open_cache(&db_path)?;
-                        let mut stmt=db.prepare("SELECT uid,payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3").map_err(|e|e.to_string())?;
-                        let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+                        let mut stmt=db.prepare("SELECT uid,coalesce(json_extract(payload,'$.starred'),0),coalesce(json_extract(payload,'$.unread'),0) FROM headers WHERE account=?1 AND folder=?2 AND validity=?3").map_err(|e|e.to_string())?;
+                        let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).map_err(|e|e.to_string())?;
                         for row in rows {
-                            let (uid,raw)=row.map_err(|e|e.to_string())?;
+                            let (uid,starred,unread)=row.map_err(|e|e.to_string())?;
                             if !ids.contains(&uid){continue;}
-                            let item:Incoming=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
-                            let value=remote.contains(&uid)!=invert;
-                            if (if field=="starred"{item.starred}else{item.unread})!=value {
-                                flag_changes.push((uid,field,value));
-                            }
+                            let remote_starred=flagged.contains(&uid);
+                            let remote_unread=unseen.contains(&uid);
+                            if starred!=remote_starred {flag_changes.push((uid,"starred",remote_starred));}
+                            if unread!=remote_unread {flag_changes.push((uid,"unread",remote_unread));}
                         }
                     }
                     if !flag_changes.is_empty(){
