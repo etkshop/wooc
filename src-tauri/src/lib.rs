@@ -1,5 +1,33 @@
 mod inn;
 
+#[derive(serde::Serialize)]
+struct OutgoingOperationSummary {
+    operation_id:String,
+    account_key:String,
+    status:String,
+    created_at:i64,
+    error:Option<String>,
+    subject:String,
+    recipient:String,
+}
+#[tauri::command]
+fn list_outgoing_operations(app_handle:tauri::AppHandle)->Result<Vec<OutgoingOperationSummary>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT operation_id,account_key,status,created_at,error,raw FROM outgoing_operations ORDER BY created_at DESC,operation_id LIMIT 500").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Vec<u8>>(5)?))).map_err(|e|e.to_string())?;
+    let mut result=Vec::new();
+    for row in rows{
+        use mailparse::MailHeaderMap;
+        let (operation_id,account_key,status,created_at,error,raw)=row.map_err(|e|e.to_string())?;
+        let parsed=mailparse::parse_mail(&raw).ok();
+        let subject=parsed.as_ref().and_then(|m|m.headers.get_first_value("Subject")).unwrap_or_default();
+        let recipient=parsed.as_ref().and_then(|m|m.headers.get_first_value("To")).unwrap_or_default();
+        result.push(OutgoingOperationSummary{operation_id,account_key,status,created_at,error,subject,recipient});
+    }
+    Ok(result)
+}
+
+
 fn migrate_legacy_drafts(db:&Connection)->Result<(),String>{
     use rusqlite::OptionalExtension;
     let done:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=12)",[],|r|r.get(0)).map_err(|e|e.to_string())?;
@@ -316,7 +344,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
