@@ -1,5 +1,46 @@
 mod inn;
 
+#[tauri::command]
+async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle)->Result<String,String>{
+    use mailparse::MailHeaderMap;
+    let path=cache_path(&app_handle)?;
+    let (key,raw,status):(String,Vec<u8>,String)={
+        let db=open_cache(&path)?;
+        db.query_row("SELECT account_key,raw,status FROM outgoing_operations WHERE operation_id=?1",params![operation_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?
+    };
+    if status=="synced"{return Ok(status);}
+    if !matches!(status.as_str(),"accepted"|"uncertain"|"sending"|"append_pending"){return Err("Operation cannot be reconciled".into());}
+    let (host,port,login):(String,u16,String)=serde_json::from_str(key.strip_prefix("smtp:").ok_or("Invalid account key")?).map_err(|e|e.to_string())?;
+    let password=load_password(login.clone())?.ok_or("IMAP password missing")?;
+    let message_id=mailparse::parse_mail(&raw).map_err(|e|e.to_string())?.headers.get_first_value("Message-ID").ok_or("Message-ID missing")?;
+    if message_id.is_empty() || message_id.contains(['\r','\n','"','\\']){return Err("Invalid Message-ID".into());}
+    let found=tokio::time::timeout(Duration::from_secs(60),async {
+        let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
+        let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+        let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+        let mut sent=Vec::new();
+        {
+            let mut names=session.list(Some(""),Some("*")).await.map_err(|e|e.to_string())?;
+            while let Some(name)=names.try_next().await.map_err(|e|e.to_string())?{
+                let attrs:Vec<String>=name.attributes().iter().map(|a|format!("{:?}",a).to_lowercase()).collect();
+                if attrs.iter().any(|a|a.contains("noselect")){continue;}
+                if attrs.iter().any(|a|a.trim_start_matches('\\')=="sent"){sent.push(name.name().to_string());}
+            }
+        }
+        if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
+        session.select(&sent[0]).await.map_err(|e|e.to_string())?;
+        let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
+        let _=session.logout().await;
+        Ok::<bool,String>(!ids.is_empty())
+    }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
+    if found{
+        let db=open_cache(&path)?;
+        db.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id=?1",params![operation_id]).map_err(|e|e.to_string())?;
+        Ok("synced".into())
+    }else{Ok(status)}
+}
+
+
 #[derive(serde::Deserialize)]
 struct OutgoingDraft {
     to: Vec<String>,
@@ -157,7 +198,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
