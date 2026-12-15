@@ -1,4 +1,32 @@
 mod inn;
+
+#[derive(serde::Deserialize)]
+struct SmtpConfig {
+    host: String,
+    port: u16,
+    login: String,
+    security: String,
+}
+fn smtp_transport(config: &SmtpConfig, password: String) -> Result<lettre::SmtpTransport, String> {
+    use lettre::transport::smtp::authentication::Credentials;
+    let builder = match config.security.as_str() {
+        "tls" => lettre::SmtpTransport::relay(&config.host),
+        "starttls" => lettre::SmtpTransport::starttls_relay(&config.host),
+        _ => return Err("SMTP requires TLS or STARTTLS".into()),
+    }.map_err(|e| e.to_string())?;
+    if config.port == 0 || config.login.trim().is_empty() { return Err("Invalid SMTP port or login".into()); }
+    Ok(builder.port(config.port).credentials(Credentials::new(config.login.clone(), password))
+        .timeout(Some(std::time::Duration::from_secs(30))).build())
+}
+#[tauri::command]
+async fn test_smtp_connection(config: SmtpConfig, password: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let transport = smtp_transport(&config, password)?;
+        if transport.test_connection().map_err(|e| e.to_string())? { Ok(()) }
+        else { Err("SMTP connection test failed".into()) }
+    }).await.map_err(|e| e.to_string())?
+}
+
 use async_imap::Client;
 use async_native_tls::TlsConnector;
 use tokio::net::TcpStream;
@@ -58,7 +86,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
