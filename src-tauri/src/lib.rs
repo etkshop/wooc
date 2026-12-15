@@ -58,7 +58,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -477,6 +477,21 @@ async fn mark_read(host: String, port: u16, login: String, password: String, fol
     }
     let _ = session.logout().await;
     cache_flags(host,port,login,folder,uid,validity,Some(false),None,app_handle)
+}
+
+#[tauri::command]
+async fn mark_unread(host: String, port: u16, login: String, password: String, folder: String, uid: u32, validity: u32, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let tcp = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
+    let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
+    let mut session = Client::new(tls).login(&login, &password).await.map_err(|e| e.0.to_string())?;
+    let mailbox = session.select(&folder).await.map_err(|e| e.to_string())?;
+    if mailbox.uid_validity != Some(validity) { return Err("UIDVALIDITY changed".into()); }
+    {
+        let mut results = session.uid_store(uid.to_string(), "-FLAGS.SILENT (\\Seen)").await.map_err(|e| e.to_string())?;
+        while results.try_next().await.map_err(|e| e.to_string())?.is_some() {}
+    }
+    let _ = session.logout().await;
+    cache_flags(host,port,login,folder,uid,validity,Some(true),None,app_handle)
 }
 
 fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
