@@ -379,7 +379,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1331,6 +1331,30 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
     Ok(results)
+}
+
+#[tauri::command]
+fn search_cache_page(accounts:Vec<MailPageAccount>,query:String,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let size=limit.unwrap_or(100).clamp(1,500) as usize;
+    let terms=query.split_whitespace().map(|s|format!("\"{}\"*",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND ");
+    if terms.is_empty(){return Ok(UnifiedMailPage{items:Vec::new(),next_cursor:None});}
+    let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
+    let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
+    let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload,h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE (?4 IS NULL OR (coalesce(json_extract(h.payload,'$.starred'),0),h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY coalesce(json_extract(h.payload,'$.starred'),0) DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![keys_json,terms,query.trim(),cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
+    let mut items=Vec::new();let mut last=None;let mut more=false;
+    for row in rows{
+        let (payload,account_key,folder,validity,uid,starred,date_utc)=row.map_err(|e|e.to_string())?;
+        if items.len()==size{more=true;break;}
+        let mut header:Incoming=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+        header.preview.clear();
+        let login=logins.get(&account_key).cloned().ok_or("Unknown cached account")?;
+        items.push(UnifiedMailItem{account_key:account_key.clone(),login,header});
+        last=Some(UnifiedMailCursor{starred,date_utc,account_key,folder,validity,uid});
+    }
+    Ok(UnifiedMailPage{items,next_cursor:if more{last}else{None}})
 }
 
 // Only explicitly selected processing folders may persist full MIME messages.
