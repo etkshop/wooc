@@ -379,7 +379,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1162,6 +1162,18 @@ fn cached_mail_page(host:String,port:u16,login:String,folder:String,cursor:Optio
         last=Some(MailPageCursor{validity,starred,date_utc,uid});
     }
     Ok(MailPage{items,next_cursor:if has_more{last}else{None}})
+}
+
+#[derive(Serialize)]
+struct MailFolderCount { folder:String, total:i64, unread:i64 }
+
+#[tauri::command]
+fn cached_mail_counts(host:String,port:u16,login:String,app_handle:tauri::AppHandle)->Result<Vec<MailFolderCount>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let account=serde_json::json!([host,port,login]).to_string();
+    let mut stmt=db.prepare("SELECT h.folder,COUNT(*),SUM(CASE WHEN json_extract(h.payload,'$.unread')=1 THEN 1 ELSE 0 END) FROM headers h JOIN (SELECT folder,MAX(validity) AS validity FROM headers WHERE account=?1 GROUP BY folder) v ON h.folder=v.folder AND h.validity=v.validity WHERE h.account=?1 GROUP BY h.folder ORDER BY h.folder").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![account],|r|Ok(MailFolderCount{folder:r.get(0)?,total:r.get(1)?,unread:r.get(2)?})).map_err(|e|e.to_string())?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
 
 fn thread_ids(value: &str) -> Vec<String> {
