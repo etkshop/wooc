@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { Search, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
@@ -200,13 +200,36 @@ export default function EmailList({
     return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
   },[onMove]);
   const searching = !!search.trim();
-  const groups = [
-    "Важные",
-    "Сегодня",
-    "Вчера",
-    "На этой неделе",
-    "Ранее",
-  ];
+  const viewport=useRef<HTMLDivElement>(null);
+  const [scrollTop,setScrollTop]=useState(0);
+  const [viewportHeight,setViewportHeight]=useState(600);
+  const rowHeight=searching?128:108;
+  const rows=useMemo(()=>{
+    const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
+    let top=0;
+    for(const group of ["Важные","Сегодня","Вчера","На этой неделе","Ранее"]){
+      const items=emails.filter(e=>group==="Важные"?e.starred:!e.starred&&e.group===group);
+      if(!items.length)continue;
+      result.push({kind:"group",name:group,top,height:30});top+=30;
+      for(const email of items){result.push({kind:"email",email,top,height:rowHeight});top+=rowHeight;}
+    }
+    return {items:result,height:top};
+  },[emails,rowHeight]);
+  useEffect(()=>{
+    const el=viewport.current;if(!el)return;
+    const observer=new ResizeObserver(()=>setViewportHeight(el.clientHeight));
+    observer.observe(el);setViewportHeight(el.clientHeight);
+    return()=>observer.disconnect();
+  },[]);
+  useEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
+  useEffect(()=>{
+    const el=viewport.current;if(!el||selectedId===null)return;
+    const row=rows.items.find(r=>r.kind==="email"&&r.email.id===selectedId);
+    if(!row)return;
+    if(row.top<el.scrollTop)el.scrollTop=row.top;
+    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
+  },[selectedId,folder]);
+  const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
 
   return (
     <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
@@ -240,7 +263,7 @@ export default function EmailList({
       </div>
 
       {/* Письма */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={viewport} onScroll={e=>setScrollTop(e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto">
         {emails.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
             <Inbox size={30} strokeWidth={1.3} />
@@ -248,27 +271,16 @@ export default function EmailList({
           </div>
         )}
 
-        {groups.map((group) => {
-          const items = emails.filter((email) =>
-            group === "Важные"
-              ? email.starred
-              : !email.starred && email.group === group
-          );
-
-          if (!items.length) return null;
-
-          return (
-            <div key={group}>
-              <div className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--list)] px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
-                {group}
-              </div>
-
-              {items.map((email) => {
+        <div className="relative" style={{height:rows.height}}>
+          {visible.map(row=>{
+            if(row.kind==="group")return <div key={row.name} style={{position:"absolute",top:row.top,height:row.height,left:0,right:0}} className="border-b border-[var(--border)] bg-[var(--list)] px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">{row.name}</div>;
+            const email=row.email;
                 const selected = selectedId === email.id;
 
                 return (
                   <div
                     key={email.id}
+                    style={{position:"absolute",top:row.top,height:row.height,left:0,right:0,overflow:"hidden"}}
                     draggable={false}
                     onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
@@ -382,10 +394,8 @@ export default function EmailList({
                     </div>
                   </div>
                 );
-              })}
-            </div>
-          );
-        })}
+          })}
+        </div>
       </div>
 
       {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
