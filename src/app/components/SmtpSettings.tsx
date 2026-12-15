@@ -2,8 +2,8 @@
 import {useEffect,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import type {ImapConfig} from "./ConnectModal";
-type Config={host:string;port:number;login:string;security:"tls"|"starttls"};
-export default function SmtpSettings({account}:{account:ImapConfig}){
+type Config={host:string;port:number;login:string;security:"tls"|"starttls";sent_mode?:"server"|"client";sent_folder?:string};
+export default function SmtpSettings({account,folders}:{account:ImapConfig;folders:{name:string;attributes:string[]}[]}){
  const key="smtp:"+JSON.stringify([account.host,account.port,account.login]);
  const [config,setConfig]=useState<Config>({host:"",port:465,login:account.login,security:"tls"});
  const [password,setPassword]=useState("");
@@ -28,6 +28,8 @@ export default function SmtpSettings({account}:{account:ImapConfig}){
  <label className="text-xs">Порт<input type="number" min={1} max={65535} className={field} value={config.port} onChange={e=>setConfig(c=>({...c,port:Number(e.target.value)}))}/></label>
  <label className="col-span-2 text-xs">Логин<input className={field} value={config.login} onChange={e=>setConfig(c=>({...c,login:e.target.value}))}/></label>
  <label className="col-span-2 text-xs">Пароль<input type="password" autoComplete="new-password" className={field} value={password} onChange={e=>setPassword(e.target.value)} placeholder="Сохранённый пароль или пароль IMAP"/></label>
+ <label className="col-span-2 text-xs">Сохранение отправленных<select className={field} value={config.sent_mode??"server"} onChange={e=>setConfig(c=>({...c,sent_mode:e.target.value as "server"|"client"}))}><option value="server">Почтовый сервер сохраняет сам</option><option value="client">Сохраняет Barabachka (IMAP APPEND)</option></select></label>
+ <label className="col-span-2 text-xs">Папка отправленных<select className={field} value={config.sent_folder??""} onChange={e=>setConfig(c=>({...c,sent_folder:e.target.value}))}><option value="">Автоматически (Sent)</option>{folders.filter(f=>!f.attributes.some(a=>/trash|junk|noselect/i.test(a))).map(f=><option key={f.name} value={f.name}>{f.name}</option>)}</select></label>
  <div className="col-span-2 flex flex-wrap gap-2"><button disabled={!valid||busy} onClick={()=>void run(false)} className="rounded border border-[var(--border)] px-3 py-2 text-xs">Проверить</button><button disabled={!valid||busy} onClick={()=>void run(true)} className="rounded bg-[var(--accent)] px-3 py-2 text-xs text-white">Проверить и сохранить</button></div>
  </fieldset>{busy&&<p className="mt-2 text-xs">Проверка SMTP…</p>}{notice&&<p role="status" className="mt-2 text-xs">{notice}</p>}{error&&<p role="alert" className="mt-2 text-xs text-red-500">{error}</p>}</details>;
 }
