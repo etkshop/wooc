@@ -370,18 +370,21 @@ export default function MailPage() {
   const reloadPages=pages.reload;
   const refreshPages=pages.refresh;
   useEffect(()=>{
-    if(!pageEnabled||searchQuery)return;
+    if(!pageEnabled)return;
     let timer:number|undefined;
     let disposed=false;
     const unlisteners:(()=>void)[]=[];
-    const schedule=({payload}:{payload:{account:string;folder:string}})=>{
+    const schedule=({payload}:{payload:{account:string;folder:string}},urgent=false)=>{
       const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
-      if(!job||!pageTarget)return;
-      if(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name)return;
-      if(disposed||timer!==undefined)return;
-      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},10000);
+      if(!job||(!pageTarget&&!searchQuery))return;
+      if(searchQuery&&!urgent)return;
+      if(!searchQuery&&pageTarget&&(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name))return;
+      if(disposed)return;
+      if(timer!==undefined){if(!urgent)return;window.clearTimeout(timer);}
+      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},urgent?250:10000);
     };
-    void listen<{account:string;folder:string}>("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
+    void listen<{account:string;folder:string}>("new-email",event=>schedule(event)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
+    void listen<{account:string;folder:string}>("mail-locations-changed",event=>schedule(event,true)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
   },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
