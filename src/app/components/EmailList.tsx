@@ -162,6 +162,7 @@ interface EmailListProps {
   onSearch: (value: string) => void;
   onSelect: (email: Email) => void;
   onStar: (id: number) => void;
+  onUnread: (id: number) => void;
 }
 
 export default function EmailList({
@@ -174,6 +175,7 @@ export default function EmailList({
   onSearch,
   onSelect,
   onStar,
+  onUnread,
 }: EmailListProps) {
   const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
   useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
@@ -380,7 +382,7 @@ export default function EmailList({
 
       {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
       {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
-        <div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
+        <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button><div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
         {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-white/10" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">
