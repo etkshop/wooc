@@ -448,10 +448,10 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let mut seen = HashSet::new();
         let account_key = serde_json::json!([host, port, login]).to_string();
         let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
+        let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
         match cached_headers(&db_path, &account_key, &folder) {
             Ok(items) => for mut item in items {
-                let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-                if item.thread_metadata_version >= 3 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some() && has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false))) { seen.insert((item.validity, item.uid)); }
+                if item.thread_metadata_version >= 3 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
                 item.account = task_token.clone();
                 let _ = app_handle.emit("new-email", item);
             },
@@ -509,6 +509,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let report=|completed:usize| { let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
                     pending.truncate(25);
+                    let mut batch_count=0usize;
                     for uid in pending {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
@@ -536,7 +537,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             }
                             save_header(&db_path, &account_key, &payload)?;
                             if let Some(raw)=item.body() {
-                                if folder_keeps_content(&db_path,&account_key,&folder)? {
+                                if keep_content && folder_keeps_content(&db_path,&account_key,&folder)? {
                                     save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
                                 }
                                 if let Ok(parsed)=mailparse::parse_mail(raw) {
@@ -581,9 +582,11 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
                             completed+=1;
-                            report(completed);
+                            batch_count+=1;
+                            if completed==total || batch_count%5==0 { report(completed); }
                         }
                     }
+                    if batch_count%5!=0 && completed!=total { report(completed); }
                     if background {
                         let _ = session.logout().await;
                         return Ok(());
