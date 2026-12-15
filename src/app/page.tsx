@@ -1,6 +1,8 @@
 "use client";
 import OutgoingJournal from "./components/OutgoingJournal";
-import { fetchFolderCounts } from "./mailPages";
+import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
+import type { FolderCursor, InboxCursor } from "./mailPages";
+import { useMailPages } from "./useMailPages";
 
 import {
   useState,
@@ -308,6 +310,35 @@ export default function MailPage() {
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
 
+  type PageEntry={login:string;header:IncomingHeader};
+  type PageCursor=FolderCursor|InboxCursor;
+  const pageTarget=useMemo(()=>{
+    if(folder==="all-inbox")return {kind:"all" as const};
+    let login:string|undefined,name="INBOX";
+    if(folder.startsWith("account:"))login=folder.slice(8);
+    else if(folder.startsWith("mailbox:")){[login,name]=JSON.parse(folder.slice(8)) as [string,string];}
+    else if(folder==="inbox")login=session?.login;
+    const owner=savedAccounts.find(a=>a.login===login);
+    return owner?{kind:"folder" as const,owner,name}:null;
+  },[folder,session?.login,savedAccounts]);
+  const pageEnabled=!!pageTarget&&!search.trim()&&!debouncedSearch.trim();
+  const pageKey=JSON.stringify([pageEnabled,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
+  const pages=useMailPages<PageEntry,PageCursor>(pageKey,async cursor=>{
+    if(!pageEnabled||!pageTarget)return {items:[],next_cursor:null};
+    if(pageTarget.kind==="all")return fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
+    const result=await fetchFolderPage<IncomingHeader>(pageTarget.owner,pageTarget.name,cursor as FolderCursor|null);
+    return {items:result.items.map(header=>({login:pageTarget.owner.login,header})),next_cursor:result.next_cursor};
+  },item=>JSON.stringify([item.login,item.header.folder,item.header.validity,item.header.uid]));
+  useEffect(()=>{
+    if(!pageEnabled||!pages.items.length)return;
+    const candidates=pages.items.map(({login,header})=>fromHeader(header,login,--nextId.current));
+    setEmails(old=>{
+      const keys=new Set(old.filter(e=>e.remote).map(e=>JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid])));
+      const additions=candidates.filter(e=>{const key=JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(keys.has(key))return false;keys.add(key);return true;});
+      return additions.length?[...old,...additions]:old;
+    });
+  },[pageEnabled,pages.items]);
+  const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
 
@@ -336,6 +367,8 @@ export default function MailPage() {
         return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
       });
   }, [emails, folder, debouncedSearch, session, searchMatches]);
+
+  const visibleEmails=pageEnabled&&!pages.error?filteredEmails.filter(e=>!e.remote||pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))):filteredEmails;
 
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
@@ -860,7 +893,8 @@ export default function MailPage() {
               >
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
-                  emails={filteredEmails}
+                  emails={visibleEmails}
+                  pagination={pageEnabled?{hasMore:pages.hasMore,loading:pages.loading,error:pages.error,loadMore:pages.loadMore}:undefined}
                   folders={remoteFolders}
                   onMove={handleMove}
                   folder={folder}
