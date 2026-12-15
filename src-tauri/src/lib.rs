@@ -379,7 +379,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1333,6 +1333,127 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
     };
     Ok(results)
 }
+
+#[tauri::command]
+fn contact_history_page(accounts:Vec<MailPageAccount>,address:String,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let size=limit.unwrap_or(100).clamp(1,500) as usize;
+    let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
+    let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
+    let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND (lower(trim(json_extract(h.payload,'$.address')))=lower(trim(?2)) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(trim(value))=lower(trim(?2))) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(trim(value))=lower(trim(?2)))) AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7)) ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map(params![keys_json,address,cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
+    let mut items=Vec::new();let mut last=None;let mut more=false;
+    for row in rows{
+        let (payload,account_key,folder,validity,uid,starred,date_utc)=row.map_err(|e|e.to_string())?;
+        if items.len()==size{more=true;break;}
+        let mut header:Incoming=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+        header.preview.clear();
+        let login=logins.get(&account_key).cloned().ok_or("Unknown cached account")?;
+        items.push(UnifiedMailItem{account_key:account_key.clone(),login,header});
+        last=Some(UnifiedMailCursor{starred,date_utc,account_key,folder,validity,uid});
+    }
+    Ok(UnifiedMailPage{items,next_cursor:if more{last}else{None}})
+}
+
+// Only explicitly selected processing folders may persist full MIME messages.
+fn index_remote_parts(tx: &rusqlite::Transaction<'_>, account: &str, folder: &str, validity: u32, uid: u32, section: &str, part: &imap_proto::BodyStructure<'_>) -> Result<(), String> {
+    use imap_proto::{BodyStructure, ContentEncoding};
+    fn param<'a>(params: &'a imap_proto::BodyParams<'_>, key: &str) -> Option<&'a str> {
+        params.as_ref()?.iter().find(|(k,_)| k.eq_ignore_ascii_case(key)).map(|(_,v)|v.as_ref())
+    }
+    let (common, other) = match part {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (i, child) in bodies.iter().enumerate() {
+                let next = if section.is_empty() { (i+1).to_string() } else { format!("{section}.{}",i+1) };
+                index_remote_parts(tx,account,folder,validity,uid,&next,child)?;
+            }
+            return Ok(());
+        }
+        BodyStructure::Basic { common, other, .. } | BodyStructure::Text { common, other, .. } | BodyStructure::Message { common, other, .. } => (common,other),
+    };
+    let section = if section.is_empty() { "1" } else { section };
+    let filename = common.disposition.as_ref().and_then(|d|param(&d.params,"filename")).or_else(||param(&common.ty.params,"name")).map(decode_filename);
+    let disposition = common.disposition.as_ref().map(|d|d.ty.as_ref());
+    let attachment = filename.is_some() || disposition.is_some_and(|d|d.eq_ignore_ascii_case("attachment")) || matches!(part,BodyStructure::Message { .. });
+    let encoding = match &other.transfer_encoding {
+        ContentEncoding::SevenBit => "7bit", ContentEncoding::EightBit => "8bit", ContentEncoding::Binary => "binary", ContentEncoding::Base64 => "base64", ContentEncoding::QuotedPrintable => "quoted-printable", ContentEncoding::Other(v) => v.as_ref(),
+    };
+    let mime_type = format!("{}/{}",common.ty.ty,common.ty.subtype).to_ascii_lowercase();
+    tx.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,transfer_encoding,charset,encoded_size,is_attachment) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",params![account,folder,validity,uid,section,mime_type,filename,disposition,encoding,param(&common.ty.params,"charset"),other.octets,attachment]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, structure: &imap_proto::BodyStructure<'_>) -> Result<(), String> {
+    let mut db = open_cache(path)?;
+    let tx = db.transaction().map_err(|e|e.to_string())?;
+    tx.execute("DELETE FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
+    index_remote_parts(&tx,account,folder,validity,uid,"",structure)?;
+    tx.execute("INSERT OR REPLACE INTO remote_message_structure(account,folder,validity,uid,structure) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,"indexed-v1"]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
+}
+fn has_remote_index(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<bool,String> {
+    let db=open_cache(path)?;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM remote_message_structure WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND structure='indexed-v1')",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
+}
+
+fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
+    let db = open_cache(path)?;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2 AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
+}
+
+fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
+    let mut db = open_cache(path)?;
+    let ids = {
+        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+    };
+    for id in ids {
+        if let Err(error) = process_mime(&mut db, &id) {
+            db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_attachments(part: &mailparse::ParsedMail<'_>, path: &str, tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), String> {
+    let disposition = part.get_content_disposition();
+    let filename = disposition.params.get("filename").or_else(|| part.ctype.params.get("name"));
+    if filename.is_some() || disposition.disposition == mailparse::DispositionType::Attachment {
+        let bytes = part.get_body_raw().map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
+            params![id,path,decode_filename(filename.map(String::as_str).unwrap_or("attachment")),part.ctype.mimetype,bytes]).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    for (index, child) in part.subparts.iter().enumerate() {
+        collect_attachments(child, &format!("{path}.{}", index+1), tx, id)?;
+    }
+    Ok(())
+}
+
+fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
+    if done { return Ok(()); }
+    let raw: Vec<u8> = tx.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let parsed = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
+    collect_attachments(&parsed, "1", &tx, id)?;
+    tx.execute("UPDATE processing_jobs SET status='completed',error=NULL,attempts=attempts+1 WHERE message_id=?1 AND kind='mime' AND version=1", [id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+// Presentation-only filtering: preserve all original MIME parts in storage.
+fn inline_image_paths(part: &mailparse::ParsedMail<'_>, path: &str, paths: &mut HashSet<String>) {
+    if part.ctype.mimetype.to_ascii_lowercase().starts_with("image/")
+        && part.get_content_disposition().disposition == mailparse::DispositionType::Inline
+        && part.headers.iter().any(|h| h.get_key().eq_ignore_ascii_case("Content-ID") && !h.get_value().trim().is_empty()) {
+        paths.insert(path.to_owned());
+    }
+    for (index, child) in part.subparts.iter().enumerate() {
+        inline_image_paths(child, &format!("{path}.{}", index+1), paths);
+    }
+}
+
 
 #[tauri::command]
 fn search_cache_page(accounts:Vec<MailPageAccount>,query:String,cursor:Option<UnifiedMailCursor>,limit:Option<u32>,app_handle:tauri::AppHandle)->Result<UnifiedMailPage,String>{
