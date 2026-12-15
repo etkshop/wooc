@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import type { Email } from "./EmailList";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import { folderName } from "./folderNames";
@@ -64,25 +64,8 @@ export default function EmailView({
   };
   const [moveOpen,setMoveOpen]=useState(false);
   useEffect(()=>setMoveOpen(false),[email?.id]);
-  const [textMode, setTextMode] = useState(compact && !!email?.body);
-  useEffect(() => { setTextMode(compact && !!email?.body); }, [email?.id,compact]);
-  const htmlFrame=useRef<HTMLIFrameElement>(null);
-  const frameObserver=useRef<ResizeObserver|null>(null);
-  useEffect(()=>()=>frameObserver.current?.disconnect(),[]);
-  function resizeHtmlFrame(){
-    frameObserver.current?.disconnect();
-    const frame=htmlFrame.current;
-    if(!frame||!compact)return;
-    try{
-      const doc=frame.contentDocument;
-      if(!doc?.body)return;
-      const resize=()=>{frame.style.height=Math.max(48,doc.body.scrollHeight+4)+"px";};
-      resize();
-      const observer=new ResizeObserver(resize);
-      observer.observe(doc.body);
-      frameObserver.current=observer;
-    }catch{frame.style.height="65vh";}
-  }
+  const [textMode, setTextMode] = useState(compact);
+  useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
   const [showQuote,setShowQuote]=useState(false);
   const [showSignature,setShowSignature]=useState(false);
   useEffect(()=>setShowSignature(false),[email?.id]);
@@ -256,7 +239,7 @@ export default function EmailView({
           </>}
           <div className={`max-w-[720px] whitespace-pre-wrap [overflow-wrap:anywhere] ${compact?"py-3":"py-8"} text-[15px] leading-7 text-zinc-300`}>
             {email.html && <button className="mb-3 block text-xs text-blue-400" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
-            {email.html && !textMode ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button><button className="ml-4 text-xs text-blue-400" onClick={()=>setShowSignature(v=>!v)}>{showSignature?"Скрыть подпись":"Показать подпись"}</button></div><iframe title="HTML письма" ref={htmlFrame} onLoad={resizeHtmlFrame} sandbox={compact?"allow-same-origin":""} referrerPolicy="no-referrer" className={`${compact?"h-12":"h-[65vh]"} w-full rounded bg-[#111216]`} srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + (compact&&!showSignature?`<style>.moz-signature,.gmail_signature,[data-smartmail="gmail_signature"],#Signature,.yandex-signature,.mailru-signature{display:none!important}</style>`:"") + `<style>html,body{color-scheme:dark;background:#111216!important;color:#d4d4d8!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:#93b4ff!important;} img{max-width:100%;height:auto;} table{max-width:100%;overflow-wrap:anywhere;} body{overflow-wrap:anywhere;} td,th{border-color:#52525b!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";if(!compact)return body;const blocks=email.segments?.map(segment=>({kind:segment.kind,lines:[segment.text]}))??[{kind:"body" as const,lines:[body]}];return <>{blocks.map((block,i)=>block.kind==="body"?<span key={i}>{block.lines.join("\n")+"\n"}</span>:<div key={i} className="my-2"><button className="text-xs text-blue-400" onClick={()=>block.kind==="quote"?setShowQuote(v=>!v):setShowSignature(v=>!v)}>{block.kind==="quote"?(showQuote?"Скрыть цитату":"Показать цитату"):(showSignature?"Скрыть подпись":"Показать подпись")}</button>{(block.kind==="quote"?showQuote:showSignature)&&<div className="mt-2 border-l border-zinc-700 pl-3 text-zinc-400">{block.lines.join("\n")}</div>}</div>)}</>;})()}
+            {email.html && (!textMode || !email.body.trim()) ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button><button className="ml-4 text-xs text-blue-400" onClick={()=>setShowSignature(v=>!v)}>{showSignature?"Скрыть подпись":"Показать подпись"}</button></div><iframe title="HTML письма" sandbox="" referrerPolicy="no-referrer" className="h-[65vh] w-full rounded bg-[#111216]" srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + (compact&&!showSignature?`<style>.moz-signature,.gmail_signature,[data-smartmail="gmail_signature"],#Signature,.yandex-signature,.mailru-signature{display:none!important}</style>`:"") + `<style>html,body{color-scheme:dark;background:#111216!important;color:#d4d4d8!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:#93b4ff!important;} img{max-width:100%;height:auto;} table{max-width:100%;overflow-wrap:anywhere;} body{overflow-wrap:anywhere;} td,th{border-color:#52525b!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";if(!compact)return body;const blocks=email.segments?.map(segment=>({kind:segment.kind,lines:[segment.text]}))??[{kind:"body" as const,lines:[body]}];return <>{blocks.map((block,i)=>block.kind==="body"?<span key={i}>{block.lines.join("\n")+"\n"}</span>:<div key={i} className="my-2"><button className="text-xs text-blue-400" onClick={()=>block.kind==="quote"?setShowQuote(v=>!v):setShowSignature(v=>!v)}>{block.kind==="quote"?(showQuote?"Скрыть цитату":"Показать цитату"):(showSignature?"Скрыть подпись":"Показать подпись")}</button>{(block.kind==="quote"?showQuote:showSignature)&&<div className="mt-2 border-l border-zinc-700 pl-3 text-zinc-400">{block.lines.join("\n")}</div>}</div>)}</>;})()}
           </div>
 
           {email.attachmentError && <p className="mb-4 text-sm text-amber-400">Не удалось обработать вложения. Откройте письмо повторно.</p>}
