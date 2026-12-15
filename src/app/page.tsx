@@ -310,7 +310,10 @@ export default function MailPage() {
     const owner = savedAccounts.find(a=>a.login===email.account);
     if (email.remote && owner) {
       void invoke<{text: string; html: string | null}>("read_email", {...owner, ...email.remote}).then(body => {
-        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, preview: body.text.slice(0,160)} : item));
+        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, segments:undefined, preview: body.text.slice(0,160)} : item));
+        void invoke<NonNullable<Email["segments"]>>("cached_mail_segments",{host:owner.host,port:owner.port,login:owner.login,...email.remote}).then(segments=>{
+          setEmails(previous=>previous.map(item=>item.id===email.id&&item.body===body.text?{...item,segments}:item));
+        }).catch(console.error);
         return invoke<NonNullable<Email["attachments"]>>("list_attachments", {host:owner.host,port:owner.port,login:owner.login,...email.remote}).then(attachments => {
           setEmails(previous => previous.map(item => item.id === email.id ? {...item, attachments, attachment:attachments.length>0, attachmentError:false} : item));
         }).catch(() => {
