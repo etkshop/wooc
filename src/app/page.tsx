@@ -470,6 +470,32 @@ export default function MailPage() {
   const [inlineReplies,setInlineReplies]=useState<Record<number,Draft>>({});
   const [inlineError,setInlineError]=useState("");
   const [inlineSaving,setInlineSaving]=useState(false);
+  const inlineSendLock=useRef(false);
+  const [inlineAccount,setInlineAccount]=useState("");
+  const [inlineOperations,setInlineOperations]=useState<Record<number,string>>({});
+  const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
+  async function sendInline(email:Email,draft:Draft){
+    if(inlineSendLock.current||inlineOperations[email.id])return;
+    const account=accounts.find(a=>JSON.stringify([a.host,a.port,a.login])===inlineAccount);
+    if(!account){setInlineError("Выберите аккаунт отправителя");return;}
+    if(!window.confirm("Отправить письмо получателю "+draft.to+"?"))return;
+    inlineSendLock.current=true;setInlineSaving(true);setInlineError("");
+    const operationId=crypto.randomUUID();
+    setInlineOperations(old=>({...old,[email.id]:operationId}));
+    try{
+      const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
+      const references=[email.references,email.messageId].filter(Boolean).join(" ");
+      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
+      setInlineStatuses(old=>({...old,[email.id]:status}));
+      if(status==="accepted"||status==="synced"){closeInline(email.id);}
+    }catch(e){setInlineStatuses(old=>({...old,[email.id]:"uncertain"}));setInlineError("Отправка не подтверждена: "+String(e));}
+    finally{inlineSendLock.current=false;setInlineSaving(false);}
+  }
+  async function checkInline(email:Email){
+    const operationId=inlineOperations[email.id];if(!operationId)return;
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted")closeInline(email.id);}
+    catch(e){setInlineError(String(e));}
+  }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
     const forward=mode==="forward";
     const draft:Draft={to:forward?"":email.address,cc:"",bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
@@ -761,10 +787,11 @@ export default function MailPage() {
                 />
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
-                  {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
+                  {inlineStatuses[selectedEmail.id]&&<div className="mb-2 text-xs" role="status">{["accepted","synced"].includes(inlineStatuses[selectedEmail.id])?"Письмо принято сервером":"Результат отправки не подтверждён. Не отправляйте повторно."}<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button></div>}{!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving}/><button disabled={inlineSaving} className="text-xs text-[var(--accent)]" onClick={()=>{setInitialDraft(inlineDraft);setComposeOpen(true);}}>Развернуть</button></div>
+                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>setInlineAccount(e.target.value)}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
                     <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving}/>
-                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={async()=>{const id=selectedEmail.id;setInlineSaving(true);setInlineError("");try{await handleSaveDraft(inlineDraft,true);closeInline(id);}catch(e){setInlineError(String(e));}finally{setInlineSaving(false);}}}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving} className="text-xs text-[var(--muted)]" onClick={()=>{if(!inlineDraft.body.trim()||window.confirm("Закрыть редактор без сохранения?"))closeInline(selectedEmail.id);}}>Закрыть</button><span className="text-xs text-[var(--muted)]">Локальный черновик</span></div>
+                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={async()=>{const id=selectedEmail.id;setInlineSaving(true);setInlineError("");try{await handleSaveDraft(inlineDraft,true);closeInline(id);}catch(e){setInlineError(String(e));}finally{setInlineSaving(false);}}}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving} className="text-xs text-[var(--muted)]" onClick={()=>{if(!inlineDraft.body.trim()||window.confirm("Закрыть редактор без сохранения?"))closeInline(selectedEmail.id);}}>Закрыть</button><span className="text-xs text-[var(--muted)]">Локальный черновик</span></div>
                     {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
                   </div>}
                 </div>}
