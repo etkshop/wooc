@@ -125,10 +125,6 @@ export default function MailPage() {
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [searchRefresh,setSearchRefresh]=useState(0);
-  useEffect(()=>{if(!debouncedSearch.trim())return;const timer=window.setInterval(()=>setSearchRefresh(v=>v+1),5000);return()=>window.clearInterval(timer);},[debouncedSearch]);
-  const [searchMatches,setSearchMatches]=useState<{query:string;keys:Set<string>}|null>(null);
-  useEffect(()=>{let active=true;const query=debouncedSearch.trim();if(!query){setSearchMatches(null);return;}void Promise.all(savedAccounts.map(async ({host,port,login})=>{try{const rows=await invoke<IncomingHeader[]>("search_cache",{host,port,login,query});return rows.map(h=>({login,h}));}catch(error){console.error("Search failed for account",login,error);return [];}})).then(rows=>{if(active){const matches=rows.flat();setSearchMatches({query,keys:new Set(matches.map(({login,h})=>JSON.stringify([login,h.folder,h.validity,h.uid])))});const additions=matches.map(({login,h})=>fromHeader(h,login,++nextId.current));setEmails(old=>{const keys=new Set(old.filter(e=>e.remote).map(e=>JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid])));return [...old,...additions.filter(e=>{const key=JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(keys.has(key))return false;keys.add(key);return true;})];});}}).catch(console.error);return()=>{active=false;};},[debouncedSearch,savedAccounts,searchRefresh]);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [initialDraft, setInitialDraft] =
@@ -321,9 +317,11 @@ export default function MailPage() {
     const owner=savedAccounts.find(a=>a.login===login);
     return owner?{kind:"folder" as const,owner,name}:null;
   },[folder,session?.login,savedAccounts]);
-  const pageEnabled=!!pageTarget&&!search.trim()&&!debouncedSearch.trim();
-  const pageKey=JSON.stringify([pageEnabled,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
+  const searchQuery=debouncedSearch.trim();
+  const pageEnabled=!!searchQuery||!!pageTarget&&!search.trim();
+  const pageKey=JSON.stringify([pageEnabled,searchQuery,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
   const pages=useMailPages<PageEntry,PageCursor>(pageKey,async cursor=>{
+    if(searchQuery)return invoke<import("./mailPages").Page<PageEntry,InboxCursor>>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,cursor,limit:100});
     if(!pageEnabled||!pageTarget)return {items:[],next_cursor:null};
     if(pageTarget.kind==="all")return fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
     const result=await fetchFolderPage<IncomingHeader>(pageTarget.owner,pageTarget.name,cursor as FolderCursor|null);
@@ -340,7 +338,7 @@ export default function MailPage() {
   },[pageEnabled,pages.items]);
   const reloadPages=pages.reload;
   useEffect(()=>{
-    if(!pageEnabled)return;
+    if(!pageEnabled||searchQuery)return;
     let timer:number|undefined;
     let disposed=false;
     const unlisteners:(()=>void)[]=[];
@@ -353,7 +351,7 @@ export default function MailPage() {
     };
     void listen<{account:string;folder:string}>("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
-  },[pageEnabled,pageKey,reloadPages,pageTarget]);
+  },[pageEnabled,pageKey,reloadPages,pageTarget,searchQuery]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -362,7 +360,7 @@ export default function MailPage() {
       .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
-        if(email.remote&&searchMatches?.query===debouncedSearch.trim()&&searchMatches.keys.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid])))return true;
+        if(email.remote)return pageLocations.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid]));
 
         return [
           email.sender,
@@ -382,7 +380,7 @@ export default function MailPage() {
         const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
         return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
       });
-  }, [emails, folder, debouncedSearch, session, searchMatches]);
+  }, [emails, folder, debouncedSearch, session, pageLocations]);
 
   const visibleEmails=pageEnabled&&!pages.error?filteredEmails.filter(e=>!e.remote||pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))):filteredEmails;
 
