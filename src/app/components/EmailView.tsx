@@ -2,6 +2,7 @@
 
 import {
   MailOpen,
+  Mail,
   Paperclip,
   Download,
   Eye,
@@ -36,6 +37,7 @@ interface EmailViewProps {
   folders: RemoteFolder[];
   onExportRemote: (email: Email, section: string, preview?: boolean) => Promise<boolean>;
   onStar: (id: number) => void;
+  onUnread: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
   onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
 }
@@ -51,6 +53,7 @@ export default function EmailView({
   folders,
   onExportRemote,
   onStar,
+  onUnread,
   onMove,
   onReply,
 }: EmailViewProps) {
@@ -117,7 +120,7 @@ export default function EmailView({
             <span className="flex w-full items-center gap-2 text-xs text-[var(--muted)]"><span>{folderName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>{(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}<span className="ml-auto">{expanded.has(e.id)?"Свернуть":"Раскрыть"}</span></span>
             {!expanded.has(e.id)&&<span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview||"Нет текстового превью"}</span>}
           </button>
-          {expanded.has(e.id)&&<div className="border-t border-[var(--border)]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>;})}</div>
+          {expanded.has(e.id)&&<div className="border-t border-[var(--border)]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onMove={onMove} onReply={onReply}/></div>}</article>;})}</div>
     </section>;
   }
   if (!email) {
@@ -197,6 +200,7 @@ export default function EmailView({
           <Trash2 size={18} />
         </button>
 
+        <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className={iconButton} onClick={()=>onUnread(email.id)}><Mail size={18}/></button>
         <button
           title="Важное"
           className={`${iconButton} ${
