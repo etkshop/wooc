@@ -463,7 +463,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let background = !folder.eq_ignore_ascii_case("INBOX");
         loop {
             let result: Result<(), String> = async {
-                let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await.map_err(|e| e.to_string())?) } else { None };
+                let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(1)).acquire().await.map_err(|e| e.to_string())?) } else { None };
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
                     .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
                 let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
@@ -504,12 +504,13 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     // Newest messages first. Yield between bounded batches during backfill.
                     pending.sort_unstable_by(|a,b| b.cmp(a));
-                    let backfill_remaining = pending.len() > 100;
+                    let backfill_remaining = pending.len() > 25;
                     let mut completed=total-pending.len();
                     let report=|completed:usize| { let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
-                    pending.truncate(100);
+                    pending.truncate(25);
                     for uid in pending {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
                         let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
@@ -588,7 +589,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         return Ok(());
                     }
                     if backfill_remaining {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(Duration::from_millis(750)).await;
                         continue;
                     }
                     let mut idle = session.idle();
@@ -607,7 +608,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 let _=app_handle.emit("mail-sync-progress",payload);
                 let _ = app_handle.emit("imap-listener-error", "IMAP disconnected; retrying");
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(if background {15}else{5})).await;
         }
     });
     // Tauri's runtime returns its own JoinHandle wrapper.
@@ -833,6 +834,9 @@ fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e|e.to_string())?;
+    let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if version==12{return Ok(db);}
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -895,7 +899,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS mail_body_segments(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,parser_version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,folder,validity,uid),FOREIGN KEY(account,folder,validity,uid) REFERENCES bodies(account,folder,validity,uid) ON DELETE CASCADE ON UPDATE CASCADE); INSERT OR IGNORE INTO storage_migrations VALUES(11);").map_err(|e|e.to_string())?;
     migrate_legacy_drafts(&db)?;
-    db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA user_version=12; COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
