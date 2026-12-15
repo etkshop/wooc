@@ -244,7 +244,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
                             }
-                            if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=body.text.chars().take(160).collect(); }
+                            if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=mail_preview(&body.text); }
                             save_header(&db_path,&account_key,&payload)?;
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
@@ -599,6 +599,12 @@ fn split_mail_text(text: &str) -> Vec<MailSegment> {
     result
 }
 
+fn mail_preview(text: &str) -> String {
+    split_mail_text(text).into_iter().filter(|s|s.kind=="body")
+        .map(|s|s.text).collect::<Vec<_>>().join(" ")
+        .split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+}
+
 fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, body: &MailBody) -> Result<(), String> {
     let mut db = open_cache(path)?;
     let tx=db.transaction().map_err(|e|e.to_string())?;
@@ -796,6 +802,11 @@ fn cached_mail_thread(host: String, port: u16, login: String, folder: String, va
             }
             cursor+=1;
         }
+    }
+    for item in &mut queue {
+        use rusqlite::OptionalExtension;
+        let body:Option<String>=tx.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,item.folder,item.validity,item.uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+        if let Some(body)=body.and_then(|raw|serde_json::from_str::<MailBody>(&raw).ok()) { item.preview=mail_preview(&body.text); }
     }
     tx.commit().map_err(|e|e.to_string())?;
     let mut unique=HashSet::new();
