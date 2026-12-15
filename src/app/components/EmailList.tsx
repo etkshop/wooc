@@ -249,9 +249,9 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       </div>
 
                       {searching && <p className="mt-0.5 truncate pr-7 text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
-                      <div className="flex items-center justify-end gap-2 absolute right-3 bottom-1 bg-[var(--list)] rounded group-hover:bg-[var(--hover)] group-focus-within:bg-[var(--hover)]">
+                      <div className="flex items-center justify-end gap-2 absolute right-3 bottom-1 bg-[var(--list)] rounded group-hover:bg-[var(--hover)] group-has-[:focus-visible]:bg-[var(--hover)]">
                         <div className="flex shrink-0 items-center gap-0.5">
-                          {email.remote&&<div className="items-center gap-0.5 hidden group-hover:flex group-focus-within:flex">
+                          {email.remote&&<div className="items-center gap-0.5 hidden group-hover:flex group-has-[:focus-visible]:flex">
                             <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onUnread(email.id);}}><Mail size={15}/></button>
                             <button title="Архивировать" aria-label="Архивировать" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onMove(email.id,"archive");}}><Archive size={15}/></button>
                             <button title="Переместить в папку" aria-label="Переместить в папку" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setMenu({email,x:Math.max(0,Math.min(rect.left,window.innerWidth-260)),y:Math.max(0,Math.min(rect.bottom,window.innerHeight-340))});}}><FolderInput size={15}/></button>
