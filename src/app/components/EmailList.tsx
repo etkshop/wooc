@@ -232,7 +232,7 @@ export default function EmailList({
     else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
   },[selectedId,folder]);
   useEffect(()=>{
-    if(!pagination?.hasMore||pagination.loading||pagination.error||searching)return;
+    if(!pagination?.hasMore||pagination.loading||pagination.error)return;
     if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
   },[pagination,searching,rows.height,scrollTop,viewportHeight]);
   const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
