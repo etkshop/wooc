@@ -277,6 +277,26 @@ export default function MailPage() {
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
+  const [threadResult,setThreadResult]=useState<{seed:number;keys:Set<string>}|null>(null);
+  const threadFolder=selectedEmail?.remote?.folder;
+  const threadUid=selectedEmail?.remote?.uid;
+  const threadValidity=selectedEmail?.remote?.validity;
+  const threadAccount=selectedEmail?.account;
+  useEffect(()=>{
+    setThreadResult(null);
+    if(mailView!=="dialog"||selectedId==null||threadFolder===undefined||threadUid===undefined||threadValidity===undefined)return;
+    const owner=savedAccounts.find(a=>a.login===threadAccount);
+    if(!owner)return;
+    let cancelled=false;
+    const refresh=()=>void invoke<IncomingHeader[]>("cached_mail_thread",{host:owner.host,port:owner.port,login:owner.login,folder:threadFolder,uid:threadUid,validity:threadValidity}).then(headers=>{
+      if(!cancelled)setThreadResult({seed:selectedId,keys:new Set(headers.map(h=>JSON.stringify([h.folder,h.validity,h.uid])))});
+    }).catch(()=>{if(!cancelled)setThreadResult(null);});
+    refresh();
+    const timer=window.setInterval(refresh,5000);
+    return ()=>{cancelled=true;window.clearInterval(timer);};
+  },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
+  const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))):undefined;
+
   const unreadCount = emails.filter(
     (email) => email.folder === "inbox" && email.unread
   ).length;
@@ -674,7 +694,7 @@ export default function MailPage() {
                 minSize={viewMinSize}
               >
                 <EmailView
-                  mode={mailView} onMode={setMailView} allEmails={emails} onLoad={loadMail}
+                  mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   email={selectedEmail}
                   folders={remoteFolders}
                   isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.remote?.folder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
