@@ -320,8 +320,7 @@ export default function MailPage() {
           email.sender,
           email.address,
           email.subject,
-          email.preview,
-          email.body,
+          ...(email.remote ? [] : [email.preview,email.body]),
           email.date,
         ].some((value) =>
           value.toLowerCase().includes(query)
@@ -386,11 +385,22 @@ export default function MailPage() {
     loadMail(email);
   }, [savedAccounts]);
 
+  // Bound hydrated message bodies; metadata and SQLite remain authoritative.
+  const hydratedOrder=useRef<number[]>([]);
+  function retainHydrated(id:number){
+    const order=hydratedOrder.current.filter(value=>value!==id);
+    order.push(id);
+    const evicted=new Set(order.splice(0,Math.max(0,order.length-100)));
+    hydratedOrder.current=order;
+    return evicted;
+  }
+
   function loadMail(email:Email){
     const owner = savedAccounts.find(a=>a.login===email.account);
     if (email.remote && owner) {
       void invoke<{text: string; html: string | null}>("read_email", {...owner, ...email.remote}).then(body => {
-        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, segments:undefined, preview: body.text.slice(0,160)} : item));
+        const evicted=retainHydrated(email.id);
+        setEmails(previous => previous.map(item => item.id === email.id ? {...item, body: body.text, html: body.html, segments:undefined, preview: body.text.slice(0,160)} : evicted.has(item.id)&&item.remote ? {...item,body:"Откройте письмо для загрузки.",html:undefined,segments:undefined} : item));
         void invoke<NonNullable<Email["segments"]>>("cached_mail_segments",{host:owner.host,port:owner.port,login:owner.login,...email.remote}).then(segments=>{
           setEmails(previous=>previous.map(item=>item.id===email.id&&item.body===body.text?{...item,segments,preview:segments.filter(s=>s.kind==="body").map(s=>s.text).join(" ").replace(/\s+/g," ").trim().slice(0,160)}:item));
         }).catch(console.error);
