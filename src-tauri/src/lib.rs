@@ -379,7 +379,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1332,6 +1332,28 @@ fn search_cache(host:String,port:u16,login:String,query:String,app_handle:tauri:
         rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect::<Result<Vec<Incoming>,String>>()?
     };
     Ok(results)
+}
+
+#[derive(Deserialize)]
+struct HistoryAttachmentLocation { login:String, folder:String, validity:u32, uid:u32 }
+
+#[derive(Serialize)]
+struct HistoryAttachmentEntry { login:String, folder:String, validity:u32, uid:u32, files:Vec<AttachmentInfo> }
+
+// Metadata only: do not parse MIME, fetch remote data or read attachment content.
+#[tauri::command]
+fn contact_history_attachments(accounts:Vec<MailPageAccount>,locations:Vec<HistoryAttachmentLocation>,app_handle:tauri::AppHandle)->Result<Vec<HistoryAttachmentEntry>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
+    let mut result=Vec::new();
+    for location in locations.into_iter().take(100){
+        let Some(account)=accounts.iter().find(|a|a.login==location.login) else {continue};
+        let key=serde_json::json!([account.host,account.port,account.login]).to_string();
+        let rows=stmt.query_map(params![key,location.folder,location.validity,location.uid],|r|Ok(AttachmentInfo{id:None,section:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,stored:false})).map_err(|e|e.to_string())?;
+        let files=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        result.push(HistoryAttachmentEntry{login:location.login,folder:location.folder,validity:location.validity,uid:location.uid,files});
+    }
+    Ok(result)
 }
 
 #[tauri::command]
