@@ -1,5 +1,43 @@
 mod inn;
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct StoredDraft {
+    id: String,
+    account_key: Option<String>,
+    draft: OutgoingDraft,
+    updated_at: i64,
+    operation_id: Option<String>,
+}
+#[tauri::command]
+fn save_outgoing_draft(id:String, account_key:Option<String>, draft:OutgoingDraft, app_handle:tauri::AppHandle)->Result<(),String>{
+    if id.trim().is_empty(){return Err("Draft ID required".into());}
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let payload=serde_json::to_string(&draft).map_err(|e|e.to_string())?;
+    let changed=db.execute("INSERT INTO outgoing_drafts(id,account_key,payload,updated_at) VALUES(?1,?2,?3,unixepoch()) ON CONFLICT(id) DO UPDATE SET account_key=excluded.account_key,payload=excluded.payload,updated_at=excluded.updated_at WHERE outgoing_drafts.operation_id IS NULL",params![id,account_key,payload]).map_err(|e|e.to_string())?;
+    if changed==0{return Err("Draft is linked to a submission".into());}
+    Ok(())
+}
+#[tauri::command]
+fn list_outgoing_drafts(app_handle:tauri::AppHandle)->Result<Vec<StoredDraft>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT id,account_key,payload,updated_at,operation_id FROM outgoing_drafts ORDER BY updated_at DESC,id").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<String>>(4)?))).map_err(|e|e.to_string())?;
+    let mut result=Vec::new();
+    for row in rows {
+        let (id,account_key,payload,updated_at,operation_id)=row.map_err(|e|e.to_string())?;
+        result.push(StoredDraft{id,account_key,draft:serde_json::from_str(&payload).map_err(|e|e.to_string())?,updated_at,operation_id});
+    }
+    Ok(result)
+}
+#[tauri::command]
+fn discard_outgoing_draft(id:String,app_handle:tauri::AppHandle)->Result<(),String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let changed=db.execute("DELETE FROM outgoing_drafts WHERE id=?1 AND operation_id IS NULL",params![id]).map_err(|e|e.to_string())?;
+    if changed==0{return Err("Draft missing or linked to submission".into());}
+    Ok(())
+}
+
+
 fn pending_outgoing_operations(app:&tauri::AppHandle)->Result<Vec<String>,String>{
     let db=open_cache(&cache_path(app)?)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);").map_err(|e|e.to_string())?;
@@ -85,7 +123,7 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
 }
 
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OutgoingDraft {
     to: Vec<String>,
     cc: Vec<String>,
@@ -244,7 +282,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -688,7 +726,7 @@ fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB NOT NULL, PRIMARY KEY(account,folder,validity,uid));
