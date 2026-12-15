@@ -21,6 +21,8 @@ import EmailList from "./components/EmailList";
 import type { Email } from "./components/EmailList";
 
 import EmailView from "./components/EmailView";
+import ContactPanel from "./components/ContactPanel";
+import { PanelRight } from "lucide-react";
 
 import ConnectModal from "./components/ConnectModal";
 import type { ImapConfig } from "./components/ConnectModal";
@@ -70,6 +72,9 @@ export default function MailPage() {
   const [syncProgress,setSyncProgress]=useState<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>([]);
   useEffect(()=>{let cancelled=false;let off:(()=>void)|undefined;void listen<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}>("mail-sync-progress",({payload})=>{if(!cancelled)setSyncProgress(old=>{const previous=old.find(x=>x.account===payload.account&&x.folder===payload.folder);return [...old.filter(x=>x.account!==payload.account||x.folder!==payload.folder),{...previous,...payload}];});}).then(fn=>{if(cancelled)fn();else off=fn;}).catch(console.error);return()=>{cancelled=true;off?.();};},[]);
   useEffect(()=>{let active=true;void invoke<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>("cached_sync_progress").then(rows=>{if(active)setSyncProgress(old=>[...old,...rows.filter(r=>!old.some(x=>x.account===r.account&&x.folder===r.folder))]);}).catch(console.error);return()=>{active=false;};},[]);
+  const [contactOpen,setContactOpen]=useState(false);
+  useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-open"}).then(v=>{if(active)setContactOpen(v==="true");}).catch(console.error);return()=>{active=false;};},[]);
+  const toggleContact=(open:boolean)=>{setContactOpen(open);void invoke("save_setting",{key:"contact-panel-open",payload:String(open)}).catch(console.error);};
   const [mailView,setMailView]=useState<"mail"|"dialog">("mail");
   const [theme,setTheme]=useState<"light"|"dark"|"system">("dark");
   useEffect(()=>{
@@ -754,6 +759,7 @@ export default function MailPage() {
                 defaultSize={panelLayout?.[2] ?? (100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize))}
                 minSize={viewMinSize}
               >
+                <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
                 <EmailView
                   mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   email={selectedEmail}
@@ -765,6 +771,7 @@ export default function MailPage() {
                   onMove={handleMove}
                   onReply={handleReply}
                 />
+                </div></div>{contactOpen&&<ContactPanel email={selectedEmail} emails={emails} onClose={()=>toggleContact(false)} onSelect={handleSelect}/>}</div>
               </Panel>
             </PanelGroup>
           ) : (
