@@ -58,7 +58,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -568,8 +568,9 @@ fn split_mail_text(text: &str) -> Vec<MailSegment> {
         let lower=trimmed.to_lowercase();
         let marker=lower.trim_matches('-').trim();
         if trimmed.starts_with("--") && trimmed.ends_with("--") && matches!(marker,"исходное письмо"|"исходное сообщение"|"original message"|"forwarded message") { quoted_tail=true; signature=false; }
-        if line.trim_end()=="--" && !quoted_tail { signature=true; }
+        if line.trim_end()=="--" { signature=true; quoted_tail=false; }
         let reply_header=(trimmed.chars().next().is_some_and(|c|c.is_ascii_digit()) && lower.ends_with("пишет:")) || (lower.starts_with("on ") && lower.ends_with(" wrote:"));
+        if reply_header { signature=false; }
         let kind=if trimmed.starts_with('>') || quoted_tail || reply_header {"quote"} else if signature {"signature"} else {"body"};
         if let Some(last)=result.last_mut().filter(|last|last.kind==kind) { last.text.push('\n');last.text.push_str(line); }
         else { result.push(MailSegment{kind:kind.into(),text:line.into()}); }
@@ -582,8 +583,25 @@ fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32,
     let tx=db.transaction().map_err(|e|e.to_string())?;
     tx.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
     let payload=serde_json::to_string(&split_mail_text(&body.text)).map_err(|e|e.to_string())?;
-    tx.execute("INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,1,?5)",params![account,folder,validity,uid,payload]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,2,?5)",params![account,folder,validity,uid,payload]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+fn cached_mail_segments(host:String,port:u16,login:String,folder:String,validity:u32,uid:u32,app_handle:tauri::AppHandle)->Result<Vec<MailSegment>,String>{
+    use rusqlite::OptionalExtension;
+    let account=serde_json::json!([host,port,login]).to_string();
+    let mut db=open_cache(&cache_path(&app_handle)?)?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let cached:Option<String>=tx.query_row("SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=2",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    if let Some(payload)=cached { return serde_json::from_str(&payload).map_err(|e|e.to_string()); }
+    let raw:String=tx.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let body:MailBody=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+    let segments=split_mail_text(&body.text);
+    let payload=serde_json::to_string(&segments).map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,2,?5)",params![account,folder,validity,uid,payload]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(segments)
 }
 
 #[tauri::command]
