@@ -71,6 +71,18 @@ export default function MailPage() {
   useEffect(()=>{let cancelled=false;let off:(()=>void)|undefined;void listen<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}>("mail-sync-progress",({payload})=>{if(!cancelled)setSyncProgress(old=>{const previous=old.find(x=>x.account===payload.account&&x.folder===payload.folder);return [...old.filter(x=>x.account!==payload.account||x.folder!==payload.folder),{...previous,...payload}];});}).then(fn=>{if(cancelled)fn();else off=fn;}).catch(console.error);return()=>{cancelled=true;off?.();};},[]);
   useEffect(()=>{let active=true;void invoke<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>("cached_sync_progress").then(rows=>{if(active)setSyncProgress(old=>[...old,...rows.filter(r=>!old.some(x=>x.account===r.account&&x.folder===r.folder))]);}).catch(console.error);return()=>{active=false;};},[]);
   const [mailView,setMailView]=useState<"mail"|"dialog">("mail");
+  const [theme,setTheme]=useState<"light"|"dark"|"system">("dark");
+  useEffect(()=>{
+    let active=true;
+    void invoke<string|null>("load_setting",{key:"interface-theme"}).then(value=>{if(active&&(value==="light"||value==="dark"||value==="system"))setTheme(value);}).catch(console.error);
+    return ()=>{active=false;};
+  },[]);
+  useEffect(()=>{
+    const media=window.matchMedia("(prefers-color-scheme: dark)");
+    const apply=()=>{document.documentElement.dataset.theme=theme==="system"?(media.matches?"dark":"light"):theme;};
+    apply();media.addEventListener("change",apply);
+    return ()=>media.removeEventListener("change",apply);
+  },[theme]);
   const [defaultView,setDefaultView]=useState<"mail"|"dialog">("mail");
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"default-mail-view"}).then(value=>{if(active){const mode=value==="dialog"?"dialog":"mail";setDefaultView(mode);setMailView(mode);}}).catch(console.error);return()=>{active=false;};},[]);
   const [settingsOpen,setSettingsOpen] = useState(false);
@@ -745,7 +757,7 @@ export default function MailPage() {
         </div>
       </div>
 
-      <SettingsModal syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
+      <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount}/>
       <ConnectModal
         open={connectOpen}
         connected={true}
