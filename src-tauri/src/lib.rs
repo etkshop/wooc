@@ -841,7 +841,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA foreign_keys=ON;").map_err(|e|e.to_string())?;
     let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if version==12{return Ok(db);}
+    if version==13{return Ok(db);}
+    if version>13{return Err("Unsupported newer cache schema".into());}
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
     CREATE TABLE IF NOT EXISTS bodies(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -904,7 +905,21 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS mail_body_segments(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,parser_version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,folder,validity,uid),FOREIGN KEY(account,folder,validity,uid) REFERENCES bodies(account,folder,validity,uid) ON DELETE CASCADE ON UPDATE CASCADE); INSERT OR IGNORE INTO storage_migrations VALUES(11);").map_err(|e|e.to_string())?;
     migrate_legacy_drafts(&db)?;
-    db.execute_batch("PRAGMA user_version=12; COMMIT;").map_err(|e| e.to_string())?;
+    let has_date:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('headers') WHERE name='date_utc')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if !has_date {
+        db.execute_batch("ALTER TABLE headers ADD COLUMN date_utc INTEGER NOT NULL DEFAULT 0;").map_err(|e|e.to_string())?;
+        let rows:Vec<(String,String,u32,u32,String)>={
+            let mut stmt=db.prepare("SELECT account,folder,validity,uid,payload FROM headers").map_err(|e|e.to_string())?;
+            let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+        };
+        for (account,folder,validity,uid,payload) in rows {
+            let item:Incoming=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+            db.execute("UPDATE headers SET date_utc=?5 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
+        }
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS headers_chronological ON headers(account,folder,validity,coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(13);").map_err(|e|e.to_string())?;
+    db.execute_batch("PRAGMA user_version=13; COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
 fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
@@ -922,7 +937,7 @@ fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<
 fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(), String> {
     let mut db = open_cache(path)?;
     let tx=db.transaction().map_err(|e|e.to_string())?;
-    tx.execute("INSERT OR REPLACE INTO headers VALUES (?1,?2,?3,?4,?5)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
     index_thread_keys(&tx,account,item)?;
     tx.commit().map_err(|e|e.to_string())
 }
@@ -1788,7 +1803,7 @@ mod persistent_processing_tests {
         process_selected_folders(&path).unwrap();
         let db=open_cache(&path).unwrap();
         let count=|table:&str| -> i64 { db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap() };
-        assert_eq!(count("storage_migrations"),12);
+        assert_eq!(count("storage_migrations"),13);
         assert_eq!(count("raw_messages"),0);
         assert_eq!(count("mail_messages"),1);
         assert_eq!(count("mail_locations"),2);
