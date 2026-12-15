@@ -448,14 +448,15 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         let mut seen = HashSet::new();
         let account_key = serde_json::json!([host, port, login]).to_string();
         let db_path = match cache_path(&app_handle) { Ok(p) => p, Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; } };
-        let keep = folder_keeps_content(&db_path,&account_key,&folder).unwrap_or(false);
-        match cached_headers(&db_path, &account_key, &folder) {
-            Ok(items) => for mut item in items {
-                if item.thread_metadata_version >= 3 && has_remote_index(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false) && (cached_body(&db_path,&account_key,&folder,item.validity,item.uid).ok().flatten().is_some()) && (!keep || has_raw(&db_path,&account_key,&folder,item.validity,item.uid).unwrap_or(false)) { seen.insert((item.validity, item.uid)); }
-                item.account = task_token.clone();
-                item.preview.clear();
-                let _ = app_handle.emit("new-email", item);
-            },
+        let initial_index = (|| -> Result<HashSet<(u32,u32)>,String> {
+            let keep = folder_keeps_content(&db_path,&account_key,&folder)?;
+            let db = open_cache(&db_path)?;
+            let mut stmt = db.prepare("SELECT h.validity,h.uid FROM headers h JOIN remote_message_structure r USING(account,folder,validity,uid) JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=?1 AND h.folder=?2 AND r.structure='indexed-v1' AND coalesce(json_extract(h.payload,'$.thread_metadata_version'),0)>=3 AND (NOT ?3 OR EXISTS(SELECT 1 FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE l.account=h.account AND l.folder=h.folder AND l.validity=h.validity AND l.uid=h.uid AND m.account=l.account))").map_err(|e|e.to_string())?;
+            let rows=stmt.query_map(params![account_key,folder,keep],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,u32>(1)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<HashSet<_>,_>>().map_err(|e|e.to_string())
+        })();
+        match initial_index {
+            Ok(items) => seen.extend(items),
             Err(e) => { let _ = app_handle.emit("imap-listener-error", e); return; }
         }
         let mut last_policy = None;
@@ -471,7 +472,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
                 let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
-                if seen.iter().any(|(v, _)| *v != validity) {
+                if seen.iter().any(|(v, _)| *v != validity) || { let db=open_cache(&db_path)?; db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3)",params![account_key,folder,validity],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? } {
                     {
                     let db = open_cache(&db_path)?;
                     db.execute("DELETE FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3", params![account_key, folder, validity]).map_err(|e| e.to_string())?;
