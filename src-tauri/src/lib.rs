@@ -1,5 +1,31 @@
 mod inn;
 
+fn pending_outgoing_operations(app:&tauri::AppHandle)->Result<Vec<String>,String>{
+    let db=open_cache(&cache_path(app)?)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE o.status IN ('accepted','uncertain','append_pending','sending') AND o.created_at < unixepoch()-60 AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+fn schedule_outgoing_retry(app:&tauri::AppHandle,id:&str)->Result<(),String>{
+    let db=open_cache(&cache_path(app)?)?;
+    db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,unixepoch()+60,1) ON CONFLICT(operation_id) DO UPDATE SET attempts=attempts+1,next_attempt=unixepoch()+min(3600,60*(1 << min(attempts,6)))",params![id]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+async fn outgoing_sync_worker(app:tauri::AppHandle){
+    loop {
+        match pending_outgoing_operations(&app){
+            Ok(ids)=>for id in ids {
+                if let Err(e)=schedule_outgoing_retry(&app,&id){log::warn!("Outgoing scheduling: {}",e);continue;}
+                if let Err(e)=reconcile_sent_message(id,app.clone()).await{log::warn!("Outgoing reconciliation: {}",e);}
+            },
+            Err(e)=>log::warn!("Outgoing queue: {}",e),
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+
 #[tauri::command]
 async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle)->Result<String,String>{
     use mailparse::MailHeaderMap;
@@ -205,6 +231,7 @@ pub fn run() {
         .manage(Listener::default())
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
+            tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     let p = path.clone();
