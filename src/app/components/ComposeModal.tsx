@@ -21,6 +21,7 @@ interface ComposeModalProps {
   open: boolean;
   initialDraft: Draft;
   onClose: () => void;
+  onSubmitted: (id:string) => void;
   onSave: (draft: Draft, stay?: boolean) => Promise<void>;
 }
 
@@ -30,6 +31,7 @@ export default function ComposeModal({
   initialDraft,
   onClose,
   onSave,
+  onSubmitted,
 }: ComposeModalProps) {
   const [account,setAccount]=useState("");
   const [busy,setBusy]=useState(false);
@@ -42,16 +44,17 @@ export default function ComposeModal({
     lock.current=true;setBusy(true);setNotice("");
     const id=crypto.randomUUID();setOperation(id);
     try{
+      await saveQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
-      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
-      if(status==="accepted"||status==="synced"){onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
+      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
+      if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
     }catch(e){setNotice("Отправка не подтверждена: "+String(e));}
     finally{lock.current=false;setBusy(false);}
   }
   async function check(){
     if(!operation||lock.current)return;
     lock.current=true;setBusy(true);
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced")onClose();else setNotice("Статус: "+status);}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Статус: "+status);}
     catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const [draft, setDraft] = useState(initialDraft);
