@@ -1,5 +1,6 @@
 "use client";
 import OutgoingJournal from "./components/OutgoingJournal";
+import { fetchFolderCounts } from "./mailPages";
 
 import {
   useState,
@@ -372,7 +373,26 @@ export default function MailPage() {
   },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
   const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))):undefined;
 
-  const unreadCount = emails.filter(
+  const [cachedUnread,setCachedUnread]=useState<number|null>(null);
+  useEffect(()=>{
+    let active=true;
+    let running=false;
+    setCachedUnread(null);
+    const refresh=async()=>{
+      if(running)return;
+      running=true;
+      try{
+        const counts=await fetchFolderCounts(savedAccounts);
+        if(active)setCachedUnread(counts.reduce((sum,account)=>sum+account.folders.reduce((n,f)=>n+(f.folder.toUpperCase()==="INBOX"?f.unread:0),0),0));
+      }catch(error){
+        if(active){setCachedUnread(null);console.error("Folder counts unavailable",error);}
+      }finally{running=false;}
+    };
+    void refresh();
+    const timer=window.setInterval(()=>void refresh(),5000);
+    return()=>{active=false;window.clearInterval(timer);};
+  },[savedAccounts]);
+  const unreadCount = cachedUnread ?? emails.filter(
     (email) => email.folder === "inbox" && email.unread
   ).length;
 
