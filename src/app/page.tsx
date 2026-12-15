@@ -498,7 +498,7 @@ export default function MailPage() {
     };
     scheduleCounts.current=schedule;
     void refresh();
-    for(const event of ["new-email","mail-flags","imap-cache-reset"]){
+    for(const event of ["new-email","mail-flags","imap-cache-reset","mail-locations-changed"]){
       void listen(event,schedule).then(off=>{if(active)unlisteners.push(off);else off();}).catch(console.error);
     }
     const timer=window.setInterval(()=>void refresh(),60000);
