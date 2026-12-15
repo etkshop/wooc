@@ -14,6 +14,12 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
     let password=load_password(login.clone())?.ok_or("IMAP password missing")?;
     let message_id=mailparse::parse_mail(&raw).map_err(|e|e.to_string())?.headers.get_first_value("Message-ID").ok_or("Message-ID missing")?;
     if message_id.is_empty() || message_id.contains(['\r','\n','"','\\']){return Err("Invalid Message-ID".into());}
+    let (sent_folder,save_mode):(Option<String>,String)={
+        let db=open_cache(&path)?;
+        let config:String=db.query_row("SELECT payload FROM settings WHERE key=?1",params![key],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let config:serde_json::Value=serde_json::from_str(&config).map_err(|e|e.to_string())?;
+        (config.get("sent_folder").and_then(|v|v.as_str()).filter(|v|!v.is_empty()).map(str::to_owned),config.get("sent_mode").and_then(|v|v.as_str()).unwrap_or("server").to_owned())
+    };
     let found=tokio::time::timeout(Duration::from_secs(60),async {
         let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
         let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
@@ -24,12 +30,24 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
             while let Some(name)=names.try_next().await.map_err(|e|e.to_string())?{
                 let attrs:Vec<String>=name.attributes().iter().map(|a|format!("{:?}",a).to_lowercase()).collect();
                 if attrs.iter().any(|a|a.contains("noselect")){continue;}
-                if attrs.iter().any(|a|a.trim_start_matches('\\')=="sent"){sent.push(name.name().to_string());}
+                if attrs.iter().any(|a|a.contains("trash")||a.contains("junk")){continue;}
+                if sent_folder.as_deref().map_or_else(||attrs.iter().any(|a|a.trim_start_matches('\\')=="sent"),|folder|folder==name.name()){sent.push(name.name().to_string());}
             }
         }
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
         session.select(&sent[0]).await.map_err(|e|e.to_string())?;
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
+        if ids.is_empty() && status=="accepted" && save_mode=="client" {
+            let claimed={
+                let db=open_cache(&path)?;
+                db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
+            };
+            if claimed {
+                session.append(&sent[0],Some("\\Seen"),None,&raw).await.map_err(|e|e.to_string())?;
+                let _=session.logout().await;
+                return Ok::<bool,String>(true);
+            }
+        }
         let _=session.logout().await;
         Ok::<bool,String>(!ids.is_empty())
     }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
@@ -37,7 +55,7 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
         let db=open_cache(&path)?;
         db.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id=?1",params![operation_id]).map_err(|e|e.to_string())?;
         Ok("synced".into())
-    }else{Ok(status)}
+    }else{let db=open_cache(&path)?;db.query_row("SELECT status FROM outgoing_operations WHERE operation_id=?1",params![operation_id],|r|r.get(0)).map_err(|e|e.to_string())}
 }
 
 
