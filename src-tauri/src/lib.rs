@@ -512,6 +512,20 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         repair_encoded_filenames(&db)?;
         db.execute("INSERT INTO storage_migrations VALUES(9)", []).map_err(|e|e.to_string())?;
     }
+    let indexed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM storage_migrations WHERE version=10)", [], |r| r.get(0)).map_err(|e|e.to_string())?;
+    if !indexed {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS mail_thread_keys(account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL, thread_key TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid,thread_key), FOREIGN KEY(account,folder,validity,uid) REFERENCES headers(account,folder,validity,uid) ON DELETE CASCADE ON UPDATE CASCADE);
+        CREATE INDEX IF NOT EXISTS mail_thread_lookup ON mail_thread_keys(account,thread_key);
+        CREATE TRIGGER IF NOT EXISTS thread_keys_update AFTER UPDATE OF payload ON headers WHEN json_extract(OLD.payload,'$.message_id') IS NOT json_extract(NEW.payload,'$.message_id') OR json_extract(OLD.payload,'$.in_reply_to') IS NOT json_extract(NEW.payload,'$.in_reply_to') OR json_extract(OLD.payload,'$.references') IS NOT json_extract(NEW.payload,'$.references') BEGIN DELETE FROM mail_thread_keys WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; END;").map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("SELECT account,payload FROM headers").map_err(|e|e.to_string())?;
+        let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+        for row in rows {
+            let (account,payload)=row.map_err(|e|e.to_string())?;
+            let item:Incoming=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
+            index_thread_keys(&db,&account,&item)?;
+        }
+        db.execute("INSERT INTO storage_migrations VALUES(10)",[]).map_err(|e|e.to_string())?;
+    }
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -521,10 +535,18 @@ fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result
     let rows = stmt.query_map(params![account,folder], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
     rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
 }
-fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(), String> {
-    let db = open_cache(path)?;
-    db.execute("INSERT OR REPLACE INTO headers VALUES (?1,?2,?3,?4,?5)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<(), String> {
+    for key in incoming_thread_ids(item) {
+        db.execute("INSERT OR IGNORE INTO mail_thread_keys(account,folder,validity,uid,thread_key) VALUES(?1,?2,?3,?4,?5)",params![account,item.folder,item.validity,item.uid,key]).map_err(|e|e.to_string())?;
+    }
     Ok(())
+}
+fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(), String> {
+    let mut db = open_cache(path)?;
+    let tx=db.transaction().map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO headers VALUES (?1,?2,?3,?4,?5)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    index_thread_keys(&tx,account,item)?;
+    tx.commit().map_err(|e|e.to_string())
 }
 fn cached_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<Option<MailBody>, String> {
     use rusqlite::OptionalExtension;
