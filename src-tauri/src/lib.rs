@@ -432,6 +432,7 @@ struct Incoming {
 fn stop_listening(token: String, state: State<'_, Listener>) -> Result<(), String> {
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(task) = slot.remove(&token) { task.abort(); }
+    if let Some(task)=slot.remove(&format!("live:{}",token)){task.abort();}
     Ok(())
 }
 
@@ -444,6 +445,45 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
     }
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(task) = slot.remove(&token) { task.abort(); }
+    // A separate, read-only INBOX connection keeps flags responsive during archive backfill.
+    let live_key=format!("live:{}",token);
+    if let Some(task)=slot.remove(&live_key){task.abort();}
+    if folder.eq_ignore_ascii_case("INBOX") {
+        let (host,login,password,folder,task_token,app_handle)=(host.clone(),login.clone(),password.clone(),folder.clone(),token.clone(),app_handle.clone());
+        let live=tauri::async_runtime::spawn(async move {
+            let account_key=serde_json::json!([host,port,login]).to_string();
+            let db_path=match cache_path(&app_handle){Ok(p)=>p,Err(e)=>{log::warn!("Live IMAP cache: {}",e);return;}};
+            let mut retry=5u64;
+            loop {
+                let result:Result<(),String>=async {
+                    let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
+                    let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+                    let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+                    let caps=session.capabilities().await.map_err(|e|e.to_string())?;
+                    let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
+                    let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
+                    loop {
+                        let ids=session.uid_search("ALL").await.map_err(|e|e.to_string())?;
+                        if background {mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;}
+                        retry=5;
+                        if caps.has_str("IDLE") {
+                            let mut idle=session.idle();
+                            idle.init().await.map_err(|e|e.to_string())?;
+                            {let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(60));wait.await.map_err(|e|e.to_string())?;}
+                            session=idle.done().await.map_err(|e|e.to_string())?;
+                        }else{
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }.await;
+                if let Err(error)=result{log::warn!("Live IMAP [{} / {}]: {}",login,folder,error);}
+                tokio::time::sleep(Duration::from_secs(retry)).await;
+                retry=(retry*2).min(120);
+            }
+        });
+        slot.insert(live_key,live);
+    }
     let task_token = token.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut seen = HashSet::new();
