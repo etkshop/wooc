@@ -526,6 +526,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         }
         db.execute("INSERT INTO storage_migrations VALUES(10)",[]).map_err(|e|e.to_string())?;
     }
+    db.execute_batch("CREATE TABLE IF NOT EXISTS mail_body_segments(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,parser_version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(account,folder,validity,uid),FOREIGN KEY(account,folder,validity,uid) REFERENCES bodies(account,folder,validity,uid) ON DELETE CASCADE ON UPDATE CASCADE); INSERT OR IGNORE INTO storage_migrations VALUES(11);").map_err(|e|e.to_string())?;
     db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
@@ -554,10 +555,35 @@ fn cached_body(path: &std::path::Path, account: &str, folder: &str, validity: u3
     let raw: Option<String> = db.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     raw.map(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).transpose()
 }
+#[derive(Serialize, Deserialize)]
+struct MailSegment { kind: String, text: String }
+
+fn split_mail_text(text: &str) -> Vec<MailSegment> {
+    let mut result: Vec<MailSegment> = Vec::new();
+    let mut quoted_tail=false;
+    let mut signature=false;
+    for line in text.split('\n') {
+        let line=line.strip_suffix('\r').unwrap_or(line);
+        let trimmed=line.trim();
+        let lower=trimmed.to_lowercase();
+        let marker=lower.trim_matches('-').trim();
+        if trimmed.starts_with("--") && trimmed.ends_with("--") && matches!(marker,"исходное письмо"|"исходное сообщение"|"original message"|"forwarded message") { quoted_tail=true; signature=false; }
+        if line.trim_end()=="--" && !quoted_tail { signature=true; }
+        let reply_header=(trimmed.chars().next().is_some_and(|c|c.is_ascii_digit()) && lower.ends_with("пишет:")) || (lower.starts_with("on ") && lower.ends_with(" wrote:"));
+        let kind=if trimmed.starts_with('>') || quoted_tail || reply_header {"quote"} else if signature {"signature"} else {"body"};
+        if let Some(last)=result.last_mut().filter(|last|last.kind==kind) { last.text.push('\n');last.text.push_str(line); }
+        else { result.push(MailSegment{kind:kind.into(),text:line.into()}); }
+    }
+    result
+}
+
 fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, body: &MailBody) -> Result<(), String> {
-    let db = open_cache(path)?;
-    db.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
-    Ok(())
+    let mut db = open_cache(path)?;
+    let tx=db.transaction().map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    let payload=serde_json::to_string(&split_mail_text(&body.text)).map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,1,?5)",params![account,folder,validity,uid,payload]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
 }
 
 #[tauri::command]
