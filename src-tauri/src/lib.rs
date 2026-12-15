@@ -28,7 +28,7 @@ async fn test_imap_connection(
     };
 
     // 4. Создаем клиент и логинимся
-    let mut client = Client::new(tls_stream);
+    let client = Client::new(tls_stream);
     
         match client.login(&login, &password).await {
         Ok(mut session) => {
@@ -964,6 +964,18 @@ fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
+// Presentation-only filtering: preserve all original MIME parts in storage.
+fn inline_image_paths(part: &mailparse::ParsedMail<'_>, path: &str, paths: &mut HashSet<String>) {
+    if part.ctype.mimetype.to_ascii_lowercase().starts_with("image/")
+        && part.get_content_disposition().disposition == mailparse::DispositionType::Inline
+        && part.headers.iter().any(|h| h.get_key().eq_ignore_ascii_case("Content-ID") && !h.get_value().trim().is_empty()) {
+        paths.insert(path.to_owned());
+    }
+    for (index, child) in part.subparts.iter().enumerate() {
+        inline_image_paths(child, &format!("{path}.{}", index+1), paths);
+    }
+}
+
 #[derive(Serialize)]
 struct AttachmentInfo { id: Option<i64>, filename: String, mime_type: String, size: i64, section: Option<String>, stored: bool }
 
@@ -978,12 +990,15 @@ fn list_attachments(host: String, port: u16, login: String, folder: String, vali
         if folder_keeps_content(&path, &account, &folder)? {
             process_mime(&mut db, &id)?;
         }
-        let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content) FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([id], |r| Ok(AttachmentInfo { id:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,section:None,stored:true })).map_err(|e| e.to_string())?;
+        let raw: Vec<u8> = db.query_row("SELECT raw FROM mail_messages WHERE id=?1", [&id], |r|r.get(0)).map_err(|e|e.to_string())?;
+        let mut inline_paths=HashSet::new();
+        if let Ok(parsed)=mailparse::parse_mail(&raw) { inline_image_paths(&parsed,"1",&mut inline_paths); }
+        let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content),part_path FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_,String>(4)?,AttachmentInfo { id:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,section:None,stored:true }))).map_err(|e| e.to_string())?;
         let local=rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
-        if !local.is_empty() { return Ok(local); }
+        if !local.is_empty() { return Ok(local.into_iter().filter(|(path,_)|!inline_paths.contains(path)).map(|(_,item)|item).collect()); }
     }
-    let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 ORDER BY section").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,\'\'))=\'inline\' AND lower(mime_type) LIKE \'image/%\') ORDER BY section").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![account,folder,validity,uid],|r|Ok(AttachmentInfo{id:None,section:Some(r.get(0)?),filename:r.get(1)?,mime_type:r.get(2)?,size:r.get(3)?,stored:false})).map_err(|e|e.to_string())?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
