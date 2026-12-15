@@ -463,7 +463,10 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
         // Keep INBOX listeners responsive; rotate other folders through a bounded pool.
         static BACKGROUND_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
         let background = !folder.eq_ignore_ascii_case("INBOX");
+        let mut retry_delay=5u64;
+        let mut last_progress:Option<(usize,usize)>=None;
         loop {
+            let mut background_caught_up=false;
             let result: Result<(), String> = async {
                 let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(1)).acquire().await.map_err(|e| e.to_string())?) } else { None };
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
@@ -508,7 +511,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     pending.sort_unstable_by(|a,b| b.cmp(a));
                     let backfill_remaining = pending.len() > 25;
                     let mut completed=total-pending.len();
-                    let report=|completed:usize| { let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
+                    let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
                     pending.truncate(25);
                     let mut batch_count=0usize;
@@ -591,6 +594,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     }
                     if batch_count%5!=0 && completed!=total { report(completed); }
                     if background {
+                        background_caught_up=completed==total;
                         let _ = session.logout().await;
                         return Ok(());
                     }
@@ -607,14 +611,20 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     session = idle.done().await.map_err(|e| e.to_string())?;
                 }
             }.await;
-            if let Err(error) = result {
+            let delay=if let Err(error) = result {
+                last_progress=None;
                 log::warn!("IMAP listener: {}", error);
                 let payload=serde_json::json!({"account":login,"folder":folder,"status":"error"});
                 if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); }
                 let _=app_handle.emit("mail-sync-progress",payload);
-                let _ = app_handle.emit("imap-listener-error", "IMAP disconnected; retrying");
-            }
-            tokio::time::sleep(Duration::from_secs(if background {15}else{5})).await;
+                let delay=retry_delay;
+                retry_delay=(retry_delay*2).min(120);
+                delay
+            }else{
+                retry_delay=5;
+                if background_caught_up {120}else if background {15}else{5}
+            };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
     // Tauri's runtime returns its own JoinHandle wrapper.
