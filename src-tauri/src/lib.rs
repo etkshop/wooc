@@ -1,4 +1,21 @@
 mod inn;
+#[tauri::command]
+fn store_smtp_password(account_key:String,password:String)->Result<(),String>{
+ #[cfg(target_os="macos")]
+ {security_framework::passwords::set_generic_password("Barabachka.SMTP",&account_key,password.as_bytes()).map_err(|e|e.to_string())}
+ #[cfg(not(target_os="macos"))]
+ {let _=(account_key,password);Err("SMTP password storage is unavailable on this platform".into())}
+}
+#[tauri::command]
+fn load_smtp_password(account_key:String)->Result<Option<String>,String>{
+ #[cfg(target_os="macos")]
+ {match security_framework::passwords::get_generic_password("Barabachka.SMTP",&account_key){
+ Ok(bytes)=>String::from_utf8(bytes).map(Some).map_err(|e|e.to_string()),
+ Err(e) if e.code()==-25300=>Ok(None),Err(e)=>Err(e.to_string())}}
+ #[cfg(not(target_os="macos"))]
+ {let _=account_key;Ok(None)}
+}
+
 
 #[derive(serde::Deserialize)]
 struct SmtpConfig {
@@ -86,7 +103,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
