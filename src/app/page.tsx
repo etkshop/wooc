@@ -487,11 +487,12 @@ export default function MailPage() {
     const operationId=crypto.randomUUID();
     setInlineOperations(old=>({...old,[email.id]:operationId}));
     try{
+      await inlineQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
       const references=[email.references,email.messageId].filter(Boolean).join(" ");
-      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
+      const status=await invoke<string>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
       setInlineStatuses(old=>({...old,[email.id]:status}));
-      if(status==="accepted"||status==="synced"){closeInline(email.id);}
+      if(status==="accepted"||status==="synced"){setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
     }catch(e){setInlineStatuses(old=>({...old,[email.id]:"uncertain"}));setInlineError("Отправка не подтверждена: "+String(e));}
     finally{inlineSendLock.current=false;setInlineSaving(false);}
   }
@@ -861,6 +862,7 @@ export default function MailPage() {
         initialDraft={initialDraft}
         onClose={() => setComposeOpen(false)}
         onSave={handleSaveDraft}
+        onSubmitted={id=>setEmails(old=>old.filter(e=>e.localDraft?.id!==id))}
       />
     </main>
   );
