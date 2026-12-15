@@ -28,6 +28,7 @@ interface EmailViewProps {
   mode?:"mail"|"dialog";
   onMode?:(mode:"mail"|"dialog")=>void;
   allEmails?:Email[];
+  resolvedThread?:Email[];
   onLoad?:(email:Email)=>void;
   email: Email | null;
   onClose: () => void;
@@ -44,7 +45,7 @@ const iconButton =
 
 export default function EmailView({
   email,
-  compact=false,mode="mail",onMode,allEmails=[],onLoad,
+  compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
   onClose,
   isSpam,
   folders,
@@ -77,7 +78,7 @@ export default function EmailView({
       const bracketed=Array.from(raw.matchAll(/<([^<>\s]+)>/g),m=>m[1]);
       return bracketed.length?bracketed:raw.split(/\s+/).filter(v=>/^[^<>\s@]+@[^<>\s@]+$/.test(v));
     });
-    const candidates=allEmails.filter(e=>e.account===email.account&&e.id!==email.id);
+    const candidates=(resolvedThread??allEmails).filter(e=>e.account===email.account&&e.id!==email.id);
     candidates.push(email);
     const byKey=new Map<string,Email[]>();
     for(const e of candidates)for(const key of new Set(ids(e))){
@@ -95,7 +96,7 @@ export default function EmailView({
       const key=e.messageId?.trim().replace(/^<|>$/g,"")||`local:${e.id}`;
       if(!unique.has(key)||e.id===email.id)unique.set(key,e);
     }
-    const thread=[...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
+    const thread=(resolvedThread?[email,...resolvedThread.filter(e=>e.id!==email.id)]:[...unique.values()]).sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
     const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
     return <section className="flex h-full min-w-0 flex-col bg-[#111216]">
       <header className="flex flex-wrap items-center gap-2 border-b border-[#2b2d36] p-3 text-sm"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[#30354b] px-3 py-2 text-white">Диалог</button><span className="text-zinc-400">{thread.length} писем</span><button className={iconButton} title="Предыдущее письмо" onClick={()=>{const e=thread[Math.max(0,thread.findIndex(e=>expanded.has(e.id))-1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↑</button><button className={iconButton} title="Следующее письмо" onClick={()=>{const e=thread[Math.min(thread.length-1,thread.findIndex(e=>expanded.has(e.id))+1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↓</button><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
