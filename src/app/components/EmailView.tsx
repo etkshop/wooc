@@ -41,7 +41,7 @@ interface EmailViewProps {
 }
 
 const iconButton =
-  "rounded-lg p-2 text-zinc-400 transition-colors hover:bg-white/5 hover:text-white";
+  "rounded-lg p-2 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-white";
 
 export default function EmailView({
   email,
@@ -105,38 +105,38 @@ export default function EmailView({
     }
     const thread=[...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
     const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
-    return <section className="flex h-full min-w-0 flex-col bg-[#111216]">
-      <header className="flex flex-wrap items-center gap-2 border-b border-[#2b2d36] p-3 text-sm"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[#30354b] px-3 py-2 text-white">Диалог</button><span className="text-zinc-400">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span><button className={iconButton} title="Предыдущее письмо" onClick={()=>{const e=thread[Math.max(0,thread.findIndex(e=>expanded.has(e.id))-1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↑</button><button className={iconButton} title="Следующее письмо" onClick={()=>{const e=thread[Math.min(thread.length-1,thread.findIndex(e=>expanded.has(e.id))+1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↓</button><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
-      <h1 className="shrink-0 border-b border-[#2b2d36] px-4 py-3 text-base font-semibold text-zinc-100" title={email.subject}>{email.subject}</h1>
+    return <section className="flex h-full min-w-0 flex-col bg-[var(--background)]">
+      <header className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] p-3 text-sm"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[var(--selected)] px-3 py-2 text-white">Диалог</button><span className="text-[var(--muted)]">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span><button className={iconButton} title="Предыдущее письмо" onClick={()=>{const e=thread[Math.max(0,thread.findIndex(e=>expanded.has(e.id))-1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↑</button><button className={iconButton} title="Следующее письмо" onClick={()=>{const e=thread[Math.min(thread.length-1,thread.findIndex(e=>expanded.has(e.id))+1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↓</button><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
+      <h1 className="shrink-0 border-b border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--text)]" title={email.subject}>{email.subject}</h1>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>{
         const outgoing=folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)))||e.address.trim().toLowerCase()===e.account?.trim().toLowerCase();
         const count=e.attachments?.length;
-        return <article id={`thread-message-${e.id}`} key={e.id} className={`mb-2 rounded-lg border border-l-[3px] ${outgoing?"border-l-[#4b475d] bg-[#191820]":"border-l-[#77708c] bg-[#252330]"} ${e.id===email.id?"border-[#a49bbd] ring-1 ring-[#a49bbd]/40":"border-y-[#30313b] border-r-[#30313b]"}`}>
+        return <article id={`thread-message-${e.id}`} key={e.id} className={`mb-2 rounded-lg border border-l-[3px] ${outgoing?"border-l-[#4b475d] bg-[var(--dialog-outgoing)]":"border-l-[#77708c] bg-[var(--dialog-incoming)]"} ${e.id===email.id?"border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40":"border-y-[var(--border)] border-r-[var(--border)]"}`}>
           <button className="flex w-full flex-col gap-1 px-3 py-2 text-left" onClick={()=>toggle(e)} aria-expanded={expanded.has(e.id)}>
-            <span className="flex w-full items-center justify-between gap-2 text-sm text-zinc-200"><span className="flex min-w-0 items-center gap-2"><span className={`shrink-0 text-xs ${outgoing?"text-zinc-400":"text-zinc-300"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span><span className="truncate">{e.sender}</span></span><span className="shrink-0 text-xs text-zinc-400">{e.date}</span></span>
-            <span className="flex w-full items-center gap-2 text-xs text-zinc-400"><span>{folderName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>{(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}<span className="ml-auto">{expanded.has(e.id)?"Свернуть":"Раскрыть"}</span></span>
-            {!expanded.has(e.id)&&<span className="line-clamp-2 text-xs leading-5 text-zinc-300">{e.preview||"Нет текстового превью"}</span>}
+            <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]"><span className="flex min-w-0 items-center gap-2"><span className={`shrink-0 text-xs ${outgoing?"text-[var(--muted)]":"text-[var(--text)]"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span><span className="truncate">{e.sender}</span></span><span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span></span>
+            <span className="flex w-full items-center gap-2 text-xs text-[var(--muted)]"><span>{folderName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>{(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}<span className="ml-auto">{expanded.has(e.id)?"Свернуть":"Раскрыть"}</span></span>
+            {!expanded.has(e.id)&&<span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview||"Нет текстового превью"}</span>}
           </button>
-          {expanded.has(e.id)&&<div className="border-t border-[#30313b]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>;})}</div>
+          {expanded.has(e.id)&&<div className="border-t border-[var(--border)]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>;})}</div>
     </section>;
   }
   if (!email) {
     return (
-      <section className="flex h-full items-center justify-center bg-[#111216]">
+      <section className="flex h-full items-center justify-center bg-[var(--background)]">
         <div className="flex flex-col items-center gap-4 text-center">
-          <div className="flex h-20 w-20 items-center justify-center rounded-2xl border border-[#292b34] bg-[#18191f]">
+          <div className="flex h-20 w-20 items-center justify-center rounded-2xl border border-[var(--border)] bg-[var(--list)]">
             <MailOpen
               size={34}
               strokeWidth={1.2}
-              className="text-zinc-600"
+              className="text-[var(--muted)]"
             />
           </div>
 
-          <p className="text-sm text-zinc-400">
+          <p className="text-sm text-[var(--muted)]">
             Выберите письмо для чтения
           </p>
 
-          <span className="text-xs text-zinc-600">
+          <span className="text-xs text-[var(--muted)]">
             Используйте J и K для навигации
           </span>
         </div>
@@ -145,9 +145,9 @@ export default function EmailView({
   }
 
   return (
-    <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[#111216]`}>
+    <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[var(--background)]`}>
       {/* Панель действий */}
-      <header className={`flex ${compact?"h-10":"h-16"} shrink-0 items-center gap-1 border-b border-[#2b2d36] px-4`}>
+      <header className={`flex ${compact?"h-10":"h-16"} shrink-0 items-center gap-1 border-b border-[var(--border)] px-4`}>
         <button
           title="Ответить (R)"
           className={iconButton}
@@ -172,7 +172,7 @@ export default function EmailView({
           <Forward size={18} />
         </button>
 
-        <div className="mx-2 h-5 w-px bg-[#2b2d36]" />
+        <div className="mx-2 h-5 w-px bg-[var(--border)]" />
 
         <button
           title="Архивировать (E)"
@@ -184,9 +184,9 @@ export default function EmailView({
 
         <div className="relative">
           <button title="Переместить в папку" aria-label="Переместить в папку" aria-expanded={moveOpen} disabled={!email.remote} className={iconButton+" disabled:opacity-40"} onClick={()=>setMoveOpen(v=>!v)}><FolderInput size={18}/></button>
-          {moveOpen && <div className="absolute left-0 top-full z-30 mt-1 max-h-80 w-64 overflow-auto rounded-lg border border-[#30313b] bg-[#18191f] p-1 shadow-xl">
-            {folders.filter(f=>f.account===email.account && f.name!==email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm text-zinc-300 hover:bg-white/10" onClick={()=>{setMoveOpen(false);onMove(email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);}}>{folderName(f.name)}</button>)}
-            <button className="block w-full px-3 py-2 text-left text-xs text-zinc-500" onClick={()=>setMoveOpen(false)}>Отмена</button>
+          {moveOpen && <div className="absolute left-0 top-full z-30 mt-1 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
+            {folders.filter(f=>f.account===email.account && f.name!==email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm text-[var(--text)] hover:bg-white/10" onClick={()=>{setMoveOpen(false);onMove(email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);}}>{folderName(f.name)}</button>)}
+            <button className="block w-full px-3 py-2 text-left text-xs text-[var(--muted)]" onClick={()=>setMoveOpen(false)}>Отмена</button>
           </div>}
         </div>
         <button
@@ -211,7 +211,7 @@ export default function EmailView({
         </button>
 
         <div className="flex-1" />
-        {onMode&&<div className="flex shrink-0 text-xs"><button className="rounded bg-[#30354b] px-2 py-2 text-white">Письмо</button><button className={iconButton} onClick={()=>onMode("dialog")}>Диалог</button></div>}
+        {onMode&&<div className="flex shrink-0 text-xs"><button className="rounded bg-[var(--selected)] px-2 py-2 text-white">Письмо</button><button className={iconButton} onClick={()=>onMode("dialog")}>Диалог</button></div>}
 
         <button
           title="Закрыть письмо"
@@ -226,11 +226,11 @@ export default function EmailView({
       <div className={compact?"min-w-0":"min-h-0 flex-1 overflow-y-auto overflow-x-hidden"}>
         <article className={compact?"min-w-0 px-4 py-2":"mx-auto max-w-[800px] px-8 py-8"}>
           {!compact && <>
-          <h1 className="mb-7 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-zinc-100">
+          <h1 className="mb-7 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-[var(--text)]">
             {email.subject}
           </h1>
 
-          <div className="flex items-center gap-3 border-b border-[#2b2d36] pb-6">
+          <div className="flex items-center gap-3 border-b border-[var(--border)] pb-6">
             <div
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white"
               style={{ backgroundColor: email.color }}
@@ -239,46 +239,46 @@ export default function EmailView({
             </div>
 
             <div className="min-w-0 flex-1">
-              <p className="truncate font-medium text-zinc-100">
+              <p className="truncate font-medium text-[var(--text)]">
                 {email.sender}
               </p>
 
-              <p className="mt-1 truncate text-xs text-zinc-500">
+              <p className="mt-1 truncate text-xs text-[var(--muted)]">
                 {email.address}
               </p>
             </div>
 
-            <span className="shrink-0 text-xs text-zinc-500">
+            <span className="shrink-0 text-xs text-[var(--muted)]">
               {email.date}
             </span>
           </div>
 
           </>}
-          <div className={`max-w-[720px] [overflow-wrap:anywhere] ${compact?"py-1 leading-6":"py-8 whitespace-pre-wrap"} text-[15px] leading-7 text-zinc-300`}>
+          <div className={`max-w-[720px] [overflow-wrap:anywhere] ${compact?"py-1 leading-6":"py-8 whitespace-pre-wrap"} text-[15px] leading-7 text-[var(--text)]`}>
             {email.html && <button className="mb-3 block text-xs text-blue-400" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
-            {email.html && (!textMode || !email.body.trim()) ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button><button className="ml-4 text-xs text-blue-400" onClick={()=>setShowSignature(v=>!v)}>{showSignature?"Скрыть подпись":"Показать подпись"}</button></div><button className="mb-2 block text-xs text-zinc-400" onClick={()=>setLargeHtml(v=>!v)}>{largeHtml?"Уменьшить область HTML":"Увеличить область HTML"}</button><iframe key={email.id} title="HTML письма" sandbox="" referrerPolicy="no-referrer" className={`${largeHtml?"h-[120vh]":"h-[65vh]"} w-full rounded bg-[#111216]`} srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + (compact&&!showSignature?`<style>.moz-signature,.gmail_signature,[data-smartmail="gmail_signature"],#Signature,.yandex-signature,.mailru-signature{display:none!important}</style>`:"") + `<style>html,body{color-scheme:dark;background:#111216!important;color:#d4d4d8!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:#93b4ff!important;} img{max-width:100%;height:auto;} table{max-width:100%!important;overflow-wrap:anywhere;} body{overflow-wrap:anywhere;} td,th{max-width:100%;overflow-wrap:anywhere;} td,th{border-color:#52525b!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";if(!compact)return body;const blocks=email.segments?.map(segment=>({kind:segment.kind,lines:[segment.text]}))??[{kind:"body" as const,lines:[body]}];return <>{blocks.map((block,i)=>block.kind==="body"?<div className="whitespace-pre-wrap" key={i}>{block.lines.join("\n").trim()}</div>:<div key={i} className="my-1"><button className="text-xs text-blue-400" onClick={()=>block.kind==="quote"?setShowQuote(v=>!v):setShowSignature(v=>!v)}>{block.kind==="quote"?(showQuote?"Скрыть цитату":"Показать цитату"):(showSignature?"Скрыть подпись":"Показать подпись")}</button>{(block.kind==="quote"?showQuote:showSignature)&&<div className="mt-1 whitespace-pre-wrap border-l border-zinc-700 pl-3 text-zinc-400">{block.lines.join("\n")}</div>}</div>)}</>;})()}
+            {email.html && (!textMode || !email.body.trim()) ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-blue-400" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button><button className="ml-4 text-xs text-blue-400" onClick={()=>setShowSignature(v=>!v)}>{showSignature?"Скрыть подпись":"Показать подпись"}</button></div><button className="mb-2 block text-xs text-[var(--muted)]" onClick={()=>setLargeHtml(v=>!v)}>{largeHtml?"Уменьшить область HTML":"Увеличить область HTML"}</button><iframe key={email.id} title="HTML письма" sandbox="" referrerPolicy="no-referrer" className={`${largeHtml?"h-[120vh]":"h-[65vh]"} w-full rounded bg-[var(--background)]`} srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + (compact&&!showSignature?`<style>.moz-signature,.gmail_signature,[data-smartmail="gmail_signature"],#Signature,.yandex-signature,.mailru-signature{display:none!important}</style>`:"") + `<style>html,body{color-scheme:dark;background:#111216!important;color:#d4d4d8!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:#93b4ff!important;} img{max-width:100%;height:auto;} table{max-width:100%!important;overflow-wrap:anywhere;} body{overflow-wrap:anywhere;} td,th{max-width:100%;overflow-wrap:anywhere;} td,th{border-color:#52525b!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";if(!compact)return body;const blocks=email.segments?.map(segment=>({kind:segment.kind,lines:[segment.text]}))??[{kind:"body" as const,lines:[body]}];return <>{blocks.map((block,i)=>block.kind==="body"?<div className="whitespace-pre-wrap" key={i}>{block.lines.join("\n").trim()}</div>:<div key={i} className="my-1"><button className="text-xs text-blue-400" onClick={()=>block.kind==="quote"?setShowQuote(v=>!v):setShowSignature(v=>!v)}>{block.kind==="quote"?(showQuote?"Скрыть цитату":"Показать цитату"):(showSignature?"Скрыть подпись":"Показать подпись")}</button>{(block.kind==="quote"?showQuote:showSignature)&&<div className="mt-1 whitespace-pre-wrap border-l border-zinc-700 pl-3 text-[var(--muted)]">{block.lines.join("\n")}</div>}</div>)}</>;})()}
           </div>
 
           {email.attachmentError && <p className="mb-4 text-sm text-amber-400">Не удалось обработать вложения. Откройте письмо повторно.</p>}
-          {!!email.attachments?.length && <section className="mb-6 border-t border-[#2b2d36] pt-4">
-            <h2 className="mb-3 text-sm font-medium text-zinc-300">Вложения ({email.attachments.length})</h2>
+          {!!email.attachments?.length && <section className="mb-6 border-t border-[var(--border)] pt-4">
+            <h2 className="mb-3 text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2>
             {exportError && <p role="alert" className="mb-2 text-xs text-red-400">{exportError}</p>}
             <div className="grid gap-2">
-              {email.attachments.map(file => <div key={file.id ?? file.section} className="flex items-center gap-3 rounded-lg border border-[#30313b] p-3">
-                <Paperclip size={18} className="shrink-0 text-zinc-500"/>
+              {email.attachments.map(file => <div key={file.id ?? file.section} className="flex items-center gap-3 rounded-lg border border-[var(--border)] p-3">
+                <Paperclip size={18} className="shrink-0 text-[var(--muted)]"/>
                 <div className="min-w-0 flex-1">
-                  <p className="break-all text-sm text-zinc-200"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button>{!file.stored && <span className="ml-2 text-xs text-zinc-500">На сервере</span>}</p>
-                  <p className="text-xs text-zinc-500">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
+                  <p className="break-all text-sm text-[var(--text)]"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button>{!file.stored && <span className="ml-2 text-xs text-[var(--muted)]">На сервере</span>}</p>
+                  <p className="text-xs text-[var(--muted)]">{file.mime_type} · {file.size < 1024 ? file.size + " Б" : (file.size / 1024).toFixed(1) + " КБ"}</p>
                 </div>
                 <button title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}><Eye size={18}/></button>
                 <button title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={18}/></button>
               </div>)}
             </div>
           </section>}
-          <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[#2b2d36] pt-6`}>
+          <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[var(--border)] pt-6`}>
             <button
               onClick={() => onReply(email, "reply")}
-              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-4 py-2.5 text-sm text-zinc-300 hover:bg-white/5"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--text)] hover:bg-[var(--hover)]"
             >
               <Reply size={16} />
               Ответить
@@ -286,7 +286,7 @@ export default function EmailView({
 
             <button
               onClick={() => onReply(email, "forward")}
-              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-4 py-2.5 text-sm text-zinc-300 hover:bg-white/5"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--text)] hover:bg-[var(--hover)]"
             >
               <Forward size={16} />
               Переслать
@@ -295,7 +295,7 @@ export default function EmailView({
             <button
               title={isSpam ? "Вернуть во входящие" : "Отметить как спам"}
               onClick={() => onMove(email.id, isSpam ? "inbox" : "spam")}
-              className="flex items-center gap-2 rounded-lg border border-[#30313b] px-3 text-sm text-zinc-400 hover:bg-white/5"
+              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-3 text-sm text-[var(--muted)] hover:bg-[var(--hover)]"
             >
               {isSpam ? <ShieldCheck size={17} /> : <ShieldAlert size={17} />}
               {isSpam ? "Не спам — вернуть" : "Спам"}
