@@ -73,7 +73,12 @@ export default function EmailView({
   useEffect(()=>setShowSignature(false),[email?.id]);
   useEffect(()=>setShowQuote(false),[email?.id]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
-  useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id]);
+  useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id,mode]);
+  useEffect(()=>{
+    if(mode!=="dialog"||!email)return;
+    const frame=requestAnimationFrame(()=>document.getElementById(`thread-message-${email.id}`)?.scrollIntoView({block:"nearest"}));
+    return ()=>cancelAnimationFrame(frame);
+  },[email?.id,mode]);
   if(email && mode==="dialog"){
     const ids=(e:Email)=>[e.messageId,e.inReplyTo,e.references].flatMap(value=>{
       const raw=(value??"").trim();
@@ -102,7 +107,17 @@ export default function EmailView({
     const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
     return <section className="flex h-full min-w-0 flex-col bg-[#111216]">
       <header className="flex flex-wrap items-center gap-2 border-b border-[#2b2d36] p-3 text-sm"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[#30354b] px-3 py-2 text-white">Диалог</button><span className="text-zinc-400">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span><button className={iconButton} title="Предыдущее письмо" onClick={()=>{const e=thread[Math.max(0,thread.findIndex(e=>expanded.has(e.id))-1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↑</button><button className={iconButton} title="Следующее письмо" onClick={()=>{const e=thread[Math.min(thread.length-1,thread.findIndex(e=>expanded.has(e.id))+1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↓</button><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4"><h1 className="mb-4 text-lg font-semibold text-zinc-100">{email.subject}</h1>{thread.map(e=><article id={`thread-message-${e.id}`} key={e.id} className="mb-2 rounded-lg border border-[#30313b]"><button className="flex w-full flex-col gap-1 px-3 py-2 text-left" onClick={()=>toggle(e)} aria-expanded={expanded.has(e.id)}><span className="flex justify-between gap-2 text-sm text-zinc-200"><span className="flex items-center gap-2"><span className="text-xs text-zinc-500">{folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)))||e.address.trim().toLowerCase()===e.account?.trim().toLowerCase()?"↗ Исходящее":"↙ Входящее"}</span>{e.sender}</span><span className="text-xs text-zinc-500">{e.date}</span></span><span className="text-xs text-zinc-500">{folderName(e.remote?.folder??e.folder)} · {expanded.has(e.id)?"Свернуть":e.preview||"Раскрыть"}</span></button>{expanded.has(e.id)&&<div className="border-t border-[#30313b]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>)}</div>
+      <h1 className="shrink-0 border-b border-[#2b2d36] px-4 py-3 text-base font-semibold text-zinc-100" title={email.subject}>{email.subject}</h1>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>{
+        const outgoing=folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)))||e.address.trim().toLowerCase()===e.account?.trim().toLowerCase();
+        const count=e.attachments?.length;
+        return <article id={`thread-message-${e.id}`} key={e.id} className={`mb-2 rounded-lg border border-l-[3px] ${outgoing?"border-l-emerald-500/70 bg-emerald-950/10":"border-l-blue-500/70 bg-blue-950/10"} ${e.id===email.id?"border-blue-400 ring-1 ring-blue-400/40":"border-y-[#30313b] border-r-[#30313b]"}`}>
+          <button className="flex w-full flex-col gap-1 px-3 py-2 text-left" onClick={()=>toggle(e)} aria-expanded={expanded.has(e.id)}>
+            <span className="flex w-full items-center justify-between gap-2 text-sm text-zinc-200"><span className="flex min-w-0 items-center gap-2"><span className={`shrink-0 text-xs ${outgoing?"text-emerald-400":"text-blue-400"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span><span className="truncate">{e.sender}</span></span><span className="shrink-0 text-xs text-zinc-400">{e.date}</span></span>
+            <span className="flex w-full items-center gap-2 text-xs text-zinc-400"><span>{folderName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>{(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}<span className="ml-auto">{expanded.has(e.id)?"Свернуть":"Раскрыть"}</span></span>
+            {!expanded.has(e.id)&&<span className="line-clamp-2 text-xs leading-5 text-zinc-300">{e.preview||"Нет текстового превью"}</span>}
+          </button>
+          {expanded.has(e.id)&&<div className="border-t border-[#30313b]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onMove={onMove} onReply={onReply}/></div>}</article>;})}</div>
     </section>;
   }
   if (!email) {
