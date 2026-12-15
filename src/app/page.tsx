@@ -420,6 +420,22 @@ export default function MailPage() {
   },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
   const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))):undefined;
 
+  // SQLite owns the archive. Keep a small recent metadata cache plus active UI records.
+  useEffect(()=>{
+    if(!pageEnabled||pages.loading||pages.error)return;
+    setEmails(old=>{
+      const protectedIds=new Set<number>([...(selectedId==null?[]:[selectedId])]);
+      const retained=old.filter(e=>!e.remote||protectedIds.has(e.id)||
+        pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||
+        (mailView==="dialog"&&threadResult?.seed===selectedId&&e.account===threadAccount&&
+          threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))));
+      const ids=new Set(retained.map(e=>e.id));
+      const recent=old.filter(e=>!ids.has(e.id)).slice(-200);
+      const keep=new Set([...ids,...recent.map(e=>e.id)]);
+      return keep.size===old.length?old:old.filter(e=>keep.has(e.id));
+    });
+  },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount]);
+
   const [cachedUnread,setCachedUnread]=useState<number|null>(null);
   useEffect(()=>{
     let active=true;
