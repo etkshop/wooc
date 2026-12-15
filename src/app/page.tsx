@@ -217,6 +217,29 @@ export default function MailPage() {
   useEffect(()=>{
     let cancelled=false;
     let unsubscribe:(()=>void)|undefined;
+    const pending=new Map<string,{email:Email;token:string}>();
+    let timer:number|undefined;
+    const locationKey=(e:Email)=>JSON.stringify([e.account,e.remote?.folder,e.remote?.validity,e.remote?.uid]);
+    function flush(){
+      timer=undefined;
+      if(cancelled)return;
+      const active=new Set(Array.from(syncJobs.current.values(),j=>j.token));
+      const batch=new Map(Array.from(pending).filter(([,v])=>active.has(v.token)));
+      pending.clear();
+      if(!batch.size)return;
+      setEmails(old=>{
+        const remaining=new Map(batch);
+        const updated=old.map(e=>{
+          if(!e.remote)return e;
+          const key=locationKey(e), entry=remaining.get(key);
+          if(!entry)return e;
+          remaining.delete(key);
+          const email=entry.email;
+          return {...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo};
+        });
+        return [...Array.from(remaining.values(),v=>v.email),...updated];
+      });
+    }
     async function subscribe(){
       const off=await listen<{to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
         const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
@@ -225,7 +248,8 @@ export default function MailPage() {
         const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
         const email:Email={id,to:payload.to,cc:payload.cc,replyTo:payload.reply_to,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
-        setEmails(old=>{const existing=old.find(e=>e.account===email.account && e.remote?.folder===email.remote?.folder && e.remote?.uid===email.remote?.uid && e.remote?.validity===email.remote?.validity);return existing ? old.map(e=>e.id===existing.id?{...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo}:e) : [email,...old];});
+        pending.set(locationKey(email),{email,token:payload.account});
+        if(timer===undefined)timer=window.setTimeout(flush,500);
       });
 
       if(cancelled){off();return;}
@@ -236,6 +260,8 @@ export default function MailPage() {
     return ()=>{
       cancelled=true;
       unsubscribe?.();
+      if(timer!==undefined)window.clearTimeout(timer);
+      pending.clear();
       for(const job of syncJobs.current.values())void invoke("stop_listening",{token:job.token}).catch(console.error);
       syncJobs.current.clear();
     };
