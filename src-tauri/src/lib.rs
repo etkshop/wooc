@@ -507,28 +507,31 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     }
                     // Reconcile mutable flags independently of immutable message indexing.
                     let mut flag_changes=Vec::new();
-                    let flagged=session.uid_search("FLAGGED").await.map_err(|e|e.to_string())?;
-                    let unseen=session.uid_search("UNSEEN").await.map_err(|e|e.to_string())?;
-                    {
+                    let snapshot={
                         let db=open_cache(&db_path)?;
                         let mut stmt=db.prepare("SELECT uid,coalesce(json_extract(payload,'$.starred'),0),coalesce(json_extract(payload,'$.unread'),0) FROM headers WHERE account=?1 AND folder=?2 AND validity=?3").map_err(|e|e.to_string())?;
                         let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).map_err(|e|e.to_string())?;
-                        for row in rows {
-                            let (uid,starred,unread)=row.map_err(|e|e.to_string())?;
+                        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+                    };
+                    let flagged=session.uid_search("FLAGGED").await.map_err(|e|e.to_string())?;
+                    let unseen=session.uid_search("UNSEEN").await.map_err(|e|e.to_string())?;
+                    {
+                        for row in snapshot {
+                            let (uid,starred,unread)=row;
                             if !ids.contains(&uid){continue;}
                             let remote_starred=flagged.contains(&uid);
                             let remote_unread=unseen.contains(&uid);
-                            if starred!=remote_starred {flag_changes.push((uid,"starred",remote_starred));}
-                            if unread!=remote_unread {flag_changes.push((uid,"unread",remote_unread));}
+                            if starred!=remote_starred {flag_changes.push((uid,"starred",starred,remote_starred));}
+                            if unread!=remote_unread {flag_changes.push((uid,"unread",unread,remote_unread));}
                         }
                     }
                     if !flag_changes.is_empty(){
                         let mut db=open_cache(&db_path)?;
                         let tx=db.transaction().map_err(|e|e.to_string())?;
                         let mut changed=HashSet::new();
-                        for (uid,field,value) in flag_changes {
-                            tx.execute("UPDATE headers SET payload=json_set(payload,?5,json(?6)) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account_key,folder,validity,uid,format!("$.{}",field),if value{"true"}else{"false"}]).map_err(|e|e.to_string())?;
-                            changed.insert(uid);
+                        for (uid,field,previous,value) in flag_changes {
+                            let count=tx.execute("UPDATE headers SET payload=json_set(payload,?5,json(?6)) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND coalesce(json_extract(payload,?5),0)=?7",params![account_key,folder,validity,uid,format!("$.{}",field),if value{"true"}else{"false"},previous]).map_err(|e|e.to_string())?;
+                            if count>0 {changed.insert(uid);}
                         }
                         let mut events=Vec::new();
                         for uid in changed {
