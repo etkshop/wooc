@@ -1,6 +1,15 @@
 mod inn;
 
 #[derive(serde::Serialize)]
+struct SubmissionResult { operation_id:String, status:String }
+#[tauri::command]
+fn outgoing_draft_submission(draft_id:String,app_handle:tauri::AppHandle)->Result<Option<SubmissionResult>,String>{
+    use rusqlite::OptionalExtension;
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    db.query_row("SELECT o.operation_id,o.status FROM outgoing_drafts d JOIN outgoing_operations o ON o.operation_id=d.operation_id WHERE d.id=?1",params![draft_id],|r|Ok(SubmissionResult{operation_id:r.get(0)?,status:r.get(1)?})).optional().map_err(|e|e.to_string())
+}
+
+#[derive(serde::Serialize)]
 struct OutgoingOperationSummary {
     operation_id:String,
     account_key:String,
@@ -202,7 +211,7 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message,St
     builder.header(ContentType::TEXT_PLAIN).body(draft.body).map_err(|e|e.to_string())
 }
 #[tauri::command]
-async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, draft_id:Option<String>, app_handle:tauri::AppHandle)->Result<String,String>{
+async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, draft_id:String, app_handle:tauri::AppHandle)->Result<SubmissionResult,String>{
     use lettre::Transport;
     use rusqlite::OptionalExtension;
     tokio::task::spawn_blocking(move || {
@@ -210,7 +219,7 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         let db=open_cache(&path)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT);").map_err(|e|e.to_string())?;
         let existing:Option<String>=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id=?1",params![operation_id],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
-        if let Some(status)=existing {return Ok(status);}
+        if let Some(status)=existing {return Ok(SubmissionResult{operation_id,status});}
         let raw_config:String=db.query_row("SELECT payload FROM settings WHERE key=?1",params![account_key],|r|r.get(0)).map_err(|_|"SMTP settings missing".to_string())?;
         let config:SmtpConfig=serde_json::from_str(&raw_config).map_err(|e|e.to_string())?;
         let password=load_smtp_password(account_key.clone())?.ok_or("SMTP password missing")?;
@@ -219,12 +228,14 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         let message=build_outgoing(&config.login,draft)?;
         let raw=message.formatted();
         db.execute_batch("BEGIN IMMEDIATE").map_err(|e|e.to_string())?;
-        if let Some(id)=draft_id.as_ref(){
+        {
+            let id=&draft_id;
+            if id.trim().is_empty(){return Err("Draft ID required".into());}
             let linked:Option<String>=db.query_row("SELECT operation_id FROM outgoing_drafts WHERE id=?1",params![id],|r|r.get::<_,Option<String>>(0)).optional().map_err(|e|e.to_string())?.flatten();
             if let Some(linked)=linked{
                 let status:String=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id=?1",params![linked],|r|r.get(0)).map_err(|e|e.to_string())?;
                 db.execute_batch("ROLLBACK").map_err(|e|e.to_string())?;
-                return Ok(status);
+                return Ok(SubmissionResult{operation_id:linked,status});
             }
             db.execute("INSERT INTO outgoing_drafts(id,account_key,payload,updated_at,operation_id) VALUES(?1,?2,?3,unixepoch(),?4) ON CONFLICT(id) DO UPDATE SET account_key=excluded.account_key,payload=excluded.payload,updated_at=excluded.updated_at,operation_id=excluded.operation_id WHERE outgoing_drafts.operation_id IS NULL",params![id,account_key,payload,operation_id]).map_err(|e|e.to_string())?;
         }
@@ -234,8 +245,8 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
             Ok(_)=>("accepted",None),
             Err(e)=>("uncertain",Some(e.to_string())),
         };
-        if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok("uncertain".into());}
-        Ok(status.into())
+        if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok(SubmissionResult{operation_id,status:"uncertain".into()});}
+        Ok(SubmissionResult{operation_id,status:status.into()})
     }).await.map_err(|e|e.to_string())?
 }
 
@@ -344,7 +355,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
