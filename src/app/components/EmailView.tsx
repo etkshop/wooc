@@ -70,12 +70,29 @@ export default function EmailView({
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
   useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id]);
   if(email && mode==="dialog"){
-    const ids=(e:Email)=>[...(e.messageId??"").matchAll(/<[^>]+>/g),...(e.inReplyTo??"").matchAll(/<[^>]+>/g),...(e.references??"").matchAll(/<[^>]+>/g)].map(m=>m[0]);
-    const known=new Set(ids(email)), members=new Map<number,Email>([[email.id,email]]);
-    let changed=true;
-    while(changed){changed=false;for(const e of allEmails){if(e.account!==email.account||members.has(e.id))continue;const keys=ids(e);if(keys.some(k=>known.has(k))){members.set(e.id,e);keys.forEach(k=>known.add(k));changed=true;}}}
+    const ids=(e:Email)=>[e.messageId,e.inReplyTo,e.references].flatMap(value=>{
+      const raw=(value??"").trim();
+      const bracketed=Array.from(raw.matchAll(/<([^<>\s]+)>/g),m=>m[1]);
+      return bracketed.length?bracketed:raw.split(/\s+/).filter(v=>/^[^<>\s@]+@[^<>\s@]+$/.test(v));
+    });
+    const candidates=allEmails.filter(e=>e.account===email.account&&e.id!==email.id);
+    candidates.push(email);
+    const byKey=new Map<string,Email[]>();
+    for(const e of candidates)for(const key of new Set(ids(e))){
+      const bucket=byKey.get(key)??[];bucket.push(e);byKey.set(key,bucket);
+    }
+    const members=new Map<number,Email>([[email.id,email]]);
+    const queue=[email], visited=new Set<string>();
+    for(let i=0;i<queue.length;i++)for(const key of ids(queue[i])){
+      if(visited.has(key))continue;
+      visited.add(key);
+      for(const e of byKey.get(key)??[])if(!members.has(e.id)){members.set(e.id,e);queue.push(e);}
+    }
     const unique=new Map<string,Email>();
-    for(const e of members.values()){const key=e.messageId?.trim()||`local:${e.id}`;if(!unique.has(key)||e.id===email.id)unique.set(key,e);}
+    for(const e of members.values()){
+      const key=e.messageId?.trim().replace(/^<|>$/g,"")||`local:${e.id}`;
+      if(!unique.has(key)||e.id===email.id)unique.set(key,e);
+    }
     const thread=[...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
     const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
     return <section className="flex h-full min-w-0 flex-col bg-[#111216]">
