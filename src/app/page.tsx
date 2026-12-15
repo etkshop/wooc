@@ -239,7 +239,8 @@ export default function MailPage() {
           const email=entry.email;
           return {...e,folder:email.folder,unread:email.unread,starred:email.starred,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo};
         });
-        return [...Array.from(remaining.values(),v=>v.email),...updated];
+        // New locations are loaded through SQLite pages, not accumulated from sync events.
+        return updated;
       });
     }
     async function subscribe(){
@@ -343,13 +344,16 @@ export default function MailPage() {
     let timer:number|undefined;
     let disposed=false;
     const unlisteners:(()=>void)[]=[];
-    const schedule=()=>{
+    const schedule=({payload}:{payload:{account:string;folder:string}})=>{
+      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
+      if(!job||!pageTarget)return;
+      if(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name)return;
       if(disposed||timer!==undefined)return;
       timer=window.setTimeout(()=>{timer=undefined;reloadPages();},3000);
     };
-    void listen("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
+    void listen<{account:string;folder:string}>("new-email",schedule).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
-  },[pageEnabled,pageKey,reloadPages]);
+  },[pageEnabled,pageKey,reloadPages,pageTarget]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
