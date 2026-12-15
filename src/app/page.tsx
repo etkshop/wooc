@@ -175,8 +175,8 @@ export default function MailPage() {
         }));
         if(cancelled)return;
         setRemoteFolders(cached.flatMap(x=>x.folders));setEmails(cached.flatMap(x=>x.emails));
-        const drafts=await invoke<{id:string;updated_at:number;draft:{to:string[];subject:string;body:string};operation_id:string|null}[]>("list_outgoing_drafts");
-        if(!cancelled)setEmails(old=>[...old,...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
+        const drafts=await invoke<{id:string;updated_at:number;account_key:string|null;draft:{to:string[];cc:string[];bcc:string[];subject:string;body:string;in_reply_to?:string;references?:string};operation_id:string|null}[]>("list_outgoing_drafts");
+        if(!cancelled)setEmails(old=>[...old,...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,inReplyTo:d.draft.in_reply_to,references:d.draft.references},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
         setInitializing(false);
         const results=await Promise.all(saved.filter(a=>a.password).map(async a=>{
           try{const r=await invoke<unknown>("test_imap_connection",{...a});return r===false||(typeof r==="object"&&r!==null&&"success" in r&&r.success===false)?null:a;}catch{return null;}
@@ -353,6 +353,7 @@ export default function MailPage() {
   const readInFlight=useRef(new Map<number,Promise<unknown>>());
   const handleSelect = useCallback((email: Email) => {
     manualUnread.current=null;
+    if(email.localDraft){setInitialDraft(email.localDraft);setComposeOpen(true);}
     setSelectedId(email.id);
     loadMail(email);
   }, [savedAccounts]);
@@ -512,8 +513,10 @@ export default function MailPage() {
   const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
 
   async function handleSaveDraft(draft: Draft, stay=false) {
+    const storedDraft={...draft,id:draft.id??crypto.randomUUID()};
     const newEmail: Email = {
-      id: Date.now(),
+      localDraft:storedDraft,
+      id: emails.find(e=>e.localDraft?.id===storedDraft.id)?.id??--nextId.current,
       timestamp: Date.now(),
       sender: draft.to || "Без получателя",
       address: draft.to,
@@ -533,8 +536,8 @@ export default function MailPage() {
     };
 
     const split=(value:string)=>value.split(/[;,]/).map(v=>v.trim()).filter(Boolean);
-    await invoke("save_outgoing_draft",{id:crypto.randomUUID(),accountKey:null,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
-    setEmails((previous) => [newEmail, ...previous]);
+    await invoke("save_outgoing_draft",{id:storedDraft.id,accountKey:draft.accountKey??null,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
+    setEmails((previous) => [newEmail, ...previous.filter(e=>e.localDraft?.id!==storedDraft.id)]);
     if(stay)return;
     setComposeOpen(false);
     setFolder("drafts");
