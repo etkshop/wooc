@@ -1179,6 +1179,38 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
 #[cfg(test)]
 mod persistent_processing_tests {
     use super::*;
+    #[test]
+    fn dialog_segments_preserve_own_signature_and_nested_quotes() {
+        let text="Принято\n14.12.2026 13:09, Клиент пишет:\n> Ответ\n>> Запрос\n-- \nМоя подпись";
+        let blocks=split_mail_text(text);
+        assert_eq!(blocks.iter().map(|b|b.kind.as_str()).collect::<Vec<_>>(),vec!["body","quote","signature"]);
+        assert_eq!(blocks.iter().map(|b|b.text.as_str()).collect::<Vec<_>>().join("\n"),text);
+        let blocks=split_mail_text("Ответ\n-- \nПодпись\nOn Monday someone wrote:\n> Запрос");
+        assert_eq!(blocks.iter().map(|b|b.kind.as_str()).collect::<Vec<_>>(),vec!["body","signature","quote"]);
+    }
+
+    #[test]
+    fn dialog_index_cascades_on_move_and_rebuilds_at_destination() {
+        let path=std::env::temp_dir().join(format!("barabachka-thread-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut item:Incoming=serde_json::from_value(serde_json::json!({"account":"a","key":"k","sender":"Test","address":"test@example.test","subject":"Test","date":"","unread":false,"starred":false,"folder":"INBOX","uid":1,"validity":1,"message_id":"<child@example.test>","references":"<root@example.test>"})).unwrap();
+        save_header(&path,"a",&item).unwrap();
+        save_body(&path,"a","INBOX",1,1,&MailBody{text:"Hello".into(),html:None}).unwrap();
+        {
+            let db=open_cache(&path).unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM mail_thread_keys",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+            db.execute("DELETE FROM headers WHERE account='a' AND folder='INBOX'",[]).unwrap();
+            db.execute("DELETE FROM bodies WHERE account='a' AND folder='INBOX'",[]).unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM mail_thread_keys",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+            assert_eq!(db.query_row("SELECT count(*) FROM mail_body_segments",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        item.folder="Orders".into();item.uid=7;item.validity=2;
+        save_header(&path,"a",&item).unwrap();
+        let db=open_cache(&path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_thread_keys WHERE folder='Orders' AND uid=7",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
     const RAW: &[u8] = b"From: sender@example.test\r\nSubject: Test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/plain\r\n\r\nHello\r\n--test\r\nContent-Type: application/octet-stream; name=sample.bin\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--test--\r\n";
 
     #[test]
