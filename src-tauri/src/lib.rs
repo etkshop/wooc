@@ -513,8 +513,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).map_err(|e|e.to_string())?;
                         rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
                     };
-                    let flagged=session.uid_search("FLAGGED").await.map_err(|e|e.to_string())?;
-                    let unseen=session.uid_search("UNSEEN").await.map_err(|e|e.to_string())?;
+                    let flagged=session.uid_search("FLAGGED").await.map_err(|e|format!("UID SEARCH FLAGGED: {}",e))?;
+                    let unseen=session.uid_search("UNSEEN").await.map_err(|e|format!("UID SEARCH UNSEEN: {}",e))?;
                     {
                         for row in snapshot {
                             let (uid,starred,unread)=row;
@@ -652,8 +652,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             }.await;
             let delay=if let Err(error) = result {
                 last_progress=None;
-                log::warn!("IMAP listener: {}", error);
-                let payload=serde_json::json!({"account":login,"folder":folder,"status":"error"});
+                log::warn!("IMAP listener [{} / {}]: {}", login, folder, error);
+                eprintln!("IMAP listener [{} / {}]: {}", login, folder, error);
+                let payload=serde_json::json!({"account":login,"folder":folder,"status":"error","error":error});
                 if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); }
                 let _=app_handle.emit("mail-sync-progress",payload);
                 let delay=retry_delay;
