@@ -203,7 +203,7 @@ export default function EmailList({
   const viewport=useRef<HTMLDivElement>(null);
   const [scrollTop,setScrollTop]=useState(0);
   const [viewportHeight,setViewportHeight]=useState(600);
-  const rowHeight=searching?128:108;
+  const rowHeight=searching?88:68;
   const rows=useMemo(()=>{
     const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
     let top=0;
@@ -296,7 +296,7 @@ export default function EmailList({
                         onSelect(email);
                       }
                     }}
-                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2.5 border-b border-[var(--border)] px-3 py-2.5 ${
+                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2 border-b border-[var(--border)] px-3 py-1.5 ${
                       selected
                         ? "bg-[var(--selected)]"
                         : "hover:bg-[var(--hover)]"
@@ -307,7 +307,7 @@ export default function EmailList({
                     )}
 
                     <div
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
                       style={{ backgroundColor: email.color }}
                     >
                       {email.avatar}
@@ -334,7 +334,7 @@ export default function EmailList({
                         </span>
                       </div>
 
-                      <div className="mt-1 flex items-center gap-2">
+                      <div className="mt-0.5 flex items-center gap-2 pr-7">
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
@@ -353,14 +353,10 @@ export default function EmailList({
                         )}
                       </div>
 
-                      {searching && <p className="mt-1 truncate text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
-                      <div className="mt-1 flex items-end gap-2">
-                        <p className="line-clamp-2 min-w-0 flex-1 text-xs leading-[16px] text-[var(--muted)]">
-                          {folder === "all-inbox" && email.account ? email.account + " · " : ""}{email.preview}
-                        </p>
-
+                      {searching && <p className="mt-0.5 truncate pr-7 text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
+                      <div className="flex items-center justify-end gap-2 absolute right-3 bottom-1 bg-[var(--list)] rounded group-hover:bg-[var(--hover)] group-focus-within:bg-[var(--hover)]">
                         <div className="flex shrink-0 items-center gap-0.5">
-                          {email.remote&&<div className="flex items-center gap-0.5 hidden group-hover:flex group-focus-within:flex">
+                          {email.remote&&<div className="items-center gap-0.5 hidden group-hover:flex group-focus-within:flex">
                             <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onUnread(email.id);}}><Mail size={15}/></button>
                             <button title="Архивировать" aria-label="Архивировать" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onMove(email.id,"archive");}}><Archive size={15}/></button>
                             <button title="Переместить в папку" aria-label="Переместить в папку" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setMenu({email,x:Math.max(0,Math.min(rect.left,window.innerWidth-260)),y:Math.max(0,Math.min(rect.bottom,window.innerHeight-340))});}}><FolderInput size={15}/></button>
