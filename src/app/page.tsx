@@ -367,7 +367,7 @@ export default function MailPage() {
         let changed=false;
         const next=old.map(e=>{
           if(e.account!==job.config.login||e.remote?.folder!==payload.folder||e.remote.validity!==payload.validity||e.remote.uid!==payload.uid)return e;
-          if(e.starred===payload.starred&&e.unread===payload.unread)return e;
+          if(e.starred===payload.starred&&e.unread===payload.unread&&Boolean(e.answered)===Boolean(payload.answered))return e;
           changed=true;
           return {...e,starred:payload.starred,answered:payload.answered,unread:payload.unread};
         });
