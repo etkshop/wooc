@@ -2005,7 +2005,7 @@ mod persistent_processing_tests {
         }
         for _ in 0..2 {
             let db=open_cache(&path).unwrap();
-            for (table,expected) in [("storage_migrations",15),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
+            for (table,expected) in [("storage_migrations",16),("mail_messages",1),("mail_locations",2),("raw_messages",0),("processing_jobs",1)] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),expected);
             }
             assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),16);
