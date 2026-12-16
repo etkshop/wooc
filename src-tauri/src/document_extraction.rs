@@ -327,6 +327,24 @@ mod tests {
     }
 
     #[test]
+    fn active_claim_is_not_reset_and_exhausted_claim_is_failed() {
+        let mut db = document_db("quotation.docx", &docx_fixture());
+        ensure_queue_guards(&db).unwrap();
+        db.execute("UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]).unwrap();
+        db.execute("INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
+                    SELECT id,'docx',?1,'running',3 FROM documents",
+                    [crate::docx_extraction::VERSION]).unwrap();
+        process_selected(&mut db).unwrap();
+        let state = |db:&Connection| db.query_row("SELECT status FROM document_jobs",[],|r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(state(&db),"running");
+        db.execute("UPDATE document_jobs SET updated_at=unixepoch()-1801",[]).unwrap();
+        process_selected(&mut db).unwrap();
+        assert_eq!(state(&db),"failed");
+        assert_eq!(db.query_row("SELECT count(*) FROM document_extractions",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
     fn interrupted_job_resumes_and_finishes_once() {
         let mut db = document_db("quotation.docx", &docx_fixture());
         ensure_queue_guards(&db).unwrap();
