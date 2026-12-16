@@ -23,6 +23,7 @@ interface ComposeModalProps {
   initialDraft: Draft;
   onClose: () => void;
   onSubmitted: (id:string) => void;
+  onAccepted?: (draft:Draft) => void;
   onSave: (draft: Draft, stay?: boolean) => Promise<void>;
 }
 
@@ -33,6 +34,7 @@ export default function ComposeModal({
   onClose,
   onSave,
   onSubmitted,
+  onAccepted,
 }: ComposeModalProps) {
   const [expanded,setExpanded]=useState(false);
   useEffect(()=>{if(!open)setExpanded(false);},[open]);
@@ -51,7 +53,7 @@ export default function ComposeModal({
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
       const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
-      if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
+      if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
@@ -64,7 +66,7 @@ export default function ComposeModal({
   async function check(){
     if(!operation||lock.current)return;
     lock.current=true;setBusy(true);
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Статус: "+status);}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Статус: "+status);}
     catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const [draft, setDraft] = useState(initialDraft);
