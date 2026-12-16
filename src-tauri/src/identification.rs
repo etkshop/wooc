@@ -163,3 +163,37 @@ mod persistence_tests {
         assert_eq!(db.query_row("SELECT attempts FROM processing_jobs WHERE kind='inn-identification'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 }
+
+ 
+// Resolve client contacts after MIME and document extraction, including older messages.
+pub(super) fn resolve_clients(db:&Connection)->Result<(),String>{
+    use mailparse::MailHeaderMap;
+    let mut stmt=db.prepare("SELECT DISTINCT m.id,m.account,m.raw FROM mail_messages m JOIN mail_locations l ON l.message_id=m.id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND NOT EXISTS(SELECT 1 FROM organization_messages om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed')").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(|e|e.to_string())?;
+    for row in rows {
+        let (id,account,raw)=row.map_err(|e|e.to_string())?;
+        let Ok(mail)=mailparse::parse_mail(&raw) else {continue};
+        let addresses=super::parse_participant_addresses(&mail.headers.get_first_value("From").unwrap_or_default());
+        if addresses.len()!=1 || addresses[0].eq_ignore_ascii_case(&account){continue;}
+        let email=addresses[0].trim().to_lowercase();
+        let mut known=db.prepare("SELECT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1 AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)").map_err(|e|e.to_string())?;
+        let ids=known.query_map([&email],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let org=if ids.len()==1 {ids[0]} else if ids.is_empty(){
+            let mut hits=std::collections::BTreeSet::new();
+            for (inn,_) in candidates(&raw)? {hits.insert(inn);}
+            let mut docs=db.prepare("SELECT b.text FROM document_blocks b JOIN document_extractions e ON e.id=b.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND b.kind IN ('page','paragraph') UNION ALL SELECT c.raw_text FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1").map_err(|e|e.to_string())?;
+            let texts=docs.query_map([&id],|r|r.get::<_,Option<String>>(0)).map_err(|e|e.to_string())?;
+            for t in texts {if let Some(t)=t.map_err(|e|e.to_string())? {hits.extend(find_inns(&t));}}
+            let mut filtered=Vec::new();
+            for inn in hits {let own:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM own_organizations x JOIN organizations o ON o.id=x.organization_id WHERE o.inn=?1)",[&inn],|r|r.get(0)).map_err(|e|e.to_string())?;if !own {filtered.push(inn);}}
+            if filtered.len()!=1 {continue;}
+            let inn=&filtered[0];
+            db.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[inn]).map_err(|e|e.to_string())?;
+            db.query_row("SELECT id FROM organizations WHERE inn=?1",[inn],|r|r.get(0)).map_err(|e|e.to_string())?
+        }else{continue;};
+        db.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&email]).map_err(|e|e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO organization_contacts SELECT ?1,id FROM contacts WHERE email=?2",params![org,email]).map_err(|e|e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO organization_messages VALUES(?1,?2)",params![org,id]).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
