@@ -174,7 +174,8 @@ pub(super) fn resolve_clients(db:&Connection)->Result<(),String>{
         let (id,account,raw)=row.map_err(|e|e.to_string())?;
         let Ok(mail)=mailparse::parse_mail(&raw) else {continue};
         let addresses=super::parse_participant_addresses(&mail.headers.get_first_value("From").unwrap_or_default());
-        if addresses.len()!=1 || addresses[0].eq_ignore_ascii_case(&account){continue;}
+        let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
+        if addresses.len()!=1 || addresses[0].eq_ignore_ascii_case(&account_login){continue;}
         let email=addresses[0].trim().to_lowercase();
         let mut known=db.prepare("SELECT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1 AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)").map_err(|e|e.to_string())?;
         let ids=known.query_map([&email],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
