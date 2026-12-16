@@ -424,7 +424,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_directory, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -2211,4 +2211,41 @@ fn crm_contact(address:String,app_handle:tauri::AppHandle)->Result<Vec<serde_jso
     let mut stmt=db.prepare("SELECT o.inn,o.name,(SELECT count(*) FROM invoice_revisions r WHERE r.buyer_id=o.id) FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([address.trim().to_lowercase()],|r|Ok(serde_json::json!({"inn":r.get::<_,String>(0)?,"name":r.get::<_,Option<String>>(1)?,"invoices":r.get::<_,i64>(2)?}))).map_err(|e|e.to_string())?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+
+#[tauri::command(async)]
+fn crm_directory(app_handle:tauri::AppHandle)->Result<serde_json::Value,String>{
+ let db=open_cache(&cache_path(&app_handle)?)?;
+ let mut result=serde_json::Map::new();
+ for (key,sql) in [
+ ("clients","SELECT json_object('inn',o.inn,'name',o.name,'address',o.address,'emails',(SELECT group_concat(c.email,', ') FROM contacts c JOIN organization_contacts oc ON oc.contact_id=c.id WHERE oc.organization_id=o.id)) FROM organizations o WHERE NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) ORDER BY o.name,o.inn"),
+ ("invoices","SELECT json_object('number',i.number,'date',r.invoice_date,'inn',o.inn,'name',o.name,'total',r.total_minor) FROM invoice_revisions r JOIN invoices i ON i.id=r.invoice_id JOIN organizations o ON o.id=r.buyer_id ORDER BY r.invoice_date DESC"),
+ ("products","SELECT json_object('code',code,'name',name) FROM products ORDER BY name")] {
+ let mut stmt=db.prepare(sql).map_err(|e|e.to_string())?;
+ let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+ let mut values=Vec::new();for row in rows {values.push(serde_json::from_str::<serde_json::Value>(&row.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?);}
+ result.insert(key.into(),serde_json::Value::Array(values));
+ }
+ Ok(serde_json::Value::Object(result))
+}
+#[tauri::command(async)]
+fn crm_enrich(app_handle:tauri::AppHandle)->Result<usize,String>{
+ let db=open_cache(&cache_path(&app_handle)?)?;
+ let token:String=db.query_row("SELECT payload FROM settings WHERE key='dadata-token'",[],|r|r.get(0)).map_err(|_|"Укажите ключ DaData в настройках".to_string())?;
+ if token.trim().is_empty(){return Err("Укажите ключ DaData".into());}
+ let mut stmt=db.prepare("SELECT inn FROM organizations WHERE name IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=organizations.id) LIMIT 30").map_err(|e|e.to_string())?;
+ let inns=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+ drop(stmt);
+ let mut count=0;
+ for inn in inns {
+ let body=serde_json::json!({"query":inn,"count":1}).to_string();
+ let output=std::process::Command::new("/usr/bin/curl").args(["--silent","--show-error","--fail","--max-time","15","-H","Content-Type: application/json","-H",&format!("Authorization: Token {}",token.trim()),"--data",&body,"https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"]).output().map_err(|e|e.to_string())?;
+ if !output.status.success(){return Err("Ошибка запроса DaData".into());}
+ let v:serde_json::Value=serde_json::from_slice(&output.stdout).map_err(|e|e.to_string())?;
+ let d=&v["suggestions"][0]["data"];
+ if d["inn"].as_str()!=Some(inn.as_str()){continue;}
+ db.execute("UPDATE organizations SET name=?2,ogrn=?3,address=?4 WHERE inn=?1",params![inn,d["name"]["short_with_opf"].as_str().or(v["suggestions"][0]["value"].as_str()),d["ogrn"].as_str(),d["address"]["value"].as_str()]).map_err(|e|e.to_string())?;
+ count+=1;
+ }
+ Ok(count)
 }
