@@ -4,7 +4,7 @@ use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
 const VERSION: &str = "2";
-const PDF_VERSION: &str = "3";
+const PDF_VERSION: &str = "4";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -238,8 +238,15 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         }
         if let Ok(Extracted::Pages(pages)) = &result {
             let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
-            if let Some(invoice)=super::invoice_parser::parse(&text) {
-                super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
+            if text.contains("Счет на оплату №") {
+                let outcome = if let Some(invoice)=super::invoice_parser::parse(&text) {
+                    let own:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM organizations o JOIN own_organizations own ON own.organization_id=o.id WHERE o.inn=?1)",[&invoice.supplier],|r|r.get(0)).map_err(|e|e.to_string())?;
+                    if own {
+                        super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
+                        serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len()})
+                    } else { serde_json::json!({"status":"unknown_supplier","inn":invoice.supplier}) }
+                } else { serde_json::json!({"status":"validation_failed"}) };
+                tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,0,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
             }
         }
         if let Ok(Extracted::Word(word)) = &result {
