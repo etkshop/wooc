@@ -434,7 +434,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, preview_attachment_bytes, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1838,6 +1838,17 @@ async fn export_remote_attachment(host:String, port:u16, login:String, password:
     };
     let _=session.logout().await;
     tokio::task::spawn_blocking(move ||if preview.unwrap_or(false) { preview_file(&filename,&content) } else { save_exported_file(&app_handle,&filename,&content) }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_attachment_bytes(id: i64, app_handle: tauri::AppHandle) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || {
+        let db = open_cache(&cache_path(&app_handle)?)?;
+        db.query_row(
+            "SELECT content FROM attachments WHERE id=?1 AND length(content)<=16777216 AND lower(mime_type) IN ('application/pdf','image/png','image/jpeg','image/gif','image/webp')",
+            [id], |r| r.get::<_,Vec<u8>>(0)
+        ).map_err(|e|e.to_string())
+    }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
