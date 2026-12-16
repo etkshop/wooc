@@ -36,8 +36,8 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     if !location_changes.is_empty(){
         let _=app_handle.emit("mail-locations-changed",serde_json::json!({"account":task_token,"folder":folder,"validity":validity,"changes":location_changes}));
     }
-    let flagged=session.uid_search("FLAGGED").await.map_err(|e|format!("UID SEARCH FLAGGED: {}",e))?;
-    let unseen=session.uid_search("UNSEEN").await.map_err(|e|format!("UID SEARCH UNSEEN: {}",e))?;
+    let flagged=tokio::time::timeout(std::time::Duration::from_secs(30),session.uid_search("FLAGGED")).await.map_err(|_|"UID SEARCH FLAGGED timeout".to_string())?.map_err(|e|format!("UID SEARCH FLAGGED: {}",e))?;
+    let unseen=tokio::time::timeout(std::time::Duration::from_secs(30),session.uid_search("UNSEEN")).await.map_err(|_|"UID SEARCH UNSEEN timeout".to_string())?.map_err(|e|format!("UID SEARCH UNSEEN: {}",e))?;
     {
         for row in snapshot {
             let (uid,starred,unread,_)=row;
