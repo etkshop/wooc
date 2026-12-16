@@ -4,7 +4,7 @@ use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
 const VERSION: &str = "2";
-const PDF_VERSION: &str = "1";
+const PDF_VERSION: &str = "2";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -199,6 +199,12 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                 let locator = serde_json::json!({"page":page,"ocr_required":empty}).to_string();
                 tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,?2,?3,?4,?5)",
                     params![extraction,page,if empty {"ocr-required"} else {"page"},text,locator]).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Ok(Extracted::Pages(pages)) = &result {
+            let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
+            if let Some(invoice)=super::invoice_parser::parse(&text) {
+                super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
             }
         }
         if let Ok(Extracted::Word(word)) = &result {
