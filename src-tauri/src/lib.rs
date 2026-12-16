@@ -741,7 +741,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 delay
             }else{
                 retry_delay=5;
-                if background_caught_up {120}else if background {15}else{5}
+                // Refresh inactive folders more frequently to discover remote moves.
+                if background_caught_up {15}else if background {5}else{5}
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
