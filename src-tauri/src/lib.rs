@@ -1117,12 +1117,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); CREATE TABLE IF NOT EXISTS missing_mail_locations(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(16); PRAGMA user_version=16; COMMIT;").map_err(|e| e.to_string())?;
     Ok(db)
 }
-fn cached_headers(path: &std::path::Path, account: &str, folder: &str) -> Result<Vec<Incoming>, String> {
-    let db = open_cache(path)?;
-    let mut stmt = db.prepare("SELECT payload FROM headers WHERE account=?1 AND folder=?2 ORDER BY uid").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map(params![account,folder], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
-    rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string())).collect()
-}
+
 fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<(), String> {
     for key in incoming_thread_ids(item) {
         db.execute("INSERT OR IGNORE INTO mail_thread_keys(account,folder,validity,uid,thread_key) VALUES(?1,?2,?3,?4,?5)",params![account,item.folder,item.validity,item.uid,key]).map_err(|e|e.to_string())?;
@@ -1183,7 +1178,7 @@ fn mail_preview(text: &str) -> String {
 
 fn save_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, body: &MailBody) -> Result<(), String> {
     let mut db = open_cache(path)?;
-    let tx=db.transaction().map_err(|e|e.to_string())?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
     tx.execute("INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)", params![account,folder,validity,uid,serde_json::to_string(body).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
     let payload=serde_json::to_string(&split_mail_text(&body.text)).map_err(|e|e.to_string())?;
     tx.execute("INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,2,?5)",params![account,folder,validity,uid,payload]).map_err(|e|e.to_string())?;
@@ -1626,16 +1621,13 @@ fn index_remote_parts(tx: &rusqlite::Transaction<'_>, account: &str, folder: &st
 }
 fn save_remote_structure(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32, structure: &imap_proto::BodyStructure<'_>) -> Result<(), String> {
     let mut db = open_cache(path)?;
-    let tx = db.transaction().map_err(|e|e.to_string())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
     tx.execute("DELETE FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
     index_remote_parts(&tx,account,folder,validity,uid,"",structure)?;
     tx.execute("INSERT OR REPLACE INTO remote_message_structure(account,folder,validity,uid,structure) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,"indexed-v1"]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e|e.to_string())
 }
-fn has_remote_index(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<bool,String> {
-    let db=open_cache(path)?;
-    db.query_row("SELECT EXISTS(SELECT 1 FROM remote_message_structure WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND structure='indexed-v1')",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
-}
+
 
 fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> Result<bool, String> {
     let db = open_cache(path)?;
@@ -2303,7 +2295,7 @@ fn crm_link_contact(address:String,inn:String,app_handle:tauri::AppHandle)->Resu
  let inn=inn.trim();
  if !inn::is_valid_inn(inn)||!address.contains('@'){return Err("Проверьте ИНН и email".into());}
  let mut db=open_cache(&cache_path(&app_handle)?)?;
- let tx=db.transaction().map_err(|e|e.to_string())?;
+ let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[inn]).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&address]).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR IGNORE INTO organization_contacts SELECT o.id,c.id FROM organizations o,contacts c WHERE o.inn=?1 AND c.email=?2",params![inn,address]).map_err(|e|e.to_string())?;
