@@ -125,8 +125,9 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
     ensure_queue_guards(db)?;
-    // The application owns a single document worker. Interrupted jobs can be resumed.
-    db.execute("UPDATE document_jobs SET status='pending' WHERE status='running'", []).map_err(|e| e.to_string())?;
+    // Recover abandoned claims after a conservative lease; never reset active claims each pass.
+    db.execute("UPDATE document_jobs SET status='pending',error='Interrupted extraction' WHERE status='running' AND updated_at<=unixepoch()-1800 AND attempts<3", []).map_err(|e| e.to_string())?;
+    db.execute("UPDATE document_jobs SET status='failed',error='Interrupted extraction: retry limit reached' WHERE status='running' AND updated_at<=unixepoch()-1800 AND attempts>=3", []).map_err(|e| e.to_string())?;
     let ids = {
         let mut stmt = db.prepare(
             "SELECT DISTINCT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
@@ -137,6 +138,7 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
                AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx')
                AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 ELSE ?1 END)
+               AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
              ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
@@ -149,18 +151,23 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         let docx = name.to_ascii_lowercase().ends_with(".docx");
         let version = if pdf { PDF_VERSION } else if docx { super::docx_extraction::VERSION } else { VERSION };
         let extractor = if pdf { "pdf" } else if docx { "docx" } else { "spreadsheet" };
-        db.execute(
+        let claimed = db.execute(
             "INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
              VALUES(?1,?2,?3,'running',1)
              ON CONFLICT(document_id,extractor,version) DO UPDATE SET
-             status='running',attempts=attempts+1,updated_at=unixepoch(),error=NULL",
+             status='running',attempts=attempts+1,updated_at=unixepoch(),error=NULL
+             WHERE document_jobs.status='pending' AND document_jobs.attempts<3",
             params![id,extractor,version]
         ).map_err(|e| e.to_string())?;
+        if claimed == 0 { continue; }
+        let claim_attempt:i64 = db.query_row("SELECT attempts FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3",params![id,extractor,version],|r|r.get(0)).map_err(|e|e.to_string())?;
         let result = match bytes {
             Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let owns_claim:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3 AND status='running' AND attempts=?4)",params![id,extractor,version,claim_attempt],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if !owns_claim { continue; }
         let eligible: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM documents d JOIN attachments a ON a.id=d.attachment_id
              JOIN mail_locations l ON l.message_id=a.message_id JOIN settings s ON s.key='processing-folders'
@@ -325,8 +332,8 @@ mod tests {
         ensure_queue_guards(&db).unwrap();
         db.execute("UPDATE settings SET payload=?1 WHERE key='processing-folders'",
             [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]).unwrap();
-        db.execute("INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
-                    SELECT id,'docx',?1,'running',1 FROM documents",
+        db.execute("INSERT INTO document_jobs(document_id,extractor,version,status,attempts,updated_at)
+                    SELECT id,'docx',?1,'running',1,unixepoch()-1801 FROM documents",
                     [crate::docx_extraction::VERSION]).unwrap();
         process_selected(&mut db).unwrap();
         process_selected(&mut db).unwrap();
