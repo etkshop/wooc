@@ -66,7 +66,7 @@ fn migrate_legacy_drafts(db:&Connection)->Result<(),String>{
             let field=|key:&str|row.get(key).and_then(|v|v.as_str()).unwrap_or("").to_owned();
             let split=|value:String|value.split([';',',']).map(str::trim).filter(|v|!v.is_empty()).map(str::to_owned).collect::<Vec<_>>();
             let to=field("to");
-            let draft=OutgoingDraft{to:split(if to.is_empty(){field("address")}else{to}),cc:split(field("cc")),bcc:split(field("bcc")),subject:field("subject"),body:field("body"),in_reply_to:row.get("inReplyTo").and_then(|v|v.as_str()).map(str::to_owned),references:row.get("references").and_then(|v|v.as_str()).map(str::to_owned)};
+            let draft=OutgoingDraft{attachments:Vec::new(),to:split(if to.is_empty(){field("address")}else{to}),cc:split(field("cc")),bcc:split(field("bcc")),subject:field("subject"),body:field("body"),in_reply_to:row.get("inReplyTo").and_then(|v|v.as_str()).map(str::to_owned),references:row.get("references").and_then(|v|v.as_str()).map(str::to_owned)};
             let id=format!("legacy-{}-{}",row.get("id").and_then(|v|v.as_i64()).unwrap_or(0),index);
             let updated=row.get("timestamp").and_then(|v|v.as_i64()).or_else(||row.get("id").and_then(|v|v.as_i64())).unwrap_or(0)/1000;
             db.execute("INSERT OR IGNORE INTO outgoing_drafts(id,payload,updated_at) VALUES(?1,?2,?3)",params![id,serde_json::to_string(&draft).map_err(|e|e.to_string())?,updated]).map_err(|e|e.to_string())?;
@@ -212,7 +212,15 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
 
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct OutgoingAttachment {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct OutgoingDraft {
+    #[serde(default)]
+    attachments: Vec<OutgoingAttachment>,
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
@@ -237,7 +245,21 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message,St
         if value.contains(['\r','\n']) { return Err("Invalid References".into()); }
         builder = builder.references(value);
     }
-    builder.header(ContentType::TEXT_PLAIN).body(draft.body).map_err(|e|e.to_string())
+    if draft.attachments.is_empty() {
+        return builder.header(ContentType::TEXT_PLAIN).body(draft.body).map_err(|e|e.to_string());
+    }
+    use lettre::message::{Attachment, MultiPart, SinglePart};
+    let mut total=0usize;
+    let mut multipart=MultiPart::mixed().singlepart(SinglePart::plain(draft.body));
+    for file in draft.attachments {
+        total=total.checked_add(file.bytes.len()).ok_or("Attachment size overflow")?;
+        if total>16*1024*1024 || file.name.is_empty() || file.name.contains(['\r','\n','/','\\']) {
+            return Err("Invalid attachment or total size exceeds 16 MiB".into());
+        }
+        let mime=ContentType::parse(&file.mime).unwrap_or_else(|_|ContentType::parse("application/octet-stream").unwrap());
+        multipart=multipart.singlepart(Attachment::new(file.name).body(file.bytes,mime));
+    }
+    builder.multipart(multipart).map_err(|e|e.to_string())
 }
 #[tauri::command]
 async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, draft_id:String, app_handle:tauri::AppHandle)->Result<SubmissionResult,String>{
