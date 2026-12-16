@@ -1105,6 +1105,7 @@ export default function MailPage() {
         initialDraft={initialDraft}
         onClose={() => setComposeOpen(false)}
         onSave={handleSaveDraft}
+        onAccepted={draft=>{if(!draft.inReplyTo)return;const original=emails.find(e=>e.messageId===draft.inReplyTo&&e.remote);if(original)void markReplyAccepted(original);}}
         onSubmitted={id=>setEmails(old=>old.filter(e=>e.localDraft?.id!==id))}
       />
     </main>
