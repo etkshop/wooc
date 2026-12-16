@@ -6,7 +6,7 @@ pub(super) struct Item {
 }
 #[derive(Debug, PartialEq)]
 pub(super) struct Invoice {
-    pub number: String, pub date: String, pub supplier: String, pub buyer: String,
+    pub number: String, pub date: String, pub buyer: String,
     pub total: i64, pub vat: i64, pub items: Vec<Item>,
 }
 fn money(s: &str) -> Option<i64> {
@@ -39,15 +39,11 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     let year:u32=d[2].parse().ok()?;
     if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) || number.is_empty() { return None; }
     let header=body.split("Товары (работы, услуги)").next()?;
-    let inns:Vec<String>=header.match_indices("ИНН").filter_map(|(pos,_)| {
-        let digits=header[pos+"ИНН".len()..].trim_start_matches(|c:char|c.is_whitespace()||c==':').split(|c:char|!c.is_ascii_digit()).next()?;
+    let buyer_block=header.split_once("Покупатель")?.1;
+    let buyer=buyer_block.match_indices("ИНН").find_map(|(pos,_)| {
+        let digits=buyer_block[pos+"ИНН".len()..].trim_start_matches(|c:char|c.is_whitespace()||c==':').split(|c:char|!c.is_ascii_digit()).next()?;
         crate::inn::is_valid_inn(digits).then(||digits.to_string())
-    }).collect();
-    if inns.len()!=2 { return None; }
-    // Roles follow the supplier and buyer blocks, not numeric sorting.
-    let supplier=inns[0].clone();
-    let buyer=inns[1].clone();
-    if supplier==buyer { return None; }
+    })?;
     let mut items=Vec::new();
     let mut prefix=String::new();
     let mut in_table=false;
@@ -80,13 +76,15 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     let total=total?;
     let vat=vat?;
     if items.is_empty() || !prefix.is_empty() || count?!=items.len() || items.iter().try_fold(0i64,|a,i|a.checked_add(i.total))?!=total || items.iter().try_fold(0i64,|a,i|a.checked_add(i.vat))?!=vat { return None; }
-    Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),supplier,buyer,total,vat,items})
+    Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),buyer,total,vat,items})
 }
-// Persist only invoices issued by a configured own organization.
+// Persist outgoing invoices in a single internal catalog namespace.
 pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice) -> rusqlite::Result<()> {
-    use rusqlite::{params, OptionalExtension};
-    let supplier: Option<i64> = db.query_row("SELECT o.id FROM organizations o JOIN own_organizations own ON own.organization_id=o.id WHERE o.inn=?1",[&invoice.supplier],|r|r.get(0)).optional()?;
-    let Some(supplier)=supplier else { return Ok(()); };
+    use rusqlite::params;
+    // Internal namespace for the existing single-supplier schema; no real supplier identity.
+    db.execute("INSERT OR IGNORE INTO organizations(inn,name) VALUES('0000000000','Внутренний справочник')",[])?;
+    let supplier:i64=db.query_row("SELECT id FROM organizations WHERE inn='0000000000'",[],|r|r.get(0))?;
+    db.execute("INSERT OR IGNORE INTO own_organizations VALUES(?1)",[supplier])?;
     let (attachment,message):(i64,String)=db.query_row("SELECT a.id,a.message_id FROM document_extractions e JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE e.id=?1",[extraction],|r|Ok((r.get(0)?,r.get(1)?)))?;
     db.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[&invoice.buyer])?;
     let buyer:i64=db.query_row("SELECT id FROM organizations WHERE inn=?1",[&invoice.buyer],|r|r.get(0))?;
@@ -110,7 +108,7 @@ pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice
 mod tests {
     use super::*;
     #[test]
-    fn persistence_is_idempotent_and_requires_own_supplier() {
+    fn persistence_is_idempotent_without_supplier() {
         let db=rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE raw_messages(account TEXT,folder TEXT,validity INTEGER,uid INTEGER,raw BLOB);").unwrap();
         db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
@@ -120,11 +118,10 @@ mod tests {
             INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m','1','test.pdf','application/pdf',x'00');
             INSERT INTO document_extractions(document_id,extractor,version,status) SELECT id,'pdf','2','completed' FROM documents;").unwrap();
         let extraction:i64=db.query_row("SELECT id FROM document_extractions",[],|r|r.get(0)).unwrap();
-        let mut invoice=Invoice{number:"T-1".into(),date:"2026-03-12".into(),supplier:"7707083893".into(),buyer:"500100732259".into(),total:184000,vat:33180,items:vec![Item{code:"00001".into(),name:"Деталь".into(),quantity:"2".into(),unit:"шт".into(),price:92000,vat_rate:"22%".into(),vat:33180,total:184000}]};
+        let mut invoice=Invoice{number:"T-1".into(),date:"2026-03-12".into(),buyer:"500100732259".into(),total:184000,vat:33180,items:vec![Item{code:"00001".into(),name:"Деталь".into(),quantity:"2".into(),unit:"шт".into(),price:92000,vat_rate:"22%".into(),vat:33180,total:184000}]};
         let count=|table:&str|db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap();
         save(&db,extraction,&invoice).unwrap();
-        assert_eq!(count("invoices"),0);
-        db.execute_batch("INSERT INTO organizations(inn) VALUES('7707083893'); INSERT INTO own_organizations SELECT id FROM organizations;").unwrap();
+        assert_eq!(count("invoices"),1);
         save(&db,extraction,&invoice).unwrap();
         save(&db,extraction,&invoice).unwrap();
         for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","products"] {assert_eq!(count(table),1);}
@@ -136,7 +133,7 @@ mod tests {
     }
     #[test]
     fn one_item_and_reject_wrong_total() {
-        let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nИНН 7707083893\nИНН 500100732259\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
+        let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nПоставщик ИНН 7707083893\nПокупатель ИНН 500100732259\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
         let i=parse(s).unwrap();
         assert_eq!(i.items[0].code,"00001");
         assert_eq!(i.total,184000);
