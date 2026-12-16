@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
-import { Search, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
+import { Search, Reply, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
 
@@ -32,6 +32,7 @@ export interface Email {
   color: string;
   unread: boolean;
   starred: boolean;
+  answered?: boolean;
   attachment?: boolean;
   folder: Folder;
 }
@@ -229,7 +230,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                         </span>
                       </div>
 
-                      <div className="mt-0.5 flex items-center gap-2 pr-7 group-hover:pr-28 group-has-[:focus-visible]:pr-28">
+                      <div className="mt-0.5 flex items-center gap-2 pr-7 group-hover:pr-28 group-has-[:focus-visible]:pr-28">{email.answered&&<span title="На письмо отвечено" aria-label="На письмо отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
