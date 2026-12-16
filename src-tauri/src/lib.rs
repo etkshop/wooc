@@ -424,7 +424,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_directory, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1704,7 +1704,7 @@ fn search_cache_page(accounts:Vec<MailPageAccount>,query:String,cursor:Option<Un
     let keys:Vec<String>=accounts.iter().map(|a|serde_json::json!([a.host,a.port,a.login]).to_string()).collect();
     let logins:std::collections::HashMap<String,String>=keys.iter().cloned().zip(accounts.iter().map(|a|a.login.clone())).collect();
     let keys_json=serde_json::to_string(&keys).map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) AND (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN invoice_sources src ON src.message_id=l.message_id JOIN invoice_revisions rev ON rev.id=src.revision_id JOIN invoices i ON i.id=rev.invoice_id JOIN organizations o ON o.id=rev.buyer_id WHERE l.account IN allowed AND (instr(lower(i.number),lower(?3))>0 OR instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0 OR EXISTS(SELECT 1 FROM invoice_items it WHERE it.revision_id=rev.id AND (instr(lower(it.code),lower(?3))>0 OR instr(lower(it.name),lower(?3))>0))) UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN organization_messages om ON om.message_id=l.message_id JOIN organizations o ON o.id=om.organization_id WHERE l.account IN allowed AND (instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0)) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) AND (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![keys_json,terms,query.trim(),cursor.as_ref().map(|c|c.starred),cursor.as_ref().map(|c|c.date_utc),cursor.as_ref().map(|c|c.account_key.as_str()),cursor.as_ref().map(|c|c.folder.as_str()),cursor.as_ref().map(|c|c.validity),cursor.as_ref().map(|c|c.uid),size+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?))).map_err(|e|e.to_string())?;
     let mut items=Vec::new();let mut last=None;let mut more=false;
     for row in rows{
@@ -2207,27 +2207,12 @@ mod persistent_processing_tests {
 
 #[tauri::command(async)]
 fn crm_contact(address:String,app_handle:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
-    let db=open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT o.inn,o.name,(SELECT count(*) FROM invoice_revisions r WHERE r.buyer_id=o.id) FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1").map_err(|e|e.to_string())?;
-    let rows=stmt.query_map([address.trim().to_lowercase()],|r|Ok(serde_json::json!({"inn":r.get::<_,String>(0)?,"name":r.get::<_,Option<String>>(1)?,"invoices":r.get::<_,i64>(2)?}))).map_err(|e|e.to_string())?;
-    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+ let db=open_cache(&cache_path(&app_handle)?)?;
+ let mut stmt=db.prepare("SELECT json_object('inn',o.inn,'name',o.name,'ogrn',o.ogrn,'address',o.address,'contacts',(SELECT json_group_array(c2.email) FROM contacts c2 JOIN organization_contacts oc2 ON oc2.contact_id=c2.id WHERE oc2.organization_id=o.id),'invoices',(SELECT json_group_array(json_object('number',i.number,'date',r.invoice_date,'total',r.total_minor)) FROM invoice_revisions r JOIN invoices i ON i.id=r.invoice_id WHERE r.buyer_id=o.id)) FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1").map_err(|e|e.to_string())?;
+ let rows=stmt.query_map([address.trim().to_lowercase()],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+ rows.map(|r|serde_json::from_str(&r.map_err(|e|e.to_string())?).map_err(|e|e.to_string())).collect()
 }
 
-#[tauri::command(async)]
-fn crm_directory(app_handle:tauri::AppHandle)->Result<serde_json::Value,String>{
- let db=open_cache(&cache_path(&app_handle)?)?;
- let mut result=serde_json::Map::new();
- for (key,sql) in [
- ("clients","SELECT json_object('inn',o.inn,'name',o.name,'address',o.address,'emails',(SELECT group_concat(c.email,', ') FROM contacts c JOIN organization_contacts oc ON oc.contact_id=c.id WHERE oc.organization_id=o.id)) FROM organizations o WHERE NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) ORDER BY o.name,o.inn"),
- ("invoices","SELECT json_object('number',i.number,'date',r.invoice_date,'inn',o.inn,'name',o.name,'total',r.total_minor) FROM invoice_revisions r JOIN invoices i ON i.id=r.invoice_id JOIN organizations o ON o.id=r.buyer_id ORDER BY r.invoice_date DESC"),
- ("products","SELECT json_object('code',code,'name',name) FROM products ORDER BY name")] {
- let mut stmt=db.prepare(sql).map_err(|e|e.to_string())?;
- let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
- let mut values=Vec::new();for row in rows {values.push(serde_json::from_str::<serde_json::Value>(&row.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?);}
- result.insert(key.into(),serde_json::Value::Array(values));
- }
- Ok(serde_json::Value::Object(result))
-}
 #[tauri::command(async)]
 fn crm_enrich(app_handle:tauri::AppHandle)->Result<usize,String>{
  let db=open_cache(&cache_path(&app_handle)?)?;
