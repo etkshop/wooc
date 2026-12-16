@@ -434,7 +434,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, preview_attachment_bytes, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, mark_answered, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, preview_attachment_bytes, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -1926,6 +1926,24 @@ async fn mark_star(host:String,port:u16,login:String,password:String,folder:Stri
  }
  let _=session.logout().await;
  cache_flags(host,port,login,folder,uid,validity,None,Some(starred),app_handle)
+}
+
+#[tauri::command]
+async fn mark_answered(host:String,port:u16,login:String,password:String,folder:String,uid:u32,validity:u32,app_handle:tauri::AppHandle)->Result<(),String>{
+ let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
+ let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
+ let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+ let mailbox=session.select(&folder).await.map_err(|e|e.to_string())?;
+ if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+ {
+ let mut results=session.uid_store(uid.to_string(),"+FLAGS.SILENT (\\Answered)").await.map_err(|e|e.to_string())?;
+ while results.try_next().await.map_err(|e|e.to_string())?.is_some(){}
+ }
+ let _=session.logout().await;
+ let db=open_cache(&cache_path(&app_handle)?)?;
+ let account=serde_json::json!([host,port,login]).to_string();
+ db.execute("UPDATE headers SET payload=json_set(payload,'$.answered',json('true')) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
+ Ok(())
 }
 
 fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)->Result<bool,String>{
