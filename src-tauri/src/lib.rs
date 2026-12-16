@@ -434,7 +434,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -2262,4 +2262,17 @@ fn crm_invoice_mail(inn:String,number:String,accounts:Vec<MailPageAccount>,app_h
  let login=keys.iter().position(|k|k==&account_key).map(|i|accounts[i].login.clone()).ok_or("Unknown account")?;
  let header=serde_json::from_str(&payload).map_err(|e|e.to_string())?;
  Ok(Some(UnifiedMailItem{account_key,login,header}))
+}
+
+#[tauri::command(async)]
+fn crm_link_contact(address:String,inn:String,app_handle:tauri::AppHandle)->Result<(),String>{
+ let address=address.trim().to_lowercase();
+ let inn=inn.trim();
+ if !inn::is_valid_inn(inn)||!address.contains('@'){return Err("Проверьте ИНН и email".into());}
+ let mut db=open_cache(&cache_path(&app_handle)?)?;
+ let tx=db.transaction().map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[inn]).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&address]).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR IGNORE INTO organization_contacts SELECT o.id,c.id FROM organizations o,contacts c WHERE o.inn=?1 AND c.email=?2",params![inn,address]).map_err(|e|e.to_string())?;
+ tx.commit().map_err(|e|e.to_string())
 }
