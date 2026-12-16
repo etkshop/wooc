@@ -12,7 +12,9 @@ const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, PartialEq)]
 pub(super) struct WordDocument {
     pub paragraphs: Vec<String>,
+    pub paragraph_positions: Vec<usize>,
     pub tables: Vec<Vec<Vec<String>>>,
+    pub table_positions: Vec<usize>,
 }
 
 pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
@@ -29,7 +31,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
     }
 
     let mut reader = Reader::from_reader(xml.as_slice());
-    let mut result = WordDocument { paragraphs: Vec::new(), tables: Vec::new() };
+    let mut result = WordDocument { paragraphs: Vec::new(), paragraph_positions: Vec::new(), tables: Vec::new(), table_positions: Vec::new() };
     let mut table: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -41,11 +43,13 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
     let mut paragraphs = 0usize;
     let mut cells = 0usize;
     let mut text_bytes = 0usize;
+    let mut body_order = 0usize;
 
     loop {
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(e) => match e.local_name().as_ref() {
                 b"tbl" => {
+                    if depth == 0 { body_order += 1; result.table_positions.push(body_order); }
                     depth += 1;
                     if depth > 1 { return Err("Nested DOCX tables unsupported".into()); }
                     if result.tables.len() >= MAX_TABLES { return Err("DOCX table limit exceeded".into()); }
@@ -53,7 +57,11 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
                 }
                 b"tr" if depth == 1 => row.clear(),
                 b"tc" if depth == 1 => { cell.clear(); in_cell = true; }
-                b"p" => { paragraph.clear(); paragraph_open = true; }
+                b"p" => {
+                    if depth == 0 { body_order += 1; result.paragraph_positions.push(body_order); }
+                    paragraph.clear();
+                    paragraph_open = true;
+                }
                 b"t" => in_text = true,
                 _ => {}
             },
@@ -131,6 +139,8 @@ mod tests {
         assert_eq!(doc.paragraphs, vec!["Счёт № 12", "ИНН 7707083893"]);
         assert_eq!(doc.tables[0][0], vec!["Артикул", "00123"]);
         assert_eq!(doc.tables[0][1], vec!["Товар", "Количество"]);
+        assert_eq!(doc.paragraph_positions, vec![1,3]);
+        assert_eq!(doc.table_positions, vec![2]);
     }
 
     #[test]
