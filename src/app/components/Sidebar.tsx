@@ -1,60 +1,166 @@
 "use client";
 
+import { invoke } from "@tauri-apps/api/core";
+import { folderName } from "./folderNames";
+import { useState, useEffect } from "react";
 import {
+  GripVertical,
+  Star,
   Inbox,
-  Send,
-  Trash2,
-  ShieldAlert,
   Settings,
   SquarePen,
-  FileText,
-  Archive,
-  ChevronDown,
   Mail,
   Command,
 } from "lucide-react";
 
 export type Folder =
+  | `mailbox:${string}`
+  | "all-inbox"
+  | `account:${string}`
   | "inbox"
   | "sent"
   | "drafts"
   | "archive"
   | "trash"
-  | "spam";
+  | "spam"
+  | `imap:${string}`;
+
+export interface RemoteFolder { account?: string; name: string; delimiter: string | null; attributes: string[] }
 
 interface SidebarProps {
   activeFolder: Folder;
+  onDropEmail: (id:number,folder:Folder)=>void;
   onFolderChange: (folder: Folder) => void;
   onSettings: () => void;
   onCompose: () => void;
   account: string;
   connected: boolean;
   unreadCount: number;
+  remoteFolders?: RemoteFolder[];
+  accounts?: string[];
+  collapsed?: boolean;
+  onAddAccount?: () => void;
 }
 
-const folders = [
-  { id: "inbox", label: "Входящие", icon: Inbox },
-  { id: "sent", label: "Отправленные", icon: Send },
-  { id: "drafts", label: "Черновики", icon: FileText },
-  { id: "archive", label: "Архив", icon: Archive },
-  { id: "trash", label: "Удалённые", icon: Trash2 },
-  { id: "spam", label: "Спам", icon: ShieldAlert },
-] as const;
 
 export default function Sidebar({
   activeFolder,
+  onDropEmail,
   onFolderChange,
   onSettings,
   onCompose,
   account,
   connected,
   unreadCount,
+  remoteFolders = [],
+  accounts = [], collapsed = false, onAddAccount,
 }: SidebarProps) {
+  const scope = "all-accounts-v2";
+  async function restore(key:string,fallback:string){
+    const raw=await invoke<string|null>("load_setting",{key});
+    if(raw!==null)return JSON.parse(raw);
+    const legacy=localStorage.getItem(key);
+    if(legacy!==null){const value=JSON.parse(legacy);await invoke("save_setting",{key,payload:legacy});localStorage.removeItem(key);return value;}
+    return JSON.parse(fallback);
+  }
+  function persist(key:string,value:unknown){void invoke("save_setting",{key,payload:JSON.stringify(value)}).catch(e=>window.alert("Не удалось сохранить настройки: "+String(e)));}
+  const sectionLabels = {inbox:"Объединённая почта",favorites:"Избранное",groups:"Мои группы",accounts:"Аккаунты",hidden:"Скрытые папки"} as const;
+  type Section = keyof typeof sectionLabels;
+  const defaults: Section[] = ["inbox","favorites","groups","accounts","hidden"];
+  const isSection = (value: unknown): value is Section => typeof value==="string" && Object.prototype.hasOwnProperty.call(sectionLabels,value);
+  const [sectionOrder,setSectionOrder]=useState<Section[]>(defaults);
+  useEffect(()=>{
+    void restore("imap-section-order:"+scope,"[]").then(raw=>{if(Array.isArray(raw))setSectionOrder([...new Set([...raw.filter(isSection),...defaults])]);}).catch(console.error);
+  },[]);
+  function reorderSection(section:Section,index:number){
+    const next=sectionOrder.filter(s=>s!==section);
+    next.splice(Math.max(0,Math.min(index,next.length)),0,section);
+    setSectionOrder(next);
+    persist("imap-section-order:"+scope,next);
+  }
+  const [favorites, setFavorites] = useState<string[]>([]);
+  useEffect(() => {
+    void restore("imap-favorites:"+scope,"[]").then(saved=>setFavorites(Array.isArray(saved)?saved.filter(v=>typeof v==="string"):[])).catch(console.error);
+  }, [scope]);
+  function toggle(name: string) {
+    const next = favorites.includes(name) ? favorites.filter(f => f !== name) : [...favorites, name];
+    setFavorites(next);
+    persist("imap-favorites:"+scope,next);
+  }
+  type Group = { id: string; name: string; folders: string[]; collapsed: boolean };
+  type Layout = { groups: Group[]; order: string[]; hidden: string[]; aliases: Record<string,string> };
+  const empty = (): Layout => ({groups:[],order:[],hidden:[],aliases:{}});
+  const [layout,setLayout] = useState<Layout>(empty);
+  const [menu,setMenu] = useState<string|null>(null);
+  const [drag,setDrag] = useState<string|null>(null);
+  const [groupDrag,setGroupDrag] = useState<string|null>(null);
+  const [query,setQuery] = useState("");
+  useEffect(() => {
+
+    setMenu(null);
+    let active=true;
+    void invoke<string|null>("load_layout",{account:scope}).then(async raw=>{const legacy=localStorage.getItem("imap-layout:"+scope);const value=raw??legacy;if(value&&active)setLayout({...empty(),...JSON.parse(value)});if(!raw&&legacy)await invoke("save_layout",{account:scope,payload:legacy});if(legacy)localStorage.removeItem("imap-layout:"+scope);}).catch(console.error);
+    return ()=>{active=false;};
+  },[scope]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {if ((e.ctrlKey || e.metaKey) && e.code==="KeyK") {e.preventDefault();document.getElementById("folder-search")?.focus();}};
+    window.addEventListener("keydown",key);return ()=>window.removeEventListener("keydown",key);
+  },[]);
+  function save(next: Layout) {setLayout(next);void invoke("save_layout",{account:scope,payload:JSON.stringify(next)}).catch(console.error);}
+  function addGroup() {const name=window.prompt("Название группы")?.trim();if(name)save({...layout,groups:[...layout.groups,{id:crypto.randomUUID(),name,folders:[],collapsed:false}]});}
+  function addTo(id:string,name:string) {save({...layout,groups:layout.groups.map(g=>g.id===id?{...g,folders:[...new Set([...g.folders,name])]}:g)});}
+  function move(name:string,target:string,group?:string) {
+    if(name===target)return;
+    const reorder=(items:string[])=>{const next=items.filter(x=>x!==name);const i=next.indexOf(target);next.splice(i<0?next.length:i,0,name);return next;};
+    if(group)save({...layout,groups:layout.groups.map(g=>g.id===group?{...g,folders:reorder(g.folders)}:g)});
+    else save({...layout,order:reorder([...new Set([...layout.order,...remoteFolders.map(f=>JSON.stringify([f.account||account,f.name]))])])});
+  }
+  const keyOf=(f:RemoteFolder)=>JSON.stringify([f.account||account,f.name]);
+  const label=(f:RemoteFolder)=>layout.aliases[keyOf(f)]||(f.name.toUpperCase()==="INBOX"?"Входящие":folderName(f.delimiter?f.name.split(f.delimiter).at(-1)||f.name:f.name));
+  const byName=new Map(remoteFolders.map(f=>[keyOf(f),f]));
+  const ordered=[...remoteFolders].sort((a,b)=>(layout.order.indexOf(keyOf(a))<0?Infinity:layout.order.indexOf(keyOf(a)))-(layout.order.indexOf(keyOf(b))<0?Infinity:layout.order.indexOf(keyOf(b))));
+  type Node={label:string;folder?:RemoteFolder;children:Map<string,Node>};
+  function rootFor(login:string){
+    const root:Node={label:"",children:new Map()};
+    for(const f of ordered){
+      if(f.account!==login||layout.hidden.includes(keyOf(f)))continue;
+      let node=root;
+      const parts=f.delimiter?f.name.split(f.delimiter):[f.name];
+      for(const part of parts){if(!node.children.has(part))node.children.set(part,{label:part.toUpperCase()==="INBOX"?"Входящие":folderName(part),children:new Map()});node=node.children.get(part)!;}
+      node.folder=f;
+    }
+    return root;
+  }
+  function row(f:RemoteFolder,title=label(f),group?:string){
+    const key=keyOf(f);
+    return <div key={key} data-mail-drop-target={!f.attributes.some(a=>/trash|noselect/i.test(a)) ? `mailbox:${key}` : undefined} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>{if((e.dataTransfer.types.includes("application/x-barabachka-email")||(!drag&&!groupDrag&&e.dataTransfer.types.includes("text/plain")))){if(f.attributes.some(a=>/trash|noselect/i.test(a)))return;e.preventDefault();e.dataTransfer.dropEffect="move";}else e.preventDefault();}} onDrop={e=>{e.preventDefault();e.stopPropagation();const plain=e.dataTransfer.getData("text/plain");const mail=e.dataTransfer.getData("application/x-barabachka-email")||(plain.startsWith("barabachka-email:")?plain.slice("barabachka-email:".length):"");if(mail){if(!f.attributes.some(a=>/trash|noselect/i.test(a)) && /^\d+$/.test(mail))onDropEmail(Number(mail),`mailbox:${key}`);return;}if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);persist("imap-favorites:"+scope,next);}else move(drag,key,group);}setDrag(null);}}>
+      <div className="flex items-center gap-1">
+        <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`h-[28px] min-w-0 flex-1 truncate rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{title}</button>
+        <button title="Избранное" onClick={()=>toggle(key)} className="p-1 text-[var(--muted)]"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
+        <button title="Действия" onClick={()=>setMenu(menu===key?null:key)} className="px-1 text-[var(--muted)]">⋯</button>
+      </div>
+      {menu===key&&<div className="rounded border border-[var(--border)] bg-[var(--surface)] p-1 text-xs">
+        {layout.groups.map(g=><button key={g.id} className="block w-full p-1 text-left hover:bg-white/10" onClick={()=>{addTo(g.id,key);setMenu(null);}}>В группу: {g.name}</button>)}
+        <button className="block p-1" onClick={()=>{const name=window.prompt("Отображаемое имя",label(f));if(name!==null)save({...layout,aliases:{...layout.aliases,[key]:name.trim()}});setMenu(null);}}>Переименовать в интерфейсе</button>
+        <button className="block p-1" onClick={()=>{save({...layout,hidden:layout.hidden.includes(key)?layout.hidden.filter(n=>n!==key):[...layout.hidden,key]});setMenu(null);}}>{layout.hidden.includes(key)?"Показать в дереве":"Скрыть из дерева"}</button>
+        {group&&group!=="__favorites"&&<button className="block p-1" onClick={()=>{save({...layout,groups:layout.groups.map(g=>g.id===group?{...g,folders:g.folders.filter(n=>n!==key)}:g)});setMenu(null);}}>Убрать из группы</button>}
+      </div>}
+    </div>;
+  }
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
+  useEffect(()=>{void restore("expanded-folders","{}").then(setExpanded).catch(console.error);},[]);
+  function toggleExpanded(key:string,open:boolean){const next={...expanded,[key]:!open};setExpanded(next);persist("expanded-folders",next);}
+  function tree(node:Node,key:string):React.ReactNode{
+    if(!node.children.size)return node.folder?row(node.folder):null;
+    const open=expanded[key]??false;
+    return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-[var(--muted)]" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
+  }
+  if(collapsed)return <aside className="mail-navigation flex h-full flex-col items-center gap-4 bg-[var(--sidebar)] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
   return (
-    <aside className="flex h-full min-w-0 flex-col bg-[#15161b]">
+    <aside className="mail-navigation flex h-full min-w-0 flex-col bg-[var(--sidebar)]">
       {/* Логотип */}
-      <div className="flex h-16 shrink-0 items-center gap-3 px-5">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#5271ff]">
+      <div className="flex h-14 shrink-0 items-center gap-2 px-4">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#5271ff]">
           <Mail size={20} className="text-white" />
         </div>
 
@@ -63,85 +169,65 @@ export default function Sidebar({
         </span>
       </div>
 
-      {/* Аккаунт */}
-      <button
-        onClick={onSettings}
-        className="mx-3 flex items-center gap-2 rounded-lg border border-[#2b2d36] bg-[#1d1e25] px-3 py-3 text-left hover:bg-[#25262e]"
-      >
-        <span
-          className={`h-2 w-2 shrink-0 rounded-full ${
-            connected ? "bg-emerald-400" : "bg-zinc-500"
-          }`}
-        />
-
-        <span className="min-w-0 flex-1 truncate text-xs text-zinc-300">
-          {account || "Подключить почту"}
-        </span>
-
-        <ChevronDown
-          size={14}
-          className="shrink-0 text-zinc-500"
-        />
-      </button>
-
       {/* Написать */}
-      <div className="px-3 py-5">
+      <div className="px-3 py-2">
         <button
           onClick={onCompose}
           disabled={!connected}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#5271ff] px-3 py-3 font-medium text-white transition-colors hover:bg-[#6480ff]"
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-[#5271ff] px-3 py-2 font-medium text-white transition-colors hover:bg-[#6480ff]"
         >
           <SquarePen size={17} />
           <span className="truncate">Написать</span>
         </button>
       </div>
 
-      <div className="px-5 pb-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
+      <div className="px-4 pb-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
         Почта
       </div>
 
       {/* Папки */}
-      <nav className="space-y-1 px-3">
-        {folders.map(({ id, label, icon: Icon }) => {
-          const active = activeFolder === id;
+      <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-2">
+        <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку · Ctrl+K" className="my-2 w-full rounded border border-[var(--border)] bg-transparent px-2 py-1 text-xs"/>
+        {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=><section key={section} className="mb-2 rounded" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
+          <div className="group flex items-center gap-1 px-2 py-1 text-[11px] text-[var(--muted)]">
+            <span draggable onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-section",section);e.dataTransfer.effectAllowed="move";}} className="flex flex-1 cursor-grab items-center gap-1 active:cursor-grabbing" title="Перетащить раздел"><GripVertical size={13}/>{sectionLabels[section]}</span>
+            <button title="Переместить раздел вверх" aria-label="Переместить раздел вверх" disabled={index===0} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index-1)}>↑</button>
+            <button title="Переместить раздел вниз" aria-label="Переместить раздел вниз" disabled={index===sectionOrder.length-1} className="disabled:opacity-20 hover:text-white" onClick={()=>reorderSection(section,index+1)}>↓</button>
+          </div>
+          {section==="inbox"&&<>        <button className={`flex h-[28px] w-full items-center gap-2 rounded px-3 text-sm text-[var(--text)] ${activeFolder==="all-inbox"?"bg-[var(--selected)]":"hover:bg-[var(--hover)]"}`} onClick={()=>onFolderChange("all-inbox")}><Inbox size={16}/>Все входящие<span className="ml-auto">{unreadCount||""}</span></button>
+</>}
+          {section==="favorites"&&<>        <div>{favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}</div>
+</>}
+          {section==="groups"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-[var(--muted)]"><span/><button onClick={addGroup} title="Создать группу" className="text-lg">+</button></div>
+        {layout.groups.map(g=><div key={g.id} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(drag)addTo(g.id,drag);else if(groupDrag&&groupDrag!==g.id){const items=layout.groups.filter(x=>x.id!==groupDrag);const source=layout.groups.find(x=>x.id===groupDrag);if(source){items.splice(items.findIndex(x=>x.id===g.id),0,source);save({...layout,groups:items});}}setDrag(null);setGroupDrag(null);}}>
+          <div className="flex items-center gap-1" draggable onDragStart={e=>{setGroupDrag(g.id);e.dataTransfer.setData("text/plain",g.id);}} onDragEnd={()=>setGroupDrag(null)}>
+            <button className="h-[28px] flex-1 truncate text-left text-[13px]" onClick={()=>save({...layout,groups:layout.groups.map(x=>x.id===g.id?{...x,collapsed:!x.collapsed}:x)})}>{g.collapsed?"▸":"▾"} {g.name}</button>
+            <button title="Переименовать группу" onClick={()=>{const name=window.prompt("Название группы",g.name)?.trim();if(name)save({...layout,groups:layout.groups.map(x=>x.id===g.id?{...x,name}:x)});}}>✎</button>
+            <button title="Удалить виртуальную группу" onClick={()=>{if(window.confirm("Удалить только виртуальную группу?"))save({...layout,groups:layout.groups.filter(x=>x.id!==g.id)});}}>×</button>
+          </div>
+          {!g.collapsed&&<div className="pl-3">{g.folders.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),g.id))}</div>}
+        </div>)}
 
-          return (
-            <button
-              key={id}
-              onClick={() => onFolderChange(id)}
-              className={`flex h-10 w-full items-center gap-3 rounded-lg px-3 text-left transition-colors ${
-                active
-                  ? "bg-[#5271ff]/15 text-[#91a4ff]"
-                  : "text-zinc-400 hover:bg-white/5 hover:text-zinc-200"
-              }`}
-            >
-              <Icon size={17} className="shrink-0" />
-
-              <span className="min-w-0 flex-1 truncate">
-                {label}
-              </span>
-
-              {id === "inbox" && unreadCount > 0 && (
-                <span className="text-xs tabular-nums">
-                  {unreadCount}
-                </span>
-              )}
-            </button>
-          );
-        })}
+</>}
+          {section==="accounts"&&<>        <div className="mt-3 flex items-center justify-between px-2 text-xs text-[var(--muted)]"><span/><button onClick={onAddAccount} title="Добавить аккаунт">+</button></div>
+        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-[var(--text)]">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
+</>}
+          {section==="hidden"&&<>        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-[var(--muted)]">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
+</>}
+        </section>)}
       </nav>
 
       {/* Нижняя навигация */}
-      <div className="mt-auto border-t border-[#2b2d36] p-3">
+      <div className="mt-auto border-t border-[var(--border)] p-3">
         <button
           onClick={onSettings}
-          className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-zinc-400 hover:bg-white/5 hover:text-white"
+          className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-white"
         >
           <Settings size={17} />
           <span className="truncate">Настройки</span>
         </button>
 
-        <div className="mt-3 flex items-center gap-2 px-3 text-[11px] text-zinc-600">
+        <div className="mt-3 flex items-center gap-2 px-3 text-[11px] text-[var(--muted)]">
           <Command size={12} />
           <span className="truncate">Keyboard-first mail</span>
         </div>

@@ -1,0 +1,26 @@
+name: IMAP checks
+on:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx next typegen
+      - run: npx tsc --noEmit
+      - run: cargo check
+        if: always()
+        working-directory: src-tauri
+      - run: cargo test --lib
+        working-directory: src-tauri
+      - name: Production frontend build
+        run: npm run build
+      - name: Compile macOS desktop executable
+        working-directory: src-tauri
+        run: cargo build --release

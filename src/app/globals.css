@@ -120,3 +120,36 @@ textarea:focus-visible {
     animation: none !important;
   }
 }
+/* Semantic palette shared by mail and future CRM views. */
+:root {
+  --dialog-incoming: #252330;
+  --dialog-outgoing: #191820;
+  --dialog-selected: #a49bbd;
+  --hover: #ffffff0d;
+  --selected: #30354b;
+  --input: #191a20;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #ffffff;
+  --sidebar: #f0f1f6;
+  --list: #f8f9fc;
+  --surface: #ffffff;
+  --border: #dce0e8;
+  --accent: #485bc9;
+  --text: #282b39;
+  --muted: #626b7e;
+  --dialog-incoming: #eeebf7;
+  --dialog-outgoing: #faf9fc;
+  --dialog-selected: #8174aa;
+  --hover: #252b4010;
+  --selected: #e3e6f5;
+  --input: #f5f6fa;
+}
+:root[data-theme="light"] ::selection { background: #dce2ff; color: #25283b; }
+:root[data-theme="light"] ::-webkit-scrollbar-thumb { background: #c4c8d3; }
+
+/* Navigation retains its own contrast in both appearances. */
+.mail-navigation { --sidebar:#202334; --text:#e9eaf2; --muted:#a9afc2; --border:#35394c; --hover:#ffffff12; --selected:#424961; --surface:#292d40; color:var(--text); }
+:root[data-theme="dark"] .mail-navigation { --sidebar:#1b1b26; --selected:#38354b; }
+.mail-navigation button:focus-visible { outline-color:#aab8ff; }

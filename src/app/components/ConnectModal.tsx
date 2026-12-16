@@ -28,7 +28,8 @@ interface ConnectModalProps {
   connected: boolean;
   initialConfig: ImapConfig;
   onClose: () => void;
-  onConnected: (config: ImapConfig) => void;
+  onConnected: (config: ImapConfig, remember: boolean) => void | Promise<void>;
+  remember?: boolean;
 }
 
 const inputClass =
@@ -40,6 +41,7 @@ export default function ConnectModal({
   initialConfig,
   onClose,
   onConnected,
+  remember = false,
 }: ConnectModalProps) {
   const [config, setConfig] = useState(initialConfig);
   const [loading, setLoading] = useState(false);
@@ -63,24 +65,12 @@ export default function ConnectModal({
     setError("");
     setShowPassword(false);
 
-    try {
-      const savedPassword =
-        localStorage.getItem("imap_password") || "";
-
-      setRememberPassword(Boolean(savedPassword));
-
-      setConfig({
-        ...initialConfig,
-        password: initialConfig.password || savedPassword,
-      });
-    } catch {
-      setRememberPassword(false);
-    }
+    setRememberPassword(remember);
 
     if (dialog && !dialog.open) {
       dialog.showModal();
     }
-  }, [open, initialConfig]);
+  }, [open, initialConfig, remember]);
 
   function update<K extends keyof ImapConfig>(
     key: K,
@@ -92,21 +82,6 @@ export default function ConnectModal({
     }));
 
     setError("");
-  }
-
-  function saveSettings(settings: ImapConfig) {
-    localStorage.setItem("imap_host", settings.host);
-    localStorage.setItem("imap_port", String(settings.port));
-    localStorage.setItem("imap_login", settings.login);
-
-    if (rememberPassword) {
-      localStorage.setItem(
-        "imap_password",
-        settings.password
-      );
-    } else {
-      localStorage.removeItem("imap_password");
-    }
   }
 
   async function handleConnect(event: FormEvent) {
@@ -169,10 +144,10 @@ export default function ConnectModal({
       }
 
       // Сохраняем настройки только после успешной проверки.
-      saveSettings(normalizedConfig);
+
 
       // Открываем основной интерфейс.
-      onConnected(normalizedConfig);
+      await onConnected(normalizedConfig, rememberPassword);
 
       // Удаляем пароль из состояния формы.
       setConfig({
@@ -411,7 +386,7 @@ export default function ConnectModal({
             <LockKeyhole size={12} />
 
             {rememberPassword
-              ? "Пароль будет сохранён в localStorage без шифрования"
+              ? "Пароль будет сохранён в связке ключей macOS"
               : "Пароль не будет сохранён"}
           </div>
         </form>
