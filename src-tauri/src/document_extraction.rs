@@ -81,6 +81,7 @@ fn extract(filename: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
 enum Extracted {
     Sheets(Vec<Sheet>),
     Pages(Vec<(u32,String)>),
+    Word(super::docx_extraction::WordDocument),
 }
 
 fn extract_pdf(bytes: &[u8]) -> Result<Extracted,String> {
@@ -110,10 +111,10 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
                AND json_extract(f.value,'$.folder')=l.folder
              WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
-               AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf')
-               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 ELSE ?1 END)
+               AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx')
+               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 ELSE ?1 END)
              ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![VERSION,PDF_VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
@@ -121,10 +122,11 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
             "SELECT a.filename, CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
         let pdf = name.to_ascii_lowercase().ends_with(".pdf");
-        let version = if pdf { PDF_VERSION } else { VERSION };
-        let extractor = if pdf { "pdf" } else { "spreadsheet" };
+        let docx = name.to_ascii_lowercase().ends_with(".docx");
+        let version = if pdf { PDF_VERSION } else if docx { super::docx_extraction::VERSION } else { VERSION };
+        let extractor = if pdf { "pdf" } else if docx { "docx" } else { "spreadsheet" };
         let result = match bytes {
-            Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
+            Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -133,11 +135,11 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              JOIN mail_locations l ON l.message_id=a.message_id JOIN settings s ON s.key='processing-folders'
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
              WHERE d.id=?1 AND coalesce(json_extract(f.value,'$.mode'),'process')='process'
-             AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' ELSE 'spreadsheet' END AND e.version=?2))",
-            params![id,version], |r| r.get(0)).map_err(|e| e.to_string())?;
+             AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=?3 AND e.version=?2))",
+            params![id,version,extractor], |r| r.get(0)).map_err(|e| e.to_string())?;
         if !eligible { continue; }
         let (status,error) = match &result { Ok(_) => ("completed",None), Err(e) => ("failed",Some(e.as_str())) };
-        tx.execute("INSERT INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT OR IGNORE INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
         let extraction = tx.last_insert_rowid();
         if let Ok(Extracted::Sheets(sheets)) = &result {
             for (index,(name,cells)) in sheets.iter().enumerate() {
@@ -154,6 +156,33 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                 let locator = serde_json::json!({"page":page,"ocr_required":empty}).to_string();
                 tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,?2,?3,?4,?5)",
                     params![extraction,page,if empty {"ocr-required"} else {"page"},text,locator]).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Ok(Extracted::Word(word)) = &result {
+            for (index, paragraph) in word.paragraphs.iter().enumerate() {
+                let locator = serde_json::json!({"paragraph": index + 1}).to_string();
+                tx.execute(
+                    "INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,?2,'paragraph',?3,?4)",
+                    params![extraction,index as i64,paragraph,locator]
+                ).map_err(|e| e.to_string())?;
+            }
+            for (index, rows) in word.tables.iter().enumerate() {
+                let locator = serde_json::json!({"table": index + 1}).to_string();
+                tx.execute(
+                    "INSERT INTO document_tables(extraction_id,ordinal,title,locator_json) VALUES(?1,?2,NULL,?3)",
+                    params![extraction,index as i64,locator]
+                ).map_err(|e| e.to_string())?;
+                let table_id = tx.last_insert_rowid();
+                let mut stmt = tx.prepare(
+                    "INSERT INTO document_cells(table_id,row_index,column_index,raw_text,value_json,formula) VALUES(?1,?2,?3,?4,?5,NULL)"
+                ).map_err(|e| e.to_string())?;
+                for (row_index, row) in rows.iter().enumerate() {
+                    for (column_index, value) in row.iter().enumerate() {
+                        let json = serde_json::json!({"type":"string","value":value}).to_string();
+                        stmt.execute(params![table_id,(row_index+1) as i64,(column_index+1) as i64,value,json])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
