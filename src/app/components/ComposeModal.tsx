@@ -2,9 +2,10 @@
 
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { X, Save, Send } from "lucide-react";
+import { X, Save, Send, Paperclip } from "lucide-react";
 
 export interface Draft {
+  attachments?: {name:string;mime:string;bytes:number[]}[];
   id?: string;
   accountKey?: string;
   to: string;
@@ -46,7 +47,7 @@ export default function ComposeModal({
     try{
       await saveQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
-      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null}});
+      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
       if(status==="accepted"||status==="synced"){if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
     }catch(e){
@@ -123,6 +124,17 @@ export default function ComposeModal({
     }));
   }
 
+  const fileInput=useRef<HTMLInputElement>(null);
+  async function addFiles(files:FileList|null){
+    if(!files||lock.current)return;
+    const selected=Array.from(files);
+    if(selected.reduce((n,f)=>n+f.size,0)+(draft.attachments??[]).reduce((n,f)=>n+f.bytes.length,0)>16*1024*1024){setNotice("Общий размер вложений не должен превышать 16 МБ.");return;}
+    lock.current=true;setBusy(true);
+    try{
+      const added=await Promise.all(selected.map(async f=>({name:f.name,mime:f.type||"application/octet-stream",bytes:Array.from(new Uint8Array(await f.arrayBuffer()))})));
+      revision.current++;setDirty(true);setDraft(old=>({...old,attachments:[...(old.attachments??[]),...added]}));setNotice("");
+    }catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
+  }
   const fieldClass =
     "min-w-0 flex-1 bg-transparent py-3 text-sm text-[var(--text)] placeholder:text-[var(--muted)]";
 
@@ -226,6 +238,11 @@ export default function ComposeModal({
           placeholder="Напишите сообщение..."
           className="h-72 max-h-[45vh] w-full resize-none bg-transparent py-5 text-sm leading-6 text-[var(--text)] placeholder:text-[var(--muted)]"
         />
+        <input ref={fileInput} type="file" multiple hidden onChange={e=>{void addFiles(e.target.files);e.target.value="";}}/>
+        <button type="button" onClick={()=>fileInput.current?.click()} className="flex items-center gap-2 py-2 text-sm"><Paperclip size={16}/>Прикрепить файлы</button>
+        <div className="max-h-28 overflow-auto">
+          {(draft.attachments??[]).map((f,i)=><div key={i} className="flex items-center gap-2 py-1 text-xs"><Paperclip size={14}/><span className="min-w-0 flex-1 truncate">{f.name}</span><span>{Math.ceil(f.bytes.length/1024)} КБ</span><button type="button" aria-label={"Удалить "+f.name} onClick={()=>{revision.current++;setDirty(true);setDraft(old=>({...old,attachments:old.attachments?.filter((_,j)=>j!==i)}));}}><X size={14}/></button></div>)}
+        </div>
       </fieldset>
       {notice&&<p role="status" className="px-5 text-xs">{notice}</p>}
       <footer className="flex items-center justify-between border-t border-[var(--border)] p-4">
