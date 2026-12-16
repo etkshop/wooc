@@ -153,3 +153,16 @@ textarea:focus-visible {
 .mail-navigation { --sidebar:#202334; --text:#e9eaf2; --muted:#a9afc2; --border:#35394c; --hover:#ffffff12; --selected:#424961; --surface:#292d40; color:var(--text); }
 :root[data-theme="dark"] .mail-navigation { --sidebar:#1b1b26; --selected:#38354b; }
 .mail-navigation button:focus-visible { outline-color:#aab8ff; }
+
+/* Shared compact interaction language. */
+:root { --motion-fast: 150ms; --motion-normal: 200ms; --elevation: 0 12px 36px #0005; }
+:root[data-theme="light"] { --elevation: 0 12px 36px #26314b22; }
+button { transition: background-color var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast), opacity var(--motion-fast); }
+button:not(:disabled):active { filter: brightness(.94); }
+dialog { box-shadow: var(--elevation); }
+dialog[open] { animation: workspace-enter var(--motion-normal) ease-out; }
+dialog::backdrop { backdrop-filter: blur(3px); }
+@keyframes workspace-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+.email-row:focus-within { box-shadow: inset 2px 0 var(--accent); }
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { dialog[open] { animation: none; } }
