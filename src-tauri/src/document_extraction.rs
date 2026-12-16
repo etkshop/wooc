@@ -138,6 +138,29 @@ mod tests {
         assert_eq!(s["value"],"00123");
     }
     #[test]
+    fn reads_real_xlsx_with_offset_and_formula() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let files = [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Invoice" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="B3:D3"/><sheetData><row r="3"><c r="B3" t="inlineStr"><is><t>00123</t></is></c><c r="C3"><v>15</v></c><c r="D3"><f>C3*2</f><v>30</v></c></row></sheetData></worksheet>"#),
+        ];
+        for (name,xml) in files {
+            zip.start_file(name,zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let sheets = extract("invoice.xlsx",bytes).unwrap();
+        assert_eq!(sheets[0].0,"Invoice");
+        let cells = &sheets[0].1;
+        assert_eq!((cells[0].0,cells[0].1,cells[0].2.as_str()),(3,2,"00123"));
+        assert_eq!((cells[2].0,cells[2].1),(3,4));
+        assert_eq!(cells[2].4.as_deref(),Some("C3*2"));
+    }
+    #[test]
     fn rejects_corrupt_workbooks() {
         for name in ["bad.xls","bad.xlsx"] { assert!(extract(name,b"not a workbook".to_vec()).is_err()); }
     }
