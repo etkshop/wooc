@@ -20,7 +20,7 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     // Avoid opening a write transaction on an unchanged mailbox.
     if snapshot.iter().any(|&(uid,_,_,_,missing)| ids.contains(&uid)==missing) {
         let mut db=open_cache(db_path)?;
-        let tx=db.transaction().map_err(|e|e.to_string())?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
         for &(uid,_,_,_,missing) in &snapshot {
             let present=ids.contains(&uid);
             if present != missing {continue;}
@@ -52,7 +52,7 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     }
     if !flag_changes.is_empty(){
         let mut db=open_cache(db_path)?;
-        let tx=db.transaction().map_err(|e|e.to_string())?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
         let mut changed=HashSet::new();
         for (uid,field,previous,value) in flag_changes {
             let count=tx.execute("UPDATE headers SET payload=json_set(payload,?5,json(?6)) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND coalesce(json_extract(payload,?5),0)=?7",params![account_key,folder,validity,uid,format!("$.{}",field),if value{"true"}else{"false"},previous]).map_err(|e|e.to_string())?;
