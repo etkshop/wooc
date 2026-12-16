@@ -4,7 +4,7 @@ use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
 const VERSION: &str = "2";
-const PDF_VERSION: &str = "6";
+const PDF_VERSION: &str = "7";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -242,13 +242,14 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                 let outcome = if let Some(invoice)=super::invoice_parser::parse(&text) {
                     let (account,raw):(String,Vec<u8>)=tx.query_row("SELECT m.account,m.raw FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
                     use mailparse::MailHeaderMap;
-                    let outgoing=mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account))).unwrap_or(false);
+                    let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
+                    let outgoing=mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account_login))).unwrap_or(false);
                     if outgoing {
                         super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
                         serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len()})
                     } else { serde_json::json!({"status":"incoming_invoice"}) }
                 } else { serde_json::json!({"status":"validation_failed"}) };
-                tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,0,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
+                tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-1,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
             }
         }
         if let Ok(Extracted::Word(word)) = &result {
