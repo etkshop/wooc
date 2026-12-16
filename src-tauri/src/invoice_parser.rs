@@ -77,6 +77,30 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     if items.is_empty() || !prefix.is_empty() || count?!=items.len() || items.iter().try_fold(0i64,|a,i|a.checked_add(i.total))?!=total || items.iter().try_fold(0i64,|a,i|a.checked_add(i.vat))?!=vat { return None; }
     Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),supplier,buyer,total,vat,items})
 }
+// Persist only invoices issued by a configured own organization.
+pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice) -> rusqlite::Result<()> {
+    use rusqlite::{params, OptionalExtension};
+    let supplier: Option<i64> = db.query_row("SELECT o.id FROM organizations o JOIN own_organizations own ON own.organization_id=o.id WHERE o.inn=?1",[&invoice.supplier],|r|r.get(0)).optional()?;
+    let Some(supplier)=supplier else { return Ok(()); };
+    let (attachment,message):(i64,String)=db.query_row("SELECT a.id,a.message_id FROM document_extractions e JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE e.id=?1",[extraction],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    db.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[&invoice.buyer])?;
+    let buyer:i64=db.query_row("SELECT id FROM organizations WHERE inn=?1",[&invoice.buyer],|r|r.get(0))?;
+    db.execute("INSERT OR IGNORE INTO invoices(supplier_id,number) VALUES(?1,?2)",params![supplier,invoice.number])?;
+    let id:i64=db.query_row("SELECT id FROM invoices WHERE supplier_id=?1 AND number=?2",params![supplier,invoice.number],|r|r.get(0))?;
+    // Canonical structured content, not filename or message identity, defines a revision.
+    let fingerprint=serde_json::json!([invoice.date,invoice.buyer,invoice.total,invoice.vat,invoice.items.iter().map(|i|serde_json::json!([i.code,i.name,i.quantity,i.unit,i.price,i.vat_rate,i.vat,i.total])).collect::<Vec<_>>()]).to_string();
+    db.execute("INSERT OR IGNORE INTO invoice_revisions(invoice_id,buyer_id,invoice_date,content_fingerprint,currency,total_minor,vat_minor) VALUES(?1,?2,?3,?4,'RUB',?5,?6)",params![id,buyer,invoice.date,fingerprint,invoice.total,invoice.vat])?;
+    let revision:i64=db.query_row("SELECT id FROM invoice_revisions WHERE invoice_id=?1 AND content_fingerprint=?2",params![id,fingerprint],|r|r.get(0))?;
+    for (n,i) in invoice.items.iter().enumerate() {
+        db.execute("INSERT OR IGNORE INTO products(supplier_id,code,name) VALUES(?1,?2,?3)",params![supplier,i.code,i.name])?;
+        let product:i64=db.query_row("SELECT id FROM products WHERE supplier_id=?1 AND code=?2",params![supplier,i.code],|r|r.get(0))?;
+        let price=format!("{}.{:02}",i.price/100,i.price%100);
+        db.execute("INSERT OR IGNORE INTO invoice_items(revision_id,product_id,ordinal,code,name,quantity,unit,unit_price,total_minor,vat_rate,vat_minor) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![revision,product,(n+1) as i64,i.code,i.name,i.quantity,i.unit,price,i.total,i.vat_rate,i.vat])?;
+    }
+    db.execute("INSERT OR IGNORE INTO invoice_sources(revision_id,message_id,attachment_id) VALUES(?1,?2,?3)",params![revision,message,attachment])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
