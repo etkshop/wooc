@@ -1003,7 +1003,7 @@ export default function MailPage() {
               </Panel>
 
               <PanelResizeHandle
-               disabled={workspaceFocus}  disabled={workspaceFocus}
+               disabled={workspaceFocus}
                 className="resize-handle"
                 aria-label="Изменить ширину боковой панели"
               />
