@@ -139,7 +139,8 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
             params![id,version,extractor], |r| r.get(0)).map_err(|e| e.to_string())?;
         if !eligible { continue; }
         let (status,error) = match &result { Ok(_) => ("completed",None), Err(e) => ("failed",Some(e.as_str())) };
-        tx.execute("INSERT OR IGNORE INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
+        let inserted = tx.execute("INSERT OR IGNORE INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
+        if inserted == 0 { continue; }
         let extraction = tx.last_insert_rowid();
         if let Ok(Extracted::Sheets(sheets)) = &result {
             for (index,(name,cells)) in sheets.iter().enumerate() {
