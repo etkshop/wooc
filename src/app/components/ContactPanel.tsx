@@ -38,6 +38,8 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
   const candidates=email?external(email):[];
   const [chosen,setChosen]=useState("");
   const address=candidates.includes(chosen)?chosen:candidates[0];
+  const [organizations,setOrganizations]=useState<{inn:string;name:string|null;invoices:number}[]>([]);
+  useEffect(()=>{let active=true;setOrganizations([]);if(!address)return;const load=()=>void invoke<{inn:string;name:string|null;invoices:number}[]>("crm_contact",{address}).then(v=>{if(active)setOrganizations(v);}).catch(()=>{});load();const timer=setInterval(load,10000);return()=>{active=false;clearInterval(timer);};},[address]);
   const [expanded,setExpanded]=useState(false);
   type Entry={login:string;header:{folder:string;validity:number;uid:number}};
   const pages=useMailPages<Entry,InboxCursor>(JSON.stringify([expanded,address,accounts]),cursor=>expanded&&address?invoke<Page<Entry,InboxCursor>>("contact_history_page",{accounts,address,cursor,limit:100}):Promise.resolve({items:[],next_cursor:null}),e=>JSON.stringify([e.login,e.header.folder,e.header.validity,e.header.uid]));
@@ -94,7 +96,7 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
         <div className="max-w-full break-all text-xs text-[var(--muted)]">{address}</div>
         <span className="text-xs text-[var(--muted)]">Внешний участник переписки</span>{candidates.length>1&&<select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-2 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select>}
       </div>
-      {address&&<p className="border-b border-[var(--border)] p-3 text-xs text-[var(--muted)]">Метки и заметки будут доступны после привязки к организации по ИНН.</p>}
+      {address&&<div className="border-b border-[var(--border)] p-3 text-xs space-y-2"><h3 className="font-semibold">Организация</h3>{organizations.length?organizations.map(o=><div key={o.inn}><div>{o.name??"Организация"}</div><div>ИНН: {o.inn}</div><div>Счетов: {o.invoices}</div></div>):<p className="text-[var(--muted)]">Организация пока не определена. Запросите карточку организации, если ИНН отсутствует.</p>}</div>}
       <details className="shrink-0" onToggle={e=>setExpanded(e.currentTarget.open)}><summary className="cursor-pointer p-3 text-xs font-medium">История и вложения</summary>
       <div role="tablist" className="flex shrink-0 border-b border-[var(--border)] text-xs">{(["history","files"] as const).map(t=><button key={t} role="tab" aria-selected={tab===t} onClick={()=>setTab(t)} className={`flex-1 border-b-2 px-2 py-3 ${tab===t?"border-[var(--accent)] text-[var(--accent)]":"border-transparent text-[var(--muted)]"}`}>{t==="history"?"Письма":"Вложения"}</button>)}</div>
       <div className="max-h-[320px] overflow-y-auto">
