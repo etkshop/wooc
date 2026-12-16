@@ -477,6 +477,8 @@ struct Incoming {
     date: String,
     unread: bool,
     starred: bool,
+    #[serde(default)]
+    answered: bool,
     folder: String,
     uid: u32,
     validity: u32,
@@ -528,7 +530,7 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
                                 let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
                                 let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
-                                let payload=Incoming{to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let payload=Incoming{to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
                                 if changed>0{let _=app_handle.emit("new-email",payload);}
@@ -704,6 +706,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 sender: if name.is_empty() { address.clone() } else { name },
                                 address, subject: decode(env.subject.as_deref()), date: decode(env.date.as_deref()),
                                 unread: !item.flags().any(|f| f == async_imap::types::Flag::Seen),
+                                answered: item.flags().any(|f| f == async_imap::types::Flag::Answered),
                                 starred: item.flags().any(|f| f == async_imap::types::Flag::Flagged),
                                 folder: folder.clone(), uid, validity,
                             };
@@ -1136,6 +1139,7 @@ fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result
         let previous:Incoming=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
         item.unread=previous.unread;
         item.starred=previous.starred;
+        item.answered=previous.answered;
     }
     tx.execute("INSERT OR REPLACE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
     index_thread_keys(&tx,account,&item)?;
