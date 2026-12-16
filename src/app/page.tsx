@@ -16,6 +16,7 @@ import {
   PanelGroup,
   Panel,
   PanelResizeHandle,
+  type ImperativePanelGroupHandle,
 } from "react-resizable-panels";
 
 import Sidebar from "./components/Sidebar";
@@ -104,6 +105,9 @@ export default function MailPage() {
   const [collapsed,setCollapsed] = useState(false);
   const nextId = useRef(0);
   const [panelLayout,setPanelLayout]=useState<number[]|undefined>();
+  const groupRef=useRef<ImperativePanelGroupHandle>(null);
+  const normalLayout=useRef<number[]|null>(null);
+  const focusedLayout=useRef(false);
   const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
   const [processingFolders,setProcessingFolders]=useState<{account:string;folder:string}[]>([]);
@@ -305,6 +309,22 @@ export default function MailPage() {
   const sidebarDefaultSize = Math.max(sidebarMinSize,Math.min(sidebarMaxSize,panelLayout?.[0] ?? 240 / containerWidth * 100));
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
+  const contactFocus=contactOpen && containerWidth < 1500;
+  const contactTargetWidth=Math.min(Math.max(contactWidth,360),Math.floor((containerWidth-64)*0.55));
+  useEffect(()=>{
+    const group=groupRef.current;
+    if(!group)return;
+    if(contactFocus){
+      if(!focusedLayout.current){normalLayout.current=group.getLayout();focusedLayout.current=true;}
+      const rail=56/containerWidth*100;
+      group.setLayout([rail,0,100-rail]);
+    }else if(focusedLayout.current){
+      const previous=normalLayout.current;
+      focusedLayout.current=false;
+      normalLayout.current=null;
+      if(previous)group.setLayout(previous);
+    }
+  },[contactFocus,containerWidth,connected,initializing]);
 
   type PageEntry={login:string;header:IncomingHeader};
   type PageCursor=FolderCursor|InboxCursor;
@@ -948,7 +968,8 @@ export default function MailPage() {
           {connected ? (
             <PanelGroup
               direction="horizontal"
-              onLayout={sizes=>{void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
+              ref={groupRef}
+              onLayout={sizes=>{if(!contactFocus&&!focusedLayout.current)void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
               className="h-full w-full"
             >
               {/* Левая панель */}
@@ -974,7 +995,7 @@ export default function MailPage() {
                   unreadCount={unreadCount}
                   remoteFolders={remoteFolders}
                   accounts={savedAccounts.map(a=>a.login)}
-                  collapsed={collapsed}
+                  collapsed={contactFocus||collapsed}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
                 />
               </Panel>
@@ -989,8 +1010,10 @@ export default function MailPage() {
                 id="email-list"
                 order={2}
                 defaultSize={panelLayout?.[1] ?? Math.max(30, listMinSize)}
-                minSize={listMinSize}
-                maxSize={50}
+                minSize={contactFocus?0:listMinSize}
+                collapsible
+                collapsedSize={0}
+                maxSize={contactFocus?0:50}
               >
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
@@ -1018,7 +1041,7 @@ export default function MailPage() {
                 id="email-view"
                 order={3}
                 defaultSize={panelLayout?.[2] ?? (100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize))}
-                minSize={contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
+                minSize={contactFocus?viewMinSize:contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
               >
                 <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
                 <EmailView
@@ -1043,7 +1066,7 @@ export default function MailPage() {
                     {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
                   </div>}
                 </div>}
-                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactWidth,maxWidth:"45%"}}><ContactPanel onRequestCard={address=>{setInitialDraft({...EMPTY_DRAFT,to:address,subject:selectedEmail?.subject?`Re: ${selectedEmail.subject}`:"Карточка организации",body:"Добрый день!\n\nПришлите, пожалуйста, карточку вашей организации для выставления счёта.\n\nСпасибо!",inReplyTo:selectedEmail?.messageId,references:[selectedEmail?.references,selectedEmail?.messageId].filter(Boolean).join(" ")});setComposeOpen(true);}} email={selectedEmail} emails={emails} ownAddresses={accounts.map(a=>a.login)} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} convert={(header,login)=>fromHeader(header as IncomingHeader,login,0)} onClose={()=>toggleContact(false)} onSelect={email=>{if(email.id!==0){handleSelect(email);return;}const entry={...email,id:--nextId.current};setEmails(old=>[...old,entry]);handleSelect(entry);}}/></div></>}</div>
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onRequestCard={address=>{setInitialDraft({...EMPTY_DRAFT,to:address,subject:selectedEmail?.subject?`Re: ${selectedEmail.subject}`:"Карточка организации",body:"Добрый день!\n\nПришлите, пожалуйста, карточку вашей организации для выставления счёта.\n\nСпасибо!",inReplyTo:selectedEmail?.messageId,references:[selectedEmail?.references,selectedEmail?.messageId].filter(Boolean).join(" ")});setComposeOpen(true);}} email={selectedEmail} emails={emails} ownAddresses={accounts.map(a=>a.login)} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} convert={(header,login)=>fromHeader(header as IncomingHeader,login,0)} onClose={()=>toggleContact(false)} onSelect={email=>{if(email.id!==0){handleSelect(email);return;}const entry={...email,id:--nextId.current};setEmails(old=>[...old,entry]);handleSelect(entry);}}/></div></>}</div>
               </Panel>
             </PanelGroup>
           ) : (
