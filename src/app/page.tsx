@@ -123,6 +123,20 @@ export default function MailPage() {
     return () => { active = false; };
   }, [accounts]);
   const [emails, setEmails] = useState<Email[]>([]);
+  const localSentIds=useRef(new Map<string,number>());
+  const refreshLocalSent=useCallback(async()=>{
+    try{
+      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string}[]>("local_sent_messages");
+      const copies:Email[]=rows.map(row=>{
+        let id=localSentIds.current.get(row.id);
+        if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
+        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
+      });
+      setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"),...copies.filter(c=>!old.some(e=>e.remote&&e.account===c.account&&e.messageId===c.messageId))]);
+    }catch(error){console.error("Local sent copies",error);}
+  },[]);
+  useEffect(()=>{void refreshLocalSent();const timer=window.setInterval(()=>void refreshLocalSent(),5000);return ()=>window.clearInterval(timer);},[refreshLocalSent]);
+
 
   const [selectedId, setSelectedId] =
     useState<number | null>(null);
@@ -419,7 +433,7 @@ export default function MailPage() {
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
-      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":email.remote?.folder===name);})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
+      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.remote?.folder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
         if(email.remote)return pageLocations.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid]));
@@ -439,7 +453,7 @@ export default function MailPage() {
         const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
         return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
       });
-  }, [emails, folder, debouncedSearch, session, pageLocations]);
+  }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
 
   const visibleEmails=filteredEmails.filter(e=>{if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
 
@@ -477,7 +491,7 @@ export default function MailPage() {
     const timer=window.setInterval(refresh,5000);
     return ()=>{cancelled=true;window.clearInterval(timer);};
   },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
-  const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))):undefined;
+  const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&((e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid])))||(e.folder==="local-sent"&&emails.some(m=>m.account===threadAccount&&m.remote&&threadResult.keys.has(JSON.stringify([m.remote.folder,m.remote.validity,m.remote.uid]))&&m.messageId&&m.messageId===e.inReplyTo)))):undefined;
 
   // SQLite owns the archive. Keep a small recent metadata cache plus active UI records.
   useEffect(()=>{
@@ -703,7 +717,7 @@ export default function MailPage() {
       const status=submission.status;
       setInlineOperations(old=>({...old,[email.id]:submission.operation_id}));
       setInlineStatuses(old=>({...old,[email.id]:status}));
-      if(status==="accepted"||status==="synced"){void markReplyAccepted(email);setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
+      if(status==="accepted"||status==="synced"){void refreshLocalSent();void markReplyAccepted(email);setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
@@ -715,7 +729,7 @@ export default function MailPage() {
   }
   async function checkInline(email:Email){
     const operationId=inlineOperations[email.id];if(!operationId)return;
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted"){void markReplyAccepted(email);const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted"){void refreshLocalSent();void markReplyAccepted(email);const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
     catch(e){setInlineError(String(e));}
   }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
@@ -1105,7 +1119,7 @@ export default function MailPage() {
         initialDraft={initialDraft}
         onClose={() => setComposeOpen(false)}
         onSave={handleSaveDraft}
-        onAccepted={draft=>{if(!draft.inReplyTo)return;const original=emails.find(e=>e.messageId===draft.inReplyTo&&e.remote);if(original)void markReplyAccepted(original);}}
+        onAccepted={draft=>{void refreshLocalSent();if(!draft.inReplyTo)return;const original=emails.find(e=>e.messageId===draft.inReplyTo&&e.remote);if(original)void markReplyAccepted(original);}}
         onSubmitted={id=>setEmails(old=>old.filter(e=>e.localDraft?.id!==id))}
       />
     </main>
