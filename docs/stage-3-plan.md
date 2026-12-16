@@ -38,3 +38,6 @@
 - Дополнительно добавлен тест с SQLite in-memory: только `mode=process`, исключение собственной организации, отсутствие дублей при повторном запуске и статус pending.
 - Следующий блок: проверить новый CI, затем extraction queue для документов (PDF/DOC/DOCX/XLS/XLSX), структуры blocks/tables/cells, ограничения безопасности и OCR-required; после экстракции расширить identification на вложения.
 - Известные ограничения: текущая identification ищет ИНН только в text/plain MIME; выбор кандидата/контрагента не подтверждается автоматически. Новая ветка не считается протестированной, пока её собственный CI не завершится успешно.
+
+### Spreadsheet extraction, first increment
+CI #280 passed. Added calamine XLS/XLSX extraction with sheet and one-based cell coordinates, atomic persistence, selected-folder filtering, version deduplication and corrupt-file tests. Limits: 16 MiB compressed input and 200,000 cells checked after parsing; decompression and parser memory limits are not yet guaranteed. Failed extraction is terminal for this version until retry support is added. Formula metadata, typed values, real workbook fixtures, PDF/DOC/DOCX remain pending. Cargo.lock needs regeneration and new CI verification.
