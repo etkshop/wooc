@@ -699,7 +699,9 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
                             }
                             if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=mail_preview(&body.text); }
-                            save_header(&db_path,&account_key,&payload)?;
+                            let (unread,starred)=save_header(&db_path,&account_key,&payload)?;
+                            payload.unread=unread;
+                            payload.starred=starred;
                             payload.preview.clear();
                             app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
                             seen.insert((validity, uid));
@@ -1069,12 +1071,21 @@ fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<
     }
     Ok(())
 }
-fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(), String> {
+fn save_header(path: &std::path::Path, account: &str, item: &Incoming) -> Result<(bool,bool), String> {
     let mut db = open_cache(path)?;
-    let tx=db.transaction().map_err(|e|e.to_string())?;
-    tx.execute("INSERT OR REPLACE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
-    index_thread_keys(&tx,account,item)?;
-    tx.commit().map_err(|e|e.to_string())
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    use rusqlite::OptionalExtension;
+    let mut item=item.clone();
+    let existing:Option<String>=tx.query_row("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,item.folder,item.validity,item.uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    if let Some(raw)=existing {
+        let previous:Incoming=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
+        item.unread=previous.unread;
+        item.starred=previous.starred;
+    }
+    tx.execute("INSERT OR REPLACE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
+    index_thread_keys(&tx,account,&item)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok((item.unread,item.starred))
 }
 fn cached_body(path: &std::path::Path, account: &str, folder: &str, validity: u32, uid: u32) -> Result<Option<MailBody>, String> {
     use rusqlite::OptionalExtension;
