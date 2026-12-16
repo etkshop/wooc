@@ -679,6 +679,14 @@ export default function MailPage() {
   const [inlineSaveStatus,setInlineSaveStatus]=useState("");
   const [inlineOperations,setInlineOperations]=useState<Record<number,string>>({});
   const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
+  async function markReplyAccepted(email:Email){
+    const owner=accounts.find(a=>a.login===email.account);
+    if(!owner||!email.remote)return;
+    try{
+      await invoke("mark_answered",{...owner,...email.remote});
+      setEmails(old=>old.map(e=>e.id===email.id?{...e,answered:true}:e));
+    }catch(e){console.error("Ответ отправлен, но IMAP-флаг не установлен",e);}
+  }
   async function sendInline(email:Email,draft:Draft){
     if(inlineSendLock.current||inlineOperations[email.id])return;
     const account=accounts.find(a=>JSON.stringify([a.host,a.port,a.login])===inlineAccount);
@@ -695,7 +703,7 @@ export default function MailPage() {
       const status=submission.status;
       setInlineOperations(old=>({...old,[email.id]:submission.operation_id}));
       setInlineStatuses(old=>({...old,[email.id]:status}));
-      if(status==="accepted"||status==="synced"){setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
+      if(status==="accepted"||status==="synced"){void markReplyAccepted(email);setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
@@ -707,7 +715,7 @@ export default function MailPage() {
   }
   async function checkInline(email:Email){
     const operationId=inlineOperations[email.id];if(!operationId)return;
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted"){const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));if(status==="synced"||status==="accepted"){void markReplyAccepted(email);const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
     catch(e){setInlineError(String(e));}
   }
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
