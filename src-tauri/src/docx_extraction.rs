@@ -40,6 +40,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
     let mut in_text = false;
     let mut in_cell = false;
     let mut paragraph_open = false;
+    let mut cell_paragraphs = 0usize;
     let mut paragraphs = 0usize;
     let mut cells = 0usize;
     let mut text_bytes = 0usize;
@@ -56,7 +57,7 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
                     table.clear();
                 }
                 b"tr" if depth == 1 => row.clear(),
-                b"tc" if depth == 1 => { cell.clear(); in_cell = true; }
+                b"tc" if depth == 1 => { cell.clear(); cell_paragraphs = 0; in_cell = true; }
                 b"p" => {
                     if depth == 0 { body_order += 1; result.paragraph_positions.push(body_order); }
                     paragraph.clear();
@@ -82,8 +83,9 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
                     paragraphs += 1;
                     if paragraphs > MAX_PARAGRAPHS { return Err("DOCX paragraph limit exceeded".into()); }
                     if in_cell {
-                        if !cell.is_empty() { cell.push('\n'); }
+                        if cell_paragraphs != 0 { cell.push('\n'); }
                         cell.push_str(&paragraph);
+                        cell_paragraphs += 1;
                     } else if depth == 0 {
                         result.paragraphs.push(std::mem::take(&mut paragraph));
                     }
@@ -141,6 +143,16 @@ mod tests {
         assert_eq!(doc.tables[0][1], vec!["Товар", "Количество"]);
         assert_eq!(doc.paragraph_positions, vec![1,3]);
         assert_eq!(doc.table_positions, vec![2]);
+    }
+
+    #[test]
+    fn keeps_empty_cell_paragraphs_and_word_line_breaks() {
+        let doc = extract(&package(
+            r#"<w:document xmlns:w="x"><w:body><w:tbl><w:tr><w:tc>
+                <w:p></w:p><w:p><w:r><w:t>Строка</w:t><w:tab/><w:t>2</w:t><w:br/><w:t>Текст</w:t></w:r></w:p>
+                </w:tc></w:tr></w:tbl></w:body></w:document>"#
+        )).unwrap();
+        assert_eq!(doc.tables[0][0][0], "\nСтрока\t2\nТекст");
     }
 
     #[test]
