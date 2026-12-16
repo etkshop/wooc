@@ -282,6 +282,58 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_docx_version_preserves_previous_extraction() {
+        let bytes = docx_fixture();
+        let mut db = document_db("quotation.docx",&bytes);
+        db.execute(
+            "UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]
+        ).unwrap();
+        db.execute(
+            "INSERT INTO document_extractions(document_id,extractor,version,status,error)
+             SELECT id,'docx','0','failed','earlier parser' FROM documents",
+            []
+        ).unwrap();
+        process_selected(&mut db).unwrap();
+        process_selected(&mut db).unwrap();
+        let count:i64 = db.query_row(
+            "SELECT count(*) FROM document_extractions WHERE extractor='docx'",
+            [], |r|r.get(0)
+        ).unwrap();
+        assert_eq!(count,2);
+        let old:String = db.query_row(
+            "SELECT error FROM document_extractions WHERE version='0'",
+            [],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(old,"earlier parser");
+        let new:String = db.query_row(
+            "SELECT status FROM document_extractions WHERE version=?1",
+            [crate::docx_extraction::VERSION],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(new,"completed");
+    }
+
+    #[test]
+    fn oversized_docx_is_recorded_without_parsing_or_content_loss() {
+        let bytes = vec![0u8; MAX_BYTES + 1];
+        let mut db = document_db("oversized.docx", &bytes);
+        db.execute(
+            "UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]
+        ).unwrap();
+        process_selected(&mut db).unwrap();
+        let (status,error):(String,String) = db.query_row(
+            "SELECT status,error FROM document_extractions",[],|r|Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        assert_eq!(status,"failed");
+        assert!(error.contains("size limit"));
+        let original_len:i64 = db.query_row(
+            "SELECT length(content) FROM attachments",[],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(original_len,bytes.len() as i64);
+    }
+
+    #[test]
     fn corrupt_docx_records_single_failure_without_partial_rows() {
         let mut db = document_db("broken.docx",b"not a zip");
         db.execute(
