@@ -1,6 +1,7 @@
 mod inn;
 mod identification;
 mod document_extraction;
+mod docx_extraction;
 mod mail_sync;
 
 fn parse_participant_addresses(value:&str)->Vec<String>{
