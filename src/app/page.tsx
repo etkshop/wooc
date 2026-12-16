@@ -3,6 +3,7 @@ import OutgoingJournal from "./components/OutgoingJournal";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
 import { useMailPages } from "./useMailPages";
+import { useWorkspace } from "./useWorkspace";
 
 import {
   useState,
@@ -16,7 +17,6 @@ import {
   PanelGroup,
   Panel,
   PanelResizeHandle,
-  type ImperativePanelGroupHandle,
 } from "react-resizable-panels";
 
 import Sidebar from "./components/Sidebar";
@@ -105,9 +105,6 @@ export default function MailPage() {
   const [collapsed,setCollapsed] = useState(false);
   const nextId = useRef(0);
   const [panelLayout,setPanelLayout]=useState<number[]|undefined>();
-  const groupRef=useRef<ImperativePanelGroupHandle>(null);
-  const normalLayout=useRef<number[]|null>(null);
-  const focusedLayout=useRef(false);
   const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
   const [processingFolders,setProcessingFolders]=useState<{account:string;folder:string}[]>([]);
@@ -313,20 +310,7 @@ export default function MailPage() {
   const contactFocus=contactOpen && containerWidth < 1500;
   const workspaceFocus=contactFocus||readingFocus;
   const contactTargetWidth=Math.min(Math.max(contactWidth,360),Math.floor((containerWidth-64)*0.55));
-  useEffect(()=>{
-    const group=groupRef.current;
-    if(!group)return;
-    if(workspaceFocus){
-      if(!focusedLayout.current){normalLayout.current=group.getLayout();focusedLayout.current=true;}
-      const rail=56/containerWidth*100;
-      group.setLayout([rail,0,100-rail]);
-    }else if(focusedLayout.current){
-      const previous=normalLayout.current;
-      focusedLayout.current=false;
-      normalLayout.current=null;
-      if(previous)group.setLayout(previous);
-    }
-  },[workspaceFocus,containerWidth,connected,initializing]);
+  const {groupRef,onLayout:handleWorkspaceLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);},panelLayout);
 
   type PageEntry={login:string;header:IncomingHeader};
   type PageCursor=FolderCursor|InboxCursor;
@@ -975,7 +959,7 @@ export default function MailPage() {
             <PanelGroup
               direction="horizontal"
               ref={groupRef}
-              onLayout={sizes=>{if(!workspaceFocus&&!focusedLayout.current)void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
+              onLayout={handleWorkspaceLayout}
               className="h-full w-full"
             >
               {/* Левая панель */}
@@ -1007,6 +991,7 @@ export default function MailPage() {
               </Panel>
 
               <PanelResizeHandle
+                disabled={workspaceFocus}
                 className="resize-handle"
                 aria-label="Изменить ширину боковой панели"
               />
