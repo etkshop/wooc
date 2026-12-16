@@ -75,6 +75,18 @@ pub(super) fn extract(bytes: &[u8]) -> Result<WordDocument, String> {
             Event::Empty(e) => match e.local_name().as_ref() {
                 b"tab" if paragraph_open => paragraph.push('\t'),
                 b"br" | b"cr" if paragraph_open => paragraph.push('\n'),
+                b"p" => {
+                    paragraphs += 1;
+                    if paragraphs > MAX_PARAGRAPHS { return Err("DOCX paragraph limit exceeded".into()); }
+                    if in_cell {
+                        if cell_paragraphs != 0 { cell.push('\n'); }
+                        cell_paragraphs += 1;
+                    } else if depth == 0 {
+                        body_order += 1;
+                        result.paragraph_positions.push(body_order);
+                        result.paragraphs.push(String::new());
+                    }
+                }
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
@@ -153,6 +165,19 @@ mod tests {
                 </w:tc></w:tr></w:tbl></w:body></w:document>"#
         )).unwrap();
         assert_eq!(doc.tables[0][0][0], "\nСтрока\t2\nТекст");
+    }
+
+    #[test]
+    fn keeps_self_closing_empty_word_paragraphs() {
+        let doc = extract(&package(
+            r#"<w:document xmlns:w="x"><w:body><w:p/><w:tbl><w:tr><w:tc>
+                <w:p/><w:p><w:r><w:t>Артикул</w:t></w:r></w:p>
+                </w:tc></w:tr></w:tbl></w:body></w:document>"#
+        )).unwrap();
+        assert_eq!(doc.paragraphs, vec![""]);
+        assert_eq!(doc.tables[0][0][0], "\nАртикул");
+        assert_eq!(doc.paragraph_positions, vec![1]);
+        assert_eq!(doc.table_positions, vec![2]);
     }
 
     #[test]
