@@ -17,7 +17,8 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     // Record only differences; preserve headers, bodies and raw originals.
     // The caller supplies a successful UID SEARCH ALL for this UIDVALIDITY.
     let mut location_changes=Vec::new();
-    {
+    // Avoid opening a write transaction on an unchanged mailbox.
+    if snapshot.iter().any(|&(uid,_,_,missing)| ids.contains(&uid)==missing) {
         let mut db=open_cache(db_path)?;
         let tx=db.transaction().map_err(|e|e.to_string())?;
         for &(uid,_,_,missing) in &snapshot {
