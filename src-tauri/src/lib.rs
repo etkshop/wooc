@@ -412,8 +412,9 @@ pub fn run() {
                     let p = document_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         match open_cache(&p) {
-                            Ok(mut db) => if let Err(e) = document_extraction::process_selected(&mut db) {
-                                log::warn!("Background document extraction: {}", e);
+                            Ok(mut db) => {
+                                if let Err(e)=document_extraction::process_selected(&mut db){log::warn!("Document extraction: {}",e);}
+                                if let Err(e)=identification::resolve_clients(&db){log::warn!("Client resolution: {}",e);}
                             },
                             Err(e) => log::warn!("Document cache: {}", e),
                         }
@@ -423,7 +424,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -2202,4 +2203,12 @@ mod persistent_processing_tests {
         drop(db);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[tauri::command(async)]
+fn crm_contact(address:String,app_handle:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT o.inn,o.name,(SELECT count(*) FROM invoice_revisions r WHERE r.buyer_id=o.id) FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE c.email=?1").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([address.trim().to_lowercase()],|r|Ok(serde_json::json!({"inn":r.get::<_,String>(0)?,"name":r.get::<_,Option<String>>(1)?,"invoices":r.get::<_,i64>(2)?}))).map_err(|e|e.to_string())?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
