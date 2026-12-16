@@ -444,8 +444,8 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
             loop {
                 let result:Result<(),String>=async {
                     let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-                    let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
-                    let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
+                    let tls=tokio::time::timeout(Duration::from_secs(30),TlsConnector::new().connect(host.as_str(),tcp.compat())).await.map_err(|_|"IMAP TLS timeout".to_string())?.map_err(|e|e.to_string())?;
+                    let mut session=tokio::time::timeout(Duration::from_secs(30),Client::new(tls).login(&login,&password)).await.map_err(|_|"IMAP login timeout".to_string())?.map_err(|(e,_)|e.to_string())?;
                     let caps=session.capabilities().await.map_err(|e|e.to_string())?;
                     let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
@@ -555,8 +555,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(1)).acquire().await.map_err(|e| e.to_string())?) } else { None };
                 let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
                     .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-                let tls = TlsConnector::new().connect(host.as_str(), tcp.compat()).await.map_err(|e| e.to_string())?;
-                let mut session = Client::new(tls).login(&login, &password).await.map_err(|(e, _)| e.to_string())?;
+                let tls = tokio::time::timeout(Duration::from_secs(30), TlsConnector::new().connect(host.as_str(), tcp.compat())).await.map_err(|_| "IMAP TLS timeout".to_string())?.map_err(|e| e.to_string())?;
+                let mut session = tokio::time::timeout(Duration::from_secs(30), Client::new(tls).login(&login, &password)).await.map_err(|_| "IMAP login timeout".to_string())?.map_err(|(e, _)| e.to_string())?;
                 // Discover negotiated capabilities once per listener, without downloading messages.
                 if last_progress.is_none() {
                     match session.capabilities().await {
