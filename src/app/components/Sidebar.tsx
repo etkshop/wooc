@@ -11,6 +11,7 @@ import {
   SquarePen,
   Mail,
   Command,
+  PanelLeftOpen,
 } from "lucide-react";
 
 export type Folder =
@@ -40,6 +41,7 @@ interface SidebarProps {
   accounts?: string[];
   collapsed?: boolean;
   onAddAccount?: () => void;
+  onExpandWorkspace?: () => void;
 }
 
 
@@ -53,7 +55,7 @@ export default function Sidebar({
   connected,
   unreadCount,
   remoteFolders = [],
-  accounts = [], collapsed = false, onAddAccount,
+  accounts = [], collapsed = false, onAddAccount, onExpandWorkspace,
 }: SidebarProps) {
   const scope = "all-accounts-v2";
   async function restore(key:string,fallback:string){
@@ -155,7 +157,12 @@ export default function Sidebar({
     const open=expanded[key]??false;
     return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-[var(--muted)]" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
   }
-  if(collapsed)return <aside className="mail-navigation flex h-full flex-col items-center gap-4 bg-[var(--sidebar)] py-4"><button title="Написать" onClick={onCompose}><SquarePen size={20}/></button><button title="Все входящие" onClick={()=>onFolderChange("all-inbox")}><Inbox size={20}/></button><button title="Настройки" onClick={onSettings}><Settings size={20}/></button></aside>;
+  if(collapsed)return <aside aria-label="Быстрая навигация" className="mail-navigation flex h-full flex-col items-center gap-2 bg-[var(--sidebar)] py-3">
+    <button title="Показать папки и письма" aria-label="Показать папки и письма" onClick={onExpandWorkspace} className="rounded-lg p-2 hover:bg-[var(--hover)]"><PanelLeftOpen size={20}/></button>
+    <button title="Написать" aria-label="Написать" onClick={onCompose} className="rounded-lg p-2 hover:bg-[var(--hover)]"><SquarePen size={20}/></button>
+    <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
+    <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
+  </aside>;
   return (
     <aside className="mail-navigation flex h-full min-w-0 flex-col bg-[var(--sidebar)]">
       {/* Логотип */}
