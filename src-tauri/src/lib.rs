@@ -1,4 +1,5 @@
 mod inn;
+mod invoice_parser;
 mod identification;
 mod document_extraction;
 mod docx_extraction;
