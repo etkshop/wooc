@@ -71,9 +71,16 @@ export default function EmailView({
   useEffect(()=>setDocumentsOnly(false),[email?.id]);
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
+  const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number}|null>(null);
+  useEffect(()=>()=>{if(localPreview)URL.revokeObjectURL(localPreview.url);},[localPreview]);
+  useEffect(()=>setLocalPreview(null),[email?.id]);
   const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
     setExporting(String(file.id ?? file.section));setExportError("");
-    try { if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id,preview}); else if(email && file.section) await onExportRemote(email,file.section,preview); }
+    try { if(preview && email && file.id!==null && file.size<=16777216 && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())) {
+      const bytes=await invoke<number[]>("preview_attachment_bytes",{id:file.id});
+      const mime=file.mime_type.toLowerCase();
+      setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id});
+    } else if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id,preview}); else if(email && file.section) await onExportRemote(email,file.section,preview); }
     catch { setExportError(preview ? "Не удалось открыть предварительный просмотр." : "Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
     finally { setExporting(null); }
   };
@@ -103,6 +110,13 @@ export default function EmailView({
     const frame=requestAnimationFrame(()=>document.getElementById(`thread-message-${email.id}`)?.scrollIntoView({block:"nearest"}));
     return ()=>cancelAnimationFrame(frame);
   },[email?.id,mode]);
+  if(email && localPreview?.emailId===email.id){
+    return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]">
+      <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-2"><button onClick={()=>setLocalPreview(null)} className={iconButton} title="Назад" aria-label="Назад"><X size={18}/></button><span className="min-w-0 flex-1 truncate text-sm font-medium" title={localPreview.name}>{localPreview.name}</span><button className={iconButton} title="Открыть системным просмотрщиком" onClick={()=>{const file=email.attachments?.find(f=>f.filename===localPreview.name);if(file?.id!=null)void invoke("export_attachment",{id:file.id,preview:true}).catch(()=>setExportError("Не удалось открыть файл"));}}><Eye size={16}/></button></header>
+      {exportError&&<p role="alert" className="p-2 text-xs text-red-400">{exportError}</p>}
+      <div className="min-h-0 flex-1 overflow-auto">{localPreview.mime==="application/pdf"?<iframe title={localPreview.name} src={localPreview.url} className="h-full w-full border-0" sandbox=""/>:<img src={localPreview.url} alt={localPreview.name} className="mx-auto max-w-full object-contain"/>}</div>
+    </section>;
+  }
   if(email && documentsOnly && email.attachments?.length){
     return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]">
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] p-3"><button onClick={()=>setDocumentsOnly(false)} className="rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">← К письму</button><span className="text-sm font-semibold">Документы ({email.attachments.length})</span></header>
