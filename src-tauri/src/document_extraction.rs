@@ -4,7 +4,7 @@ use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
 const VERSION: &str = "2";
-const PDF_VERSION: &str = "2";
+const PDF_VERSION: &str = "3";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -84,12 +84,47 @@ enum Extracted {
     Word(super::docx_extraction::WordDocument),
 }
 
+// Optional local Poppler executable: preserves invoice columns, no network or shell.
+fn layout_pdf(bytes: &[u8]) -> Option<Vec<(u32,String)>> {
+    use std::io::{Read,Write};
+    use std::process::{Command,Stdio};
+    use std::time::{Duration,Instant};
+    let executable = ["/opt/homebrew/bin/pdftotext","/usr/local/bin/pdftotext","/usr/bin/pdftotext"]
+        .into_iter().find(|p|std::path::Path::new(p).is_file())?;
+    let mut child=Command::new(executable).args(["-layout","-enc","UTF-8","-","-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut input=child.stdin.take()?;
+    let output=child.stdout.take()?;
+    let data=bytes.to_vec();
+    let writer=std::thread::spawn(move || input.write_all(&data));
+    let reader=std::thread::spawn(move || {
+        let mut data=Vec::new();
+        output.take(8*1024*1024+1).read_to_end(&mut data).map(|_|data)
+    });
+    let start=Instant::now();
+    let success=loop {
+        match child.try_wait() {
+            Ok(Some(status))=>break status.success(),
+            Ok(None) if start.elapsed()<Duration::from_secs(30)=>std::thread::sleep(Duration::from_millis(25)),
+            _=>{let _=child.kill();let _=child.wait();break false;}
+        }
+    };
+    let written=writer.join().ok()?.is_ok();
+    let data=reader.join().ok()?.ok()?;
+    if !success || !written || data.len()>8*1024*1024 {return None;}
+    let text=String::from_utf8(data).ok()?;
+    let pages:Vec<_>=text.split_terminator('\x0c').enumerate().map(|(i,t)|((i+1) as u32,t.to_string())).collect();
+    if pages.is_empty() || pages.len()>500 {return None;}
+    Some(pages)
+}
+
 fn extract_pdf(bytes: &[u8]) -> Result<Extracted,String> {
     let doc = lopdf::Document::load_mem(bytes).map_err(|e| e.to_string())?;
     if doc.is_encrypted() { return Err("PDF_PASSWORD_REQUIRED".into()); }
     let pages = doc.get_pages();
     if pages.len() > 500 { return Err("PDF page limit exceeded".into()); }
     if pages.is_empty() { return Err("PDF contains no pages".into()); }
+    if let Some(layout)=layout_pdf(bytes) { return Ok(Extracted::Pages(layout)); }
     let mut result = Vec::new();
     let mut total = 0usize;
     for page in pages.keys() {
