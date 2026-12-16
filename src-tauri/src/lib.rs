@@ -371,12 +371,29 @@ pub fn run() {
         .manage(Listener::default())
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
+            let document_path = path.clone();
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     let p = path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(e) = process_selected_folders(&p) { log::warn!("Background MIME: {}", e); }
+                    }).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+            // Separate single-worker document extraction from the MIME/IMAP work loop.
+            // CPU-heavy document parsers must not stall processing newly synchronized messages.
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let p = document_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        match open_cache(&p) {
+                            Ok(mut db) => if let Err(e) = document_extraction::process_selected(&mut db) {
+                                log::warn!("Background document extraction: {}", e);
+                            },
+                            Err(e) => log::warn!("Document cache: {}", e),
+                        }
                     }).await;
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 }
@@ -1612,7 +1629,6 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
         [],
     ).map_err(|e| e.to_string())?;
     identification::process_selected(&mut db)?;
-    document_extraction::process_selected(&mut db)?;
     Ok(())
 }
 
