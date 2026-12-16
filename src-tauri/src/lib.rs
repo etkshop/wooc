@@ -1452,7 +1452,7 @@ fn forget_password(login: String) -> Result<(), String> {
 #[tauri::command]
 fn cache_flags(host:String,port:u16,login:String,folder:String,uid:u32,validity:u32,unread:Option<bool>,starred:Option<bool>,app_handle:tauri::AppHandle)->Result<(),String>{
     let mut db=open_cache(&cache_path(&app_handle)?)?;
-    let tx=db.transaction().map_err(|e|e.to_string())?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
     let account=serde_json::json!([host,port,login]).to_string();
     let raw:String=tx.query_row("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
     let mut item:Incoming=serde_json::from_str(&raw).map_err(|e|e.to_string())?;
