@@ -433,6 +433,7 @@ fn stop_listening(token: String, state: State<'_, Listener>) -> Result<(), Strin
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(task) = slot.remove(&token) { task.abort(); }
     if let Some(task)=slot.remove(&format!("live:{}",token)){task.abort();}
+    if let Some(task)=slot.remove(&format!("active-folder-live:{}",token)){task.abort();}
     Ok(())
 }
 
@@ -498,16 +499,19 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
 #[tauri::command]
 fn prioritize_mail_folder(host:String,port:u16,login:String,password:String,folder:String,token:String,app_handle:tauri::AppHandle,state:State<'_,Listener>)->Result<(),String>{
     let mut slot=state.0.lock().map_err(|e|e.to_string())?;
-    if let Some(task)=slot.remove("active-folder-live"){task.abort();}
+    let key=format!("active-folder-live:{}",token);
+    let previous:Vec<String>=slot.keys().filter(|k|k.starts_with("active-folder-live:")).cloned().collect();
+    for k in previous { if let Some(task)=slot.remove(&k){task.abort();} }
     if !folder.eq_ignore_ascii_case("INBOX") && slot.contains_key(&token){
-        slot.insert("active-folder-live".into(),spawn_live_flags(host,port,login,password,folder,token,app_handle));
+        slot.insert(key,spawn_live_flags(host,port,login,password,folder,token,app_handle));
     }
     Ok(())
 }
 #[tauri::command]
 fn clear_priority_mail_folder(state:State<'_,Listener>)->Result<(),String>{
     let mut slot=state.0.lock().map_err(|e|e.to_string())?;
-    if let Some(task)=slot.remove("active-folder-live"){task.abort();}
+    let previous:Vec<String>=slot.keys().filter(|k|k.starts_with("active-folder-live:")).cloned().collect();
+    for k in previous { if let Some(task)=slot.remove(&k){task.abort();} }
     Ok(())
 }
 #[tauri::command]
@@ -519,6 +523,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
     }
     let mut slot = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(task) = slot.remove(&token) { task.abort(); }
+    if let Some(task)=slot.remove(&format!("active-folder-live:{}",token)){task.abort();}
     // A separate, read-only INBOX connection keeps flags responsive during archive backfill.
     let live_key=format!("live:{}",token);
     if let Some(task)=slot.remove(&live_key){task.abort();}
