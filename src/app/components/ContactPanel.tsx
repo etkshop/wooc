@@ -8,7 +8,7 @@ import type { Email, AttachmentInfo } from "./EmailList";
 
 type ContactDetails={phone:string;mobile:string;organization:string;notes:string;tags:string[]};
 const emptyDetails=():ContactDetails=>({phone:"",mobile:"",organization:"",notes:"",tags:[]});
-function ContactDetailsEditor({address}:{address:string}){
+export function ContactDetailsEditor({address}:{address:string}){
   const [details,setDetails]=useState<ContactDetails>(emptyDetails);
   const [ready,setReady]=useState(false);
   const [saving,setSaving]=useState(false);
@@ -38,12 +38,8 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
   const candidates=email?external(email):[];
   const [chosen,setChosen]=useState("");
   const address=candidates.includes(chosen)?chosen:candidates[0];
-  const [directory,setDirectory]=useState<Record<string,Record<string,string|number|null>[]>|null>(null);
-  const [directoryTab,setDirectoryTab]=useState("clients");
-  const [crmNotice,setCrmNotice]=useState("");
-  const loadDirectory=async()=>{try{setDirectory(await invoke("crm_directory"));}catch(e){setCrmNotice(String(e));}};
-  const [organizations,setOrganizations]=useState<{inn:string;name:string|null;invoices:number}[]>([]);
-  useEffect(()=>{let active=true;setOrganizations([]);if(!address)return;const load=()=>void invoke<{inn:string;name:string|null;invoices:number}[]>("crm_contact",{address}).then(v=>{if(active)setOrganizations(v);}).catch(()=>{});load();const timer=setInterval(load,10000);return()=>{active=false;clearInterval(timer);};},[address]);
+  const [organizations,setOrganizations]=useState<{inn:string;name:string|null;ogrn:string|null;address:string|null;contacts:string[];invoices:{number:string;date:string;total:number}[]}[]>([]);
+  useEffect(()=>{let active=true;setOrganizations([]);if(!address)return;const load=()=>void invoke<{inn:string;name:string|null;ogrn:string|null;address:string|null;contacts:string[];invoices:{number:string;date:string;total:number}[]}[]>("crm_contact",{address}).then(v=>{if(active)setOrganizations(v);}).catch(()=>{});load();const timer=setInterval(load,10000);return()=>{active=false;clearInterval(timer);};},[address]);
   const [expanded,setExpanded]=useState(false);
   type Entry={login:string;header:{folder:string;validity:number;uid:number}};
   const pages=useMailPages<Entry,InboxCursor>(JSON.stringify([expanded,address,accounts]),cursor=>expanded&&address?invoke<Page<Entry,InboxCursor>>("contact_history_page",{accounts,address,cursor,limit:100}):Promise.resolve({items:[],next_cursor:null}),e=>JSON.stringify([e.login,e.header.folder,e.header.validity,e.header.uid]));
@@ -92,8 +88,7 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
     return (e.attachments??indexed??[]).map(file=>({email:e,file}));
   });
   return <aside aria-label="Участники переписки" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-y-auto border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium">Контакт<button className="ml-auto mr-2 text-xs" onClick={()=>void loadDirectory()}>CRM</button><button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
-    {directory&&<div className="border-b border-[var(--border)] p-3 text-xs space-y-2"><div className="flex justify-between"><strong>Клиентская база</strong><button onClick={()=>setDirectory(null)}><X size={14}/></button></div><div className="flex gap-2">{[["clients","Клиенты"],["invoices","Счета"],["products","Товары"]].map(([id,label])=><button key={id} onClick={()=>setDirectoryTab(id)} className={directoryTab===id?"font-bold":""}>{label}</button>)}</div><button onClick={async()=>{try{setCrmNotice("Обновление…");const n=await invoke<number>("crm_enrich");setCrmNotice("Обновлено: "+n);await loadDirectory();}catch(e){setCrmNotice(String(e));}}}>Получить реквизиты DaData</button><p>{crmNotice}</p><div className="max-h-80 overflow-auto">{(directory[directoryTab]??[]).map((v,i)=><div key={i} className="border-t border-[var(--border)] py-2">{Object.entries(v).filter(([,x])=>x!==null).map(([k,x])=><div key={k}>{k==="total"?Number(x)/100+" ₽":String(x)}</div>)}</div>)}</div></div>}
+    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium">Карточка клиента<button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
     {!email?<div className="p-5 text-center text-sm text-[var(--muted)]"><UserRound className="mx-auto mb-3" size={28}/>Выберите письмо</div>:<>
       <div className="flex flex-col items-center gap-2 border-b border-[var(--border)] p-5 text-center">
         <div className="flex h-14 w-14 items-center justify-center rounded-full text-lg font-semibold text-white" style={{backgroundColor:email.color}}>{(name??"?").slice(0,2).toUpperCase()}</div>
@@ -101,7 +96,8 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
         <div className="max-w-full break-all text-xs text-[var(--muted)]">{address}</div>
         <span className="text-xs text-[var(--muted)]">Внешний участник переписки</span>{candidates.length>1&&<select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-2 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select>}
       </div>
-      {address&&<div className="border-b border-[var(--border)] p-3 text-xs space-y-2"><h3 className="font-semibold">Организация</h3>{organizations.length?organizations.map(o=><div key={o.inn}><div>{o.name??"Организация"}</div><div>ИНН: {o.inn}</div><div>Счетов: {o.invoices}</div></div>):<p className="text-[var(--muted)]">Организация пока не определена. Запросите карточку организации, если ИНН отсутствует.</p>}</div>}
+      {address&&<div className="border-b border-[var(--border)] p-3 text-xs space-y-2"><h3 className="font-semibold">Организация</h3>{organizations.length?organizations.map(o=><div key={o.inn}><div>{o.name??"Организация"}</div><div>ИНН: {o.inn}</div>{o.ogrn&&<div>ОГРН: {o.ogrn}</div>}{o.address&&<div>{o.address}</div>}<h4 className="mt-3 font-semibold">Контакты</h4>{o.contacts.map(c=><div key={c}>{c}</div>)}<h4 className="mt-3 font-semibold">Выставленные счета</h4>{o.invoices.map((i,n)=><div key={n} className="border-t border-[var(--border)] py-2">{i.number} · {i.date}<div>{(i.total/100).toLocaleString("ru-RU")} ₽</div></div>)}<OrganizationNotes key={o.inn} inn={o.inn}/></div>):<p className="text-[var(--muted)]">Организация пока не определена. Запросите карточку организации, если ИНН отсутствует.</p>}</div>}
+      {address&&!organizations.length&&<ContactDetailsEditor key={address} address={address}/>}
       <details className="shrink-0" onToggle={e=>setExpanded(e.currentTarget.open)}><summary className="cursor-pointer p-3 text-xs font-medium">История и вложения</summary>
       <div role="tablist" className="flex shrink-0 border-b border-[var(--border)] text-xs">{(["history","files"] as const).map(t=><button key={t} role="tab" aria-selected={tab===t} onClick={()=>setTab(t)} className={`flex-1 border-b-2 px-2 py-3 ${tab===t?"border-[var(--accent)] text-[var(--accent)]":"border-transparent text-[var(--muted)]"}`}>{t==="history"?"Письма":"Вложения"}</button>)}</div>
       <div className="max-h-[320px] overflow-y-auto">
@@ -115,4 +111,13 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
       </div></details>
     </>}
   </aside>;
+}
+
+function OrganizationNotes({inn}:{inn:string}){
+ const [notes,setNotes]=useState("");
+ const [ready,setReady]=useState(false);
+ const [status,setStatus]=useState("");
+ const key="organization-notes:"+inn;
+ useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key}).then(v=>{if(active){setNotes(v??"");setReady(true);}}).catch(e=>{if(active)setStatus(String(e));});return()=>{active=false;};},[key]);
+ return <div className="mt-3 space-y-2"><h4 className="font-semibold">Мои заметки</h4><textarea disabled={!ready} rows={4} value={notes} onChange={e=>{setNotes(e.target.value);setStatus("");}} className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2"/><button disabled={!ready} onClick={async()=>{try{await invoke("save_setting",{key,payload:notes});setStatus("Сохранено");}catch(e){setStatus(String(e));}}}>Сохранить заметки</button><span>{status}</span></div>;
 }
