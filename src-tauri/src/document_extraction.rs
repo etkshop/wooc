@@ -195,6 +195,36 @@ mod tests {
         assert_eq!(cells[2].4.as_deref(),Some("C3*2"));
     }
     #[test]
+    fn extracts_text_from_pdf_with_page_number() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        use lopdf::content::{Content, Operation};
+        let mut doc = Document::with_version("1.4");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Helvetica","Encoding"=>"WinAnsiEncoding"});
+        let content = Content { operations: vec![
+            Operation::new("BT",vec![]),
+            Operation::new("Tf",vec!["F1".into(),12.into()]),
+            Operation::new("Td",vec![50.into(),700.into()]),
+            Operation::new("Tj",vec![Object::string_literal("INN 7707083893")]),
+            Operation::new("ET",vec![]),
+        ]};
+        let stream = doc.add_object(Stream::new(dictionary! {},content.encode().unwrap()));
+        let page = doc.add_object(dictionary! {
+            "Type"=>"Page","Parent"=>pages,"Contents"=>stream,
+            "Resources"=>dictionary! {"Font"=>dictionary! {"F1"=>font}},
+            "MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],
+        });
+        doc.objects.insert(pages,Object::Dictionary(dictionary! {"Type"=>"Pages","Kids"=>vec![page.into()],"Count"=>1}));
+        let root = doc.add_object(dictionary! {"Type"=>"Catalog","Pages"=>pages});
+        doc.trailer.set("Root",root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        match extract_pdf(&bytes).unwrap() {
+            Extracted::Pages(p) => { assert_eq!(p[0].0,1); assert!(p[0].1.contains("7707083893")); }
+            _ => panic!("Expected PDF pages"),
+        }
+    }
+    #[test]
     fn rejects_corrupt_pdf() {
         assert!(extract_pdf(b"not a pdf").is_err());
     }
