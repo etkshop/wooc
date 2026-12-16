@@ -194,6 +194,106 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn docx_fixture() -> Vec<u8> {
+        use std::io::Write;
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:r><w:t>Заявка на поставку</w:t></w:r></w:p>
+            <w:tbl><w:tr>
+            <w:tc><w:p><w:r><w:t>Артикул</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>00123</w:t></w:r></w:p></w:tc>
+            </w:tr></w:tbl>
+            <w:p><w:r><w:t>ИНН 7707083893</w:t></w:r></w:p>
+            </w:body></w:document>"#;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(xml.as_bytes()).unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn document_db(filename: &str, content: &[u8]) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB);"
+        ).unwrap();
+        db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
+        db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).unwrap();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m1','account',x'00')", []).unwrap();
+        db.execute(
+            "INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES('account','INBOX',1,1,'m1')",
+            []
+        ).unwrap();
+        db.execute(
+            "INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",
+            [r#"[{"account":"account","folder":"INBOX","mode":"store"}]"#]
+        ).unwrap();
+        db.execute(
+            "INSERT INTO attachments(message_id,part_path,filename,mime_type,content)
+             VALUES('m1','1',?1,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',?2)",
+            params![filename,content]
+        ).unwrap();
+        db
+    }
+
+    #[test]
+    fn docx_persistence_is_opt_in_atomic_and_idempotent() {
+        let bytes = docx_fixture();
+        let mut db = document_db("заявка.docx", &bytes);
+        process_selected(&mut db).unwrap();
+        let count = |db: &Connection, table: &str| -> i64 {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(count(&db,"document_extractions"),0);
+        db.execute(
+            "UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]
+        ).unwrap();
+        process_selected(&mut db).unwrap();
+        process_selected(&mut db).unwrap();
+        assert_eq!(count(&db,"document_extractions"),1);
+        assert_eq!(count(&db,"document_blocks"),2);
+        assert_eq!(count(&db,"document_tables"),1);
+        assert_eq!(count(&db,"document_cells"),2);
+        assert_eq!(db.query_row(
+            "SELECT extractor,version,status FROM document_extractions",
+            [], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))
+        ).unwrap(),("docx".into(),crate::docx_extraction::VERSION.into(),"completed".into()));
+        let (row,col,text,kind):(i64,i64,String,String) = db.query_row(
+            "SELECT c.row_index,c.column_index,c.raw_text,json_extract(c.value_json,'$.type')
+             FROM document_cells c WHERE c.column_index=2",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+        ).unwrap();
+        assert_eq!((row,col,text,kind),(1,2,"00123".into(),"string".into()));
+        assert_eq!(db.query_row(
+            "SELECT json_extract(locator_json,'$.paragraph') FROM document_blocks WHERE ordinal=1",
+            [],|r|r.get::<_,i64>(0)
+        ).unwrap(),2);
+        assert_eq!(db.prepare("PRAGMA foreign_key_check").unwrap().query([]).unwrap().next().unwrap().is_none(),true);
+    }
+
+    #[test]
+    fn corrupt_docx_records_single_failure_without_partial_rows() {
+        let mut db = document_db("broken.docx",b"not a zip");
+        db.execute(
+            "UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]
+        ).unwrap();
+        process_selected(&mut db).unwrap();
+        process_selected(&mut db).unwrap();
+        let (status,error):(String,String) = db.query_row(
+            "SELECT status,error FROM document_extractions",[],|r|Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        assert_eq!(status,"failed");
+        assert!(!error.is_empty());
+        for table in ["document_blocks","document_tables","document_cells"] {
+            let count:i64=db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get(0)).unwrap();
+            assert_eq!(count,0);
+        }
+        let count:i64=db.query_row("SELECT count(*) FROM document_extractions",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+    }
+
     #[test]
     fn typed_values_preserve_numeric_and_string_distinction() {
         let n: serde_json::Value = serde_json::from_str(&typed_value(&Data::Int(123))).unwrap();
