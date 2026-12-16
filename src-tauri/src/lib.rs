@@ -1,5 +1,6 @@
 mod inn;
 mod identification;
+mod document_extraction;
 mod mail_sync;
 
 fn parse_participant_addresses(value:&str)->Vec<String>{
@@ -1610,6 +1611,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
         [],
     ).map_err(|e| e.to_string())?;
     identification::process_selected(&mut db)?;
+    document_extraction::process_selected(&mut db)?;
     Ok(())
 }
 
