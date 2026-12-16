@@ -309,12 +309,14 @@ export default function MailPage() {
   const sidebarDefaultSize = Math.max(sidebarMinSize,Math.min(sidebarMaxSize,panelLayout?.[0] ?? 240 / containerWidth * 100));
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
+  const [readingFocus,setReadingFocus]=useState(false);
   const contactFocus=contactOpen && containerWidth < 1500;
+  const workspaceFocus=contactFocus||readingFocus;
   const contactTargetWidth=Math.min(Math.max(contactWidth,360),Math.floor((containerWidth-64)*0.55));
   useEffect(()=>{
     const group=groupRef.current;
     if(!group)return;
-    if(contactFocus){
+    if(workspaceFocus){
       if(!focusedLayout.current){normalLayout.current=group.getLayout();focusedLayout.current=true;}
       const rail=56/containerWidth*100;
       group.setLayout([rail,0,100-rail]);
@@ -324,7 +326,7 @@ export default function MailPage() {
       normalLayout.current=null;
       if(previous)group.setLayout(previous);
     }
-  },[contactFocus,containerWidth,connected,initializing]);
+  },[workspaceFocus,containerWidth,connected,initializing]);
 
   type PageEntry={login:string;header:IncomingHeader};
   type PageCursor=FolderCursor|InboxCursor;
@@ -911,7 +913,9 @@ export default function MailPage() {
           break;
 
         case "Escape":
-          setSelectedId(null);
+          if(contactOpen)toggleContact(false);
+          else if(readingFocus)setReadingFocus(false);
+          else setSelectedId(null);
           break;
       }
     }
@@ -933,6 +937,8 @@ export default function MailPage() {
     handleReply,
     handleMove,
     handleStar,
+    contactOpen,
+    readingFocus,
   ]);
 
   if (initializing) {
@@ -969,7 +975,7 @@ export default function MailPage() {
             <PanelGroup
               direction="horizontal"
               ref={groupRef}
-              onLayout={sizes=>{if(!contactFocus&&!focusedLayout.current)void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
+              onLayout={sizes=>{if(!workspaceFocus&&!focusedLayout.current)void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);}}
               className="h-full w-full"
             >
               {/* Левая панель */}
@@ -987,7 +993,7 @@ export default function MailPage() {
                 <Sidebar
                   activeFolder={folder}
                   onDropEmail={handleMove}
-                  onFolderChange={handleFolderChange}
+                  onFolderChange={next=>{setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
                   onSettings={() => setSettingsOpen(true)}
                   onCompose={handleCompose}
                   account={session?.login ?? config.login}
@@ -995,7 +1001,7 @@ export default function MailPage() {
                   unreadCount={unreadCount}
                   remoteFolders={remoteFolders}
                   accounts={savedAccounts.map(a=>a.login)}
-                  collapsed={contactFocus||collapsed}
+                  collapsed={workspaceFocus||collapsed}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
                 />
               </Panel>
@@ -1010,10 +1016,10 @@ export default function MailPage() {
                 id="email-list"
                 order={2}
                 defaultSize={panelLayout?.[1] ?? Math.max(30, listMinSize)}
-                minSize={contactFocus?0:listMinSize}
+                minSize={workspaceFocus?0:listMinSize}
                 collapsible
                 collapsedSize={0}
-                maxSize={contactFocus?0:50}
+                maxSize={workspaceFocus?0:50}
               >
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
@@ -1041,9 +1047,9 @@ export default function MailPage() {
                 id="email-view"
                 order={3}
                 defaultSize={panelLayout?.[2] ?? (100 - Math.max(sidebarMinSize, Math.min(30, 240 / containerWidth * 100)) - Math.max(30, listMinSize))}
-                minSize={contactFocus?viewMinSize:contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
+                minSize={workspaceFocus?viewMinSize:contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
               >
-                <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
+                <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button><button title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Вернуть панели":"Фокус"}</button><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
                 <EmailView
                   onContact={()=>toggleContact(true)}
                   mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
