@@ -1,4 +1,5 @@
 mod inn;
+mod identification;
 mod mail_sync;
 
 fn parse_participant_addresses(value:&str)->Vec<String>{
@@ -1596,6 +1597,19 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
             db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
         }
     }
+    // Schedule identification only for MIME-completed messages in opted-in folders.
+    db.execute(
+        "INSERT OR IGNORE INTO processing_jobs(message_id,kind,version)
+         SELECT DISTINCT j.message_id,'inn-identification',1 FROM processing_jobs j
+         JOIN mail_locations l ON l.message_id=j.message_id
+         JOIN settings s ON s.key='processing-folders'
+         JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
+           AND json_extract(f.value,'$.folder')=l.folder
+         WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
+           AND j.kind='mime' AND j.version=1 AND j.status='completed'",
+        [],
+    ).map_err(|e| e.to_string())?;
+    identification::process_selected(&mut db)?;
     Ok(())
 }
 
