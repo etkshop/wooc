@@ -161,14 +161,14 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         }
         if let Ok(Extracted::Word(word)) = &result {
             for (index, paragraph) in word.paragraphs.iter().enumerate() {
-                let locator = serde_json::json!({"paragraph": index + 1}).to_string();
+                let locator = serde_json::json!({"paragraph": index + 1, "body_order": word.paragraph_positions[index]}).to_string();
                 tx.execute(
                     "INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,?2,'paragraph',?3,?4)",
                     params![extraction,index as i64,paragraph,locator]
                 ).map_err(|e| e.to_string())?;
             }
             for (index, rows) in word.tables.iter().enumerate() {
-                let locator = serde_json::json!({"table": index + 1}).to_string();
+                let locator = serde_json::json!({"table": index + 1, "body_order": word.table_positions[index]}).to_string();
                 tx.execute(
                     "INSERT INTO document_tables(extraction_id,ordinal,title,locator_json) VALUES(?1,?2,NULL,?3)",
                     params![extraction,index as i64,locator]
@@ -266,9 +266,9 @@ mod tests {
         ).unwrap();
         assert_eq!((row,col,text,kind),(1,2,"00123".into(),"string".into()));
         assert_eq!(db.query_row(
-            "SELECT json_extract(locator_json,'$.paragraph') FROM document_blocks WHERE ordinal=1",
+            "SELECT json_extract(locator_json,'$.body_order') FROM document_blocks WHERE ordinal=1",
             [],|r|r.get::<_,i64>(0)
-        ).unwrap(),2);
+        ).unwrap(),3);
         assert_eq!(db.prepare("PRAGMA foreign_key_check").unwrap().query([]).unwrap().next().unwrap().is_none(),true);
     }
 
