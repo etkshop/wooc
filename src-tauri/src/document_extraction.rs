@@ -101,8 +101,22 @@ fn extract_pdf(bytes: &[u8]) -> Result<Extracted,String> {
     Ok(Extracted::Pages(result))
 }
 
+// Preserve historical duplicates (including referenced evidence), but prevent new ones.
+fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS document_extractions_no_duplicate
+         BEFORE INSERT ON document_extractions
+         WHEN EXISTS(SELECT 1 FROM document_extractions
+           WHERE document_id=NEW.document_id AND extractor=NEW.extractor AND version=NEW.version)
+         BEGIN SELECT RAISE(IGNORE); END;
+         CREATE INDEX IF NOT EXISTS document_extractions_lookup
+         ON document_extractions(document_id,extractor,version);"
+    ).map_err(|e| e.to_string())
+}
+
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
+    ensure_queue_guards(db)?;
     let ids = {
         let mut stmt = db.prepare(
             "SELECT DISTINCT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
@@ -279,6 +293,17 @@ mod tests {
         ).unwrap(),3);
         let mut check = db.prepare("PRAGMA foreign_key_check").unwrap();
         assert!(check.query([]).unwrap().next().unwrap().is_none());
+    }
+
+    #[test]
+    fn database_guard_prevents_duplicate_versions_without_removing_history() {
+        let db = document_db("quotation.docx", &docx_fixture());
+        ensure_queue_guards(&db).unwrap();
+        let sql = "INSERT INTO document_extractions(document_id,extractor,version,status)
+                   SELECT id,'docx','1','pending' FROM documents";
+        assert_eq!(db.execute(sql, []).unwrap(), 1);
+        assert_eq!(db.execute(sql, []).unwrap(), 0);
+        assert_eq!(db.execute(&sql.replace("'1'","'2'"), []).unwrap(), 1);
     }
 
     #[test]
