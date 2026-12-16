@@ -986,6 +986,7 @@ export default function MailPage() {
                   remoteFolders={remoteFolders}
                   accounts={savedAccounts.map(a=>a.login)}
                   collapsed={workspaceFocus||collapsed}
+                  onExpandWorkspace={()=>{setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
                 />
               </Panel>
