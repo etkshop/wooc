@@ -105,6 +105,31 @@ pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice
 mod tests {
     use super::*;
     #[test]
+    fn persistence_is_idempotent_and_requires_own_supplier() {
+        let db=rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE raw_messages(account TEXT,folder TEXT,validity INTEGER,uid INTEGER,raw BLOB);").unwrap();
+        db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
+        db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).unwrap();
+        db.execute_batch(include_str!("../migrations/0004_organizations_invoices.sql")).unwrap();
+        db.execute_batch("INSERT INTO mail_messages(id,account,raw) VALUES('m','a',x'00');
+            INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m','1','test.pdf','application/pdf',x'00');
+            INSERT INTO document_extractions(document_id,extractor,version,status) SELECT id,'pdf','2','completed' FROM documents;").unwrap();
+        let extraction:i64=db.query_row("SELECT id FROM document_extractions",[],|r|r.get(0)).unwrap();
+        let mut invoice=Invoice{number:"T-1".into(),date:"2026-03-12".into(),supplier:"7707083893".into(),buyer:"500100732259".into(),total:184000,vat:33180,items:vec![Item{code:"00001".into(),name:"Деталь".into(),quantity:"2".into(),unit:"шт".into(),price:92000,vat_rate:"22%".into(),vat:33180,total:184000}]};
+        let count=|table:&str|db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap();
+        save(&db,extraction,&invoice).unwrap();
+        assert_eq!(count("invoices"),0);
+        db.execute_batch("INSERT INTO organizations(inn) VALUES('7707083893'); INSERT INTO own_organizations SELECT id FROM organizations;").unwrap();
+        save(&db,extraction,&invoice).unwrap();
+        save(&db,extraction,&invoice).unwrap();
+        for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","products"] {assert_eq!(count(table),1);}
+        invoice.date="2026-03-13".into();
+        save(&db,extraction,&invoice).unwrap();
+        assert_eq!(count("invoices"),1);
+        assert_eq!(count("invoice_revisions"),2);
+        assert_eq!(count("products"),1);
+    }
+    #[test]
     fn one_item_and_reject_wrong_total() {
         let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nИНН 7707083893\nИНН 500100732259\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
         let i=parse(s).unwrap();
