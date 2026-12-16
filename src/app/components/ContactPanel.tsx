@@ -38,6 +38,10 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
   const candidates=email?external(email):[];
   const [chosen,setChosen]=useState("");
   const address=candidates.includes(chosen)?chosen:candidates[0];
+  const [directory,setDirectory]=useState<Record<string,Record<string,string|number|null>[]>|null>(null);
+  const [directoryTab,setDirectoryTab]=useState("clients");
+  const [crmNotice,setCrmNotice]=useState("");
+  const loadDirectory=async()=>{try{setDirectory(await invoke("crm_directory"));}catch(e){setCrmNotice(String(e));}};
   const [organizations,setOrganizations]=useState<{inn:string;name:string|null;invoices:number}[]>([]);
   useEffect(()=>{let active=true;setOrganizations([]);if(!address)return;const load=()=>void invoke<{inn:string;name:string|null;invoices:number}[]>("crm_contact",{address}).then(v=>{if(active)setOrganizations(v);}).catch(()=>{});load();const timer=setInterval(load,10000);return()=>{active=false;clearInterval(timer);};},[address]);
   const [expanded,setExpanded]=useState(false);
@@ -88,7 +92,8 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
     return (e.attachments??indexed??[]).map(file=>({email:e,file}));
   });
   return <aside aria-label="Участники переписки" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-y-auto border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium">Контакт<button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
+    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium">Контакт<button className="ml-auto mr-2 text-xs" onClick={()=>void loadDirectory()}>CRM</button><button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
+    {directory&&<div className="border-b border-[var(--border)] p-3 text-xs space-y-2"><div className="flex justify-between"><strong>Клиентская база</strong><button onClick={()=>setDirectory(null)}><X size={14}/></button></div><div className="flex gap-2">{[["clients","Клиенты"],["invoices","Счета"],["products","Товары"]].map(([id,label])=><button key={id} onClick={()=>setDirectoryTab(id)} className={directoryTab===id?"font-bold":""}>{label}</button>)}</div><button onClick={async()=>{try{setCrmNotice("Обновление…");const n=await invoke<number>("crm_enrich");setCrmNotice("Обновлено: "+n);await loadDirectory();}catch(e){setCrmNotice(String(e));}}}>Получить реквизиты DaData</button><p>{crmNotice}</p><div className="max-h-80 overflow-auto">{(directory[directoryTab]??[]).map((v,i)=><div key={i} className="border-t border-[var(--border)] py-2">{Object.entries(v).filter(([,x])=>x!==null).map(([k,x])=><div key={k}>{k==="total"?Number(x)/100+" ₽":String(x)}</div>)}</div>)}</div></div>}
     {!email?<div className="p-5 text-center text-sm text-[var(--muted)]"><UserRound className="mx-auto mb-3" size={28}/>Выберите письмо</div>:<>
       <div className="flex flex-col items-center gap-2 border-b border-[var(--border)] p-5 text-center">
         <div className="flex h-14 w-14 items-center justify-center rounded-full text-lg font-semibold text-white" style={{backgroundColor:email.color}}>{(name??"?").slice(0,2).toUpperCase()}</div>
