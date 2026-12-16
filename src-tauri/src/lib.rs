@@ -422,6 +422,16 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                 }
             });
+            let enrich_path=cache_path(app.handle()).map_err(std::io::Error::other)?;
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let p=enrich_path.clone();
+                    let _=tokio::task::spawn_blocking(move || {
+                        if let Ok(db)=open_cache(&p){let _=enrich_clients(&db);}
+                    }).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, move_mail, list_attachments, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
@@ -2216,19 +2226,25 @@ fn crm_contact(address:String,app_handle:tauri::AppHandle)->Result<Vec<serde_jso
 #[tauri::command(async)]
 fn crm_enrich(app_handle:tauri::AppHandle)->Result<usize,String>{
  let db=open_cache(&cache_path(&app_handle)?)?;
+ enrich_clients(&db)
+}
+fn enrich_clients(db:&Connection)->Result<usize,String>{
  let token:String=db.query_row("SELECT payload FROM settings WHERE key='dadata-token'",[],|r|r.get(0)).map_err(|_|"Укажите ключ DaData в настройках".to_string())?;
  if token.trim().is_empty(){return Err("Укажите ключ DaData".into());}
- let mut stmt=db.prepare("SELECT inn FROM organizations WHERE name IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=organizations.id) LIMIT 30").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT inn FROM organizations WHERE name IS NULL AND NOT EXISTS(SELECT 1 FROM settings s WHERE s.key='dadata-attempt:'||organizations.inn AND CAST(s.payload AS INTEGER)>unixepoch()-86400) AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=organizations.id) LIMIT 30").map_err(|e|e.to_string())?;
  let inns=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
  drop(stmt);
  let mut count=0;
  for inn in inns {
  let body=serde_json::json!({"query":inn,"count":1}).to_string();
- let output=std::process::Command::new("/usr/bin/curl").args(["--silent","--show-error","--fail","--max-time","15","-H","Content-Type: application/json","-H",&format!("Authorization: Token {}",token.trim()),"--data",&body,"https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"]).output().map_err(|e|e.to_string())?;
+ if !token.trim().chars().all(|c|c.is_ascii_alphanumeric()){return Err("Некорректный ключ DaData".into());}
+ let mut child=std::process::Command::new("/usr/bin/curl").args(["--silent","--show-error","--fail","--max-time","15","--config","-","--data",&body,"https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|e|e.to_string())?;
+ {use std::io::Write; let mut input=child.stdin.take().ok_or("DaData input unavailable")?;write!(input,"header = \"Content-Type: application/json\"\nheader = \"Authorization: Token {}\"\n",token.trim()).map_err(|e|e.to_string())?;}
+ let output=child.wait_with_output().map_err(|e|e.to_string())?;
  if !output.status.success(){return Err("Ошибка запроса DaData".into());}
  let v:serde_json::Value=serde_json::from_slice(&output.stdout).map_err(|e|e.to_string())?;
  let d=&v["suggestions"][0]["data"];
- if d["inn"].as_str()!=Some(inn.as_str()){continue;}
+ if d["inn"].as_str()!=Some(inn.as_str()){db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,CAST(unixepoch() AS TEXT))",[format!("dadata-attempt:{}",inn)]).map_err(|e|e.to_string())?;continue;}
  db.execute("UPDATE organizations SET name=?2,ogrn=?3,address=?4 WHERE inn=?1",params![inn,d["name"]["short_with_opf"].as_str().or(v["suggestions"][0]["value"].as_str()),d["ogrn"].as_str(),d["address"]["value"].as_str()]).map_err(|e|e.to_string())?;
  count+=1;
  }
