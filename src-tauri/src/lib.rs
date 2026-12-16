@@ -118,7 +118,7 @@ fn discard_outgoing_draft(id:String,app_handle:tauri::AppHandle)->Result<(),Stri
 fn pending_outgoing_operations(app:&tauri::AppHandle)->Result<Vec<String>,String>{
     let db=open_cache(&cache_path(app)?)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);").map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE o.status IN ('accepted','uncertain','append_pending','sending') AND o.created_at < unixepoch()-60 AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE o.status IN ('accepted','uncertain','append_pending','sending') AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
@@ -166,6 +166,7 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
         let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
         let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
         let mut sent=Vec::new();
+        let mut fallback_sent=Vec::new();
         {
             let mut names=session.list(Some(""),Some("*")).await.map_err(|e|e.to_string())?;
             while let Some(name)=names.try_next().await.map_err(|e|e.to_string())?{
@@ -173,8 +174,10 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
                 if attrs.iter().any(|a|a.contains("noselect")){continue;}
                 if attrs.iter().any(|a|a.contains("trash")||a.contains("junk")){continue;}
                 if sent_folder.as_deref().map_or_else(||attrs.iter().any(|a|a.trim_start_matches('\\')=="sent"),|folder|folder==name.name()){sent.push(name.name().to_string());}
+                if matches!(name.name().to_lowercase().as_str(),"sent"|"sent items"|"sent messages"|"inbox.sent"|"inbox/sent"){fallback_sent.push(name.name().to_string());}
             }
         }
+        if sent.is_empty() && sent_folder.is_none() && fallback_sent.len()==1 {sent=fallback_sent;}
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
         session.select(&sent[0]).await.map_err(|e|e.to_string())?;
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
@@ -189,7 +192,7 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
             }
             if exact{break;}
         }
-        if !exact && status=="accepted" && save_mode=="client" {
+        if !exact && status=="accepted" && matches!(save_mode.as_str(),"client"|"server") {
             let claimed={
                 let db=open_cache(&path)?;
                 db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
