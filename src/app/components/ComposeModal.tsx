@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { X, Save, Send, Paperclip } from "lucide-react";
+import { X, Save, Send, Paperclip, Maximize2, Minimize2 } from "lucide-react";
 
 export interface Draft {
   attachments?: {name:string;mime:string;bytes:number[]}[];
@@ -34,6 +34,8 @@ export default function ComposeModal({
   onSave,
   onSubmitted,
 }: ComposeModalProps) {
+  const [expanded,setExpanded]=useState(false);
+  useEffect(()=>{if(!open)setExpanded(false);},[open]);
   const [account,setAccount]=useState("");
   const [busy,setBusy]=useState(false);
   const [operation,setOperation]=useState<string|null>(null);
@@ -145,10 +147,11 @@ export default function ComposeModal({
         event.preventDefault();
         void closeEditor();
       }}
-      className="fixed bottom-6 left-auto right-6 top-auto m-0 w-[640px] max-w-[calc(100vw-48px)] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/40"
+      className={`fixed m-0 max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/40 ${expanded?"inset-3 h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none":"bottom-3 left-auto right-3 top-auto w-[760px] max-w-[calc(100vw-24px)]"}`}
     >
-      <header className="flex h-14 items-center justify-between border-b border-[var(--border)] px-5">
-        <span className="font-semibold">Новое письмо</span>
+      <header className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-5">
+        <span className="mr-auto font-semibold">Новое письмо</span>
+        <button type="button" aria-label={expanded?"Свернуть редактор":"Развернуть редактор"} title={expanded?"Свернуть редактор":"Развернуть редактор"} onClick={()=>setExpanded(v=>!v)} className="rounded p-2 text-[var(--muted)] hover:bg-[var(--hover)]">{expanded?<Minimize2 size={18}/>:<Maximize2 size={18}/>}</button>
 
         <button
           disabled={busy} onClick={()=>void closeEditor()}
@@ -236,7 +239,7 @@ export default function ComposeModal({
           value={draft.body}
           onChange={(e) => update("body", e.target.value)}
           placeholder="Напишите сообщение..."
-          className="h-72 max-h-[45vh] w-full resize-none bg-transparent py-5 text-sm leading-6 text-[var(--text)] placeholder:text-[var(--muted)]"
+          className={`${expanded?"h-[max(180px,calc(100dvh-340px))]":"h-72 max-h-[45vh]"} w-full resize-y bg-transparent py-5 text-sm leading-6 text-[var(--text)] placeholder:text-[var(--muted)]`}
         />
         <input ref={fileInput} type="file" multiple hidden onChange={e=>{void addFiles(e.target.files);e.target.value="";}}/>
         <button type="button" onClick={()=>fileInput.current?.click()} className="flex items-center gap-2 py-2 text-sm"><Paperclip size={16}/>Прикрепить файлы</button>
@@ -245,7 +248,7 @@ export default function ComposeModal({
         </div>
       </fieldset>
       {notice&&<p role="status" className="px-5 text-xs">{notice}</p>}
-      <footer className="flex items-center justify-between border-t border-[var(--border)] p-4">
+      <footer className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] p-4">
         <button disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded bg-[var(--accent)] px-3 py-2 text-white disabled:opacity-50"><Send size={16}/>Отправить</button>
         {operation&&<button disabled={busy} onClick={()=>void check()}>Проверить статус</button>}
         <button disabled={busy||!!operation}
