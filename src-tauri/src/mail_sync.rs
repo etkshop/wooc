@@ -10,18 +10,18 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     let mut flag_changes=Vec::new();
     let snapshot={
         let db=open_cache(db_path)?;
-        let mut stmt=db.prepare("SELECT h.uid,coalesce(json_extract(h.payload,'$.starred'),0),coalesce(json_extract(h.payload,'$.unread'),0),m.uid IS NOT NULL FROM headers h LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) WHERE h.account=?1 AND h.folder=?2 AND h.validity=?3").map_err(|e|e.to_string())?;
-        let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?))).map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("SELECT h.uid,coalesce(json_extract(h.payload,'$.starred'),0),coalesce(json_extract(h.payload,'$.unread'),0),coalesce(json_extract(h.payload,'$.answered'),0),m.uid IS NOT NULL FROM headers h LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) WHERE h.account=?1 AND h.folder=?2 AND h.validity=?3").map_err(|e|e.to_string())?;
+        let rows=stmt.query_map(params![account_key,folder,validity],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?))).map_err(|e|e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
     };
     // Record only differences; preserve headers, bodies and raw originals.
     // The caller supplies a successful UID SEARCH ALL for this UIDVALIDITY.
     let mut location_changes=Vec::new();
     // Avoid opening a write transaction on an unchanged mailbox.
-    if snapshot.iter().any(|&(uid,_,_,missing)| ids.contains(&uid)==missing) {
+    if snapshot.iter().any(|&(uid,_,_,_,missing)| ids.contains(&uid)==missing) {
         let mut db=open_cache(db_path)?;
         let tx=db.transaction().map_err(|e|e.to_string())?;
-        for &(uid,_,_,missing) in &snapshot {
+        for &(uid,_,_,_,missing) in &snapshot {
             let present=ids.contains(&uid);
             if present != missing {continue;}
             let changed=if present {
@@ -38,12 +38,14 @@ where T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Se
     }
     let flagged=tokio::time::timeout(std::time::Duration::from_secs(30),session.uid_search("FLAGGED")).await.map_err(|_|"UID SEARCH FLAGGED timeout".to_string())?.map_err(|e|format!("UID SEARCH FLAGGED: {}",e))?;
     let unseen=tokio::time::timeout(std::time::Duration::from_secs(30),session.uid_search("UNSEEN")).await.map_err(|_|"UID SEARCH UNSEEN timeout".to_string())?.map_err(|e|format!("UID SEARCH UNSEEN: {}",e))?;
+    let answered=tokio::time::timeout(std::time::Duration::from_secs(30),session.uid_search("ANSWERED")).await.map_err(|_|"UID SEARCH ANSWERED timeout".to_string())?.map_err(|e|format!("UID SEARCH ANSWERED: {}",e))?;
     {
         for row in snapshot {
-            let (uid,starred,unread,_)=row;
+            let (uid,starred,unread,was_answered,_)=row;
             if !ids.contains(&uid){continue;}
             let remote_starred=flagged.contains(&uid);
             let remote_unread=unseen.contains(&uid);
+            if was_answered!=answered.contains(&uid) {flag_changes.push((uid,"answered",was_answered,answered.contains(&uid)));}
             if starred!=remote_starred {flag_changes.push((uid,"starred",starred,remote_starred));}
             if unread!=remote_unread {flag_changes.push((uid,"unread",unread,remote_unread));}
         }
