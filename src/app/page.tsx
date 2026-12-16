@@ -803,6 +803,13 @@ export default function MailPage() {
     function handleKeyDown(event: KeyboardEvent) {
       if (!connected || connectOpen || settingsOpen || composeOpen || journalOpen) return;
 
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.code === "KeyK") {
+        event.preventDefault();
+        setReadingFocus(false);
+        toggleContact(false);
+        requestAnimationFrame(()=>requestAnimationFrame(()=>document.getElementById("mail-search")?.focus()));
+        return;
+      }
       if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
@@ -916,6 +923,7 @@ export default function MailPage() {
     connectOpen,
     settingsOpen,
     composeOpen,
+    journalOpen,
     visibleEmails,
     selectedId,
     selectedEmail,
@@ -995,7 +1003,7 @@ export default function MailPage() {
               </Panel>
 
               <PanelResizeHandle
-                disabled={workspaceFocus}
+               disabled={workspaceFocus}  disabled={workspaceFocus}
                 className="resize-handle"
                 aria-label="Изменить ширину боковой панели"
               />
@@ -1027,7 +1035,7 @@ export default function MailPage() {
               </Panel>
 
               <PanelResizeHandle
-                className="resize-handle"
+                disabled={workspaceFocus} className="resize-handle"
                 aria-label="Изменить ширину списка писем"
               />
 
