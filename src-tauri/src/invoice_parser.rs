@@ -38,11 +38,16 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     let day:u32=d[0].parse().ok()?;
     let year:u32=d[2].parse().ok()?;
     if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) || number.is_empty() { return None; }
-    let inns=crate::inn::find_inns(body.split("Товары (работы, услуги)").next()?);
+    let header=body.split("Товары (работы, услуги)").next()?;
+    let inns:Vec<String>=header.match_indices("ИНН").filter_map(|(pos,_)| {
+        let digits=header[pos+"ИНН".len()..].trim_start_matches(|c:char|c.is_whitespace()||c==':').split(|c:char|!c.is_ascii_digit()).next()?;
+        crate::inn::is_valid_inn(digits).then(||digits.to_string())
+    }).collect();
     if inns.len()!=2 { return None; }
     // Roles follow the supplier and buyer blocks, not numeric sorting.
-    let supplier=inns.iter().min_by_key(|inn|body.find(inn.as_str()).unwrap_or(usize::MAX))?.clone();
-    let buyer=inns.iter().find(|inn|**inn!=supplier)?.clone();
+    let supplier=inns[0].clone();
+    let buyer=inns[1].clone();
+    if supplier==buyer { return None; }
     let mut items=Vec::new();
     let mut prefix=String::new();
     let mut in_table=false;
