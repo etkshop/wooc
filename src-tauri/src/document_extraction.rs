@@ -53,7 +53,7 @@ fn read_sheets<R: Reader<Cursor<Vec<u8>>, Error: std::fmt::Display>>(book: &mut 
 }
 
 // Preflight archive metadata before handing the workbook to calamine.
-fn check_zip(bytes: &[u8]) -> Result<(), String> {
+pub(super) fn check_zip(bytes: &[u8]) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     if archive.len() > 4096 { return Err("Archive entry limit exceeded".into()); }
     let mut total = 0u64;
