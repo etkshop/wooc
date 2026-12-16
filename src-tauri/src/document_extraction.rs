@@ -205,8 +205,16 @@ mod tests {
             <w:p><w:r><w:t>ИНН 7707083893</w:t></w:r></w:p>
             </w:body></w:document>"#;
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        writer.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        writer.write_all(xml.as_bytes()).unwrap();
+        // A minimally conforming OOXML package, including its content-type and root relationship metadata.
+        let parts = [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#),
+            ("word/document.xml", xml),
+        ];
+        for (path, body) in parts {
+            writer.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
         writer.finish().unwrap().into_inner()
     }
 
@@ -269,7 +277,8 @@ mod tests {
             "SELECT json_extract(locator_json,'$.body_order') FROM document_blocks WHERE ordinal=1",
             [],|r|r.get::<_,i64>(0)
         ).unwrap(),3);
-        assert_eq!(db.prepare("PRAGMA foreign_key_check").unwrap().query([]).unwrap().next().unwrap().is_none(),true);
+        let mut check = db.prepare("PRAGMA foreign_key_check").unwrap();
+        assert!(check.query([]).unwrap().next().unwrap().is_none());
     }
 
     #[test]
