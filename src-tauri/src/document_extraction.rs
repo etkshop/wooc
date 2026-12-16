@@ -3,7 +3,8 @@ use rusqlite::{Connection, params, TransactionBehavior};
 use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
-const VERSION: &str = "3";
+const VERSION: &str = "2";
+const PDF_VERSION: &str = "1";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -110,9 +111,9 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                AND json_extract(f.value,'$.folder')=l.folder
              WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
                AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf')
-               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' ELSE 'spreadsheet' END AND e.version=?1)
+               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 ELSE ?1 END)
              ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![VERSION,PDF_VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
@@ -120,6 +121,7 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
             "SELECT a.filename, CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
         let pdf = name.to_ascii_lowercase().ends_with(".pdf");
+        let version = if pdf { PDF_VERSION } else { VERSION };
         let extractor = if pdf { "pdf" } else { "spreadsheet" };
         let result = match bytes {
             Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
@@ -132,10 +134,10 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
              WHERE d.id=?1 AND coalesce(json_extract(f.value,'$.mode'),'process')='process'
              AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' ELSE 'spreadsheet' END AND e.version=?2))",
-            params![id,VERSION], |r| r.get(0)).map_err(|e| e.to_string())?;
+            params![id,version], |r| r.get(0)).map_err(|e| e.to_string())?;
         if !eligible { continue; }
         let (status,error) = match &result { Ok(_) => ("completed",None), Err(e) => ("failed",Some(e.as_str())) };
-        tx.execute("INSERT INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,VERSION,status,error,extractor]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
         let extraction = tx.last_insert_rowid();
         if let Ok(Extracted::Sheets(sheets)) = &result {
             for (index,(name,cells)) in sheets.iter().enumerate() {
@@ -191,6 +193,33 @@ mod tests {
         assert_eq!((cells[0].0,cells[0].1,cells[0].2.as_str()),(3,2,"00123"));
         assert_eq!((cells[2].0,cells[2].1),(3,4));
         assert_eq!(cells[2].4.as_deref(),Some("C3*2"));
+    }
+    #[test]
+    fn rejects_corrupt_pdf() {
+        assert!(extract_pdf(b"not a pdf").is_err());
+    }
+    #[test]
+    fn reads_empty_pdf_page_without_inventing_text() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.4");
+        let pages = doc.new_object_id();
+        let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! {},
+            "MediaBox" => vec![0.into(),0.into(),595.into(),842.into()],
+        });
+        doc.objects.insert(pages,Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        }));
+        let root = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages});
+        doc.trailer.set("Root",root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        match extract_pdf(&bytes).unwrap() {
+            Extracted::Pages(p) => { assert_eq!(p.len(),1); assert!(p[0].1.trim().is_empty()); }
+            _ => panic!("Expected PDF pages"),
+        }
     }
     #[test]
     fn rejects_corrupt_workbooks() {
