@@ -17,6 +17,12 @@ jobs:
       - run: cargo check
         if: always()
         working-directory: src-tauri
+      - name: Review resolved Cargo.lock
+        working-directory: src-tauri
+        run: |
+          echo 'BARABACHKA_LOCK_START'
+          cat Cargo.lock
+          echo 'BARABACHKA_LOCK_END'
       - run: cargo test --lib
         working-directory: src-tauri
       - name: Production frontend build
