@@ -268,7 +268,8 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message,St
 async fn send_smtp_message(account_key:String, operation_id:String, draft:OutgoingDraft, draft_id:String, app_handle:tauri::AppHandle)->Result<SubmissionResult,String>{
     use lettre::Transport;
     use rusqlite::OptionalExtension;
-    tokio::task::spawn_blocking(move || {
+    let sync_app=app_handle.clone();
+    let result=tokio::task::spawn_blocking(move || -> Result<SubmissionResult,String> {
         let path=cache_path(&app_handle)?;
         let db=open_cache(&path)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT);").map_err(|e|e.to_string())?;
@@ -301,7 +302,14 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         };
         if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok(SubmissionResult{operation_id,status:"uncertain".into()});}
         Ok(SubmissionResult{operation_id,status:status.into()})
-    }).await.map_err(|e|e.to_string())?
+    }).await.map_err(|e|e.to_string())??;
+    if result.status=="accepted" {
+        let id=result.operation_id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e)=reconcile_sent_message(id,sync_app).await {log::warn!("Immediate Sent reconciliation: {}",e);}
+        });
+    }
+    Ok(result)
 }
 
 #[tauri::command]
