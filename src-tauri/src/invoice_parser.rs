@@ -88,6 +88,17 @@ pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice
     let (attachment,message):(i64,String)=db.query_row("SELECT a.id,a.message_id FROM document_extractions e JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE e.id=?1",[extraction],|r|Ok((r.get(0)?,r.get(1)?)))?;
     db.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[&invoice.buyer])?;
     let buyer:i64=db.query_row("SELECT id FROM organizations WHERE inn=?1",[&invoice.buyer],|r|r.get(0))?;
+    db.execute("INSERT OR IGNORE INTO organization_messages VALUES(?1,?2)",params![buyer,message])?;
+    use mailparse::MailHeaderMap;
+    let raw:Vec<u8>=db.query_row("SELECT raw FROM mail_messages WHERE id=?1",[&message],|r|r.get(0))?;
+    if let Ok(mail)=mailparse::parse_mail(&raw){
+        let recipients=super::parse_participant_addresses(&mail.headers.get_first_value("To").unwrap_or_default());
+        if recipients.len()==1 {
+            let email=recipients[0].trim().to_lowercase();
+            db.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&email])?;
+            db.execute("INSERT OR IGNORE INTO organization_contacts SELECT ?1,id FROM contacts WHERE email=?2 AND NOT EXISTS(SELECT 1 FROM organization_contacts WHERE contact_id=contacts.id AND organization_id<>?1)",params![buyer,email])?;
+        }
+    }
     db.execute("INSERT OR IGNORE INTO invoices(supplier_id,number) VALUES(?1,?2)",params![supplier,invoice.number])?;
     let id:i64=db.query_row("SELECT id FROM invoices WHERE supplier_id=?1 AND number=?2",params![supplier,invoice.number],|r|r.get(0))?;
     // Canonical structured content, not filename or message identity, defines a revision.
