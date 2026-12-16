@@ -51,10 +51,24 @@ fn read_sheets<R: Reader<Cursor<Vec<u8>>, Error: std::fmt::Display>>(book: &mut 
     Ok(result)
 }
 
+// Preflight archive metadata before handing the workbook to calamine.
+fn check_zip(bytes: &[u8]) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    if archive.len() > 4096 { return Err("Archive entry limit exceeded".into()); }
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        total = total.checked_add(entry.size()).ok_or("Archive size overflow")?;
+        if total > 64 * 1024 * 1024 { return Err("Archive expansion limit exceeded".into()); }
+    }
+    Ok(())
+}
+
 fn extract(filename: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
     if bytes.len() > MAX_BYTES { return Err("Document size limit exceeded".into()); }
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".xlsx") {
+        check_zip(&bytes)?;
         let mut book = Xlsx::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         read_sheets(&mut book)
     } else {
