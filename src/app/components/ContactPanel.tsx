@@ -1,6 +1,6 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
-import { X, Paperclip, Mail, UserRound } from "lucide-react";
+import { X, Paperclip, Mail, UserRound, Pin, PinOff } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMailPages } from "../useMailPages";
 import type { MailAccount, InboxCursor, Page } from "../mailPages";
@@ -31,7 +31,7 @@ export function ContactDetailsEditor({address}:{address:string}){
   </div>;
 }
 
-export default function ContactPanel({email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard}:{email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void}){
+export default function ContactPanel({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard}:{pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void}){
   const [invoiceError,setInvoiceError]=useState("");
   const [tab,setTab]=useState<"history"|"files">("history");
   const own=new Set(ownAddresses.map(a=>a.trim().toLowerCase()));
@@ -89,7 +89,7 @@ export default function ContactPanel({email,emails,ownAddresses,accounts,convert
     return (e.attachments??indexed??[]).map(file=>({email:e,file}));
   });
   return <aside aria-label="Участники переписки" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium">Карточка клиента<button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
+    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-4 text-sm font-medium"><span className="mr-auto">Карточка клиента</span><button title={pinned?"Открепить панель":"Закрепить панель"} aria-label={pinned?"Открепить панель":"Закрепить панель"} aria-pressed={!!pinned} onClick={onTogglePin} className="rounded p-2 hover:bg-[var(--hover)]">{pinned?<PinOff size={16}/>:<Pin size={16}/>}</button><button title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-2 hover:bg-[var(--hover)]"><X size={16}/></button></header>
     <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
     {!email?<div className="p-5 text-center text-sm text-[var(--muted)]"><UserRound className="mx-auto mb-3" size={28}/>Выберите письмо</div>:<>
       <div className="flex flex-col items-center gap-2 border-b border-[var(--border)] p-4 text-center">
