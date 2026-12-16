@@ -446,8 +446,8 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                     let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
                     let tls=tokio::time::timeout(Duration::from_secs(30),TlsConnector::new().connect(host.as_str(),tcp.compat())).await.map_err(|_|"IMAP TLS timeout".to_string())?.map_err(|e|e.to_string())?;
                     let mut session=tokio::time::timeout(Duration::from_secs(30),Client::new(tls).login(&login,&password)).await.map_err(|_|"IMAP login timeout".to_string())?.map_err(|(e,_)|e.to_string())?;
-                    let caps=session.capabilities().await.map_err(|e|e.to_string())?;
-                    let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
+                    let caps=tokio::time::timeout(Duration::from_secs(30),session.capabilities()).await.map_err(|_|"IMAP CAPABILITY timeout".to_string())?.map_err(|e|e.to_string())?;
+                    let mailbox=tokio::time::timeout(Duration::from_secs(30),session.examine(&folder)).await.map_err(|_|"IMAP EXAMINE timeout".to_string())?.map_err(|e|e.to_string())?;
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                     loop {
                         let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
@@ -559,7 +559,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                 let mut session = tokio::time::timeout(Duration::from_secs(30), Client::new(tls).login(&login, &password)).await.map_err(|_| "IMAP login timeout".to_string())?.map_err(|(e, _)| e.to_string())?;
                 // Discover negotiated capabilities once per listener, without downloading messages.
                 if last_progress.is_none() {
-                    match session.capabilities().await {
+                    match tokio::time::timeout(Duration::from_secs(30),session.capabilities()).await.map_err(|_|"IMAP CAPABILITY timeout".to_string())? {
                         Ok(caps) => {
                             let supported=serde_json::json!({
                                 "idle":caps.has_str("IDLE"),
@@ -578,7 +578,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         Err(error)=>log::warn!("IMAP CAPABILITY [{}]: {}",login,error),
                     }
                 }
-                let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
+                let mailbox = tokio::time::timeout(Duration::from_secs(30),session.examine(&folder)).await.map_err(|_|"IMAP EXAMINE timeout".to_string())?.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                 if seen.iter().any(|(v, _)| *v != validity) || { let db=open_cache(&db_path)?; db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3)",params![account_key,folder,validity],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? } {
                     {
