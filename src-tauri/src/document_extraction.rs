@@ -110,13 +110,23 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
            WHERE document_id=NEW.document_id AND extractor=NEW.extractor AND version=NEW.version)
          BEGIN SELECT RAISE(IGNORE); END;
          CREATE INDEX IF NOT EXISTS document_extractions_lookup
-         ON document_extractions(document_id,extractor,version);"
+         ON document_extractions(document_id,extractor,version);
+         CREATE TABLE IF NOT EXISTS document_jobs (
+           document_id INTEGER NOT NULL REFERENCES documents(id),
+           extractor TEXT NOT NULL, version TEXT NOT NULL,
+           status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed')),
+           attempts INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+           error TEXT,
+           PRIMARY KEY(document_id,extractor,version));"
     ).map_err(|e| e.to_string())
 }
 
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
     ensure_queue_guards(db)?;
+    // The application owns a single document worker. Interrupted jobs can be resumed.
+    db.execute("UPDATE document_jobs SET status='pending' WHERE status='running'", []).map_err(|e| e.to_string())?;
     let ids = {
         let mut stmt = db.prepare(
             "SELECT DISTINCT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
@@ -139,6 +149,13 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         let docx = name.to_ascii_lowercase().ends_with(".docx");
         let version = if pdf { PDF_VERSION } else if docx { super::docx_extraction::VERSION } else { VERSION };
         let extractor = if pdf { "pdf" } else if docx { "docx" } else { "spreadsheet" };
+        db.execute(
+            "INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
+             VALUES(?1,?2,?3,'running',1)
+             ON CONFLICT(document_id,extractor,version) DO UPDATE SET
+             status='running',attempts=attempts+1,updated_at=unixepoch(),error=NULL",
+            params![id,extractor,version]
+        ).map_err(|e| e.to_string())?;
         let result = match bytes {
             Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
@@ -151,7 +168,11 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              WHERE d.id=?1 AND coalesce(json_extract(f.value,'$.mode'),'process')='process'
              AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=?3 AND e.version=?2))",
             params![id,version,extractor], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !eligible { continue; }
+        if !eligible {
+            tx.execute("UPDATE document_jobs SET status='pending',updated_at=unixepoch() WHERE document_id=?1 AND extractor=?2 AND version=?3",params![id,extractor,version]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            continue;
+        }
         let (status,error) = match &result { Ok(_) => ("completed",None), Err(e) => ("failed",Some(e.as_str())) };
         let inserted = tx.execute("INSERT OR IGNORE INTO document_extractions(document_id,extractor,version,status,error) VALUES(?1,?5,?2,?3,?4)",params![id,version,status,error,extractor]).map_err(|e| e.to_string())?;
         if inserted == 0 { continue; }
@@ -200,6 +221,9 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                 }
             }
         }
+        tx.execute("UPDATE document_jobs SET status=?4,error=?5,updated_at=unixepoch()
+                    WHERE document_id=?1 AND extractor=?2 AND version=?3",
+                   params![id,extractor,version,status,error]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -293,6 +317,22 @@ mod tests {
         ).unwrap(),3);
         let mut check = db.prepare("PRAGMA foreign_key_check").unwrap();
         assert!(check.query([]).unwrap().next().unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_job_resumes_and_finishes_once() {
+        let mut db = document_db("quotation.docx", &docx_fixture());
+        ensure_queue_guards(&db).unwrap();
+        db.execute("UPDATE settings SET payload=?1 WHERE key='processing-folders'",
+            [r#"[{"account":"account","folder":"INBOX","mode":"process"}]"#]).unwrap();
+        db.execute("INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
+                    SELECT id,'docx',?1,'running',1 FROM documents",
+                    [crate::docx_extraction::VERSION]).unwrap();
+        process_selected(&mut db).unwrap();
+        process_selected(&mut db).unwrap();
+        let state:(String,i64)=db.query_row("SELECT status,attempts FROM document_jobs",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(state,("completed".into(),2));
+        assert_eq!(db.query_row("SELECT count(*) FROM document_extractions",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 
     #[test]
