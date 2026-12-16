@@ -450,7 +450,7 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                     let mailbox=session.examine(&folder).await.map_err(|e|e.to_string())?;
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                     loop {
-                        let ids=session.uid_search("ALL").await.map_err(|e|e.to_string())?;
+                        let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
                         mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
                         // Publish only a bounded set of unknown headers, newest first.
                         let known:HashSet<u32>={
@@ -480,9 +480,9 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                         retry=5;
                         if caps.has_str("IDLE") {
                             let mut idle=session.idle();
-                            idle.init().await.map_err(|e|e.to_string())?;
+                            tokio::time::timeout(Duration::from_secs(30),idle.init()).await.map_err(|_|"IMAP IDLE init timeout".to_string())?.map_err(|e|e.to_string())?;
                             {let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(60));wait.await.map_err(|e|e.to_string())?;}
-                            session=idle.done().await.map_err(|e|e.to_string())?;
+                            session=tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
                         }else{
                             tokio::time::sleep(Duration::from_secs(15)).await;
                         }
@@ -595,7 +595,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     }
                     last_policy = Some(keep_content);
                     // Index the entire mailbox; the date window is not a storage boundary.
-                    let mut ids = session.uid_search("ALL").await.map_err(|e| e.to_string())?;
+                    let mut ids = tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
                     // Search pending originals independently of the normal history window.
                     for search in pending_message_searches(&db_path,&account_key,&folder)? {
                         let candidates=session.uid_search(search).await.map_err(|e|e.to_string())?;
@@ -709,12 +709,12 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         continue;
                     }
                     let mut idle = session.idle();
-                    idle.init().await.map_err(|e| e.to_string())?;
+                    tokio::time::timeout(Duration::from_secs(30),idle.init()).await.map_err(|_|"IMAP IDLE init timeout".to_string())?.map_err(|e|e.to_string())?;
                     {
                         let (wait, _interrupt) = idle.wait_with_timeout(Duration::from_secs(60));
                         wait.await.map_err(|e| e.to_string())?;
                     }
-                    session = idle.done().await.map_err(|e| e.to_string())?;
+                    session = tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
                 }
             }.await;
             let delay=if let Err(error) = result {
