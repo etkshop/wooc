@@ -4,7 +4,7 @@ use calamine::{Reader, Xls, Xlsx, Data};
 use std::io::Cursor;
 
 const VERSION: &str = "2";
-const PDF_VERSION: &str = "4";
+const PDF_VERSION: &str = "5";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -240,8 +240,15 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
             let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
             if text.contains("Счет на оплату №") {
                 let outcome = if let Some(invoice)=super::invoice_parser::parse(&text) {
+                    let (account,raw):(String,Vec<u8>)=tx.query_row("SELECT m.account,m.raw FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+                    use mailparse::MailHeaderMap;
+                    let outgoing=mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account))).unwrap_or(false);
+                    if outgoing {
+                        tx.execute("INSERT OR IGNORE INTO organizations(inn) VALUES(?1)",[&invoice.supplier]).map_err(|e|e.to_string())?;
+                        tx.execute("INSERT OR IGNORE INTO own_organizations SELECT id FROM organizations WHERE inn=?1 AND NOT EXISTS(SELECT 1 FROM own_organizations)",[&invoice.supplier]).map_err(|e|e.to_string())?;
+                    }
                     let own:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM organizations o JOIN own_organizations own ON own.organization_id=o.id WHERE o.inn=?1)",[&invoice.supplier],|r|r.get(0)).map_err(|e|e.to_string())?;
-                    if own {
+                    if own && outgoing {
                         super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
                         serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len()})
                     } else { serde_json::json!({"status":"unknown_supplier","inn":invoice.supplier}) }
