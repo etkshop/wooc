@@ -163,18 +163,8 @@ export default function Sidebar({
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
   </aside>;
   return (
-    <aside className="mail-navigation flex h-full min-w-0 flex-col bg-[var(--sidebar)]">
-      {/* Логотип */}
-      <div className="flex h-14 shrink-0 items-center gap-2 px-4">
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#5271ff]">
-          <Mail size={20} className="text-white" />
-        </div>
-
-        <span className="truncate text-base font-semibold tracking-tight">
-          Barabachka
-        </span>
-      </div>
-
+    <aside className="mail-navigation flex h-full min-w-0 bg-[var(--sidebar)]"><div className="flex w-11 shrink-0 flex-col items-center gap-2 border-r border-[var(--border)] py-3"><button title="Почта" aria-label="Почта" onClick={()=>onFolderChange("all-inbox")} className="rounded-lg bg-[var(--selected)] p-2"><Mail size={19}/></button><button title="Написать" aria-label="Написать" disabled={!connected} onClick={onCompose} className="rounded-lg p-2 hover:bg-[var(--hover)]"><SquarePen size={19}/></button><button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={19}/></button></div><div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex h-12 shrink-0 items-center px-3 text-sm font-semibold">Почта</div>
       {/* Написать */}
       <div className="px-3 py-2">
         <button
@@ -187,14 +177,12 @@ export default function Sidebar({
         </button>
       </div>
 
-      <div className="px-4 pb-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--muted)]">
-        Почта
-      </div>
+
 
       {/* Папки */}
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-2">
-        <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку · Ctrl+K" className="my-2 w-full rounded border border-[var(--border)] bg-transparent px-2 py-1 text-xs"/>
-        {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=><section key={section} className="mb-1 rounded" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
+        <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку" className="my-2 w-full rounded border border-[var(--border)] bg-transparent px-2 py-1 text-xs"/>
+        {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=> (section==="hidden"&&!layout.hidden.length)||(section==="favorites"&&!favorites.length)?null:<section key={section} className="mb-1 rounded" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
           <div className="group flex items-center gap-1 px-2 py-1 text-[11px] text-[var(--muted)]">
             <span draggable onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-section",section);e.dataTransfer.effectAllowed="move";}} className="flex flex-1 cursor-grab items-center gap-1 active:cursor-grabbing" title="Перетащить раздел"><GripVertical size={13} className="opacity-0 group-hover:opacity-100"/>{sectionLabels[section]}</span>
             <button title="Переместить раздел вверх" aria-label="Переместить раздел вверх" disabled={index===0} className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-0 hover:text-white" onClick={()=>reorderSection(section,index-1)}>↑</button>
@@ -222,17 +210,6 @@ export default function Sidebar({
 </>}
         </section>)}
       </nav>
-
-      {/* Нижняя навигация */}
-      <div className="mt-auto border-t border-[var(--border)] p-3">
-        <button
-          onClick={onSettings}
-          className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-white"
-        >
-          <Settings size={17} />
-          <span className="truncate">Настройки</span>
-        </button>
-
 
       </div>
     </aside>
