@@ -14,6 +14,17 @@ jobs:
       - run: npm ci
       - run: npx next typegen
       - run: npx tsc --noEmit
+      - name: Check Cargo.lock consistency
+        if: always()
+        working-directory: src-tauri
+        run: |
+          cp Cargo.lock /tmp/barabachka-Cargo.lock.before
+          cargo check --offline
+          if ! cmp -s /tmp/barabachka-Cargo.lock.before Cargo.lock; then
+            echo "Cargo.lock is stale; capture the minimal resolver diff from the workflow artifact."
+            diff -u /tmp/barabachka-Cargo.lock.before Cargo.lock || true
+            exit 1
+          fi
       - run: cargo check --locked
         if: always()
         working-directory: src-tauri
