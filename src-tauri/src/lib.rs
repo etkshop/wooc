@@ -561,7 +561,6 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
                     loop {
                         let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
-                        mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
                         // Publish only a bounded set of unknown headers, newest first.
                         let known:HashSet<u32>={
                             let db=open_cache(&db_path)?;
@@ -587,6 +586,8 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                                 if changed>0{let _=app_handle.emit("new-email",payload);}
                             }
                         }
+                        // Publish new headers before expensive mailbox-wide flag reconciliation.
+                        mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
                         retry=5;
                         if caps.has_str("IDLE") {
                             let mut idle=session.idle();
@@ -594,7 +595,7 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                             {let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(60));wait.await.map_err(|e|e.to_string())?;}
                             session=tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
                         }else{
-                            tokio::time::sleep(Duration::from_secs(15)).await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
                         }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
