@@ -273,6 +273,11 @@ dialog {
   box-shadow: var(--elevation);
 }
 
+/* Layout utilities must not override the native closed-dialog state. */
+dialog:not([open]) {
+  display: none !important;
+}
+
 dialog[open] {
   animation: workspace-enter var(--motion-normal) var(--ease-standard);
 }
