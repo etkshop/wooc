@@ -2059,7 +2059,19 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
          }
      }
  }
- session.uid_mv(uid.to_string(),&target).await.map_err(|e|e.to_string())?;
+ // Record the dispatch boundary before MOVE. A crash or transport failure after
+ // this point must be reconciled, never blindly retried.
+ let operation_key=format!("move-dispatch:{}",serde_json::json!([account,folder,validity,uid]));
+ {
+     let db=open_cache(&cache_path(&app_handle)?)?;
+     let inserted=db.execute("INSERT OR IGNORE INTO settings(key,payload) VALUES(?1,?2)",params![operation_key,serde_json::json!({"state":"dispatching","target":target}).to_string()]).map_err(|e|e.to_string())?;
+     if inserted==0{return Err("Previous MOVE requires reconciliation; automatic retry blocked".into());}
+ }
+ session.uid_mv(uid.to_string(),&target).await.map_err(|e|format!("MOVE outcome uncertain; reconciliation required: {}",e))?;
+ {
+     let db=open_cache(&cache_path(&app_handle)?)?;
+     db.execute("UPDATE settings SET payload=?2 WHERE key=?1",params![operation_key,serde_json::json!({"state":"accepted","target":target}).to_string()]).map_err(|e|e.to_string())?;
+ }
  let _=session.logout().await;
  let mut db=open_cache(&cache_path(&app_handle)?)?;
  let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
