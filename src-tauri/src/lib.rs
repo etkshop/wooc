@@ -6,7 +6,6 @@ mod invoice_parser;
 mod local;
 mod mail_sync;
 mod outbox;
-mod search;
 use local::mail_move_worker;
 
 fn parse_participant_addresses(value: &str) -> Vec<String> {
@@ -826,7 +825,6 @@ pub fn run() {
             backup_cache,
             search_cache,
             search_cache_page,
-            search::search_mail_page,
             contact_history_page,
             contact_history_attachments,
             mark_star,
