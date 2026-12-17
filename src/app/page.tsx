@@ -432,7 +432,33 @@ export default function MailPage() {
   },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
   const [optimisticMoves,setOptimisticMoves]=useState<Record<number,{email:Email;target:string;confirmed:boolean}>>({});
   const moveKey=(email:Email)=>JSON.stringify([email.account,email.remote?.folder,email.remote?.validity,email.remote?.uid]);
-  useEffect(()=>{let disposed=false;void invoke<{email:Email;target:string;confirmed:boolean}[]>("local_mail_moves").then(rows=>{if(disposed)return;setOptimisticMoves(old=>{const next={...old};for(const row of rows){if(Object.values(next).some(m=>moveKey(m.email)===moveKey(row.email)))continue;const id=--nextId.current;next[id]={...row,email:{...row.email,id}};}return next;});}).catch(console.error);return()=>{disposed=true;};},[]);
+  useEffect(()=>{
+    let disposed=false, revision=0;
+    let off:(()=>void)|undefined;
+    const refresh=async()=>{
+      const current=++revision;
+      try{
+        const rows=await invoke<{email:Email;target:string;confirmed:boolean}[]>("local_mail_moves");
+        if(disposed||current!==revision)return;
+        setOptimisticMoves(old=>{
+          const next:typeof old={};
+          const previous=new Map(Object.values(old).map(m=>[moveKey(m.email),m]));
+          for(const row of rows){
+            const existing=previous.get(moveKey(row.email));
+            const id=existing?.email.id??--nextId.current;
+            next[id]={...row,email:{...row.email,id}};
+          }
+          return next;
+        });
+      }catch(error){console.error("Local move projection refresh failed",error);}
+    };
+    void listen("local-mail-moves-changed",()=>{void refresh();}).then(unlisten=>{
+      if(disposed){unlisten();return;}
+      off=unlisten;void refresh();
+    }).catch(console.error);
+    return()=>{disposed=true;off?.();};
+  },[]);
+
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   useEffect(()=>{setLiveLocations(old=>{const next=new Set(old);for(const key of pageLocations)next.delete(key);return next.size===old.size?old:next;});},[pageLocations]);
   const filteredEmails = useMemo(() => {
@@ -472,8 +498,6 @@ export default function MailPage() {
     const matches=folder===destination||(inbox&&(folder==="all-inbox"||folder===`account:${email.account}`||(folder==="inbox"&&session?.login===email.account)))||(pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target);
     return !searchQuery&&matches&&!destinationVisible(m);
   }).map(({email,target})=>({...email,folder:target.toUpperCase()==="INBOX"?"inbox" as const:`mailbox:${JSON.stringify([email.account,target])}` as Folder,remote:undefined,subject:email.subject+" · Перемещение"}));
-  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(destinationVisible(m)){delete next[Number(id)];changed=true;}}return changed?next:old;});});
-  useEffect(()=>{for(const m of Object.values(optimisticMoves)){if(destinationVisible(m))void invoke("clear_local_mail_move",{key:moveKey(m.email)}).catch(console.error);}},[optimisticMoves,visibleEmails]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
