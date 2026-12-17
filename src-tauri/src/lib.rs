@@ -41,7 +41,7 @@ struct OutgoingOperationSummary {
 fn local_sent_messages(app_handle:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
     use mailparse::MailHeaderMap;
     let db=open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations WHERE status IN ('accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations WHERE status IN ('sending','uncertain','accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?))).map_err(|e|e.to_string())?;
     let mut result=Vec::new();
     for row in rows{
@@ -332,11 +332,13 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         }
         db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES(?1,?2,?3,'sending')",params![operation_id,account_key,raw]).map_err(|e|e.to_string())?;
         db.execute_batch("COMMIT").map_err(|e|e.to_string())?;
+        let _=app_handle.emit("outgoing-operation-changed",());
         let (status,error)=match transport.send(&message){
             Ok(_)=>("accepted",None),
             Err(e)=>("uncertain",Some(e.to_string())),
         };
         if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok(SubmissionResult{operation_id,status:"uncertain".into()});}
+        let _=app_handle.emit("outgoing-operation-changed",());
         Ok(SubmissionResult{operation_id,status:status.into()})
     }).await.map_err(|e|e.to_string())??;
     if result.status=="accepted" {
