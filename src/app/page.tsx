@@ -266,7 +266,7 @@ export default function MailPage() {
         const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
         const email:Email={id,to:payload.to,cc:payload.cc,replyTo:payload.reply_to,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,answered:payload.answered,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
         pending.set(locationKey(email),{email,token:payload.account});
-        if(timer===undefined)timer=window.setTimeout(flush,500);
+        if(timer===undefined)timer=window.setTimeout(flush,0);
       });
 
       if(cancelled){off();return;}
@@ -423,7 +423,7 @@ export default function MailPage() {
       if(disposed)return;
       if(timer!==undefined){if(!urgent)return;window.clearTimeout(timer);}
       // Coalesce bursts without holding newly indexed mail for ten seconds.
-      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},urgent?250:500);
+      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},0);
     };
     void listen<{account:string;folder:string}>("new-email",event=>schedule(event)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     void listen<{account:string;folder:string}>("mail-locations-changed",event=>schedule(event,true)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
@@ -459,8 +459,14 @@ export default function MailPage() {
 
   const visibleEmails=filteredEmails.filter(e=>{if(optimisticMoves[e.id])return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
 
-  const movePreviews=Object.values(optimisticMoves).filter(({email,target})=>!searchQuery && (pageTarget?.kind==="all"?target.toUpperCase()==="INBOX":pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target)&&!visibleEmails.some(e=>e.account===email.account&&e.remote?.folder===target&&e.messageId===email.messageId)).map(({email})=>({...email,remote:undefined,subject:email.subject+" · Перемещение"}));
-  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(m.confirmed&&emails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId)){delete next[Number(id)];changed=true;}}return changed?next:old;});},[emails,optimisticMoves]);
+  // Match only a destination actually visible in the current SQLite page.
+  const destinationVisible=(m:{email:Email;target:string})=>!!m.email.messageId&&visibleEmails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId);
+  const movePreviews=Object.values(optimisticMoves).filter(m=>{
+    const {email,target}=m;
+    const destination=target.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([email.account,target])}`;
+    return !searchQuery&&(folder===destination||(target.toUpperCase()==="INBOX"&&(folder==="all-inbox"||folder===`account:${email.account}`)))&&!destinationVisible(m);
+  }).map(({email,target})=>({...email,folder:target.toUpperCase()==="INBOX"?"inbox" as const:`mailbox:${JSON.stringify([email.account,target])}` as Folder,remote:undefined,subject:email.subject+" · Перемещение"}));
+  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(m.confirmed&&destinationVisible(m)){delete next[Number(id)];changed=true;}}return changed?next:old;});});
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -652,7 +658,7 @@ export default function MailPage() {
     if(!target){window.alert("Папка назначения не найдена на сервере.");return;}
     if(target===email.remote.folder)return;
     if(optimisticMoves[id])return;
-    if(email.messageId)setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
+    setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
     setSelectedId(old=>old===id?null:old);
     try{
       await invoke("move_mail",{...owner,...email.remote,target});
