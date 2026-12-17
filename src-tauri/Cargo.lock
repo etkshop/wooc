@@ -98,7 +98,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
- "tauri-plugin-log",
  "tokio",
  "tokio-util",
  "zip",
