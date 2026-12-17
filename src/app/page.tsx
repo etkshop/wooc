@@ -408,7 +408,6 @@ export default function MailPage() {
     }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
     return()=>{disposed=true;unsubscribe?.();};
   },[]);
-  const reloadPages=pages.reload;
   const refreshPages=pages.refresh;
   useEffect(()=>{
     if(!pageEnabled)return;
@@ -670,9 +669,9 @@ export default function MailPage() {
     try{
       await invoke("enqueue_mail_move",{key:moveKey(email),payload:JSON.stringify({email,target,confirmed:false}),operation:{host:owner.host,port:owner.port,login:owner.login,...email.remote,target}});
       setSelectedId(old=>old===id?null:old);
-      reloadPages();
-    }catch(e){void invoke("clear_local_mail_move",{key:moveKey(email)}).catch(console.error);setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});reloadPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
-  },[emails,accounts,remoteFolders,reloadPages,optimisticMoves]);
+      refreshPages();
+    }catch(e){setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});refreshPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
+  },[emails,accounts,remoteFolders,refreshPages,optimisticMoves]);
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
