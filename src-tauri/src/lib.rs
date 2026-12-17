@@ -766,6 +766,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                                 save_remote_structure(&db_path,&account_key,&folder,validity,uid,structure)?;
                             }
                             save_header(&db_path, &account_key, &payload)?;
+                            // Make the destination visible before further MIME and thread indexing.
+                            let _ = app_handle.emit("new-email", &payload);
                             if let Some(raw)=item.body() {
                                 if keep_content && folder_keeps_content(&db_path,&account_key,&folder)? {
                                     save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
@@ -851,7 +853,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
             }else{
                 retry_delay=5;
                 // Refresh inactive folders more frequently to discover remote moves.
-                if background_caught_up {15}else if background {5}else{5}
+                if background_caught_up {5}else if background {5}else{5}
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
