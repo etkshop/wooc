@@ -130,12 +130,12 @@ export default function MailPage() {
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
-        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
+        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.status==="sending"?"[Отправляется] "+row.subject:row.status==="uncertain"?"[Отправка не подтверждена] "+row.subject:row.subject,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
       });
       setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"),...copies.filter(c=>!old.some(e=>e.remote&&e.account===c.account&&e.messageId===c.messageId))]);
     }catch(error){console.error("Local sent copies",error);}
   },[]);
-  useEffect(()=>{void refreshLocalSent();const timer=window.setInterval(()=>void refreshLocalSent(),5000);return ()=>window.clearInterval(timer);},[refreshLocalSent]);
+  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;void listen("outgoing-operation-changed",()=>{if(!disposed)void refreshLocalSent();}).then(unlisten=>{if(disposed)unlisten();else{stop=unlisten;void refreshLocalSent();}}).catch(console.error);void refreshLocalSent();const timer=window.setInterval(()=>void refreshLocalSent(),5000);return ()=>{disposed=true;stop?.();window.clearInterval(timer);};},[refreshLocalSent]);
 
 
   const [selectedId, setSelectedId] =
