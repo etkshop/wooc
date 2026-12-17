@@ -2021,6 +2021,11 @@ fn enqueue_mail_move(key:String,payload:String,operation:QueuedMove,app_handle:t
 }
 
 async fn mail_move_worker(app:tauri::AppHandle){
+ // A running claim without a dispatch guard never reached native MOVE.
+ // Keep ambiguous claims for review rather than replaying them.
+ if let Ok(db)=cache_path(&app).and_then(|p|open_cache(&p)){
+  let _=db.execute("UPDATE settings SET key=replace(key,'move-running:','move-review:') WHERE key LIKE 'move-running:%'",[]);
+ }
  loop {
   let jobs=(||->Result<Vec<(String,QueuedMove)>,String>{
    let db=open_cache(&cache_path(&app)?)?;
@@ -2045,7 +2050,10 @@ async fn mail_move_worker(app:tauri::AppHandle){
      db.execute("UPDATE settings SET key=replace(key,'move-queue:','move-running:') WHERE key=?1",[&key]).map(|n|n==1).map_err(|e|e.to_string())
     })();
     if matches!(claimed,Ok(true)){
-     let result=move_mail(op.host,op.port,op.login,password,op.folder,op.uid,op.validity,op.target,app.clone()).await;
+     let result=match tokio::time::timeout(Duration::from_secs(60),move_mail(op.host,op.port,op.login,password,op.folder,op.uid,op.validity,op.target,app.clone())).await {
+      Ok(result)=>result,
+      Err(_)=>Err("MOVE timed out; reconciliation required".into()),
+     };
      let running=key.replacen("move-queue:","move-running:",1);
      if let Ok(db)=cache_path(&app).and_then(|p|open_cache(&p)){
       if result.is_ok(){let _=db.execute("DELETE FROM settings WHERE key=?1",[&running]);}
