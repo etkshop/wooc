@@ -731,9 +731,8 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                             }
                         }
                     }
-                    mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
                     let total=ids.len();
-                    let mut pending: Vec<_> = ids.into_iter().filter(|uid| !seen.contains(&(validity, *uid))).collect();
+                    let mut pending: Vec<_> = ids.iter().copied().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     // Newest messages first. Yield between bounded batches during backfill.
                     pending.sort_unstable_by(|a,b| b.cmp(a));
                     let backfill_remaining = pending.len() > 25;
@@ -743,7 +742,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                     pending.truncate(25);
                     let mut batch_count=0usize;
                     for uid in pending {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if background { tokio::time::sleep(Duration::from_millis(100)).await; } else { tokio::task::yield_now().await; }
                         let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
                         let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
@@ -825,6 +824,7 @@ async fn start_listening(host: String, port: u16, login: String, password: Strin
                         }
                     }
                     if batch_count%5!=0 && completed!=total { report(completed); }
+                    mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
                     if background {
                         background_caught_up=completed==total;
                         let _ = session.logout().await;
