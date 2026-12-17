@@ -1,5 +1,5 @@
 //! Lightweight synchronization of mutable mailbox flags.
-use super::{Incoming, open_cache};
+use super::open_cache;
 use rusqlite::params;
 use std::collections::HashSet;
 use tauri::Emitter;
@@ -11,7 +11,7 @@ pub(super) async fn reconcile_flags<T>(
     folder: &str,
     validity: u32,
     ids: &HashSet<u32>,
-    task_token: &str,
+    _task_token: &str,
     app_handle: &tauri::AppHandle,
 ) -> Result<(), String>
 where
@@ -21,7 +21,7 @@ where
     let mut flag_changes = Vec::new();
     let snapshot = {
         let db = open_cache(db_path)?;
-        let mut stmt=db.prepare("SELECT h.uid,coalesce(json_extract(h.payload,'$.starred'),0),coalesce(json_extract(h.payload,'$.unread'),0),coalesce(json_extract(h.payload,'$.answered'),0),m.uid IS NOT NULL FROM headers h LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) WHERE h.account=?1 AND h.folder=?2 AND h.validity=?3").map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("SELECT h.uid,coalesce(json_extract(h.payload,'$.starred'),0),coalesce(json_extract(h.payload,'$.unread'),0),coalesce(json_extract(h.payload,'$.answered'),0),m.uid IS NOT NULL FROM headers h JOIN local_mail l USING(account,folder,validity,uid) LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) WHERE h.account=?1 AND h.folder=?2 AND h.validity=?3 AND l.id NOT IN (SELECT mail_id FROM move_jobs)").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map(params![account_key, folder, validity], |r| {
                 Ok((
@@ -65,7 +65,21 @@ where
         tx.commit().map_err(|e| e.to_string())?;
     }
     if !location_changes.is_empty() {
-        let _=app_handle.emit("mail-locations-changed",serde_json::json!({"account":task_token,"folder":folder,"validity":validity,"changes":location_changes}));
+        let db = open_cache(db_path)?;
+        for change in &location_changes {
+            if change["present"] == true {
+                local::publish(
+                    &db,
+                    app_handle,
+                    account_key,
+                    folder,
+                    validity,
+                    change["uid"].as_u64().unwrap() as u32,
+                    "restored",
+                )?;
+            }
+        }
+        let _=app_handle.emit("mail-locations-changed",serde_json::json!({"account":account_key,"folder":folder,"validity":validity,"changes":location_changes}));
     }
     let flagged = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -119,19 +133,184 @@ where
                 changed.insert(uid);
             }
         }
-        let mut events = Vec::new();
-        for uid in changed {
-            let raw:String=tx.query_row("SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account_key,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
-            let mut item: Incoming = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            item.account = task_token.to_owned();
-            item.preview.clear();
-            events.push(item);
-        }
         tx.commit().map_err(|e| e.to_string())?;
-        for item in events {
-            let _ = app_handle.emit("mail-flags", item);
+        for uid in changed {
+            local::publish(&db, app_handle, account_key, folder, validity, uid, "flags")?;
         }
     }
 
     Ok(())
+}
+
+use super::{Connection, local};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(super) enum Lane {
+    Action,
+    Inbox,
+    Active,
+    Archive,
+    Maintenance,
+}
+// Reserve capacity for interactive work even when backfill is saturated.
+pub(super) async fn permit(account: &str, lane: Lane) -> Result<OwnedSemaphorePermit, String> {
+    static LANES: LazyLock<Mutex<HashMap<(String, Lane), Arc<Semaphore>>>> =
+        LazyLock::new(Default::default);
+    let slots = LANES
+        .lock()
+        .map_err(|e| e.to_string())?
+        .entry((account.into(), lane))
+        .or_insert_with(|| Arc::new(Semaphore::new(if lane == Lane::Action { 2 } else { 1 })))
+        .clone();
+    slots.acquire_owned().await.map_err(|e| e.to_string())
+}
+
+pub(super) fn epoch(db: &Connection, a: &str, f: &str, v: u32) -> Result<bool, String> {
+    let n=db.execute("INSERT INTO mailbox_epochs VALUES(?1,?2,?3) ON CONFLICT(account,folder) DO UPDATE SET validity=excluded.validity WHERE validity<>excluded.validity",params![a,f,v]).map_err(|e|e.to_string())?;
+    if n == 0 {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM local_mail WHERE account=?1 AND folder=?2 AND validity<>?3)",
+        params![a, f, v],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(super) async fn changed(
+    s: &mut local::Session,
+    path: &std::path::Path,
+    a: &str,
+    f: &str,
+    v: u32,
+    seq: &mut u64,
+    qresync: bool,
+    app: &tauri::AppHandle,
+) -> Result<(), String> {
+    use imap_proto::types::{AttributeValue as A, Response as R, Status};
+    let modifier = if qresync { " VANISHED" } else { "" };
+    let tag = s
+        .run_command(format!(
+            "UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE {seq}{modifier})"
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut flags = Vec::new();
+    let mut vanished = Vec::new();
+    let mut highest = *seq;
+    loop {
+        let data = s
+            .read_response()
+            .await
+            .ok_or("EOF")?
+            .map_err(|e| e.to_string())?;
+        match data.parsed() {
+            R::Done { tag: t, status, .. } if *t == tag => {
+                if *status != Status::Ok {
+                    return Err("CHANGEDSINCE rejected".into());
+                }
+                break;
+            }
+            R::Vanished { uids, .. } => vanished.extend(uids.iter().cloned()),
+            R::Fetch(_, attrs) => {
+                let mut uid = None;
+                let mut values = None;
+                for attr in attrs {
+                    match attr {
+                        A::Uid(u) => uid = Some(*u),
+                        A::ModSeq(n) => highest = highest.max(*n),
+                        A::Flags(fs) => {
+                            let has = |name: &str| fs.iter().any(|x| x.eq_ignore_ascii_case(name));
+                            values = Some((!has("\\Seen"), has("\\Flagged"), has("\\Answered")))
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(u), Some(vals)) = (uid, values) {
+                    flags.push((u, vals))
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut db = open_cache(path)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut removed = Vec::new();
+    for range in vanished {
+        let mut stmt=tx.prepare("INSERT OR IGNORE INTO missing_mail_locations SELECT account,folder,validity,uid FROM local_mail WHERE account=?1 AND folder=?2 AND validity=?3 AND uid BETWEEN ?4 AND ?5 AND id NOT IN (SELECT mail_id FROM move_jobs) RETURNING uid").map_err(|e|e.to_string())?;
+        let rows = stmt
+            .query_map(params![a, f, v, range.start(), range.end()], |r| {
+                r.get::<_, u32>(0)
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            removed.push(serde_json::json!({"uid":row.map_err(|e|e.to_string())?,"present":false}));
+        }
+    }
+    for (u, (unread, star, answered)) in &flags {
+        tx.execute("UPDATE headers SET payload=json_set(payload,'$.unread',json(?5),'$.starred',json(?6),'$.answered',json(?7)) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![a,f,v,u,unread.to_string(),star.to_string(),answered.to_string()]).map_err(|e|e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    for (u, _) in flags {
+        local::publish(&db, app, a, f, v, u, "flags")?;
+    }
+    if !removed.is_empty() {
+        let _ = app.emit(
+            "mail-locations-changed",
+            serde_json::json!({"account":a,"folder":f,"validity":v,"changes":removed}),
+        );
+    }
+    *seq = highest;
+    Ok(())
+}
+
+// The listener tasks hold the only strong references. Removing the last
+// mailbox for an account drops the authenticated socket as well.
+type Parked = tokio::sync::Mutex<Option<local::Session>>;
+#[derive(Default)]
+pub(super) struct ArchivePool(Mutex<HashMap<String, std::sync::Weak<Parked>>>);
+impl ArchivePool {
+    pub(super) fn account(&self, key: &str) -> Result<Arc<Parked>, String> {
+        let mut slots = self.0.lock().map_err(|e| e.to_string())?;
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        if let Some(slot) = slots.get(key).and_then(|x| x.upgrade()) {
+            return Ok(slot);
+        }
+        let slot = Arc::new(Parked::new(None));
+        slots.insert(key.into(), Arc::downgrade(&slot));
+        Ok(slot)
+    }
+}
+pub(super) async fn archive_session(
+    pool: &Parked,
+    host: &str,
+    port: u16,
+    login: &str,
+    password: &str,
+) -> Result<local::Session, String> {
+    use super::{Client, Duration, TcpStream, TlsConnector, TokioAsyncReadCompatExt};
+    if let Some(session) = pool.lock().await.take() {
+        return Ok(session);
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tcp = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let tls = TlsConnector::new()
+            .connect(host, tcp.compat())
+            .await
+            .map_err(|e| e.to_string())?;
+        Client::new(tls)
+            .login(login, password)
+            .await
+            .map_err(|(e, _)| e.to_string())
+    })
+    .await
+    .map_err(|_| "IMAP archive connection timeout".to_string())?
 }

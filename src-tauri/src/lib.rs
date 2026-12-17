@@ -3,7 +3,10 @@ mod docx_extraction;
 mod identification;
 mod inn;
 mod invoice_parser;
+mod local;
 mod mail_sync;
+mod outbox;
+use local::mail_move_worker;
 
 fn parse_participant_addresses(value: &str) -> Vec<String> {
     let Ok(addresses) = mailparse::addrparse(value) else {
@@ -47,12 +50,15 @@ struct OutgoingOperationSummary {
     recipient: String,
 }
 #[tauri::command(async)]
-fn local_sent_messages(app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+fn local_sent_messages(
+    operation_id: Option<String>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<serde_json::Value>, String> {
     use mailparse::MailHeaderMap;
     let db = open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations WHERE status IN ('sending','uncertain','accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations o WHERE (?1 IS NULL OR o.operation_id=?1) AND NOT EXISTS(SELECT 1 FROM sent_links s JOIN headers h USING(account,folder,validity,uid) WHERE s.operation_id=o.operation_id) AND status IN ('queued','sending','uncertain','accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([operation_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -87,11 +93,7 @@ fn local_sent_messages(app_handle: tauri::AppHandle) -> Result<Vec<serde_json::V
         if message_id.is_empty() {
             continue;
         }
-        let account = key.strip_prefix("smtp:").unwrap_or("");
-        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND json_extract(payload,'$.message_id')=?2)",params![account,message_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if exists && status == "synced" {
-            continue;
-        }
+
         result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body}));
     }
     Ok(result)
@@ -294,8 +296,7 @@ fn discard_outgoing_draft(id: String, app_handle: tauri::AppHandle) -> Result<()
 
 fn pending_outgoing_operations(app: &tauri::AppHandle) -> Result<Vec<String>, String> {
     let db = open_cache(&cache_path(app)?)?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);").map_err(|e|e.to_string())?;
-    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE o.status IN ('accepted','uncertain','append_pending','sending') AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l WHERE l.operation_id=o.operation_id))) AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -316,14 +317,14 @@ async fn outgoing_sync_worker(app: tauri::AppHandle) {
                         log::warn!("Outgoing scheduling: {}", e);
                         continue;
                     }
-                    if let Err(e) = reconcile_sent_message(id, app.clone()).await {
-                        log::warn!("Outgoing reconciliation: {}", e);
+                    if reconcile_sent_message(id, app.clone()).await.is_err() {
+                        log::warn!("Sent reconciliation deferred");
                     }
                 }
             }
             Err(e) => log::warn!("Outgoing queue: {}", e),
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::select! {_=outbox::SENT.notified()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
     }
 }
 
@@ -343,13 +344,10 @@ async fn reconcile_sent_message(
         )
         .map_err(|e| e.to_string())?
     };
-    if status == "synced" {
+    if matches!(status.as_str(), "queued" | "sending" | "uncertain") {
         return Ok(status);
     }
-    if !matches!(
-        status.as_str(),
-        "accepted" | "uncertain" | "sending" | "append_pending"
-    ) {
+    if !matches!(status.as_str(), "accepted" | "synced" | "append_pending") {
         return Err("Operation cannot be reconciled".into());
     }
     let (host, port, login): (String, u16, String) =
@@ -388,6 +386,7 @@ async fn reconcile_sent_message(
         )
     };
     let found=tokio::time::timeout(Duration::from_secs(60),async {
+    let _slot=mail_sync::permit(&serde_json::json!([host,port,login]).to_string(),mail_sync::Lane::Maintenance).await?;
         let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
         let tls=TlsConnector::new().connect(host.as_str(),tcp.compat()).await.map_err(|e|e.to_string())?;
         let mut session=Client::new(tls).login(&login,&password).await.map_err(|(e,_)|e.to_string())?;
@@ -405,20 +404,23 @@ async fn reconcile_sent_message(
         }
         if sent.is_empty() && sent_folder.is_none() && fallback_sent.len()==1 {sent=fallback_sent;}
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
-        session.select(&sent[0]).await.map_err(|e|e.to_string())?;
+        let validity=session.select(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
+        let (original,_)=mailparse::parse_headers(&raw).map_err(|e|e.to_string())?;
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
-        let mut exact=false;
+        let mut exact=None;
         for uid in ids {
             let mut headers=session.uid_fetch(uid.to_string(),"(BODY.PEEK[HEADER])").await.map_err(|e|e.to_string())?;
             while let Some(item)=headers.try_next().await.map_err(|e|e.to_string())?{
                 if let Some(raw)=item.header(){
                     let (fields,_)=mailparse::parse_headers(raw).map_err(|e|e.to_string())?;
-                    if fields.get_first_value("Message-ID").is_some_and(|id|id.trim()==message_id.trim()){exact=true;}
+                    if ["Message-ID","From","Date","Subject","To"].iter().all(|k|fields.get_first_value(k)==original.get_first_value(k)){
+                       if exact.replace(uid).is_some(){return Err("Ambiguous Sent match".into())}
+                    }
                 }
             }
-            if exact{break;}
+
         }
-        if !exact && status=="accepted" && matches!(save_mode.as_str(),"client"|"server") {
+        if exact.is_none() && status=="accepted" && save_mode=="client" {
             let claimed={
                 let db=open_cache(&path)?;
                 db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
@@ -430,19 +432,26 @@ async fn reconcile_sent_message(
                     return Err(e.to_string());
                 }
                 let _=session.logout().await;
-                return Ok::<bool,String>(true);
+                return Ok::<_,String>(None);
             }
         }
         let _=session.logout().await;
-        Ok::<bool,String>(exact)
+        Ok::<_,String>(exact.map(|u|(sent[0].clone(),validity,u)))
     }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
-    if found {
-        let db = open_cache(&path)?;
-        db.execute(
-            "UPDATE outgoing_operations SET status='synced' WHERE operation_id=?1",
-            params![operation_id],
+    if let Some((folder, v, u)) = found {
+        let mut db = open_cache(&path)?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let account = key.strip_prefix("smtp:").ok_or("Invalid account")?;
+        tx.execute(
+            "INSERT INTO sent_links VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO NOTHING",
+            params![operation_id, account, folder, v, u],
         )
         .map_err(|e| e.to_string())?;
+        tx.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
+        tx.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        local::publish(&db, &app_handle, account, &folder, v, u, "sent")?;
+        let _ = app_handle.emit("outgoing-operation-changed", &operation_id);
         Ok("synced".into())
     } else {
         let db = open_cache(&path)?;
@@ -537,19 +546,15 @@ async fn send_smtp_message(
     draft_id: String,
     app_handle: tauri::AppHandle,
 ) -> Result<SubmissionResult, String> {
-    use lettre::Transport;
     use rusqlite::OptionalExtension;
-    let sync_app = app_handle.clone();
     let result=tokio::task::spawn_blocking(move || -> Result<SubmissionResult,String> {
         let path=cache_path(&app_handle)?;
         let db=open_cache(&path)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT);").map_err(|e|e.to_string())?;
         let existing:Option<String>=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id=?1",params![operation_id],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
         if let Some(status)=existing {return Ok(SubmissionResult{operation_id,status});}
         let raw_config:String=db.query_row("SELECT payload FROM settings WHERE key=?1",params![account_key],|r|r.get(0)).map_err(|_|"SMTP settings missing".to_string())?;
         let config:SmtpConfig=serde_json::from_str(&raw_config).map_err(|e|e.to_string())?;
-        let password=load_smtp_password(account_key.clone())?.ok_or("SMTP password missing")?;
-        let transport=smtp_transport(&config,password)?;
+        local::trace(&operation_id,"outbox_start");
         let payload=serde_json::to_string(&draft).map_err(|e|e.to_string())?;
         let mut draft=draft;
         let name=config.display_name.trim();
@@ -574,25 +579,13 @@ async fn send_smtp_message(
             }
             db.execute("INSERT INTO outgoing_drafts(id,account_key,payload,updated_at,operation_id) VALUES(?1,?2,?3,unixepoch(),?4) ON CONFLICT(id) DO UPDATE SET account_key=excluded.account_key,payload=excluded.payload,updated_at=excluded.updated_at,operation_id=excluded.operation_id WHERE outgoing_drafts.operation_id IS NULL",params![id,account_key,payload,operation_id]).map_err(|e|e.to_string())?;
         }
-        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES(?1,?2,?3,'sending')",params![operation_id,account_key,raw]).map_err(|e|e.to_string())?;
+        outbox::save(&db,&operation_id,&account_key,&message,&raw)?;
         db.execute_batch("COMMIT").map_err(|e|e.to_string())?;
-        let _=app_handle.emit("outgoing-operation-changed",());
-        let (status,error)=match transport.send(&message){
-            Ok(_)=>("accepted",None),
-            Err(e)=>("uncertain",Some(e.to_string())),
-        };
-        if db.execute("UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",params![operation_id,status,error]).is_err(){return Ok(SubmissionResult{operation_id,status:"uncertain".into()});}
-        let _=app_handle.emit("outgoing-operation-changed",());
-        Ok(SubmissionResult{operation_id,status:status.into()})
+        local::trace(&operation_id,"outbox_commit");
+        let _=app_handle.emit("outgoing-operation-changed",&operation_id);
+        outbox::READY.notify_one();
+        Ok(SubmissionResult{operation_id,status:"queued".into()})
     }).await.map_err(|e|e.to_string())??;
-    if result.status == "accepted" {
-        let id = result.operation_id.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = reconcile_sent_message(id, sync_app).await {
-                log::warn!("Immediate Sent reconciliation: {}", e);
-            }
-        });
-    }
     Ok(result)
 }
 
@@ -687,6 +680,11 @@ async fn test_imap_connection(
     password: String,
 ) -> Result<String, String> {
     // 1. Устанавливаем TCP-соединение
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp_stream = match TcpStream::connect((host.as_str(), port)).await {
         Ok(stream) => stream,
         Err(e) => {
@@ -731,6 +729,8 @@ pub fn run() {
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
             let document_path = path.clone();
+            outbox::startup(&path).map_err(std::io::Error::other)?;
+            tauri::async_runtime::spawn(outbox::worker(app.handle().clone()));
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(mail_move_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
@@ -828,12 +828,8 @@ pub fn run() {
             contact_history_page,
             contact_history_attachments,
             mark_star,
-            stage_mail_move,
-            enqueue_mail_move,
-            mail_move_recovery_status,
-            local_mail_moves,
-            clear_local_mail_move,
-            move_mail,
+            local::enqueue_mail_move,
+            local::mail_move_recovery_status,
             list_attachments,
             preview_attachment_bytes,
             export_attachment,
@@ -858,10 +854,25 @@ use tauri::async_runtime::JoinHandle;
 use tauri::{Emitter, State};
 
 #[derive(Default)]
-struct Listener(Mutex<HashMap<String, JoinHandle<()>>>);
+struct Listener(
+    Mutex<HashMap<String, JoinHandle<()>>>,
+    mail_sync::ArchivePool,
+);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Incoming {
+    #[serde(default)]
+    local_id: i64,
+    #[serde(default)]
+    revision: i64,
+    #[serde(default)]
+    local_folder: Option<String>,
+    #[serde(default)]
+    sync_status: Option<String>,
+    #[serde(default)]
+    outgoing_id: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
     #[serde(default)]
     to: Vec<String>,
     #[serde(default)]
@@ -937,58 +948,83 @@ fn spawn_live_flags(
             }
         };
         let mut retry = 5u64;
+        let mut extensions = true;
         loop {
             let result:Result<(),String>=async {
+    let _slot=mail_sync::permit(&serde_json::json!([host,port,login]).to_string(),if folder.eq_ignore_ascii_case("INBOX"){mail_sync::Lane::Inbox}else{mail_sync::Lane::Active}).await?;
                     let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host.as_str(),port))).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
                     let tls=tokio::time::timeout(Duration::from_secs(30),TlsConnector::new().connect(host.as_str(),tcp.compat())).await.map_err(|_|"IMAP TLS timeout".to_string())?.map_err(|e|e.to_string())?;
                     let mut session=tokio::time::timeout(Duration::from_secs(30),Client::new(tls).login(&login,&password)).await.map_err(|_|"IMAP login timeout".to_string())?.map_err(|(e,_)|e.to_string())?;
                     let caps=tokio::time::timeout(Duration::from_secs(30),session.capabilities()).await.map_err(|_|"IMAP CAPABILITY timeout".to_string())?.map_err(|e|e.to_string())?;
-                    let mailbox=tokio::time::timeout(Duration::from_secs(30),session.examine(&folder)).await.map_err(|_|"IMAP EXAMINE timeout".to_string())?.map_err(|e|e.to_string())?;
+                    let qresync=extensions && caps.has_str("QRESYNC") && caps.has_str("ENABLE") && session.run_command_and_check_ok("ENABLE QRESYNC").await.is_ok();
+                    let mailbox=if extensions && (qresync||caps.has_str("CONDSTORE")){
+                       match session.select_condstore(&folder).await{Ok(m)=>m,Err(_)=>{extensions=false;return Err("CONDSTORE rejected".into())}}
+                    }else{session.examine(&folder).await.map_err(|e|e.to_string())?};
                     let validity=mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
+                    let mut modseq=mailbox.highest_modseq;
+                    let mut next={
+                      let db=open_cache(&db_path)?;
+                      if mail_sync::epoch(&db,&account_key,&folder,validity)?{let _=app_handle.emit("imap-cache-reset",serde_json::json!({"account":account_key,"folder":folder,"validity":validity}));}
+                      let max:Option<u32>=db.query_row("SELECT MAX(uid) FROM headers WHERE account=?1 AND folder=?2 AND validity=?3",params![account_key,folder,validity],|r|r.get(0)).map_err(|e|e.to_string())?;
+                      max.map(|m|m.saturating_add(1)).unwrap_or_else(||mailbox.uid_next.unwrap_or(1).saturating_sub(50).max(1))
+                    };
+                    let mut full=false;
+                    let mut op=format!("live-{}",local::serial());
                     loop {
-                        let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
-                        // Publish only a bounded set of unknown headers, newest first.
-                        let known:HashSet<u32>={
-                            let db=open_cache(&db_path)?;
-                            let mut stmt=db.prepare("SELECT uid FROM headers WHERE account=?1 AND folder=?2 AND validity=?3").map_err(|e|e.to_string())?;
-                            let rows=stmt.query_map(params![account_key,folder,validity],|r|r.get::<_,u32>(0)).map_err(|e|e.to_string())?;
-                            rows.collect::<Result<HashSet<_>,_>>().map_err(|e|e.to_string())?
-                        };
-                        let mut pending:Vec<u32>=ids.difference(&known).copied().collect();
-                        pending.sort_unstable_by(|a,b|b.cmp(a));
-                        pending.truncate(10);
-                        if !pending.is_empty() {
-                            let sequence=pending.iter().map(|uid|uid.to_string()).collect::<Vec<_>>().join(",");
-                            let mut stream=session.uid_fetch(sequence,"(UID ENVELOPE FLAGS)").await.map_err(|e|e.to_string())?;
-                            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
-                                let Some(uid)=item.uid else {continue;};
-                                if !pending.contains(&uid){continue;}
+                        local::trace(&op,"fetch_start");
+                        {
+                            let lower=next;
+                            let mut stream=tokio::time::timeout(Duration::from_secs(30),session.uid_fetch(format!("{lower}:*"),"(UID ENVELOPE FLAGS)")).await.map_err(|_|"FETCH timeout")?.map_err(|e|e.to_string())?;
+                            while let Some(item)=tokio::time::timeout(Duration::from_secs(30),stream.try_next()).await.map_err(|_|"FETCH response timeout")?.map_err(|e|e.to_string())? {
+                                let Some(uid)=item.uid.filter(|u|*u>=lower) else {continue;};
+                                next=next.max(uid.saturating_add(1));
                                 let Some(env)=item.envelope() else{continue;};
                                 let from=env.from.as_ref().and_then(|v|v.first());
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
                                 let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
                                 let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
-                                let payload=Incoming{to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let payload=Incoming{local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
-                                if changed>0{let _=app_handle.emit("new-email",payload);}
+                                if changed>0{local::trace(&op,"sqlite_commit");local::publish(&db,&app_handle,&account_key,&folder,validity,uid,&op)?;}
                             }
                         }
-                        // Publish new headers before expensive mailbox-wide flag reconciliation.
-                        mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
+                        local::trace(&op,"fetch_done");
+                        if let Some(seq)=modseq.as_mut(){
+                          if mail_sync::changed(&mut session,&db_path,&account_key,&folder,validity,seq,qresync,&app_handle).await.is_err(){extensions=false;return Err("Delta failed".into())}
+                        }
+                        if full{
+                          let ids=session.uid_search("ALL").await.map_err(|e|e.to_string())?;
+                          mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
+                          full=false;
+                        }
                         retry=5;
                         if caps.has_str("IDLE") {
                             let mut idle=session.idle();
                             tokio::time::timeout(Duration::from_secs(30),idle.init()).await.map_err(|_|"IMAP IDLE init timeout".to_string())?.map_err(|e|e.to_string())?;
-                            {let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(60));wait.await.map_err(|e|e.to_string())?;}
+                            {
+                            use async_imap::extensions::idle::IdleResponse;
+                            use imap_proto::types::Response;
+                            let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(600));
+                            full=match wait.await.map_err(|e|e.to_string())?{
+                              IdleResponse::NewData(data)=>match data.parsed(){
+                               Response::Expunge(_)|Response::Vanished{..}=>!qresync,
+                               Response::Fetch(..)=>modseq.is_none(),
+                               _=>false},
+                              _=>true
+                            };
+                            }
+                            op=format!("live-{}",local::serial());
+                            local::trace(&op,"notification");
                             session=tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
                         }else{
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                            op=format!("poll-{}",local::serial());
                         }
                     }
                 }.await;
-            if let Err(error) = result {
-                log::warn!("Live IMAP [{} / {}]: {}", login, folder, error);
+            if result.is_err() {
+                log::warn!("Live IMAP reconnect scheduled");
             }
             tokio::time::sleep(Duration::from_secs(retry)).await;
             retry = (retry * 2).min(120);
@@ -1092,6 +1128,9 @@ async fn start_listening(
         let live = spawn_live_flags(host, port, login, password, folder, task_token, app_handle);
         slot.insert(live_key, live);
     }
+    let pool = state
+        .1
+        .account(&serde_json::json!([host, port, login]).to_string())?;
     let task_token = token.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut seen = HashSet::new();
@@ -1123,20 +1162,18 @@ async fn start_listening(
             }
         }
         let mut last_policy = None;
-        // Keep INBOX listeners responsive; rotate other folders through a bounded pool.
-        static BACKGROUND_SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> =
-            std::sync::OnceLock::new();
-        let background = !folder.eq_ignore_ascii_case("INBOX");
+
+        let mut snapshot: Option<(u32, std::time::Instant, HashSet<u32>)> = None;
         let mut retry_delay = 5u64;
         let mut last_progress: Option<(usize, usize)> = None;
         loop {
             let mut background_caught_up = false;
-            let result: Result<(), String> = async {
-                let _permit = if background { Some(BACKGROUND_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(1)).acquire().await.map_err(|e| e.to_string())?) } else { None };
-                let tcp = tokio::time::timeout(Duration::from_secs(30), TcpStream::connect((host.as_str(), port)))
-                    .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-                let tls = tokio::time::timeout(Duration::from_secs(30), TlsConnector::new().connect(host.as_str(), tcp.compat())).await.map_err(|_| "IMAP TLS timeout".to_string())?.map_err(|e| e.to_string())?;
-                let mut session = tokio::time::timeout(Duration::from_secs(30), Client::new(tls).login(&login, &password)).await.map_err(|_| "IMAP login timeout".to_string())?.map_err(|(e, _)| e.to_string())?;
+            let mut batches = 0;
+            let Ok(_slot) = mail_sync::permit(&account_key, mail_sync::Lane::Archive).await else {
+                return;
+            };
+            let result: Result<(), String> = tokio::time::timeout(Duration::from_secs(180),async {
+                let mut session=mail_sync::archive_session(&pool,&host,port,&login,&password).await?;
                 // Discover negotiated capabilities once per listener, without downloading messages.
                 if last_progress.is_none() {
                     match tokio::time::timeout(Duration::from_secs(30),session.capabilities()).await.map_err(|_|"IMAP CAPABILITY timeout".to_string())? {
@@ -1160,24 +1197,30 @@ async fn start_listening(
                 }
                 let mailbox = tokio::time::timeout(Duration::from_secs(30),session.examine(&folder)).await.map_err(|_|"IMAP EXAMINE timeout".to_string())?.map_err(|e| e.to_string())?;
                 let validity = mailbox.uid_validity.ok_or("Missing UIDVALIDITY")?;
-                if seen.iter().any(|(v, _)| *v != validity) || { let db=open_cache(&db_path)?; db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3)",params![account_key,folder,validity],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? } {
-                    {
-                    let db = open_cache(&db_path)?;
-                    db.execute("DELETE FROM headers WHERE account=?1 AND folder=?2 AND validity<>?3", params![account_key, folder, validity]).map_err(|e| e.to_string())?;
-                    }
-                    seen.retain(|(v, _)| *v == validity);
-                    let _ = app_handle.emit("imap-cache-reset", &task_token);
+                if mail_sync::epoch(&open_cache(&db_path)?,&account_key,&folder,validity)? {
+                    let _=app_handle.emit("imap-cache-reset",serde_json::json!({"account":account_key,"folder":folder,"validity":validity}));
                 }
+                seen.retain(|(v,_)|*v==validity);
                 loop {
                     let keep_content = folder_keeps_content(&db_path,&account_key,&folder)?;
                     if last_policy.is_some_and(|previous| previous != keep_content) {
                         seen.clear();
                     }
                     last_policy = Some(keep_content);
-                    // Index the entire mailbox; the date window is not a storage boundary.
-                    let mut ids = tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH ALL timeout".to_string())?.map_err(|e|e.to_string())?;
-                    // Search pending originals independently of the normal history window.
-                    for search in pending_message_searches(&db_path,&account_key,&folder)? {
+                    let full=snapshot.as_ref().is_none_or(|(v,t,_)|*v!=validity||t.elapsed()>=Duration::from_secs(600));
+                    if full {
+                       let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH timeout")?.map_err(|e|e.to_string())?;
+                       snapshot=Some((validity,std::time::Instant::now(),ids));
+                    }
+                    let ids=&mut snapshot.as_mut().unwrap().2;
+                    if !full{
+                       let lower=ids.iter().max().copied().unwrap_or(0).saturating_add(1);
+                       let delta=session.uid_search(format!("UID {lower}:*")).await.map_err(|e|e.to_string())?;
+                       ids.extend(delta.into_iter().filter(|u|*u>=lower));
+                    }
+                    if full {mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,ids,&task_token,&app_handle).await?;}
+                    // Only legacy document links still need original-byte reconciliation.
+                    if full {for search in pending_message_searches(&db_path,&account_key,&folder)? {
                         let candidates=session.uid_search(search).await.map_err(|e|e.to_string())?;
                         for candidate in candidates {
                             let mut stream=session.uid_fetch(candidate.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
@@ -1190,6 +1233,7 @@ async fn start_listening(
                             }
                         }
                     }
+                    }
                     let total=ids.len();
                     let mut pending: Vec<_> = ids.iter().copied().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     // Newest messages first. Yield between bounded batches during backfill.
@@ -1201,7 +1245,7 @@ async fn start_listening(
                     pending.truncate(25);
                     let mut batch_count=0usize;
                     for uid in pending {
-                        if background { tokio::time::sleep(Duration::from_millis(100)).await; } else { tokio::task::yield_now().await; }
+                        tokio::task::yield_now().await;
                         let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
                         let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
                         let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
@@ -1212,7 +1256,7 @@ async fn start_listening(
                             let decode = |v: Option<&[u8]>| v.map(decode_header).unwrap_or_default();
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
-                            let payload = Incoming {
+                            let payload = Incoming {local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,
                                 to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),
                                 thread_metadata_indexed: false, thread_metadata_version: 0, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
@@ -1228,7 +1272,7 @@ async fn start_listening(
                             }
                             save_header(&db_path, &account_key, &payload)?;
                             // Make the destination visible before further MIME and thread indexing.
-                            let _ = app_handle.emit("new-email", &payload);
+                            local::publish(&open_cache(&db_path)?,&app_handle,&account_key,&folder,validity,uid,"archive")?;
                             if let Some(raw)=item.body() {
                                 if keep_content && folder_keeps_content(&db_path,&account_key,&folder)? {
                                     save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
@@ -1241,6 +1285,7 @@ async fn start_listening(
                             indexed_payload=Some(payload);
                         }
                         drop(stream);
+                        if indexed_payload.is_none(){ids.remove(&uid);}
                         if let Some(mut payload)=indexed_payload {
                             {
                                 let mut headers=session.uid_fetch(uid.to_string(), "(BODY.PEEK[HEADER])").await.map_err(|e|e.to_string())?;
@@ -1275,7 +1320,7 @@ async fn start_listening(
                             payload.unread=unread;
                             payload.starred=starred;
                             payload.preview.clear();
-                            app_handle.emit("new-email", payload).map_err(|e| e.to_string())?;
+                            local::publish(&open_cache(&db_path)?,&app_handle,&account_key,&folder,validity,uid,"indexed")?;
                             seen.insert((validity, uid));
                             completed+=1;
                             batch_count+=1;
@@ -1283,29 +1328,18 @@ async fn start_listening(
                         }
                     }
                     if batch_count%5!=0 && completed!=total { report(completed); }
-                    mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,&ids,&task_token,&app_handle).await?;
-                    if background {
-                        background_caught_up=completed==total;
-                        let _ = session.logout().await;
-                        return Ok(());
-                    }
-                    if backfill_remaining {
-                        tokio::time::sleep(Duration::from_millis(750)).await;
-                        continue;
-                    }
-                    let mut idle = session.idle();
-                    tokio::time::timeout(Duration::from_secs(30),idle.init()).await.map_err(|_|"IMAP IDLE init timeout".to_string())?.map_err(|e|e.to_string())?;
-                    {
-                        let (wait, _interrupt) = idle.wait_with_timeout(Duration::from_secs(60));
-                        wait.await.map_err(|e| e.to_string())?;
-                    }
-                    session = tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
+
+                    batches+=1; if backfill_remaining && batches<2 {continue;}
+                    background_caught_up=completed==total;
+                    // EXAMINE is read-only. Never CLOSE or expunge on a folder switch.
+                    *pool.lock().await=Some(session);
+                    return Ok(());
                 }
-            }.await;
+            }).await.unwrap_or_else(|_|Err("Archive batch timeout".into()));
+            drop(_slot);
             let delay = if let Err(error) = result {
                 last_progress = None;
-                log::warn!("IMAP listener [{} / {}]: {}", login, folder, error);
-                eprintln!("IMAP listener [{} / {}]: {}", login, folder, error);
+                log::warn!("IMAP archive connection deferred");
                 let payload = serde_json::json!({"account":login,"folder":folder,"status":"error","error":error});
                 if let Ok(db) = open_cache(&db_path) {
                     let _ = db.execute(
@@ -1322,14 +1356,8 @@ async fn start_listening(
                 delay
             } else {
                 retry_delay = 5;
-                // Refresh inactive folders more frequently to discover remote moves.
-                if background_caught_up {
-                    5
-                } else if background {
-                    5
-                } else {
-                    5
-                }
+                // Give other accounts and folders a chance between archive batches.
+                if background_caught_up { 45 } else { 1 }
             };
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
@@ -1413,6 +1441,11 @@ async fn list_folders(
     password: String,
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<RemoteFolder>, String> {
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1570,6 +1603,11 @@ async fn read_email(
     if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? {
         return Ok(body);
     }
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1676,6 +1714,11 @@ async fn mark_read(
     validity: u32,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1728,6 +1771,11 @@ async fn mark_unread(
     validity: u32,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1783,10 +1831,10 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 16 {
+    if version == 17 {
         return Ok(db);
     }
-    if version > 16 {
+    if version > 17 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1794,11 +1842,14 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 16 {
+    if version == 17 {
         return Ok(db);
     }
-    if version > 16 {
+    if version > 17 {
         return Err("Unsupported newer cache schema".into());
+    }
+    if version == 16 {
+        return local::migrate(db);
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -1944,7 +1995,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_chronological ON headers(account,folder,validity,coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(13);").map_err(|e|e.to_string())?;
     db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject') OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender') OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address') BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; INSERT OR IGNORE INTO storage_migrations VALUES(14);").map_err(|e|e.to_string())?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); CREATE TABLE IF NOT EXISTS missing_mail_locations(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(16); PRAGMA user_version=16; COMMIT;").map_err(|e| e.to_string())?;
-    Ok(db)
+    local::migrate(db)
 }
 
 fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<(), String> {
@@ -1978,7 +2029,7 @@ fn save_header(
         item.starred = previous.starred;
         item.answered = previous.answered;
     }
-    tx.execute("INSERT OR REPLACE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,folder,validity,uid) DO UPDATE SET payload=excluded.payload,date_utc=excluded.date_utc", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
     index_thread_keys(&tx, account, &item)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok((item.unread, item.starred))
@@ -2261,6 +2312,11 @@ async fn reclaim_storage(app_handle: tauri::AppHandle) -> Result<u64, String> {
             continue;
         };
         let verified: Result<Vec<u8>, String> = async {
+            let _slot = mail_sync::permit(
+                &serde_json::json!([host, port, login]).to_string(),
+                mail_sync::Lane::Maintenance,
+            )
+            .await?;
             let tcp = TcpStream::connect((host.as_str(), port))
                 .await
                 .map_err(|e| e.to_string())?;
@@ -2397,7 +2453,7 @@ fn cached_mail(
     let db = open_cache(&cache_path(&app_handle)?)?;
     let account = serde_json::json!([host, port, login]).to_string();
     let mut stmt = db
-        .prepare("SELECT payload FROM headers WHERE account=?1 ORDER BY uid")
+        .prepare("SELECT payload FROM local_headers WHERE account=?1 ORDER BY uid")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![account], |r| r.get::<_, String>(0))
@@ -2412,10 +2468,8 @@ fn cached_mail(
 }
 #[derive(Serialize, Deserialize)]
 struct MailPageCursor {
-    validity: u32,
-    starred: i64,
     date_utc: i64,
-    uid: u32,
+    local_id: i64,
 }
 #[derive(Serialize)]
 struct MailPage {
@@ -2436,33 +2490,25 @@ fn cached_mail_page(
 ) -> Result<MailPage, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
     let account = serde_json::json!([host, port, login]).to_string();
+    folder_page(&db, &account, &folder, cursor, limit)
+}
+
+fn folder_page(
+    db: &Connection,
+    account: &str,
+    folder: &str,
+    cursor: Option<MailPageCursor>,
+    limit: Option<u32>,
+) -> Result<MailPage, String> {
     let size = limit.unwrap_or(100).clamp(1, 500) as usize;
-    let validity: Option<u32> = db
-        .query_row(
-            "SELECT MAX(validity) FROM headers WHERE account=?1 AND folder=?2",
-            params![account, folder],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let Some(validity) = validity else {
-        return Ok(MailPage {
-            items: Vec::new(),
-            next_cursor: None,
-        });
-    };
-    if cursor.as_ref().is_some_and(|c| c.validity != validity) {
-        return Err("Mailbox generation changed; reload first page".into());
-    }
-    let mut stmt=db.prepare("SELECT payload,0+0,date_utc,uid FROM headers h WHERE account=?1 AND folder=?2 AND validity=?3 AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) AND (?4 IS NULL OR (0+0,date_utc,uid)<(?4,?5,?6)) ORDER BY 0+0 DESC,date_utc DESC,uid DESC LIMIT ?7").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT payload,date_utc,id FROM local_headers WHERE account=?1 AND local_folder=?2 AND (?3 IS NULL OR (date_utc,id)<(?3,?4)) ORDER BY date_utc DESC,id DESC LIMIT ?5").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(
             params![
                 account,
                 folder,
-                validity,
-                cursor.as_ref().map(|c| c.starred),
                 cursor.as_ref().map(|c| c.date_utc),
-                cursor.as_ref().map(|c| c.uid),
+                cursor.as_ref().map(|c| c.local_id),
                 size + 1
             ],
             |r| {
@@ -2470,7 +2516,6 @@ fn cached_mail_page(
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
-                    r.get::<_, u32>(3)?,
                 ))
             },
         )
@@ -2479,7 +2524,7 @@ fn cached_mail_page(
     let mut last = None;
     let mut has_more = false;
     for row in rows {
-        let (payload, starred, date_utc, uid) = row.map_err(|e| e.to_string())?;
+        let (payload, date_utc, local_id) = row.map_err(|e| e.to_string())?;
         if items.len() == size {
             has_more = true;
             break;
@@ -2487,12 +2532,7 @@ fn cached_mail_page(
         let mut item: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
         item.preview.clear();
         items.push(item);
-        last = Some(MailPageCursor {
-            validity,
-            starred,
-            date_utc,
-            uid,
-        });
+        last = Some(MailPageCursor { date_utc, local_id });
     }
     Ok(MailPage {
         items,
@@ -2516,7 +2556,7 @@ fn cached_mail_counts(
 ) -> Result<Vec<MailFolderCount>, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
     let account = serde_json::json!([host, port, login]).to_string();
-    let mut stmt=db.prepare("SELECT h.folder,COUNT(*),SUM(CASE WHEN json_extract(h.payload,'$.unread')=1 THEN 1 ELSE 0 END) FROM headers h JOIN (SELECT folder,MAX(validity) AS validity FROM headers WHERE account=?1 GROUP BY folder) v ON h.folder=v.folder AND h.validity=v.validity WHERE h.account=?1 AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) GROUP BY h.folder ORDER BY h.folder").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT local_folder,COUNT(*),SUM(l.unread) FROM local_mail l LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.account=?1 AND (l.id IN (SELECT mail_id FROM move_jobs) OR (m.uid IS NULL AND (e.validity IS NULL OR e.validity=l.validity))) GROUP BY local_folder").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(params![account], |r| {
             Ok(MailFolderCount {
@@ -2576,7 +2616,7 @@ fn cached_inbox_page(
         .zip(accounts.iter().map(|a| a.login.clone()))
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
-    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND upper(h.folder)='INBOX' AND h.validity=(SELECT MAX(v.validity) FROM headers v WHERE v.account=h.account AND v.folder=h.folder) AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) AND (?2 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?2,?3,?4,?5,?6,?7)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM local_headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND upper(h.local_folder)='INBOX' AND (?2 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?2,?3,?4,?5,?6,?7)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(
             params![
@@ -2676,19 +2716,13 @@ fn cached_mail_thread(
     let account = serde_json::json!([host, port, login]).to_string();
     let mut db = open_cache(&cache_path(&app_handle)?)?;
     let tx = db.transaction().map_err(|e| e.to_string())?;
-    let payload: String = tx
-        .query_row(
-            "SELECT payload FROM headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
-            params![account, folder, validity, uid],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let payload: String = tx.query_row("SELECT payload FROM local_headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
     let seed: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
     let mut members = HashSet::from([(seed.folder.clone(), seed.validity, seed.uid)]);
     let mut queue = vec![seed];
     let mut visited = HashSet::new();
     {
-        let mut stmt = tx.prepare("SELECT h.payload FROM mail_thread_keys k JOIN headers h USING(account,folder,validity,uid) WHERE k.account=?1 AND k.thread_key=?2 ORDER BY h.folder,h.validity,h.uid").map_err(|e|e.to_string())?;
+        let mut stmt = tx.prepare("SELECT h.payload FROM mail_thread_keys k JOIN local_headers h USING(account,folder,validity,uid) WHERE k.account=?1 AND k.thread_key=?2 ORDER BY h.folder,h.validity,h.uid").map_err(|e|e.to_string())?;
         let mut cursor = 0;
         while cursor < queue.len() {
             for id in incoming_thread_ids(&queue[cursor]) {
@@ -2717,36 +2751,7 @@ fn cached_mail_thread(
         }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    // Prefer a live location over an archived copy when deduplicating thread display.
-    let mut missing = HashSet::new();
-    {
-        let mut stmt = db
-            .prepare("SELECT folder,validity,uid FROM missing_mail_locations WHERE account=?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([&account], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u32>(1)?,
-                    r.get::<_, u32>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            missing.insert(row.map_err(|e| e.to_string())?);
-        }
-    }
-    queue.sort_by_key(|item| missing.contains(&(item.folder.clone(), item.validity, item.uid)));
-    let mut unique = HashSet::new();
-    Ok(queue
-        .into_iter()
-        .filter(|item| {
-            thread_ids(&item.message_id)
-                .into_iter()
-                .next()
-                .map_or(true, |id| unique.insert(id))
-        })
-        .collect())
+    Ok(queue)
 }
 
 #[tauri::command(async)]
@@ -2863,7 +2868,8 @@ fn cache_flags(
         ],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    local::publish(&db, &app_handle, &account, &folder, validity, uid, "flags")
 }
 #[tauri::command]
 fn backup_cache(app_handle: tauri::AppHandle) -> Result<String, String> {
@@ -2903,7 +2909,7 @@ fn search_cache(
         return Ok(Vec::new());
     }
     let results = {
-        let mut stmt=db.prepare("WITH matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?1 AND account=?2 UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account=?2 AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account=?2 AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload FROM matches m JOIN headers h USING(account,folder,validity,uid)").map_err(|e|e.to_string())?;
+        let mut stmt=db.prepare("WITH matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?1 AND account=?2 UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account=?2 AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account=?2 AND instr(lower(a.filename),lower(?3))>0) SELECT h.payload FROM matches m JOIN local_headers h USING(account,folder,validity,uid)").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map(params![terms, account, query.trim()], |r| {
                 r.get::<_, String>(0)
@@ -3021,7 +3027,7 @@ fn contact_history_page(
         .zip(accounts.iter().map(|a| a.login.clone()))
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
-    let mut stmt=db.prepare("WITH related AS (SELECT lower(trim(?2)) AS email UNION SELECT c2.email FROM contacts c JOIN organization_contacts oc ON oc.contact_id=c.id JOIN organization_contacts oc2 ON oc2.organization_id=oc.organization_id JOIN contacts c2 ON c2.id=oc2.contact_id WHERE c.email=lower(trim(?2))) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc FROM headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND (lower(trim(json_extract(h.payload,'$.address'))) IN (SELECT email FROM related) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(trim(value)) IN (SELECT email FROM related)) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(trim(value)) IN (SELECT email FROM related))) AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid AND EXISTS(SELECT 1 FROM mail_locations old JOIN mail_locations current ON current.account=old.account AND current.message_id=old.message_id JOIN headers active ON active.account=current.account AND active.folder=current.folder AND active.validity=current.validity AND active.uid=current.uid WHERE old.account=h.account AND old.folder=h.folder AND old.validity=h.validity AND old.uid=h.uid AND NOT EXISTS(SELECT 1 FROM missing_mail_locations gone WHERE gone.account=current.account AND gone.folder=current.folder AND gone.validity=current.validity AND gone.uid=current.uid))) AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7)) ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("WITH related AS (SELECT lower(trim(?2)) AS email UNION SELECT c2.email FROM contacts c JOIN organization_contacts oc ON oc.contact_id=c.id JOIN organization_contacts oc2 ON oc2.organization_id=oc.organization_id JOIN contacts c2 ON c2.id=oc2.contact_id WHERE c.email=lower(trim(?2))) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc FROM local_headers h WHERE h.account IN (SELECT value FROM json_each(?1)) AND (lower(trim(json_extract(h.payload,'$.address'))) IN (SELECT email FROM related) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(trim(value)) IN (SELECT email FROM related)) OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(trim(value)) IN (SELECT email FROM related))) AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid AND EXISTS(SELECT 1 FROM mail_locations old JOIN mail_locations current ON current.account=old.account AND current.message_id=old.message_id JOIN headers active ON active.account=current.account AND active.folder=current.folder AND active.validity=current.validity AND active.uid=current.uid WHERE old.account=h.account AND old.folder=h.folder AND old.validity=h.validity AND old.uid=h.uid AND NOT EXISTS(SELECT 1 FROM missing_mail_locations gone WHERE gone.account=current.account AND gone.folder=current.folder AND gone.validity=current.validity AND gone.uid=current.uid))) AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7)) ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?8").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(
             params![
@@ -3303,7 +3309,7 @@ fn search_cache_page(
         .zip(accounts.iter().map(|a| a.login.clone()))
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
-    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN invoice_sources src ON src.message_id=l.message_id JOIN invoice_revisions rev ON rev.id=src.revision_id JOIN invoices i ON i.id=rev.invoice_id JOIN organizations o ON o.id=rev.buyer_id WHERE l.account IN allowed AND (instr(lower(i.number),lower(?3))>0 OR instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0 OR EXISTS(SELECT 1 FROM invoice_items it WHERE it.revision_id=rev.id AND (instr(lower(it.code),lower(?3))>0 OR instr(lower(it.name),lower(?3))>0))) UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN organization_messages om ON om.message_id=l.message_id JOIN organizations o ON o.id=om.organization_id WHERE l.account IN allowed AND (instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0)) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN headers h USING(account,folder,validity,uid) WHERE NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) AND (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN invoice_sources src ON src.message_id=l.message_id JOIN invoice_revisions rev ON rev.id=src.revision_id JOIN invoices i ON i.id=rev.invoice_id JOIN organizations o ON o.id=rev.buyer_id WHERE l.account IN allowed AND (instr(lower(i.number),lower(?3))>0 OR instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0 OR EXISTS(SELECT 1 FROM invoice_items it WHERE it.revision_id=rev.id AND (instr(lower(it.code),lower(?3))>0 OR instr(lower(it.name),lower(?3))>0))) UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN organization_messages om ON om.message_id=l.message_id JOIN organizations o ON o.id=om.organization_id WHERE l.account IN allowed AND (instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0)) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN local_headers h USING(account,folder,validity,uid) WHERE 1 AND (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(
             params![
@@ -3584,6 +3590,11 @@ async fn export_remote_attachment(
     if !["7bit", "8bit", "binary", "base64", "quoted-printable"].contains(&encoding.as_str()) {
         return Err("Unsupported transfer encoding".into());
     }
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -3678,19 +3689,6 @@ async fn export_attachment(
 }
 
 // Clear dispatch guards only when the exact original has been linked to its destination.
-fn finish_move_dispatch(
-    tx: &rusqlite::Transaction<'_>,
-    account: &str,
-    folder: &str,
-    id: &str,
-) -> Result<(), String> {
-    tx.execute("DELETE FROM settings WHERE key IN (SELECT 'move-dispatch:' || json_array(account,source_folder,source_validity,source_uid) FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3)",params![account,folder,id]).map_err(|e|e.to_string())?;
-    // Queue keys use the UI login rather than the serialized backend account.
-    // Remove review records only for the exact source identity and destination.
-    tx.execute("DELETE FROM settings WHERE (key LIKE 'move-review:%' OR key LIKE 'move-running:%') AND json_valid(payload) AND EXISTS (SELECT 1 FROM pending_mail_moves p WHERE p.account=?1 AND p.target_folder=?2 AND p.message_id=?3 AND json_extract(settings.payload,'$.host')=json_extract(p.account,'$[0]') AND json_extract(settings.payload,'$.port')=json_extract(p.account,'$[1]') AND json_extract(settings.payload,'$.login')=json_extract(p.account,'$[2]') AND json_extract(settings.payload,'$.folder')=p.source_folder AND json_extract(settings.payload,'$.validity')=p.source_validity AND json_extract(settings.payload,'$.uid')=p.source_uid AND json_extract(settings.payload,'$.target')=p.target_folder)",params![account,folder,id]).map_err(|e|e.to_string())?;
-    Ok(())
-}
-
 fn reconcile_pending_original(
     path: &std::path::Path,
     account: &str,
@@ -3707,7 +3705,7 @@ fn reconcile_pending_original(
     let id:Option<String>=tx.query_row("SELECT p.message_id FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2 AND m.account=p.account AND m.raw=?3 LIMIT 1",params![account,folder,raw],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
     if let Some(id) = id {
         tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
-        finish_move_dispatch(&tx, account, folder, &id)?;
+
         tx.execute("DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",params![account,folder,id]).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(true);
@@ -3780,7 +3778,7 @@ fn save_raw(
         )
         .map_err(|e| e.to_string())?;
     tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
-    finish_move_dispatch(&tx, account, folder, &id)?;
+
     tx.execute(
         "DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",
         params![account, folder, id],
@@ -3805,6 +3803,11 @@ async fn mark_star(
     starred: bool,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -3864,6 +3867,11 @@ async fn mark_answered(
     validity: u32,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    let _slot = mail_sync::permit(
+        &serde_json::json!([host, port, login]).to_string(),
+        mail_sync::Lane::Action,
+    )
+    .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -3895,7 +3903,7 @@ async fn mark_answered(
     let db = open_cache(&cache_path(&app_handle)?)?;
     let account = serde_json::json!([host, port, login]).to_string();
     db.execute("UPDATE headers SET payload=json_set(payload,'$.answered',json('true')) WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
-    Ok(())
+    local::publish(&db, &app_handle, &account, &folder, validity, uid, "flags")
 }
 
 fn has_raw(
@@ -3910,382 +3918,6 @@ fn has_raw(
 }
 
 // Durable UI projection: never assign a synthetic IMAP UID to a destination.
-#[derive(Deserialize)]
-struct QueuedMove {
-    host: String,
-    port: u16,
-    login: String,
-    folder: String,
-    uid: u32,
-    validity: u32,
-    target: String,
-}
-
-#[tauri::command(async)]
-fn enqueue_mail_move(
-    key: String,
-    payload: String,
-    operation: QueuedMove,
-    app_handle: tauri::AppHandle,
-) -> Result<(), String> {
-    let mut db = open_cache(&cache_path(&app_handle)?)?;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    // A source location may have only one outstanding operation, including uncertain ones.
-    let expected = serde_json::json!([
-        operation.login,
-        operation.folder,
-        operation.validity,
-        operation.uid
-    ])
-    .to_string();
-    if key != expected {
-        return Err("MOVE identity mismatch".into());
-    }
-    let existing: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1,?2,?3,?4))",
-            params![
-                format!("move-queue:{}", key),
-                format!("move-running:{}", key),
-                format!("move-review:{}", key),
-                format!("local-move:{}", key)
-            ],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if existing {
-        return Err("MOVE already pending".into());
-    }
-    let job = serde_json::json!({"host":operation.host,"port":operation.port,"login":operation.login,"folder":operation.folder,"uid":operation.uid,"validity":operation.validity,"target":operation.target});
-    tx.execute(
-        "INSERT INTO settings(key,payload) VALUES(?1,?2)",
-        params![format!("move-queue:{}", key), job.to_string()],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",
-        params![format!("local-move:{}", key), payload],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    let _ = app_handle.emit("local-mail-moves-changed", ());
-    Ok(())
-}
-
-async fn mail_move_worker(app: tauri::AppHandle) {
-    // A running claim without a dispatch guard never reached native MOVE.
-    // Keep ambiguous claims for review rather than replaying them.
-    if let Ok(db) = cache_path(&app).and_then(|p| open_cache(&p)) {
-        let _=db.execute("UPDATE settings SET key=replace(key,'move-running:','move-review:') WHERE key LIKE 'move-running:%'",[]);
-    }
-    loop {
-        let jobs = (|| -> Result<Vec<(String, QueuedMove)>, String> {
-            let db = open_cache(&cache_path(&app)?)?;
-            let mut stmt = db
-                .prepare(
-                    "SELECT key,payload FROM settings WHERE key LIKE 'move-queue:%' ORDER BY key",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| e.to_string())?;
-            let mut jobs = Vec::new();
-            for row in rows {
-                let (key, payload) = row.map_err(|e| e.to_string())?;
-                match serde_json::from_str(&payload) {
-                    Ok(op) => jobs.push((key, op)),
-                    Err(e) => log::warn!("Invalid queued MOVE: {}", e),
-                }
-            }
-            Ok(jobs)
-        })();
-        if let Ok(jobs) = jobs {
-            for (key, op) in jobs {
-                let Ok(Some(password)) = load_password(op.login.clone()) else {
-                    continue;
-                };
-                // Claim durably before any network call. Interrupted claims require reconciliation.
-                let claimed = (|| -> Result<bool, String> {
-                    let db = open_cache(&cache_path(&app)?)?;
-                    db.execute("UPDATE settings SET key=replace(key,'move-queue:','move-running:') WHERE key=?1",[&key]).map(|n|n==1).map_err(|e|e.to_string())
-                })();
-                if matches!(claimed, Ok(true)) {
-                    let result = match tokio::time::timeout(
-                        Duration::from_secs(60),
-                        move_mail(
-                            op.host,
-                            op.port,
-                            op.login,
-                            password,
-                            op.folder,
-                            op.uid,
-                            op.validity,
-                            op.target,
-                            app.clone(),
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err("MOVE timed out; reconciliation required".into()),
-                    };
-                    let running = key.replacen("move-queue:", "move-running:", 1);
-                    if let Ok(db) = cache_path(&app).and_then(|p| open_cache(&p)) {
-                        if result.is_ok() {
-                            let _ = db.execute("DELETE FROM settings WHERE key=?1", [&running]);
-                        } else {
-                            let _=db.execute("UPDATE settings SET key=replace(key,'move-running:','move-review:') WHERE key=?1",[&running]);
-                        }
-                    }
-                    if let Err(e) = result {
-                        log::warn!("Queued MOVE requires review: {}", e);
-                    }
-                }
-            }
-        }
-        let cleaned = (|| -> Result<usize, String> {
-            let mut db = open_cache(&cache_path(&app)?)?;
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
-            let n=tx.execute("DELETE FROM settings WHERE key IN (SELECT 'local-move:' || substr(s.key,16) FROM settings s WHERE s.key LIKE 'move-confirmed:%' AND EXISTS (SELECT 1 FROM mail_locations l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE l.account=json_extract(s.payload,'$.account') AND l.folder=json_extract(s.payload,'$.target') AND l.message_id=json_extract(s.payload,'$.message_id')))",[]).map_err(|e|e.to_string())?;
-            tx.execute("DELETE FROM settings WHERE key LIKE 'move-confirmed:%' AND NOT EXISTS (SELECT 1 FROM settings p WHERE p.key='local-move:' || substr(settings.key,16))",[]).map_err(|e|e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-            Ok(n)
-        })();
-        if matches!(cleaned,Ok(n) if n>0) {
-            let _ = app.emit("local-mail-moves-changed", ());
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-#[tauri::command(async)]
-fn stage_mail_move(
-    key: String,
-    payload: String,
-    app_handle: tauri::AppHandle,
-) -> Result<(), String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    db.execute(
-        "INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",
-        params![format!("local-move:{}", key), payload],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-// Read-only recovery inventory. Dispatching operations are deliberately not replayed.
-#[tauri::command(async)]
-fn mail_move_recovery_status(
-    app_handle: tauri::AppHandle,
-) -> Result<Vec<serde_json::Value>, String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT key,payload FROM settings WHERE key LIKE 'move-dispatch:%' OR key LIKE 'local-move:%' OR key LIKE 'move-queue:%' OR key LIKE 'move-running:%' OR key LIKE 'move-review:%' ORDER BY key").map_err(|e|e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| e.to_string())?;
-    rows.map(|r| {
-        let (key, payload) = r.map_err(|e| e.to_string())?;
-        let value: serde_json::Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({"key":key,"operation":value}))
-    })
-    .collect()
-}
-
-#[tauri::command(async)]
-fn local_mail_moves(app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt = db
-        .prepare("SELECT payload FROM settings WHERE key LIKE 'local-move:%'")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
-    rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string()))
-        .collect()
-}
-#[tauri::command(async)]
-fn clear_local_mail_move(key: String, app_handle: tauri::AppHandle) -> Result<(), String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    db.execute(
-        "DELETE FROM settings WHERE key=?1",
-        [format!("local-move:{}", key)],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn move_mail(
-    host: String,
-    port: u16,
-    login: String,
-    password: String,
-    folder: String,
-    uid: u32,
-    validity: u32,
-    target: String,
-    app_handle: tauri::AppHandle,
-) -> Result<(), String> {
-    if target.eq_ignore_ascii_case(&folder) {
-        return Ok(());
-    }
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(30),
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let tls = TlsConnector::new()
-        .connect(host.as_str(), tcp.compat())
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut session = Client::new(tls)
-        .login(&login, &password)
-        .await
-        .map_err(|(e, _)| e.to_string())?;
-    let mut source_junk = false;
-    let mut target_junk = false;
-    {
-        let mut names = session
-            .list(Some(""), Some("*"))
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut allowed = false;
-        while let Some(name) = names.try_next().await.map_err(|e| e.to_string())? {
-            let junk = name
-                .attributes()
-                .iter()
-                .any(|a| format!("{:?}", a).to_lowercase().contains("junk"));
-            if name.name() == folder {
-                source_junk = junk;
-            }
-            if name.name() == target {
-                target_junk = junk;
-            }
-            if name.name() == target
-                && !name.attributes().iter().any(|a| {
-                    let s = format!("{:?}", a).to_lowercase();
-                    s.contains("trash") || s.contains("noselect")
-                })
-            {
-                allowed = true;
-            }
-        }
-        if !allowed {
-            return Err("Destination unavailable or protected".into());
-        }
-    }
-    let lower = target.to_lowercase();
-    if [
-        "trash",
-        "deleted",
-        "deleted items",
-        "корзина",
-        "удаленные",
-        "удалённые",
-    ]
-    .iter()
-    .any(|s| lower.split(['/', '.']).any(|p| p == *s))
-    {
-        return Err("Server trash is protected".into());
-    }
-    let mailbox = session.select(&folder).await.map_err(|e| e.to_string())?;
-    if mailbox.uid_validity != Some(validity) {
-        return Err("UIDVALIDITY changed".into());
-    }
-    // Never emulate MOVE with COPY + STORE Deleted + EXPUNGE.
-    let capabilities = session.capabilities().await.map_err(|e| e.to_string())?;
-    if !capabilities.has_str("MOVE") {
-        return Err("Server does not support native MOVE; no changes made".into());
-    }
-    let account = serde_json::json!([host, port, login]).to_string();
-    // Persist intent before the network operation. On uncertain failure retain it for reconciliation.
-    {
-        let db = open_cache(&cache_path(&app_handle)?)?;
-        db.execute("INSERT OR REPLACE INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id) SELECT account,folder,validity,uid,?5,message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid,target]).map_err(|e|e.to_string())?;
-    }
-    if source_junk != target_junk {
-        // Keywords are optional on IMAP servers; never replace other flags.
-        let (remove, add) = if target_junk {
-            ("-FLAGS.SILENT ($NotJunk)", "+FLAGS.SILENT ($Junk)")
-        } else {
-            ("-FLAGS.SILENT ($Junk)", "+FLAGS.SILENT ($NotJunk)")
-        };
-        for command in [remove, add] {
-            if let Ok(mut results) = session.uid_store(uid.to_string(), command).await {
-                while let Ok(Some(_)) = results.try_next().await {}
-            }
-        }
-    }
-    // Record the dispatch boundary before MOVE. A crash or transport failure after
-    // this point must be reconciled, never blindly retried.
-    let operation_key = format!(
-        "move-dispatch:{}",
-        serde_json::json!([account, folder, validity, uid])
-    );
-    {
-        let db = open_cache(&cache_path(&app_handle)?)?;
-        let inserted = db
-            .execute(
-                "INSERT OR IGNORE INTO settings(key,payload) VALUES(?1,?2)",
-                params![
-                    operation_key,
-                    serde_json::json!({"state":"dispatching","target":target}).to_string()
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        if inserted == 0 {
-            return Err("Previous MOVE requires reconciliation; automatic retry blocked".into());
-        }
-    }
-    session
-        .uid_mv(uid.to_string(), &target)
-        .await
-        .map_err(|e| format!("MOVE outcome uncertain; reconciliation required: {}", e))?;
-    {
-        let db = open_cache(&cache_path(&app_handle)?)?;
-        db.execute(
-            "UPDATE settings SET payload=?2 WHERE key=?1",
-            params![
-                operation_key,
-                serde_json::json!({"state":"accepted","target":target}).to_string()
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let _ = session.logout().await;
-    let mut db = open_cache(&cache_path(&app_handle)?)?;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
-        params![account, folder, validity, uid],
-    )
-    .map_err(|e| e.to_string())?;
-    for table in [
-        "headers",
-        "bodies",
-        "raw_messages",
-        "remote_message_structure",
-        "remote_mime_parts",
-    ] {
-        tx.execute(
-            &format!(
-                "DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"
-            ),
-            params![account, folder, validity, uid],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    tx.execute("INSERT OR REPLACE INTO settings(key,payload) SELECT ?1,json_object('account',?2,'target',?3,'message_id',message_id) FROM pending_mail_moves WHERE account=?2 AND source_folder=?4 AND source_validity=?5 AND source_uid=?6",params![format!("move-confirmed:{}",serde_json::json!([login,folder,validity,uid])),account,target,folder,validity,uid]).map_err(|e|e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod persistent_processing_tests {
     use super::*;
@@ -4619,7 +4251,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 16),
+                ("storage_migrations", 17),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -4635,7 +4267,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                16
+                17
             );
             assert_eq!(
                 db.query_row(
@@ -4812,7 +4444,14 @@ mod persistent_processing_tests {
             .unwrap();
         let changes = db.total_changes();
         db.execute("UPDATE headers SET payload=json_set(payload,'$.starred',json('true'),'$.unread',json('false'))",[]).unwrap();
-        assert_eq!(db.total_changes() - changes, 1);
+        // One header update plus one projection revision, no FTS rewrite.
+        assert_eq!(db.total_changes() - changes, 2);
+        assert_eq!(
+            db.query_row("SELECT revision FROM local_mail", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
         assert_eq!(
             db.query_row(
                 "SELECT rowid FROM mail_search WHERE mail_search MATCH 'original'",
@@ -4868,7 +4507,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 16);
+        assert_eq!(count("storage_migrations"), 17);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -5029,7 +4668,7 @@ fn crm_invoice_mail(
         .map(|a| serde_json::json!([a.host, a.port, a.login]).to_string())
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
-    let row:Option<(String,String)>=db.query_row("SELECT h.payload,h.account FROM invoices i JOIN invoice_revisions r ON r.invoice_id=i.id JOIN organizations o ON o.id=r.buyer_id JOIN invoice_sources s ON s.revision_id=r.id JOIN mail_locations l ON l.message_id=s.message_id JOIN headers h USING(account,folder,validity,uid) WHERE o.inn=?1 AND i.number=?2 AND h.account IN (SELECT value FROM json_each(?3)) AND NOT EXISTS(SELECT 1 FROM missing_mail_locations m WHERE m.account=h.account AND m.folder=h.folder AND m.validity=h.validity AND m.uid=h.uid) ORDER BY h.date_utc DESC LIMIT 1",params![inn,number,keys_json],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
+    let row:Option<(String,String)>=db.query_row("SELECT h.payload,h.account FROM invoices i JOIN invoice_revisions r ON r.invoice_id=i.id JOIN organizations o ON o.id=r.buyer_id JOIN invoice_sources s ON s.revision_id=r.id JOIN mail_locations l ON l.message_id=s.message_id JOIN local_headers h USING(account,folder,validity,uid) WHERE o.inn=?1 AND i.number=?2 AND h.account IN (SELECT value FROM json_each(?3)) ORDER BY h.date_utc DESC LIMIT 1",params![inn,number,keys_json],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
     let Some((payload, account_key)) = row else {
         return Ok(None);
     };
