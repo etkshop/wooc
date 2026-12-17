@@ -2,7 +2,7 @@
 import {useEffect,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import type {ImapConfig} from "./ConnectModal";
-type Config={host:string;port:number;login:string;security:"tls"|"starttls";sent_mode?:"server"|"client";sent_folder?:string};
+type Config={host:string;port:number;login:string;security:"tls"|"starttls";sent_mode?:"server"|"client";sent_folder?:string;display_name?:string;signature?:string};
 export default function SmtpSettings({account,folders}:{account:ImapConfig;folders:{name:string;attributes:string[]}[]}){
  const key="smtp:"+JSON.stringify([account.host,account.port,account.login]);
  const [config,setConfig]=useState<Config>({host:"",port:465,login:account.login,security:"tls"});
@@ -27,6 +27,8 @@ export default function SmtpSettings({account,folders}:{account:ImapConfig;folde
  <label className="text-xs">Шифрование<select className={field} value={config.security} onChange={e=>{const security=e.target.value as Config["security"];setConfig(c=>({...c,security,port:security==="tls"?465:587}));}}><option value="tls">TLS</option><option value="starttls">STARTTLS</option></select></label>
  <label className="text-xs">Порт<input type="number" min={1} max={65535} className={field} value={config.port} onChange={e=>setConfig(c=>({...c,port:Number(e.target.value)}))}/></label>
  <label className="col-span-2 text-xs">Логин<input className={field} value={config.login} onChange={e=>setConfig(c=>({...c,login:e.target.value}))}/></label>
+ <label className="col-span-2 text-xs">Имя отправителя<input className={field} value={config.display_name??""} onChange={e=>setConfig(c=>({...c,display_name:e.target.value}))} placeholder="Шевченко Александр"/><span className="mt-1 block text-[var(--muted)]">{config.display_name?.trim()?config.display_name+" <"+config.login+">":config.login}</span></label>
+ <label className="col-span-2 text-xs">Подпись письма<textarea rows={5} className={field+" resize-y"} value={config.signature??""} onChange={e=>setConfig(c=>({...c,signature:e.target.value}))} placeholder="С уважением, ..."/><span className="mt-1 block text-[var(--muted)]">Добавляется автоматически при отправке новых писем и ответов. Пустое поле отключает подпись.</span></label>
  <label className="col-span-2 text-xs">Пароль<input type="password" autoComplete="new-password" className={field} value={password} onChange={e=>setPassword(e.target.value)} placeholder="Сохранённый пароль или пароль IMAP"/></label>
  <label className="col-span-2 text-xs">Сохранение отправленных<select className={field} value={config.sent_mode??"server"} onChange={e=>setConfig(c=>({...c,sent_mode:e.target.value as "server"|"client"}))}><option value="server">Почтовый сервер сохраняет сам</option><option value="client">Сохраняет Barabachka (IMAP APPEND)</option></select></label>
  <label className="col-span-2 text-xs">Папка отправленных<select className={field} value={config.sent_folder??""} onChange={e=>setConfig(c=>({...c,sent_folder:e.target.value}))}><option value="">Автоматически (Sent)</option>{folders.filter(f=>!f.attributes.some(a=>/trash|junk|noselect/i.test(a))).map(f=><option key={f.name} value={f.name}>{f.name}</option>)}</select></label>
