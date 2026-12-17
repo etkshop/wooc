@@ -42,3 +42,10 @@
 Никогда не трактовать `uncertain` SMTP статус как разрешение на повторную отправку. Не делать IMAP Delete/EXPUNGE и не включать автоматический local reclaim. Не считать наличие extraction записи доказательством корректного распознавания содержимого.
 
 Подробные статусы: [PROJECT.md](PROJECT.md) и [ROADMAP.md](ROADMAP.md).
+
+## 2026-12-17 — восстановление зелёной сборки
+
+- `4a18da49`: внесён **точный diff** Cargo resolver, полученный в GitHub macOS CI: согласованы 11 транзитивных версий и checksums, удалён `num_threads`, скорректированы зависимости `time`. Это дополнение к удалению устаревшего `tauri-plugin-log` и его осиротевших зависимостей.
+- Временные диагностики CI добавлялись для получения достоверного resolver diff и затем удалены; workflow вернулся к штатным проверкам с `--locked`.
+- [Workflow 49979437048](https://github.com/etkshop/wooc/actions/runs/49979437048) **success** на исходниках `4a18da49`: `tsc --noEmit`, `cargo check --locked`, `cargo test --lib --locked`, `npm run build`, `cargo build --release --locked`.
+- Проверка пользовательской базы SQLite и функциональный IMAP/SMTP smoke на macOS не выполнены, поэтому этап 3 всё ещё в работе. Успех CI распространяется на указанный SHA; новый HEAD документации требует отдельной проверки.
