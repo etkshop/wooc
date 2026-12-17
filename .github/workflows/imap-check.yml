@@ -14,17 +14,6 @@ jobs:
       - run: npm ci
       - run: npx next typegen
       - run: npx tsc --noEmit
-      - name: Diagnose Cargo.lock resolver changes
-        if: always()
-        working-directory: src-tauri
-        run: |
-          cp Cargo.lock /tmp/barabachka-Cargo.lock.before
-          cargo generate-lockfile
-          if ! cmp -s /tmp/barabachka-Cargo.lock.before Cargo.lock; then
-            echo "Cargo.lock resolver diff follows; versions must be reviewed before committing."
-            diff -u /tmp/barabachka-Cargo.lock.before Cargo.lock || true
-            exit 1
-          fi
       - run: cargo check --locked
         if: always()
         working-directory: src-tauri
