@@ -32,7 +32,7 @@ export function useWorkspace(width: number, focused: boolean, ready: boolean, pe
         if (!normal.current && initial) normal.current = [...initial];
         wasFocused.current = true;
       }
-      const rail = 56 / Math.max(width, 800) * 100;
+      const rail = 44 / Math.max(width, 800) * 100;
       group.setLayout([rail, 0, 100 - rail]);
     } else if (wasFocused.current) {
       restoring.current = true;

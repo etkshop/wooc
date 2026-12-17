@@ -147,7 +147,7 @@ export default function RecipientInput({ id, value, onChange, placeholder = "mai
           className={`${inputClass} min-w-28 flex-1`}
         />
       </div>
-      {error && <p role="alert" className="pb-1 text-[11px] text-red-400">{error}</p>}
+      {error && <p role="alert" className="pb-1 text-[11px] text-[var(--error)]">{error}</p>}
       {open && suggestions.length > 0 && (
         <div role="listbox" className="absolute left-0 right-0 top-full z-40 max-h-64 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-xl">
           {suggestions.map((s, i) => (
@@ -160,7 +160,7 @@ export default function RecipientInput({ id, value, onChange, placeholder = "mai
               onMouseEnter={() => setActive(i)}
               className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${i === active ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}
             >
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#4568a8] text-[10px] font-semibold text-white">{(s.name || s.email).slice(0, 2).toUpperCase()}</span>
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[10px] font-semibold text-white">{(s.name || s.email).slice(0, 2).toUpperCase()}</span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[var(--text)]">{s.name || s.email}</span>
                 <span className="block truncate text-[10px] text-[var(--muted)]">{s.email}{s.organization ? ` · ${s.organization}` : ""}</span>

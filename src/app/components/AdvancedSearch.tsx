@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { SlidersHorizontal, X } from "lucide-react";
 import type { Label, SearchFilters } from "./workspaceTypes";
 import { activeFilterCount } from "./workspaceTypes";
@@ -18,6 +18,12 @@ const labelClass = "flex min-w-0 flex-col gap-1 text-[10px] uppercase tracking-w
 
 export default function AdvancedSearch({ filters, onChange, labels, accounts, folders }: Props) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); } };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open]);
   const count = activeFilterCount(filters);
   const patch = (next: Partial<SearchFilters>) => onChange({ ...filters, ...next });
   const dateToEpoch = (value: string, endOfDay: boolean) => {
@@ -150,7 +156,7 @@ export default function AdvancedSearch({ filters, onChange, labels, accounts, fo
           <div className="mt-3 flex items-center gap-2 border-t border-[var(--border)] pt-2">
             <button type="button" onClick={reset} disabled={count === 0 && !filters.query} className="rounded border border-[var(--border)] px-2 py-1 text-xs disabled:opacity-40">Сбросить фильтры</button>
             <span className="text-[10px] text-[var(--muted)]">Активных: {count}</span>
-            <button type="button" onClick={() => setOpen(false)} className="ml-auto rounded bg-[var(--accent)] px-3 py-1 text-xs text-white">Готово</button>
+            <button type="button" onClick={() => setOpen(false)} className="ml-auto rounded bg-[var(--accent)] px-3 py-1 text-xs text-[var(--on-accent)]">Готово</button>
           </div>
         </div>
       )}

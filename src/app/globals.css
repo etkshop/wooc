@@ -3,14 +3,123 @@
 :root {
   color-scheme: dark;
 
+  /* Surfaces & navigation */
   --background: #111216;
   --sidebar: #15161b;
   --list: #18191f;
   --surface: #1d1e25;
-  --border: #2b2d36;
-  --accent: #5271ff;
+  --input: #191a20;
+  --surface-raised: #23252e;
+
+  /* Text */
   --text: #e8e9ef;
+  --text-secondary: #b6b9c7;
   --muted: #858895;
+
+  /* Borders & interaction */
+  --border: #2b2d36;
+  --border-strong: #3a3d4a;
+  --hover: #ffffff0d;
+  --selected: #30354b;
+
+  /* Accent & semantic colors */
+  --accent: #5271ff;
+  --accent-hover: #6480ff;
+  --accent-soft: #5271ff33;
+  --on-accent: #ffffff;
+  --focus-ring: #aab8ff;
+  --success: #4ade80;
+  --success-bg: #143324;
+  --warning: #fbbf24;
+  --warning-bg: #3a2d12;
+  --error: #f87171;
+  --error-bg: #3b1a1e;
+  --scrollbar: #353741;
+
+  /* Navigation rail & panel */
+  --nav-bg: #14151a;
+  --nav-text: #e8e9ef;
+  --nav-muted: #9296a6;
+  --nav-border: #2b2d36;
+  --nav-hover: #ffffff0d;
+  --nav-selected: #30354b;
+  --nav-surface: #1d1e25;
+
+  /* Dialog / mail palette */
+  --dialog-incoming: #252330;
+  --dialog-outgoing: #191820;
+  --dialog-selected: #a49bbd;
+
+  /* Elevation, radius, spacing */
+  --elevation-sm: 0 2px 8px #00000040;
+  --elevation: 0 12px 36px #0005;
+  --elevation-lg: 0 18px 48px #0007;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-dialog: 12px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+
+  /* Motion */
+  --motion-fast: 130ms;
+  --motion-normal: 180ms;
+  --motion-slow: 200ms;
+  --motion-highlight: 1300ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Layout sizes */
+  --nav-rail: 44px;
+  --sidebar-default: 232px;
+  --folder-row: 30px;
+  --icon-size: 16px;
+  --font-ui: 13px;
+  --font-secondary: 11px;
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #ffffff;
+  --sidebar: #f0f1f6;
+  --list: #f8f9fc;
+  --surface: #ffffff;
+  --input: #f5f6fa;
+  --surface-raised: #ffffff;
+  --text: #282b39;
+  --text-secondary: #4d566b;
+  --muted: #626b7e;
+  --border: #dce0e8;
+  --border-strong: #c4cad8;
+  --hover: #252b4010;
+  --selected: #e3e6f5;
+  --accent: #485bc9;
+  --accent-hover: #3b4db5;
+  --accent-soft: #485bc926;
+  --on-accent: #ffffff;
+  --focus-ring: #3b4db5;
+  --success: #15803d;
+  --success-bg: #dcfce7;
+  --warning: #a16207;
+  --warning-bg: #fef3c7;
+  --error: #b91c1c;
+  --error-bg: #fee2e2;
+  --scrollbar: #c4c8d3;
+  --nav-bg: #f4f5f9;
+  --nav-text: #282b39;
+  --nav-muted: #5c6578;
+  --nav-border: #d8dce6;
+  --nav-hover: #252b4010;
+  --nav-selected: #e0e4f3;
+  --nav-surface: #ffffff;
+  --dialog-incoming: #eeebf7;
+  --dialog-outgoing: #faf9fc;
+  --dialog-selected: #8174aa;
+  --elevation-sm: 0 2px 8px #26314b14;
+  --elevation: 0 12px 36px #26314b22;
+  --elevation-lg: 0 18px 48px #26314b30;
 }
 
 * {
@@ -28,20 +137,25 @@ body {
 body {
   background: var(--background);
   color: var(--text);
-  font-family: Inter, -apple-system, BlinkMacSystemFont,
-    "Segoe UI", sans-serif;
-  font-size: 14px;
+  font-family: var(--font-sans);
+  font-size: var(--font-ui);
   -webkit-font-smoothing: antialiased;
 }
 
 button,
 input,
-textarea {
+textarea,
+select {
   font: inherit;
 }
 
 button {
   cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
 }
 
 button:disabled {
@@ -51,34 +165,60 @@ button:disabled {
 
 button,
 input,
-textarea {
+textarea,
+select {
   outline: none;
 }
 
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--accent);
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
+button:not(:disabled):active {
+  filter: brightness(0.96);
+}
+
 ::selection {
-  background: #5271ff44;
-  color: white;
+  background: var(--accent-soft);
+  color: var(--text);
 }
 
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #353741;
-  border-radius: 8px;
+  background: var(--scrollbar);
+  border-radius: var(--radius-md);
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* Navigation retains readable contrast in both appearances. */
+.mail-navigation {
+  --sidebar: var(--nav-bg);
+  --text: var(--nav-text);
+  --muted: var(--nav-muted);
+  --border: var(--nav-border);
+  --hover: var(--nav-hover);
+  --selected: var(--nav-selected);
+  --surface: var(--nav-surface);
+  color: var(--text);
+}
+
+.mail-navigation button:focus-visible {
+  outline-color: var(--focus-ring);
 }
 
 .resize-handle {
@@ -87,7 +227,7 @@ textarea:focus-visible {
   flex-shrink: 0;
   background: var(--border);
   cursor: col-resize;
-  transition: background 140ms ease-out;
+  transition: background-color var(--motion-fast) var(--ease-standard);
 }
 
 .resize-handle::after {
@@ -104,12 +244,106 @@ textarea:focus-visible {
 }
 
 .email-row {
-  transition: background 140ms ease-out;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.email-row:focus-within {
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.email-row-new {
+  animation: mail-new-highlight var(--motion-highlight) var(--ease-standard);
+}
+
+@keyframes mail-new-highlight {
+  0% {
+    background-color: var(--accent-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
 }
 
 .modal-overlay {
-  background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(6px);
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
+}
+
+dialog {
+  box-shadow: var(--elevation);
+}
+
+dialog[open] {
+  animation: workspace-enter var(--motion-normal) var(--ease-standard);
+}
+
+dialog::backdrop {
+  backdrop-filter: blur(3px);
+}
+
+@keyframes workspace-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dialog-enter {
+  animation: workspace-enter var(--motion-normal) var(--ease-standard);
+}
+
+.section-reveal {
+  animation: section-reveal var(--motion-normal) var(--ease-standard);
+}
+
+@keyframes section-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-enter {
+  animation: toast-enter var(--motion-normal) var(--ease-standard);
+}
+
+@keyframes toast-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.drop-target-active {
+  background-color: var(--accent-soft) !important;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  border-radius: var(--radius-sm);
+}
+
+body.barabachka-dragging,
+body.barabachka-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Compact rich text editor placeholder */
+.rich-editor:empty::before,
+.rich-editor[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  color: var(--muted);
+  pointer-events: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -118,51 +352,9 @@ textarea:focus-visible {
   *::after {
     transition: none !important;
     animation: none !important;
+    scroll-behavior: auto !important;
+  }
+  .email-row-new {
+    background-color: var(--accent-soft);
   }
 }
-/* Semantic palette shared by mail and future CRM views. */
-:root {
-  --dialog-incoming: #252330;
-  --dialog-outgoing: #191820;
-  --dialog-selected: #a49bbd;
-  --hover: #ffffff0d;
-  --selected: #30354b;
-  --input: #191a20;
-}
-:root[data-theme="light"] {
-  color-scheme: light;
-  --background: #ffffff;
-  --sidebar: #f0f1f6;
-  --list: #f8f9fc;
-  --surface: #ffffff;
-  --border: #dce0e8;
-  --accent: #485bc9;
-  --text: #282b39;
-  --muted: #626b7e;
-  --dialog-incoming: #eeebf7;
-  --dialog-outgoing: #faf9fc;
-  --dialog-selected: #8174aa;
-  --hover: #252b4010;
-  --selected: #e3e6f5;
-  --input: #f5f6fa;
-}
-:root[data-theme="light"] ::selection { background: #dce2ff; color: #25283b; }
-:root[data-theme="light"] ::-webkit-scrollbar-thumb { background: #c4c8d3; }
-
-/* Navigation retains its own contrast in both appearances. */
-.mail-navigation { --sidebar:#202334; --text:#e9eaf2; --muted:#a9afc2; --border:#35394c; --hover:#ffffff12; --selected:#424961; --surface:#292d40; color:var(--text); }
-:root[data-theme="dark"] .mail-navigation { --sidebar:#1b1b26; --selected:#38354b; }
-.mail-navigation button:focus-visible { outline-color:#aab8ff; }
-
-/* Shared compact interaction language. */
-:root { --motion-fast: 150ms; --motion-normal: 200ms; --elevation: 0 12px 36px #0005; }
-:root[data-theme="light"] { --elevation: 0 12px 36px #26314b22; }
-button { transition: background-color var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast), opacity var(--motion-fast); }
-button:not(:disabled):active { filter: brightness(.94); }
-dialog { box-shadow: var(--elevation); }
-dialog[open] { animation: workspace-enter var(--motion-normal) ease-out; }
-dialog::backdrop { backdrop-filter: blur(3px); }
-@keyframes workspace-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
-.email-row:focus-within { box-shadow: inset 2px 0 var(--accent); }
-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (prefers-reduced-motion: reduce) { dialog[open] { animation: none; } }

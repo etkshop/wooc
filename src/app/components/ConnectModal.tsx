@@ -33,7 +33,7 @@ interface ConnectModalProps {
 }
 
 const inputClass =
-  "h-11 w-full rounded-lg border border-[#343640] bg-[#111216] px-3 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-[#5271ff] focus:outline-none";
+  "h-11 w-full rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--input)] px-3 text-sm text-[var(--text)] placeholder:text-[var(--muted)] focus:border-[var(--focus-ring)] focus:outline-none";
 
 export default function ConnectModal({
   open,
@@ -177,11 +177,11 @@ export default function ConnectModal({
           onClose();
         }
       }}
-      className="m-auto w-[440px] max-w-[calc(100vw-32px)] rounded-2xl border border-[#343640] bg-[#1b1c23] p-0 text-zinc-100 shadow-2xl backdrop:bg-black/75 backdrop:backdrop-blur-sm"
+      className="m-auto w-[440px] max-w-[calc(100vw-32px)] rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation-lg)] backdrop:bg-black/65"
     >
       <div className="p-7">
         <div className="flex items-start justify-between">
-          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#5271ff]/15 text-[#8197ff]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
             <Mail size={24} />
           </div>
 
@@ -191,7 +191,7 @@ export default function ConnectModal({
               disabled={loading}
               onClick={onClose}
               aria-label="Закрыть настройки"
-              className="rounded-lg p-2 text-zinc-500 hover:bg-white/5 hover:text-white"
+              className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
             >
               <X size={19} />
             </button>
@@ -202,7 +202,7 @@ export default function ConnectModal({
           Подключение почты
         </h2>
 
-        <p className="mt-2 text-sm leading-6 text-zinc-500">
+        <p className="mt-2 text-sm leading-6 text-[var(--muted)]">
           Подключите почтовый ящик через IMAP.
         </p>
 
@@ -215,7 +215,7 @@ export default function ConnectModal({
             <div>
               <label
                 htmlFor="imap-host"
-                className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-400"
+                className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]"
               >
                 <Server size={13} />
                 IMAP-сервер
@@ -237,7 +237,7 @@ export default function ConnectModal({
             <div>
               <label
                 htmlFor="imap-port"
-                className="mb-2 block text-xs font-medium text-zinc-400"
+                className="mb-2 block text-xs font-medium text-[var(--text-secondary)]"
               >
                 Порт
               </label>
@@ -262,7 +262,7 @@ export default function ConnectModal({
           <div>
             <label
               htmlFor="imap-login"
-              className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-400"
+              className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]"
             >
               <UserRound size={13} />
               Логин
@@ -286,7 +286,7 @@ export default function ConnectModal({
           <div>
             <label
               htmlFor="imap-password"
-              className="mb-2 flex items-center gap-2 text-xs font-medium text-zinc-400"
+              className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--text-secondary)]"
             >
               <LockKeyhole size={13} />
               Пароль
@@ -313,7 +313,7 @@ export default function ConnectModal({
                 onClick={() =>
                   setShowPassword(!showPassword)
                 }
-                className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--text)]"
               >
                 {showPassword ? (
                   <EyeOff size={17} />
@@ -325,7 +325,7 @@ export default function ConnectModal({
           </div>
 
           {/* Запомнить пароль */}
-          <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-[#30313b] bg-[#111216] px-3 py-3 transition-colors hover:border-[#5271ff]/50">
+          <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--input)] px-3 py-3 transition-colors hover:border-[var(--accent)]">
             <input
               type="checkbox"
               checked={rememberPassword}
@@ -333,15 +333,15 @@ export default function ConnectModal({
               onChange={(e) =>
                 setRememberPassword(e.target.checked)
               }
-              className="h-4 w-4 cursor-pointer accent-[#5271ff]"
+              className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
             />
 
             <div className="flex flex-col gap-1">
-              <span className="text-sm text-zinc-200">
+              <span className="text-sm text-[var(--text)]">
                 Запомнить пароль
               </span>
 
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-[var(--muted)]">
                 Сохранить пароль на этом устройстве
               </span>
             </div>
@@ -351,7 +351,7 @@ export default function ConnectModal({
           {error && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs leading-5 text-red-400"
+              className="flex items-start gap-2 rounded-lg border border-[var(--error)]/30 bg-[var(--error-bg)] p-3 text-xs leading-5 text-[var(--error)]"
             >
               <AlertCircle
                 size={16}
@@ -366,7 +366,7 @@ export default function ConnectModal({
           <button
             type="submit"
             disabled={loading}
-            className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#5271ff] font-medium text-white transition-colors hover:bg-[#6480ff] disabled:opacity-50"
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] font-medium text-[var(--on-accent)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {loading ? (
               <>
@@ -382,7 +382,7 @@ export default function ConnectModal({
             )}
           </button>
 
-          <div className="flex items-center justify-center gap-2 pt-1 text-[11px] text-zinc-600">
+          <div className="flex items-center justify-center gap-2 pt-1 text-[11px] text-[var(--muted)]">
             <LockKeyhole size={12} />
 
             {rememberPassword

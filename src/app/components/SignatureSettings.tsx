@@ -6,12 +6,14 @@ import { Plus, Trash2, Check } from "lucide-react";
 import type { Signature } from "./workspaceTypes";
 import HtmlEditor from "./HtmlEditor";
 import { htmlToText, sanitizeHtml } from "./sanitize";
+import { useDialogs } from "./Dialogs";
 
 function blank(account: string, name = "Новая подпись"): Signature {
   return { id: "", account, name, bodyHtml: "", bodyText: "", isDefaultNew: false, isDefaultReply: false, isDefaultForward: false };
 }
 
 export default function SignatureSettings({ accountKey, login }: { accountKey: string; login: string }) {
+  const dialogs = useDialogs();
   const [items, setItems] = useState<Signature[]>([]);
   const [editing, setEditing] = useState<Signature | null>(null);
   const [notice, setNotice] = useState("");
@@ -36,7 +38,7 @@ export default function SignatureSettings({ accountKey, login }: { accountKey: s
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   async function remove(id: string) {
-    if (!window.confirm("Удалить эту подпись?")) return;
+    if (!await dialogs.confirm({ title: "Удалить подпись?", message: "Подпись будет удалена из настроек аккаунта.", confirmLabel: "Удалить", danger: true })) return;
     try {
       await invoke("delete_signature", { id });
       if (editing?.id === id) setEditing(null);
@@ -61,7 +63,7 @@ export default function SignatureSettings({ accountKey, login }: { accountKey: s
           {items.map(item => (
             <button type="button" key={item.id} onClick={() => { setEditing(item); setNotice(""); setError(""); }} className={`mb-0.5 flex w-full items-center gap-1 rounded px-2 py-1.5 text-left text-xs ${editing?.id === item.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
               <span className="min-w-0 flex-1 truncate">{item.name}</span>
-              {(item.isDefaultNew || item.isDefaultReply || item.isDefaultForward) && <Check size={12} className="shrink-0 text-emerald-400" />}
+              {(item.isDefaultNew || item.isDefaultReply || item.isDefaultForward) && <Check size={12} className="shrink-0 text-[var(--success)]" />}
             </button>
           ))}
         </div>
@@ -80,15 +82,15 @@ export default function SignatureSettings({ accountKey, login }: { accountKey: s
                 <label className="flex items-center gap-1"><input type="checkbox" checked={editing.isDefaultForward} onChange={e => patch({ isDefaultForward: e.target.checked })} />Пересылка</label>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white disabled:opacity-50">Сохранить подпись</button>
-                {editing.id && <button type="button" onClick={() => void remove(editing.id)} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs text-red-400"><Trash2 size={12} />Удалить</button>}
+                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)] disabled:opacity-50">Сохранить подпись</button>
+                {editing.id && <button type="button" onClick={() => void remove(editing.id)} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs text-[var(--error)]"><Trash2 size={12} />Удалить</button>}
               </div>
             </div>
           ) : <p className="text-xs text-[var(--muted)]">Выберите подпись или создайте новую</p>}
         </div>
       </div>
-      {notice && <p role="status" className="mt-2 text-xs text-emerald-400">{notice}</p>}
-      {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
+      {notice && <p role="status" className="mt-2 text-xs text-[var(--success)]">{notice}</p>}
+      {error && <p role="alert" className="mt-2 text-xs text-[var(--error)]">{error}</p>}
     </div>
   );
 }

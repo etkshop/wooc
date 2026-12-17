@@ -60,7 +60,7 @@ test("plain text is escaped and signature append is idempotent",()=>{
 test("advanced search counts only active filters",()=>{
   assert.equal(activeFilterCount(EMPTY_SEARCH_FILTERS),0);
   assert.equal(searchFiltersActive(EMPTY_SEARCH_FILTERS,""),false);
-  const filters={...EMPTY_SEARCH_FILTERS,subject:"Счёт",labels:[1,2],unread:true};
-  assert.equal(activeFilterCount(filters),3);
+  const filters={...EMPTY_SEARCH_FILTERS,query:"договор",subject:"Счёт",labels:[1,2],unread:true};
+  assert.equal(activeFilterCount(filters),4);
   assert.equal(searchFiltersActive(EMPTY_SEARCH_FILTERS,"договор"),true);
 });

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Plus, X, Play, Eye, Trash2, ArrowUp, ArrowDown } from "lucide-react";
 import type { Label, MailRule, RuleAction, RuleCondition } from "./workspaceTypes";
+import { useDialogs } from "./Dialogs";
 
 const FIELDS: [string, string][] = [
   ["sender", "Отправитель (имя/адрес)"],
@@ -49,33 +50,31 @@ function blankRule(): MailRule {
   };
 }
 
-interface Props {
-  open: boolean;
-  onClose: () => void;
-  labels: Label[];
-  folders: string[];
-  selectedIds?: number[];
-  onChanged?: () => void;
-}
-
 const field = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)]";
 
-export default function RulesModal({ open, onClose, labels, folders, selectedIds = [], onChanged }: Props) {
+export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDirtyChange }: { labels: Label[]; folders: string[]; selectedIds?: number[]; onChanged?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+  const dialogs = useDialogs();
   const [rules, setRules] = useState<MailRule[]>([]);
   const [editing, setEditing] = useState<MailRule | null>(null);
+  const [baseline, setBaseline] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<{ matches: { subject: string; sender: string; address: string }[]; total_matches: number; pending_body: number } | null>(null);
 
-  async function load() {
+  async function load(resetBaseline = false) {
     try {
       const rows = await invoke<MailRule[]>("list_rules");
       setRules(rows);
-      if (!editing && rows[0]) setEditing(rows[0]);
+      if ((resetBaseline || !baseline) && rows[0]) setBaseline(JSON.stringify(rows[0]));
+      if (resetBaseline && !rows[0]) setBaseline("");
+      setEditing(old => (resetBaseline ? null : old) ?? (rows[0] ? { ...rows[0], conditions: [...rows[0].conditions], actions: [...rows[0].actions] } : null));
     } catch (e) { setError(String(e)); }
   }
-  useEffect(() => { if (open) { setError(""); setNotice(""); setPreview(null); void load(); } }, [open]);
+  useEffect(() => { setError(""); setNotice(""); setPreview(null); void load(); }, []);
+  const dirty = !!editing && JSON.stringify(editing) !== baseline;
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const sorted = useMemo(() => [...rules].sort((a, b) => a.priority - b.priority || (a.id ?? 0) - (b.id ?? 0)), [rules]);
   const patch = (next: Partial<MailRule>) => { if (editing) setEditing({ ...editing, ...next }); };
@@ -93,15 +92,16 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
     setBusy(true); setError(""); setNotice("");
     try {
       const saved = await invoke<MailRule>("save_rule", { rule: editing });
-      setEditing(saved); setNotice("Правило сохранено");
+      setEditing(saved); setBaseline(JSON.stringify(saved)); setNotice("Правило сохранено");
       await load(); onChanged?.();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   async function remove(id?: number) {
-    if (id === undefined || !window.confirm("Удалить правило? Письма не изменятся.")) return;
+    if (id === undefined) return;
+    if (!await dialogs.confirm({ title: "Удалить правило?", message: "Письма не изменятся.", confirmLabel: "Удалить", danger: true })) return;
     try {
       await invoke("delete_rule", { id });
-      setEditing(null); await load(); onChanged?.();
+      setEditing(null); setBaseline(""); await load(true); onChanged?.();
     } catch (e) { setError(String(e)); }
   }
   async function shift(rule: MailRule, delta: number) {
@@ -121,7 +121,7 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
     if (!editing?.id) return;
     const mailIds = selectedIds.length > 0 ? selectedIds : undefined;
     const scope = mailIds ? `к выбранным письмам (${mailIds.length})` : "к последним письмам";
-    if (!window.confirm(`Применить выбранное правило ${scope}? Удаление и архивирование не выполняются.`)) return;
+    if (!await dialogs.confirm({ title: "Применить правило?", message: `Применить выбранное правило ${scope}? Удаление и архивирование не выполняются.`, confirmLabel: "Применить" })) return;
     setBusy(true); setError(""); setNotice("");
     try {
       const result = await invoke<{ applied: number; pending_body: number }>("apply_rules", { ruleIds: [editing.id], mailIds });
@@ -130,33 +130,31 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
 
-  if (!open) return null;
   return (
-    <dialog open className="fixed inset-0 z-[80] m-auto flex h-[min(740px,calc(100dvh-32px))] w-[min(980px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] px-4 py-3">
-        <span className="font-semibold">Правила автоматической сортировки</span>
-        <span className="hidden truncate text-[11px] text-[var(--muted)] sm:inline">Локальный движок · удаление и архивирование запрещены · архив не обрабатывается массово</span>
-        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
-      </header>
-      <div className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)]">
-        <div className="flex min-h-0 flex-col border-r border-[var(--border)] p-3">
-          <button type="button" onClick={() => { setEditing(blankRule()); setPreview(null); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white"><Plus size={13} />Новое правило</button>
+    <div>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <h3 className="text-lg font-semibold">Правила автоматической сортировки</h3>
+        <span className="text-[11px] text-[var(--muted)]">Локальный движок · удаление и архивирование запрещены · архив не обрабатывается массово</span>
+      </div>
+      <div className="grid min-h-[420px] grid-cols-1 gap-3 md:grid-cols-[240px_minmax(0,1fr)]">
+        <div className="flex min-h-0 flex-col rounded-[var(--radius-md)] border border-[var(--border)] p-3">
+          <button type="button" onClick={() => { const next=blankRule(); setEditing(next); setBaseline(JSON.stringify(next)); setPreview(null); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Plus size={13} />Новое правило</button>
           <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
             {sorted.map(r => (
               <div key={r.id} className={`flex items-center gap-1 rounded px-1 ${editing?.id === r.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
-                <button type="button" onClick={() => { setEditing({ ...r, conditions: [...r.conditions], actions: [...r.actions] }); setPreview(null); setError(""); setNotice(""); }} className="min-w-0 flex-1 py-1.5 text-left text-xs">
+                <button type="button" onClick={() => { const next={ ...r, conditions: [...r.conditions], actions: [...r.actions] }; setEditing(next); setBaseline(JSON.stringify(r)); setPreview(null); setError(""); setNotice(""); }} className="min-w-0 flex-1 py-1.5 text-left text-xs">
                   <span className="block truncate">{r.enabled ? "" : "○ "}{r.name}</span>
                   <span className="block text-[10px] text-[var(--muted)]">Приоритет {r.priority}{r.stop ? " · стоп" : ""}</span>
                 </button>
-                <button type="button" title="Выше приоритетом" onClick={() => void shift(r, -10)} className="p-1 text-[var(--muted)]"><ArrowUp size={12} /></button>
-                <button type="button" title="Ниже приоритетом" onClick={() => void shift(r, 10)} className="p-1 text-[var(--muted)]"><ArrowDown size={12} /></button>
+                <button type="button" title="Выше приоритетом" aria-label="Выше приоритетом" onClick={() => void shift(r, -10)} className="p-1 text-[var(--muted)]"><ArrowUp size={12} /></button>
+                <button type="button" title="Ниже приоритетом" aria-label="Ниже приоритетом" onClick={() => void shift(r, 10)} className="p-1 text-[var(--muted)]"><ArrowDown size={12} /></button>
                 <button type="button" disabled={r.id === undefined} title={r.enabled ? "Отключить" : "Включить"} onClick={async () => { await invoke("save_rule", { rule: { ...r, enabled: !r.enabled, conditions: r.conditions, actions: r.actions } }); await load(); }} className="p-1 text-[10px] text-[var(--muted)]">{r.enabled ? "Вкл" : "Выкл"}</button>
               </div>
             ))}
             {sorted.length === 0 && <p className="p-2 text-xs text-[var(--muted)]">Правил пока нет</p>}
           </div>
         </div>
-        <div className="min-h-0 overflow-y-auto p-4">
+        <div className="min-h-0 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border)] p-4">
           {editing ? (
             <div className="space-y-3">
               <div className="grid grid-cols-[minmax(0,1fr)_90px_90px] gap-2">
@@ -176,7 +174,7 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
                       <select className={field} value={c.field} onChange={e => setCondition(i, { field: e.target.value })}>{FIELDS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
                       <select className={field} value={c.operator} onChange={e => setCondition(i, { operator: e.target.value })}>{OPERATORS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
                       <input className={field} value={c.value} onChange={e => setCondition(i, { value: e.target.value })} placeholder="Значение" />
-                      <button type="button" aria-label="Удалить условие" onClick={() => patch({ conditions: editing.conditions.filter((_, j) => j !== i) })} className="rounded border border-[var(--border)] text-red-400"><X size={13} className="m-auto" /></button>
+                      <button type="button" aria-label="Удалить условие" onClick={() => patch({ conditions: editing.conditions.filter((_, j) => j !== i) })} className="rounded border border-[var(--border)] text-[var(--error)]"><X size={13} className="m-auto" /></button>
                     </div>
                   ))}
                 </div>
@@ -192,7 +190,7 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
                       ) : a.type === "move" ? (
                         <input className={field} list={`rule-folders-${i}`} value={a.value} onChange={e => setAction(i, { value: e.target.value })} placeholder="Папка назначения (не Trash/Архив)" />
                       ) : <span className="self-center text-[11px] text-[var(--muted)]">Без параметра</span>}
-                      <button type="button" aria-label="Удалить действие" onClick={() => patch({ actions: editing.actions.filter((_, j) => j !== i) })} className="rounded border border-[var(--border)] text-red-400"><X size={13} className="m-auto" /></button>
+                      <button type="button" aria-label="Удалить действие" onClick={() => patch({ actions: editing.actions.filter((_, j) => j !== i) })} className="rounded border border-[var(--border)] text-[var(--error)]"><X size={13} className="m-auto" /></button>
                       {a.type === "label" && <datalist id={`rule-labels-${i}`}>{labels.map(l => <option key={l.id} value={l.name} />)}</datalist>}
                       {a.type === "move" && <datalist id={`rule-folders-${i}`}>{folders.map(f => <option key={f} value={f} />)}</datalist>}
                     </div>
@@ -200,22 +198,35 @@ export default function RulesModal({ open, onClose, labels, folders, selectedIds
                 </div>
               </section>
               <div className="flex flex-wrap gap-2">
-                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white disabled:opacity-50">Сохранить правило</button>
+                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)] disabled:opacity-50">Сохранить правило</button>
                 <button type="button" disabled={busy} onClick={() => void runPreview()} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs"><Eye size={13} />Предпросмотр совпадений</button>
                 <button type="button" disabled={busy || !editing.id} onClick={() => void runApply()} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs"><Play size={13} />{selectedIds.length > 0 ? `Применить к выбранным (${selectedIds.length})` : "Применить к письмам"}</button>
-                {editing.id !== undefined && <button type="button" onClick={() => void remove(editing.id)} className="ml-auto flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs text-red-400"><Trash2 size={13} />Удалить правило</button>}
+                {editing.id !== undefined && <button type="button" onClick={() => void remove(editing.id)} className="ml-auto flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs text-[var(--error)]"><Trash2 size={13} />Удалить правило</button>}
               </div>
               {preview && <div className="rounded border border-[var(--border)] p-2 text-xs">
                 <p className="mb-1 text-[var(--muted)]">Совпадений: {preview.total_matches}; ожидают загрузки текста письма: {preview.pending_body}.</p>
                 {preview.matches.map((m, i) => <div key={i} className="truncate border-t border-[var(--border)] py-1">{m.sender} &lt;{m.address}&gt; · {m.subject || "Без темы"}</div>)}
-                {preview.pending_body > 0 && <p className="mt-1 text-amber-400">Письма без загруженного текста будут обработаны в фоне после загрузки.</p>}
+                {preview.pending_body > 0 && <p className="mt-1 text-[var(--warning)]">Письма без загруженного текста будут обработаны в фоне после загрузки.</p>}
               </div>}
-              {notice && <p role="status" className="text-xs text-emerald-400">{notice}</p>}
-              {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+              {notice && <p role="status" className="text-xs text-[var(--success)]">{notice}</p>}
+              {error && <p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
             </div>
           ) : <p className="text-sm text-[var(--muted)]">Выберите правило или создайте новое. Автоматически применяются только к новым письмам; существующий архив не перебирается.</p>}
         </div>
       </div>
+    </div>
+  );
+}
+
+export default function RulesModal({ open, onClose, labels, folders, selectedIds = [], onChanged }: { open: boolean; onClose: () => void; labels: Label[]; folders: string[]; selectedIds?: number[]; onChanged?: () => void }) {
+  if (!open) return null;
+  return (
+    <dialog open aria-modal="true" aria-label="Правила автоматической сортировки" onCancel={e => { e.preventDefault(); onClose(); }} className="fixed inset-0 z-[80] m-auto flex h-[min(740px,calc(100dvh-32px))] w-[min(980px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
+      <header className="flex shrink-0 items-center gap-3 border-b border-[var(--border)] px-4 py-3">
+        <span className="font-semibold">Правила автоматической сортировки</span>
+        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-4"><RulesPanel labels={labels} folders={folders} selectedIds={selectedIds} onChanged={onChanged} /></div>
     </dialog>
   );
 }

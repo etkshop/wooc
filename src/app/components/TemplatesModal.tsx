@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { X, Plus, Star, Trash2, Search } from "lucide-react";
+import { X, Plus, Star, Search } from "lucide-react";
 import type { MailTemplate } from "./workspaceTypes";
 import HtmlEditor from "./HtmlEditor";
 import { htmlToText, sanitizeHtml } from "./sanitize";
@@ -11,9 +11,10 @@ function blank(): MailTemplate {
   return { id: "", name: "", subject: "", bodyText: "", bodyHtml: "", category: "", favorite: false };
 }
 
-export default function TemplatesModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function TemplatesPanel({ onChanged, onDirtyChange }: { onChanged?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
   const [items, setItems] = useState<MailTemplate[]>([]);
   const [editing, setEditing] = useState<MailTemplate | null>(null);
+  const [baseline, setBaseline] = useState("");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const [error, setError] = useState("");
@@ -23,7 +24,10 @@ export default function TemplatesModal({ open, onClose }: { open: boolean; onClo
   async function load() {
     try { setItems(await invoke<MailTemplate[]>("list_templates")); } catch (e) { setError(String(e)); }
   }
-  useEffect(() => { if (open) { void load(); setError(""); setNotice(""); } }, [open]);
+  useEffect(() => { void load(); setError(""); setNotice(""); }, []);
+  const dirty = !!editing && JSON.stringify(editing) !== baseline;
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const categories = useMemo(() => Array.from(new Set(items.map(i => i.category).filter(Boolean))), [items]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -39,22 +43,20 @@ export default function TemplatesModal({ open, onClose }: { open: boolean; onClo
     setBusy(true); setError(""); setNotice("");
     try {
       const saved = await invoke<MailTemplate>("save_template", { template: { ...editing, bodyText: editing.bodyText || htmlToText(editing.bodyHtml) } });
-      setEditing(saved); setNotice("Шаблон сохранён"); await load();
+      setEditing(saved); setBaseline(JSON.stringify(saved)); setNotice("Шаблон сохранён"); await load(); onChanged?.();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   function patch(next: Partial<MailTemplate>) { if (editing) setEditing({ ...editing, ...next }); }
   const field = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm";
-  if (!open) return null;
   return (
-    <dialog open className="fixed inset-0 z-[80] m-auto flex h-[min(720px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
-      <header className="flex items-center gap-3 border-b border-[var(--border)] px-4 py-3">
-        <span className="font-semibold">Шаблоны и быстрые ответы</span>
+    <div className="flex min-h-0 flex-col">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <h3 className="text-lg font-semibold">Шаблоны и быстрые ответы</h3>
         <span className="text-xs text-[var(--muted)]">Переменные: {"{{recipient_name}}"}, {"{{sender_name}}"}, {"{{organization}}"}, {"{{current_date}}"}</span>
-        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
-      </header>
-      <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)]">
-        <div className="flex min-h-0 flex-col border-r border-[var(--border)] p-3">
-          <button type="button" onClick={() => { setEditing(blank()); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white"><Plus size={13} />Новый шаблон</button>
+      </div>
+      <div className="grid min-h-[420px] grid-cols-1 gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
+        <div className="flex min-h-0 flex-col rounded-[var(--radius-md)] border border-[var(--border)] p-3">
+          <button type="button" onClick={() => { const next=blank(); setEditing(next); setBaseline(JSON.stringify(next)); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Plus size={13} />Новый шаблон</button>
           <div className="mb-2 flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2">
             <Search size={13} className="text-[var(--muted)]" />
             <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Поиск шаблонов…" className="h-7 min-w-0 flex-1 bg-transparent text-xs" />
@@ -66,17 +68,17 @@ export default function TemplatesModal({ open, onClose }: { open: boolean; onClo
           <div className="min-h-0 flex-1 overflow-y-auto">
             {filtered.map(t => (
               <div key={t.id} className={`mb-0.5 flex items-center gap-1 rounded px-1 ${editing?.id === t.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
-                <button type="button" className="min-w-0 flex-1 py-1.5 text-left text-xs" onClick={() => { setEditing({ ...t }); setNotice(""); setError(""); }}>
+                <button type="button" className="min-w-0 flex-1 py-1.5 text-left text-xs" onClick={() => { setEditing({ ...t }); setBaseline(JSON.stringify(t)); setNotice(""); setError(""); }}>
                   <span className="block truncate">{t.favorite ? "★ " : ""}{t.name}</span>
                   <span className="block truncate text-[10px] text-[var(--muted)]">{t.category || "Без категории"}{t.subject ? ` · ${t.subject}` : ""}</span>
                 </button>
-                <button type="button" title={t.favorite ? "Убрать из избранного" : "В избранное"} onClick={async () => { await invoke("save_template", { template: { ...t, favorite: !t.favorite } }); await load(); }} className={`p-1 ${t.favorite ? "text-amber-400" : "text-[var(--muted)]"}`}><Star size={12} fill={t.favorite ? "currentColor" : "none"} /></button>
+                <button type="button" title={t.favorite ? "Убрать из избранного" : "В избранное"} aria-label={t.favorite ? "Убрать из избранного" : "В избранное"} onClick={async () => { await invoke("save_template", { template: { ...t, favorite: !t.favorite } }); await load(); onChanged?.(); }} className={`p-1 ${t.favorite ? "text-[var(--warning)]" : "text-[var(--muted)]"}`}><Star size={12} fill={t.favorite ? "currentColor" : "none"} /></button>
               </div>
             ))}
             {filtered.length === 0 && <p className="p-3 text-center text-xs text-[var(--muted)]">Шаблонов нет</p>}
           </div>
         </div>
-        <div className="min-h-0 overflow-y-auto p-4">
+        <div className="min-h-0 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border)] p-4">
           {editing ? (
             <div className="space-y-2">
               <div className="grid grid-cols-2 gap-2">
@@ -91,14 +93,27 @@ export default function TemplatesModal({ open, onClose }: { open: boolean; onClo
               <div className="text-xs text-[var(--muted)]">Предпросмотр</div>
               <div className="max-h-40 overflow-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-sm" dangerouslySetInnerHTML={{ __html: sanitizeHtml(editing.bodyHtml) || "<span class='text-[var(--muted)]'>Пусто</span>" }} />
               <div className="flex gap-2">
-                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white disabled:opacity-50">{busy ? "Сохранение…" : "Сохранить шаблон"}</button>
-                {notice && <span role="status" className="text-xs text-emerald-400">{notice}</span>}
+                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)] disabled:opacity-50">{busy ? "Сохранение…" : "Сохранить шаблон"}</button>
+                {notice && <span role="status" className="text-xs text-[var(--success)]">{notice}</span>}
               </div>
             </div>
           ) : <p className="text-sm text-[var(--muted)]">Выберите шаблон или создайте новый. Шаблон вставляется только по явному действию и никогда не отправляется автоматически.</p>}
-          {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
+          {error && <p role="alert" className="mt-2 text-xs text-[var(--error)]">{error}</p>}
         </div>
       </div>
+    </div>
+  );
+}
+
+export default function TemplatesModal({ open, onClose, onChanged }: { open: boolean; onClose: () => void; onChanged?: () => void }) {
+  if (!open) return null;
+  return (
+    <dialog open aria-modal="true" aria-label="Шаблоны и быстрые ответы" onCancel={e => { e.preventDefault(); onClose(); }} className="fixed inset-0 z-[80] m-auto flex h-[min(720px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
+      <header className="flex shrink-0 items-center gap-3 border-b border-[var(--border)] px-4 py-3">
+        <span className="font-semibold">Шаблоны и быстрые ответы</span>
+        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-4"><TemplatesPanel onChanged={onChanged} /></div>
     </dialog>
   );
 }

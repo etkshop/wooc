@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Search, Star, FileText, Zap } from "lucide-react";
 import type { MailTemplate } from "./workspaceTypes";
 import { applyTemplateVariables } from "./sanitize";
@@ -23,6 +23,15 @@ export function renderTemplate(template: MailTemplate, vars: Record<string, stri
 
 export default function TemplatePicker({ templates, onInsert, vars, disabled, compact, onManage }: Props) {
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); } };
+    const onDown = (event: MouseEvent) => { if (!rootRef.current?.contains(event.target as globalThis.Node)) setOpen(false); };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onDown);
+    return () => { window.removeEventListener("keydown", onKey, true); window.removeEventListener("mousedown", onDown); };
+  }, [open]);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
   const categories = useMemo(() => Array.from(new Set(templates.map(t => t.category).filter(Boolean))), [templates]);
@@ -42,7 +51,7 @@ export default function TemplatePicker({ templates, onInsert, vars, disabled, co
     setOpen(false);
   }
   return (
-    <div className="relative inline-block">
+    <div ref={rootRef} className="relative inline-block">
       <button type="button" disabled={disabled} onClick={() => setOpen(v => !v)} className={`flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${compact ? "h-7" : ""}`} title="Вставить шаблон или быстрый ответ">
         {compact ? <Zap size={13} /> : <FileText size={13} />}
         {!compact && "Шаблоны"}
@@ -62,7 +71,7 @@ export default function TemplatePicker({ templates, onInsert, vars, disabled, co
             {filtered.length === 0 && <p className="p-3 text-center text-xs text-[var(--muted)]">Шаблонов не найдено</p>}
             {filtered.map(t => (
               <button type="button" key={t.id} onClick={() => insert(t)} className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--hover)]">
-                {t.favorite && <Star size={12} fill="currentColor" className="mt-0.5 shrink-0 text-amber-400" />}
+                {t.favorite && <Star size={12} fill="currentColor" className="mt-0.5 shrink-0 text-[var(--warning)]" />}
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[var(--text)]">{t.name}</span>
                   <span className="block truncate text-[10px] text-[var(--muted)]">{[t.category, t.subject].filter(Boolean).join(" · ") || t.bodyText.slice(0, 60)}</span>

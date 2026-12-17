@@ -8,6 +8,7 @@ import RecipientInput from "./RecipientInput";
 import TemplatePicker, { renderTemplate } from "./TemplatePicker";
 import type { MailTemplate, Signature } from "./workspaceTypes";
 import { sanitizeHtml, textToHtml } from "./sanitize";
+import { useDialogs } from "./Dialogs";
 
 export interface Draft {
   attachments?: {name:string;mime:string;bytes:number[]}[];
@@ -50,6 +51,7 @@ export default function ComposeModal({
   onManageTemplates,
   onReloadTemplates,
 }: ComposeModalProps) {
+  const dialogs = useDialogs();
   const [expanded,setExpanded]=useState(false);
   useEffect(()=>{if(!open)setExpanded(false);},[open]);
   const [account,setAccount]=useState("");
@@ -63,7 +65,7 @@ export default function ComposeModal({
 
   async function send(){
     if(lock.current||operation||!account||!draft.to.trim())return;
-    if(!window.confirm("Отправить письмо получателю "+draft.to+"?"))return;
+    if(!await dialogs.confirm({title:"Отправить письмо?",message:"Получатель: "+draft.to,confirmLabel:"Отправить"}))return;
     lock.current=true;setBusy(true);setNotice("");
     const id=crypto.randomUUID();setOperation(id);
     try{
@@ -72,7 +74,10 @@ export default function ComposeModal({
       const html = draft.html ?? textToHtml(draft.body);
       const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,html,signature_id:draft.signatureId===undefined?null:draft.signatureId,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
-      if(["queued","sending","accepted","synced"].includes(status)){if(status==="accepted"||status==="synced")onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
+      if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}
+      else if(status==="queued"||status==="sending"){setNotice("Письмо поставлено в очередь отправки. Повторно отправлять не нужно — проверьте статус.");}
+      else if(status==="append_pending"){setNotice("Письмо принято сервером, сохраняется копия в «Отправленных».");}
+      else{setNotice("Отправка не подтверждена. Не отправляйте повторно — проверьте журнал отправки.");}
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
@@ -85,7 +90,7 @@ export default function ComposeModal({
   async function check(){
     if(!operation||lock.current)return;
     lock.current=true;setBusy(true);
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Статус: "+status);}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else if(status==="queued"||status==="sending")setNotice("Письмо ещё в очереди на отправке. Повторно отправлять не нужно.");else setNotice("Статус: "+status);}
     catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const [draft, setDraft] = useState(initialDraft);
@@ -192,18 +197,22 @@ export default function ComposeModal({
     current_date: new Date().toLocaleDateString("ru-RU"),
   };
 
-  function insertTemplate(t: MailTemplate, bodyHtml: string, bodyText: string, subject: string) {
+  async function insertTemplate(t: MailTemplate, bodyHtml: string, bodyText: string, subject: string) {
     if(operation)return;
     const hasContent=draft.body.trim();
-    if(hasContent&&!window.confirm("Заменить уже написанный текст шаблоном «"+t.name+"»?"))return;
+    if(hasContent&&!await dialogs.confirm({title:"Заменить текст шаблоном?",message:"Уже написанный текст будет заменён шаблоном «"+t.name+"».",confirmLabel:"Заменить"}))return;
     const html=bodyHtml?sanitizeHtml(bodyHtml):textToHtml(bodyText);
+    let replaceSubject=!draft.subject.trim();
+    if(subject&&!replaceSubject){
+      replaceSubject=await dialogs.confirm({title:"Заменить тему?",message:"Тема письма: «"+draft.subject+"» → «"+subject+"».",confirmLabel:"Заменить тему",cancelLabel:"Оставить текущую"});
+    }
     revision.current++;setDirty(true);
-    setDraft(prev=>({...prev,html,body:bodyText,subject:subject&&(!prev.subject.trim()||window.confirm("Заменить тему письма темой шаблона?"))?subject:prev.subject}));
+    setDraft(prev=>({...prev,html,body:bodyText,subject:subject&&replaceSubject?subject:prev.subject}));
     setNotice("Шаблон вставлен. Письмо не отправлено.");
   }
   async function saveAsTemplate() {
     if(!draft.body.trim()&&!(draft.html??"").trim()){setNotice("Добавьте текст письма перед сохранением шаблона.");return;}
-    const name=window.prompt("Название шаблона")?.trim();
+    const name=(await dialogs.promptText({title:"Сохранить как шаблон",label:"Название шаблона",initialValue:draft.subject.slice(0,40),confirmLabel:"Сохранить"})??"").trim();
     if(!name)return;
     try{
       await invoke("save_template",{template:{id:"",name,subject:draft.subject,bodyText:draft.body,bodyHtml:sanitizeHtml(draft.html??textToHtml(draft.body)),category:"Быстрый ответ",favorite:false}});
@@ -229,25 +238,27 @@ export default function ComposeModal({
   return (
     <dialog
       ref={dialogRef}
+      aria-label="Новое письмо"
       onCancel={(event) => {
         event.preventDefault();
         void closeEditor();
       }}
-      className={`fixed m-0 max-h-[calc(100dvh-24px)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/40 ${expanded?"inset-3 h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none":"bottom-3 left-auto right-3 top-auto w-[760px] max-w-[calc(100vw-24px)]"}`}
+      className={`fixed m-0 flex max-h-[calc(100dvh-24px)] flex-col overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation-lg)] backdrop:bg-black/40 ${expanded?"inset-3 h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none":"bottom-3 left-auto right-3 top-auto w-[760px] max-w-[calc(100vw-24px)]"}`}
     >
-      <header className="sticky top-0 z-10 flex h-14 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-5">
-        <span className="mr-auto font-semibold">Новое письмо</span>
-        <button type="button" aria-label={expanded?"Свернуть редактор":"Развернуть редактор"} title={expanded?"Свернуть редактор":"Развернуть редактор"} onClick={()=>setExpanded(v=>!v)} className="rounded p-2 text-[var(--muted)] hover:bg-[var(--hover)]">{expanded?<Minimize2 size={18}/>:<Maximize2 size={18}/>}</button>
+      <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-4">
+        <span className="mr-auto text-sm font-semibold">Новое письмо</span>
+        <button type="button" aria-label={expanded?"Свернуть редактор":"Развернуть редактор"} title={expanded?"Свернуть редактор":"Развернуть редактор"} onClick={()=>setExpanded(v=>!v)} className="rounded p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">{expanded?<Minimize2 size={17}/>:<Maximize2 size={17}/>}</button>
 
         <button
+          type="button" aria-label="Закрыть редактор" title="Закрыть (Escape)"
           disabled={busy} onClick={()=>void closeEditor()}
-          className="rounded p-2 text-[var(--muted)] hover:bg-white/5"
+          className="rounded p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
         >
-          <X size={18} />
+          <X size={17} />
         </button>
       </header>
 
-      <fieldset disabled={busy||!!operation} className="px-5">
+      <fieldset disabled={busy||!!operation} className="min-h-0 flex-1 overflow-y-auto px-4">
         <label className="flex items-center gap-3 py-2 text-xs">От<select className="min-w-0 flex-1 bg-[var(--input)] p-2" value={account} onChange={e=>selectAccount(e.target.value)}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
         <div className="flex items-center gap-3 border-b border-[var(--border)]">
           <label htmlFor="compose-to" className="w-12 text-xs text-[var(--muted)]">
@@ -265,7 +276,7 @@ export default function ComposeModal({
           <button
             type="button"
             onClick={() => setShowCc(!showCc)}
-            className="text-xs text-[var(--muted)] hover:text-white"
+            className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
           >
             Cc
           </button>
@@ -273,7 +284,7 @@ export default function ComposeModal({
           <button
             type="button"
             onClick={() => setShowBcc(!showBcc)}
-            className="text-xs text-[var(--muted)] hover:text-white"
+            className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
           >
             Bcc
           </button>
@@ -322,11 +333,11 @@ export default function ComposeModal({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 py-2">
-          <TemplatePicker templates={templates} onInsert={insertTemplate} vars={templateVars} disabled={busy||!!operation} compact onManage={onManageTemplates}/>
+        <div className="flex flex-wrap items-center gap-1.5 border-y border-[var(--border)] py-1.5">
+          <TemplatePicker templates={templates} onInsert={(t,html,text,subject)=>void insertTemplate(t,html,text,subject)} vars={templateVars} disabled={busy||!!operation} compact onManage={onManageTemplates}/>
           <button type="button" onClick={()=>void saveAsTemplate()} className="flex h-7 items-center gap-1 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" title="Сохранить текущий текст как шаблон"><FilePlus2 size={13}/>В шаблон</button>
           <label className="ml-auto flex items-center gap-1 text-[11px] text-[var(--muted)]">Подпись
-            <select aria-label="Подпись письма" className="h-7 max-w-48 rounded border border-[var(--border)] bg-[var(--input)] px-1 text-xs text-[var(--text)]" value={draft.signatureId ?? ""} onChange={e=>{revision.current++;setDirty(true);setDraft(prev=>({...prev,signatureId:e.target.value}));}}>
+            <select aria-label="Подпись письма" className="h-7 max-w-44 rounded border border-[var(--border)] bg-[var(--input)] px-1 text-xs text-[var(--text)]" value={draft.signatureId ?? ""} onChange={e=>{revision.current++;setDirty(true);setDraft(prev=>({...prev,signatureId:e.target.value}));}}>
               <option value="">Без подписи</option>
               {signatures.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
@@ -336,7 +347,7 @@ export default function ComposeModal({
           html={draft.html ?? textToHtml(draft.body)}
           onChange={updateBody}
           placeholder="Напишите сообщение..."
-          minHeightClass={expanded?"min-h-[max(180px,calc(100dvh-430px))]":"min-h-56"}
+          minHeightClass={expanded?"min-h-[max(160px,calc(100dvh-380px))]":"min-h-44"}
           ariaLabel="Текст письма"
           disabled={busy||!!operation}
         />
@@ -347,25 +358,28 @@ export default function ComposeModal({
           </div>
         )}
         <input ref={fileInput} type="file" multiple hidden onChange={e=>{void addFiles(e.target.files);e.target.value="";}}/>
-        <button type="button" onClick={()=>fileInput.current?.click()} className="flex items-center gap-2 py-2 text-sm"><Paperclip size={16}/>Прикрепить файлы</button>
-        <div className="max-h-28 overflow-auto">
-          {(draft.attachments??[]).map((f,i)=><div key={i} className="flex items-center gap-2 py-1 text-xs"><Paperclip size={14}/><span className="min-w-0 flex-1 truncate">{f.name}</span><span>{Math.ceil(f.bytes.length/1024)} КБ</span><button type="button" aria-label={"Удалить "+f.name} onClick={()=>{revision.current++;setDirty(true);setDraft(old=>({...old,attachments:old.attachments?.filter((_,j)=>j!==i)}));}}><X size={14}/></button></div>)}
+        <div className="flex flex-wrap items-center gap-2 py-2">
+          <button type="button" onClick={()=>fileInput.current?.click()} className="flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Paperclip size={14}/>Прикрепить файлы</button>
+          <span className="text-[11px] text-[var(--muted)]">До 16 МБ</span>
         </div>
+        {(draft.attachments??[]).length>0&&<div className="mb-2 max-h-24 overflow-auto rounded border border-[var(--border)]">
+          {(draft.attachments??[]).map((f,i)=><div key={i} className="flex items-center gap-2 border-b border-[var(--border)] px-2 py-1 text-xs last:border-b-0"><Paperclip size={13} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0 flex-1 truncate" title={f.name}>{f.name}</span><span className="shrink-0 text-[var(--muted)]">{Math.ceil(f.bytes.length/1024)} КБ</span><button type="button" aria-label={"Удалить "+f.name} onClick={()=>{revision.current++;setDirty(true);setDraft(old=>({...old,attachments:old.attachments?.filter((_,j)=>j!==i)}));}} className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--error)]"><X size={13}/></button></div>)}
+        </div>}
       </fieldset>
-      {notice&&<p role="status" className="px-5 text-xs">{notice}</p>}
-      <footer className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] p-4">
-        <button disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded bg-[var(--accent)] px-3 py-2 text-white disabled:opacity-50"><Send size={16}/>Отправить</button>
-        {operation&&<button disabled={busy} onClick={()=>void check()}>Проверить статус</button>}
-        <button disabled={busy||!!operation}
+      {notice&&<p role="status" aria-live="polite" className="shrink-0 border-t border-[var(--border)] bg-[var(--surface-raised)] px-4 py-2 text-xs text-[var(--text)]">{notice}</p>}
+      <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+        <button type="button" disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-2 text-sm text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50"><Send size={15}/>{busy&&!operation?"Отправка…":"Отправить"}</button>
+        {operation&&<button type="button" disabled={busy} onClick={()=>void check()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Проверить статус</button>}
+        <button type="button" disabled={busy||!!operation}
           onClick={()=>void saveEditor()}
-          className="flex items-center gap-2 rounded-lg bg-[#5271ff] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#6480ff]"
+          className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-2 text-xs text-[var(--text)] hover:bg-[var(--hover)] disabled:opacity-50"
         >
-          <Save size={16} />
+          <Save size={15} />
           Сохранить черновик
         </button>
 
-        <span className="text-xs text-[var(--muted)]">
-          {saveStatus||"Локальный черновик"}
+        <span role="status" aria-live="polite" className="ml-auto text-xs text-[var(--muted)]">
+          {operation?"Статус отправки ожидает подтверждения":saveStatus||"Локальный черновик"}
         </span>
       </footer>
     </dialog>

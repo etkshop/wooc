@@ -85,6 +85,7 @@ export const EMPTY_SEARCH_FILTERS: SearchFilters = {
 
 export function activeFilterCount(f: SearchFilters): number {
   let n = 0;
+  if (f.query?.trim()) n++;
   if (f.subject?.trim()) n++;
   if (f.sender?.trim()) n++;
   if (f.recipient?.trim()) n++;

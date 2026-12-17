@@ -3,9 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bold, Italic, Underline, Strikethrough, AlignLeft, AlignCenter, AlignRight,
-  List, ListOrdered, Link as LinkIcon, Quote, Image as ImageIcon, Eraser, Undo2, Redo2, Code2, Eye,
+  List, ListOrdered, Link as LinkIcon, Quote, Image as ImageIcon, Eraser, Undo2, Redo2, Code2, Eye, Check, X,
 } from "lucide-react";
 import { htmlToText, sanitizeHtml, textToHtml } from "./sanitize";
+import { useDialogs } from "./Dialogs";
 
 interface HtmlEditorProps {
   html: string;
@@ -17,7 +18,8 @@ interface HtmlEditorProps {
   compact?: boolean;
 }
 
-const tool = "flex h-7 min-w-7 items-center justify-center gap-1 rounded px-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]";
+const tool = "flex h-7 min-w-7 items-center justify-center gap-1 rounded px-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40";
+const toolActive = "bg-[var(--selected)] text-[var(--text)]";
 
 export default function HtmlEditor({
   html,
@@ -28,12 +30,20 @@ export default function HtmlEditor({
   disabled = false,
   compact = false,
 }: HtmlEditorProps) {
+  const dialogs = useDialogs();
   const [mode, setMode] = useState<"rich" | "plain">("rich");
   const [plain, setPlain] = useState("");
+  const [active, setActive] = useState<Record<string, boolean>>({});
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkUrl, setLinkUrl] = useState("");
+  const [linkError, setLinkError] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
+  const linkInputRef = useRef<HTMLInputElement>(null);
   const lastEmitted = useRef<string | null>(null);
   const plainValueRef = useRef<string>("");
   const fileRef = useRef<HTMLInputElement>(null);
+  const savedRange = useRef<Range | null>(null);
+  const lastSelection = useRef<Range | null>(null);
 
   const currentText = () => {
     if (mode === "plain") return plainValueRef.current;
@@ -66,28 +76,88 @@ export default function HtmlEditor({
     setPlain(next);
   }, [mode, html]);
 
-  function exec(command: string, value?: string) {
-    if (disabled) return;
-    editorRef.current?.focus();
-    document.execCommand(command, false, value);
-    emitRich();
+  const captureSelection = () => {
+    const el = editorRef.current;
+    const selection = window.getSelection();
+    if (!el || !selection || !selection.rangeCount) return;
+    const range = selection.getRangeAt(0);
+    if (!el.contains(range.commonAncestorContainer)) return;
+    lastSelection.current = range.cloneRange();
+  };
+
+  useEffect(() => {
+    if (mode !== "rich") return;
+    const update = () => {
+      captureSelection();
+      if (disabled) return;
+      const el = editorRef.current;
+      const selection = window.getSelection();
+      if (!el || !selection?.rangeCount) return;
+      if (!el.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      const state: Record<string, boolean> = {};
+      for (const command of ["bold", "italic", "underline", "strikeThrough", "justifyLeft", "justifyCenter", "justifyRight", "insertUnorderedList", "insertOrderedList"]) {
+        try { state[command] = document.queryCommandState(command); } catch { state[command] = false; }
+      }
+      setActive(state);
+    };
+    document.addEventListener("selectionchange", update);
+    return () => document.removeEventListener("selectionchange", update);
+  }, [mode, disabled]);
+
+  function restoreSelection() {
+    const el = editorRef.current;
+    if (!el) return;
+    el.focus();
+    const range = savedRange.current ?? lastSelection.current;
+    if (!range) return;
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
   }
 
-  function insertLink() {
-    const url = window.prompt("Адрес ссылки (https://…)");
-    if (!url) return;
-    if (!/^(https?:|mailto:|tel:)/i.test(url.trim())) {
-      window.alert("Допустимы только http(s), mailto и tel ссылки.");
+  function exec(command: string, value?: string) {
+    if (disabled) return;
+    restoreSelection();
+    document.execCommand(command, false, value);
+    emitRich();
+    captureSelection();
+    const selection = window.getSelection();
+    if (selection?.rangeCount) lastSelection.current = selection.getRangeAt(0).cloneRange();
+  }
+
+  function openLinkDialog() {
+    if (disabled) return;
+    captureSelection();
+    if (lastSelection.current) savedRange.current = lastSelection.current.cloneRange();
+    setLinkUrl("");
+    setLinkError("");
+    setLinkOpen(true);
+    window.requestAnimationFrame(() => linkInputRef.current?.focus());
+  }
+
+  function applyLink() {
+    const url = linkUrl.trim();
+    if (!url) { setLinkOpen(false); return; }
+    if (!/^(https?:|mailto:|tel:)/i.test(url)) {
+      setLinkError("Допустимы только http(s), mailto и tel ссылки.");
+      linkInputRef.current?.focus();
       return;
     }
-    exec("createLink", url.trim());
+    setLinkOpen(false);
+    setLinkError("");
+    if (mode === "plain") {
+      emitPlain(`${plainValueRef.current}${plainValueRef.current ? "\n" : ""}${url}`);
+      return;
+    }
+    exec("createLink", url);
   }
 
   function insertImageFile(files: FileList | null) {
     const file = files?.[0];
     if (!file) return;
     if (!file.type.startsWith("image/") || file.size > 2 * 1024 * 1024) {
-      window.alert("Выберите изображение до 2 МБ.");
+      void dialogs.alert({ title: "Недопустимое изображение", message: "Выберите изображение до 2 МБ.", tone: "warning" });
       return;
     }
     const reader = new FileReader();
@@ -122,6 +192,7 @@ export default function HtmlEditor({
       plainValueRef.current = text;
       setPlain(text);
       setMode("plain");
+      setLinkOpen(false);
       onChange(textToHtml(text), text);
     } else {
       const text = plainValueRef.current;
@@ -132,47 +203,74 @@ export default function HtmlEditor({
     }
   };
 
+  const btn = (command: string, title: string, icon: React.ReactNode, value?: string) => (
+    <button type="button" disabled={disabled} aria-pressed={!!active[command]} className={`${tool} ${active[command] ? toolActive : ""}`} title={title} aria-label={title} onMouseDown={e => { e.preventDefault(); captureSelection(); savedRange.current = lastSelection.current?.cloneRange() ?? null; }} onClick={() => exec(command, value)}>{icon}</button>
+  );
+
   return (
-    <div className="rounded-md border border-[var(--border)] bg-[var(--input)]">
-      <div className="flex flex-wrap items-center gap-0.5 border-b border-[var(--border)] px-2 py-1">
+    <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--input)] focus-within:border-[var(--border-strong)]">
+      <div className="flex flex-wrap items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface)] px-1.5 py-1">
         {mode === "rich" ? (
           <>
-            <button type="button" className={tool} title="Жирный (Ctrl+B)" onMouseDown={e => e.preventDefault()} onClick={() => exec("bold")}><Bold size={14} /></button>
-            <button type="button" className={tool} title="Курсив (Ctrl+I)" onMouseDown={e => e.preventDefault()} onClick={() => exec("italic")}><Italic size={14} /></button>
-            <button type="button" className={tool} title="Подчёркнутый (Ctrl+U)" onMouseDown={e => e.preventDefault()} onClick={() => exec("underline")}><Underline size={14} /></button>
-            <button type="button" className={tool} title="Зачёркнутый" onMouseDown={e => e.preventDefault()} onClick={() => exec("strikeThrough")}><Strikethrough size={14} /></button>
+            <div className="flex items-center gap-0.5" role="group" aria-label="Начертание">
+              {btn("bold", "Жирный (Ctrl+B)", <Bold size={14} />)}
+              {btn("italic", "Курсив (Ctrl+I)", <Italic size={14} />)}
+              {btn("underline", "Подчёркнутый (Ctrl+U)", <Underline size={14} />)}
+              {btn("strikeThrough", "Зачёркнутый", <Strikethrough size={14} />)}
+            </div>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <select aria-label="Размер текста" title="Размер текста" className="h-7 rounded bg-transparent px-1 text-xs text-[var(--muted)]" onChange={e => { exec("fontSize", e.target.value); e.target.value = ""; }}>
-              <option value="">Размер</option>
-              <option value="2">Мелкий</option>
-              <option value="3">Обычный</option>
-              <option value="4">Крупный</option>
-              <option value="5">Большой</option>
-              <option value="6">Очень большой</option>
-            </select>
-            <input type="color" aria-label="Цвет текста" title="Цвет текста" defaultValue="#e8e9ef" className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0" onChange={e => exec("foreColor", e.target.value)} />
+            <div className="flex items-center gap-0.5" role="group" aria-label="Размер и цвет">
+              <select aria-label="Размер текста" title="Размер текста" disabled={disabled} className="h-7 rounded bg-transparent px-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onMouseDown={captureSelection} onChange={e => { const v = e.target.value; e.target.value = ""; if (v) exec("fontSize", v); }}>
+                <option value="">Размер</option>
+                <option value="2">Мелкий</option>
+                <option value="3">Обычный</option>
+                <option value="4">Крупный</option>
+                <option value="5">Большой</option>
+                <option value="6">Очень большой</option>
+              </select>
+              <label className="relative flex h-7 w-7 cursor-pointer items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)]" title="Цвет текста">
+                <span className="text-xs font-semibold">A</span>
+                <span className="absolute bottom-1 left-1 right-1 h-0.5 rounded bg-current opacity-70" />
+                <input type="color" aria-label="Цвет текста" title="Цвет текста" disabled={disabled} defaultValue="#e8e9ef" className="absolute inset-0 h-full w-full cursor-pointer opacity-0" onMouseDown={captureSelection} onChange={e => exec("foreColor", e.target.value)} />
+              </label>
+            </div>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <button type="button" className={tool} title="По левому краю" onMouseDown={e => e.preventDefault()} onClick={() => exec("justifyLeft")}><AlignLeft size={14} /></button>
-            <button type="button" className={tool} title="По центру" onMouseDown={e => e.preventDefault()} onClick={() => exec("justifyCenter")}><AlignCenter size={14} /></button>
-            <button type="button" className={tool} title="По правому краю" onMouseDown={e => e.preventDefault()} onClick={() => exec("justifyRight")}><AlignRight size={14} /></button>
+            <div className="flex items-center gap-0.5" role="group" aria-label="Абзац">
+              {btn("justifyLeft", "По левому краю", <AlignLeft size={14} />)}
+              {btn("justifyCenter", "По центру", <AlignCenter size={14} />)}
+              {btn("justifyRight", "По правому краю", <AlignRight size={14} />)}
+              {btn("insertUnorderedList", "Маркированный список", <List size={14} />)}
+              {btn("insertOrderedList", "Нумерованный список", <ListOrdered size={14} />)}
+              <button type="button" disabled={disabled} className={tool} title="Цитата" aria-label="Цитата" onMouseDown={e => { e.preventDefault(); captureSelection(); }} onClick={() => exec("formatBlock", "blockquote")}><Quote size={14} /></button>
+            </div>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <button type="button" className={tool} title="Маркированный список" onMouseDown={e => e.preventDefault()} onClick={() => exec("insertUnorderedList")}><List size={14} /></button>
-            <button type="button" className={tool} title="Нумерованный список" onMouseDown={e => e.preventDefault()} onClick={() => exec("insertOrderedList")}><ListOrdered size={14} /></button>
-            <button type="button" className={tool} title="Ссылка" onMouseDown={e => e.preventDefault()} onClick={insertLink}><LinkIcon size={14} /></button>
-            <button type="button" className={tool} title="Цитата" onMouseDown={e => e.preventDefault()} onClick={() => exec("formatBlock", "blockquote")}><Quote size={14} /></button>
-            <button type="button" className={tool} title="Вставить изображение" onMouseDown={e => e.preventDefault()} onClick={() => fileRef.current?.click()}><ImageIcon size={14} /></button>
-            <button type="button" className={tool} title="Очистить форматирование" onMouseDown={e => e.preventDefault()} onClick={() => { exec("removeFormat"); exec("formatBlock", "div"); }}><Eraser size={14} /></button>
+            <div className="flex items-center gap-0.5" role="group" aria-label="Вставка">
+              <button type="button" disabled={disabled} aria-expanded={linkOpen} className={`${tool} ${linkOpen ? toolActive : ""}`} title="Ссылка" aria-label="Ссылка" onMouseDown={e => { e.preventDefault(); openLinkDialog(); }}><LinkIcon size={14} /></button>
+              <button type="button" disabled={disabled} className={tool} title="Вставить изображение" aria-label="Вставить изображение" onMouseDown={e => { e.preventDefault(); fileRef.current?.click(); }}><ImageIcon size={14} /></button>
+              <button type="button" disabled={disabled} className={tool} title="Очистить форматирование" aria-label="Очистить форматирование" onMouseDown={e => { e.preventDefault(); captureSelection(); }} onClick={() => { exec("removeFormat"); exec("formatBlock", "div"); }}><Eraser size={14} /></button>
+            </div>
             <span className="mx-0.5 h-4 w-px bg-[var(--border)]" />
-            <button type="button" className={tool} title="Отменить" onMouseDown={e => e.preventDefault()} onClick={() => exec("undo")}><Undo2 size={14} /></button>
-            <button type="button" className={tool} title="Повторить" onMouseDown={e => e.preventDefault()} onClick={() => exec("redo")}><Redo2 size={14} /></button>
+            <div className="flex items-center gap-0.5" role="group" aria-label="История">
+              <button type="button" disabled={disabled} className={tool} title="Отменить" aria-label="Отменить" onMouseDown={e => { e.preventDefault(); captureSelection(); }} onClick={() => exec("undo")}><Undo2 size={14} /></button>
+              <button type="button" disabled={disabled} className={tool} title="Повторить" aria-label="Повторить" onMouseDown={e => { e.preventDefault(); captureSelection(); }} onClick={() => exec("redo")}><Redo2 size={14} /></button>
+            </div>
           </>
         ) : (
           <span className="px-1 text-[11px] text-[var(--muted)]">Обычный текст</span>
         )}
-        <button type="button" className={tool + " ml-auto"} title={mode === "rich" ? "Переключить на обычный текст" : "Включить форматирование"} onClick={switchMode}>
-          {mode === "rich" ? <><Code2 size={14} />Обычный текст</> : <><Eye size={14} />Форматированный</>}
+        <button type="button" disabled={disabled} className={tool + " ml-auto"} title={mode === "rich" ? "Переключить на обычный текст" : "Включить форматирование"} aria-label={mode === "rich" ? "Переключить на обычный текст" : "Включить форматирование"} onClick={switchMode}>
+          {mode === "rich" ? <><Code2 size={14} /><span className="hidden sm:inline">Текст</span></> : <><Eye size={14} /><span className="hidden sm:inline">Формат</span></>}
         </button>
       </div>
+      {linkOpen && (
+        <form className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] px-2 py-1.5" onSubmit={e => { e.preventDefault(); applyLink(); }}>
+          <label htmlFor="html-editor-link" className="text-[11px] text-[var(--muted)]">Адрес</label>
+          <input ref={linkInputRef} id="html-editor-link" value={linkUrl} onChange={e => { setLinkUrl(e.target.value); setLinkError(""); }} placeholder="https://…" aria-invalid={!!linkError} className="h-7 min-w-40 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 text-xs text-[var(--text)]" onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setLinkOpen(false); setLinkError(""); } }} />
+          <button type="submit" className="flex h-7 items-center gap-1 rounded bg-[var(--accent)] px-2 text-xs text-[var(--on-accent)]"><Check size={12} />Вставить</button>
+          <button type="button" aria-label="Отменить ссылку" onClick={() => { setLinkOpen(false); setLinkError(""); }} className="flex h-7 items-center rounded px-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><X size={13} /></button>
+          {linkError && <p role="alert" className="w-full text-[11px] text-[var(--error)]">{linkError}</p>}
+        </form>
+      )}
       {mode === "rich" ? (
         <div
           ref={editorRef}
@@ -182,7 +280,10 @@ export default function HtmlEditor({
           contentEditable={!disabled}
           suppressContentEditableWarning
           data-placeholder={placeholder}
-          onInput={emitRich}
+          onInput={() => { emitRich(); captureSelection(); }}
+          onKeyUp={captureSelection}
+          onMouseUp={captureSelection}
+          onFocus={captureSelection}
           onKeyDown={e => {
             if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
             const key = e.key.toLowerCase();
@@ -201,7 +302,7 @@ export default function HtmlEditor({
             }
           }}
           onPaste={onPaste}
-          className={`rich-editor w-full resize-y overflow-y-auto bg-transparent px-3 py-3 text-sm leading-6 text-[var(--text)] outline-none ${compact ? "max-h-60" : "max-h-[45vh]"} ${minHeightClass}`}
+          className={`rich-editor w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass} ${compact ? "" : ""}`}
         />
       ) : (
         <textarea
@@ -209,7 +310,7 @@ export default function HtmlEditor({
           value={plain}
           onChange={e => { setPlain(e.target.value); emitPlain(e.target.value); }}
           placeholder={placeholder}
-          className={`w-full resize-y bg-transparent px-3 py-3 text-sm leading-6 text-[var(--text)] outline-none ${compact ? "max-h-60" : "max-h-[45vh]"} ${minHeightClass}`}
+          className={`w-full resize-y bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass}`}
         />
       )}
       <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => { insertImageFile(e.target.files); e.target.value = ""; }} />
