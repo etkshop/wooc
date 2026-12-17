@@ -2,7 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { X, Save, Send, Paperclip, Maximize2, Minimize2 } from "lucide-react";
+import { X, Save, Send, Paperclip, Maximize2, Minimize2, FilePlus2 } from "lucide-react";
+import HtmlEditor from "./HtmlEditor";
+import RecipientInput from "./RecipientInput";
+import TemplatePicker, { renderTemplate } from "./TemplatePicker";
+import type { MailTemplate, Signature } from "./workspaceTypes";
+import { sanitizeHtml, textToHtml } from "./sanitize";
 
 export interface Draft {
   attachments?: {name:string;mime:string;bytes:number[]}[];
@@ -13,6 +18,9 @@ export interface Draft {
   bcc: string;
   subject: string;
   body: string;
+  html?: string;
+  signatureId?: string;
+  signatureContext?: "new" | "reply" | "forward";
   inReplyTo?: string;
   references?: string;
 }
@@ -25,6 +33,9 @@ interface ComposeModalProps {
   onSubmitted: (id:string) => void;
   onAccepted?: (draft:Draft) => void;
   onSave: (draft: Draft, stay?: boolean) => Promise<void>;
+  templates?: MailTemplate[];
+  onManageTemplates?: () => void;
+  onReloadTemplates?: () => void;
 }
 
 export default function ComposeModal({
@@ -35,6 +46,9 @@ export default function ComposeModal({
   onSave,
   onSubmitted,
   onAccepted,
+  templates = [],
+  onManageTemplates,
+  onReloadTemplates,
 }: ComposeModalProps) {
   const [expanded,setExpanded]=useState(false);
   useEffect(()=>{if(!open)setExpanded(false);},[open]);
@@ -43,6 +57,10 @@ export default function ComposeModal({
   const [operation,setOperation]=useState<string|null>(null);
   const [notice,setNotice]=useState("");
   const lock=useRef(false);
+  const [signatures,setSignatures]=useState<Signature[]>([]);
+  const [signaturesFor,setSignaturesFor]=useState("");
+  const [senderName,setSenderName]=useState<string|undefined>(undefined);
+
   async function send(){
     if(lock.current||operation||!account||!draft.to.trim())return;
     if(!window.confirm("Отправить письмо получателю "+draft.to+"?"))return;
@@ -51,7 +69,8 @@ export default function ComposeModal({
     try{
       await saveQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
-      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
+      const html = draft.html ?? textToHtml(draft.body);
+      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,html,signature_id:draft.signatureId===undefined?null:draft.signatureId,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
       if(["queued","sending","accepted","synced"].includes(status)){if(status==="accepted"||status==="synced")onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
     }catch(e){
@@ -120,12 +139,77 @@ export default function ComposeModal({
     }
   }, [open, initialDraft]);
 
+  // Load account signatures and select the default only for drafts without an explicit choice.
+  useEffect(()=>{
+    setSignatures([]);setSignaturesFor("");
+    if(!open||!account)return;
+    let active=true;
+    void invoke<Signature[]>("list_signatures",{account:"smtp:"+account}).then(rows=>{if(active){setSignatures(rows);setSignaturesFor(account);}}).catch(()=>{if(active){setSignatures([]);setSignaturesFor(account);}});
+    void invoke<string|null>("load_setting",{key:"smtp:"+account}).then(raw=>{
+      if(!active)return;
+      try{const cfg=raw?JSON.parse(raw) as {display_name?:string}:null;setSenderName(cfg?.display_name?.trim()||undefined);}catch{setSenderName(undefined);}
+    }).catch(()=>{if(active)setSenderName(undefined);});
+    return ()=>{active=false;};
+  },[open,account]);
+
+  useEffect(()=>{
+    if(!open||!account||signaturesFor!==account)return;
+    setDraft(prev=>{
+      if(prev.signatureId!==undefined)return prev;
+      const ctx=prev.signatureContext??"new";
+      const chosen=signatures.find(s=>ctx==="reply"?s.isDefaultReply:ctx==="forward"?s.isDefaultForward:s.isDefaultNew);
+      return {...prev, signatureId: chosen?.id ?? ""};
+    });
+  },[open,account,signatures,signaturesFor]);
+
   function update(key: keyof Draft, value: string) {
     revision.current++;setDirty(true);
     setDraft((previous) => ({
       ...previous,
       [key]: value,
     }));
+  }
+  function updateBody(html: string, text: string) {
+    revision.current++;setDirty(true);
+    setDraft(previous => ({...previous, html, body: text}));
+  }
+  function selectAccount(next: string) {
+    revision.current++;setDirty(true);
+    setAccount(next);
+    setDraft(previous => ({...previous, signatureId: undefined}));
+  }
+
+  const selectedSignature = signatures.find(s => s.id === draft.signatureId);
+  const templateVars: Record<string,string|undefined> = {
+    recipient_name: (() => {
+      const first = draft.to.split(/[;,]/)[0]?.trim() ?? "";
+      const m = first.match(/^([^<]+)<[^>]+>$/);
+      return m ? m[1].trim() : undefined;
+    })(),
+    recipient_email: draft.to.split(/[;,]/)[0]?.trim() || undefined,
+    sender_name: senderName,
+    organization: undefined,
+    current_date: new Date().toLocaleDateString("ru-RU"),
+  };
+
+  function insertTemplate(t: MailTemplate, bodyHtml: string, bodyText: string, subject: string) {
+    if(operation)return;
+    const hasContent=draft.body.trim();
+    if(hasContent&&!window.confirm("Заменить уже написанный текст шаблоном «"+t.name+"»?"))return;
+    const html=bodyHtml?sanitizeHtml(bodyHtml):textToHtml(bodyText);
+    revision.current++;setDirty(true);
+    setDraft(prev=>({...prev,html,body:bodyText,subject:subject&&(!prev.subject.trim()||window.confirm("Заменить тему письма темой шаблона?"))?subject:prev.subject}));
+    setNotice("Шаблон вставлен. Письмо не отправлено.");
+  }
+  async function saveAsTemplate() {
+    if(!draft.body.trim()&&!(draft.html??"").trim()){setNotice("Добавьте текст письма перед сохранением шаблона.");return;}
+    const name=window.prompt("Название шаблона")?.trim();
+    if(!name)return;
+    try{
+      await invoke("save_template",{template:{id:"",name,subject:draft.subject,bodyText:draft.body,bodyHtml:sanitizeHtml(draft.html??textToHtml(draft.body)),category:"Быстрый ответ",favorite:false}});
+      setNotice("Текущий текст сохранён как шаблон.");
+      onReloadTemplates?.();
+    }catch(e){setNotice("Не удалось сохранить шаблон: "+String(e));}
   }
 
   const fileInput=useRef<HTMLInputElement>(null);
@@ -164,21 +248,22 @@ export default function ComposeModal({
       </header>
 
       <fieldset disabled={busy||!!operation} className="px-5">
-        <label className="flex items-center gap-3 py-2 text-xs">От<select className="min-w-0 flex-1 bg-[var(--input)] p-2" value={account} onChange={e=>{revision.current++;setDirty(true);setAccount(e.target.value);}}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
+        <label className="flex items-center gap-3 py-2 text-xs">От<select className="min-w-0 flex-1 bg-[var(--input)] p-2" value={account} onChange={e=>selectAccount(e.target.value)}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
         <div className="flex items-center gap-3 border-b border-[var(--border)]">
           <label htmlFor="compose-to" className="w-12 text-xs text-[var(--muted)]">
             Кому
           </label>
 
-          <input
+          <RecipientInput
             id="compose-to"
             value={draft.to}
-            onChange={(e) => update("to", e.target.value)}
+            onChange={value => update("to", value)}
             placeholder="mail@example.com"
             className={fieldClass}
           />
 
           <button
+            type="button"
             onClick={() => setShowCc(!showCc)}
             className="text-xs text-[var(--muted)] hover:text-white"
           >
@@ -186,6 +271,7 @@ export default function ComposeModal({
           </button>
 
           <button
+            type="button"
             onClick={() => setShowBcc(!showBcc)}
             className="text-xs text-[var(--muted)] hover:text-white"
           >
@@ -199,10 +285,10 @@ export default function ComposeModal({
               Копия
             </label>
 
-            <input
+            <RecipientInput
               id="compose-cc"
               value={draft.cc}
-              onChange={(e) => update("cc", e.target.value)}
+              onChange={value => update("cc", value)}
               className={fieldClass}
             />
           </div>
@@ -214,10 +300,10 @@ export default function ComposeModal({
               Bcc
             </label>
 
-            <input
+            <RecipientInput
               id="compose-bcc"
               value={draft.bcc}
-              onChange={(e) => update("bcc", e.target.value)}
+              onChange={value => update("bcc", value)}
               className={fieldClass}
             />
           </div>
@@ -236,13 +322,30 @@ export default function ComposeModal({
           />
         </div>
 
-        <textarea
-          aria-label="Текст письма"
-          value={draft.body}
-          onChange={(e) => update("body", e.target.value)}
+        <div className="flex flex-wrap items-center gap-2 py-2">
+          <TemplatePicker templates={templates} onInsert={insertTemplate} vars={templateVars} disabled={busy||!!operation} compact onManage={onManageTemplates}/>
+          <button type="button" onClick={()=>void saveAsTemplate()} className="flex h-7 items-center gap-1 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" title="Сохранить текущий текст как шаблон"><FilePlus2 size={13}/>В шаблон</button>
+          <label className="ml-auto flex items-center gap-1 text-[11px] text-[var(--muted)]">Подпись
+            <select aria-label="Подпись письма" className="h-7 max-w-48 rounded border border-[var(--border)] bg-[var(--input)] px-1 text-xs text-[var(--text)]" value={draft.signatureId ?? ""} onChange={e=>{revision.current++;setDirty(true);setDraft(prev=>({...prev,signatureId:e.target.value}));}}>
+              <option value="">Без подписи</option>
+              {signatures.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+        </div>
+        <HtmlEditor
+          html={draft.html ?? textToHtml(draft.body)}
+          onChange={updateBody}
           placeholder="Напишите сообщение..."
-          className={`${expanded?"h-[max(180px,calc(100dvh-340px))]":"h-72 max-h-[45vh]"} w-full resize-y bg-transparent py-5 text-sm leading-6 text-[var(--text)] placeholder:text-[var(--muted)]`}
+          minHeightClass={expanded?"min-h-[max(180px,calc(100dvh-430px))]":"min-h-56"}
+          ariaLabel="Текст письма"
+          disabled={busy||!!operation}
         />
+        {selectedSignature && (
+          <div className="mt-1 rounded border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+            <div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--muted)]">Подпись · {selectedSignature.name} (добавляется при отправке)</div>
+            <div className="text-sm" dangerouslySetInnerHTML={{__html:sanitizeHtml(selectedSignature.bodyHtml) || selectedSignature.bodyText.replace(/\n/g,"<br>") || "<span class='text-[var(--muted)]'>Пустая подпись</span>"}}/>
+          </div>
+        )}
         <input ref={fileInput} type="file" multiple hidden onChange={e=>{void addFiles(e.target.files);e.target.value="";}}/>
         <button type="button" onClick={()=>fileInput.current?.click()} className="flex items-center gap-2 py-2 text-sm"><Paperclip size={16}/>Прикрепить файлы</button>
         <div className="max-h-28 overflow-auto">

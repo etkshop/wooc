@@ -1,5 +1,5 @@
 "use client";
-
+import type { Label } from "./workspaceTypes";
 import {
   MailOpen,
   Mail,
@@ -16,6 +16,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   X,
+  Tag,
 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -41,6 +42,9 @@ interface EmailViewProps {
   onUnread: (id: number) => void;
   onMove: (id: number, folder: Folder) => void;
   onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
+  labels?: Label[];
+  mailLabels?: Label[];
+  onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
 }
 
 function subscribeTheme(callback:()=>void){
@@ -65,10 +69,15 @@ export default function EmailView({
   onUnread,
   onMove,
   onReply,
+  labels = [],
+  mailLabels = [],
+  onToggleLabel,
 }: EmailViewProps) {
   const light=useSyncExternalStore(subscribeTheme,getTheme,serverTheme);
   const [documentsOnly,setDocumentsOnly]=useState(false);
   useEffect(()=>setDocumentsOnly(false),[email?.id]);
+  const [labelsOpen,setLabelsOpen]=useState(false);
+  useEffect(()=>setLabelsOpen(false),[email?.id]);
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
   const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;attachmentId:number}|null>(null);
@@ -257,6 +266,12 @@ export default function EmailView({
           />
         </button>
 
+        {onToggleLabel&&labels.length>0&&<div className="relative">
+          <button title="Метки письма" aria-label="Метки письма" aria-expanded={labelsOpen} className={iconButton} onClick={()=>setLabelsOpen(v=>!v)}><Tag size={18}/></button>
+          {labelsOpen&&<div className="absolute right-0 top-full z-30 mt-1 max-h-72 w-56 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
+            {labels.map(l=>{const assigned=mailLabels.some(x=>x.id===l.id);return <button key={l.id} type="button" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--hover)]" onClick={()=>onToggleLabel(email.id,l.id,!assigned)}><span className="h-2.5 w-2.5 rounded-full" style={{background:l.color}}/><span className="min-w-0 flex-1 truncate">{l.name}</span>{assigned&&<span className="text-[var(--accent)]">✓</span>}</button>;})}
+          </div>}
+        </div>}
         <div className="flex-1" />
         {onMode&&<div className="flex shrink-0 text-xs"><button className="rounded bg-[var(--selected)] px-2 py-2 text-[var(--text)]">Письмо</button><button className={iconButton} onClick={()=>onMode("dialog")}>Диалог</button></div>}
 
@@ -273,9 +288,10 @@ export default function EmailView({
       <div className={compact?"min-w-0":"min-h-0 flex-1 overflow-y-auto overflow-x-hidden"}>
         <article className={compact?"min-w-0 px-4 py-2":"mx-auto max-w-[800px] px-6 py-5"}>
           {!compact && <>
-          <h1 className="mb-4 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-[var(--text)]">
+          <h1 className="mb-2 [overflow-wrap:anywhere] text-xl font-semibold leading-relaxed tracking-tight text-[var(--text)]">
             {email.subject}
           </h1>
+          {mailLabels.length>0&&<div className="mb-3 flex flex-wrap gap-1">{mailLabels.map(l=><span key={l.id} className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:l.color}}>{l.name}</span>)}</div>}
 
           <div className="flex items-center gap-3 border-b border-[var(--border)] pb-4">
             <button type="button" title="Карточка клиента" onClick={onContact}

@@ -13,7 +13,11 @@ import {
   SquarePen,
   Mail,
   PanelLeftOpen,
+  FolderPlus,
+  Tag,
+  Pencil,
 } from "lucide-react";
+import type { Label } from "./workspaceTypes";
 
 export type Folder =
   | `mailbox:${string}`
@@ -45,6 +49,15 @@ interface SidebarProps {
   collapsed?: boolean;
   onAddAccount?: () => void;
   onExpandWorkspace?: () => void;
+  labels?: Label[];
+  activeLabelId?: number | null;
+  onLabelSelect?: (label: Label | null) => void;
+  onCreateLabel?: (name: string, color: string) => Promise<Label | void>;
+  onUpdateLabel?: (label: Label) => Promise<void>;
+  onCreateFolder?: (account: string, parent: string, name: string, delimiter: string) => Promise<void>;
+  onRenameFolder?: (account: string, oldName: string, newName: string, delimiter: string) => Promise<void>;
+  onOpenTemplates?: () => void;
+  onOpenRules?: () => void;
 }
 
 
@@ -59,6 +72,8 @@ export default function Sidebar({
   unreadCount,folderCounts,
   remoteFolders = [],
   accounts = [], collapsed = false, onAddAccount, onExpandWorkspace,
+  labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
+  onOpenTemplates, onOpenRules,
 }: SidebarProps) {
   const scope = "all-accounts-v2";
   async function restore(key:string,fallback:string){
@@ -149,6 +164,9 @@ export default function Sidebar({
         <button className="block p-1" onClick={()=>{const name=window.prompt("Отображаемое имя",label(f));if(name!==null)save({...layout,aliases:{...layout.aliases,[key]:name.trim()}});setMenu(null);}}>Переименовать в интерфейсе</button>
         <button className="block p-1" onClick={()=>{save({...layout,hidden:layout.hidden.includes(key)?layout.hidden.filter(n=>n!==key):[...layout.hidden,key]});setMenu(null);}}>{layout.hidden.includes(key)?"Показать в дереве":"Скрыть из дерева"}</button>
         {group&&group!=="__favorites"&&<button className="block p-1" onClick={()=>{save({...layout,groups:layout.groups.map(g=>g.id===group?{...g,folders:g.folders.filter(n=>n!==key)}:g)});setMenu(null);}}>Убрать из группы</button>}
+        {onCreateFolder&&!isSystemFolder(f)&&<button className="block p-1" onClick={()=>{setMenu(null);void createFolderFor(f.account||account,f.name,f.delimiter||"/");}}>Создать вложенную папку…</button>}
+        {onRenameFolder&&!isSystemFolder(f)&&<button className="block p-1" onClick={()=>{setMenu(null);void renameFolderFor(f);}}>Переименовать / переместить на сервере…</button>}
+        {favorites.includes(key)&&<button className="block p-1" onClick={()=>{toggle(key);setMenu(null);}}>Убрать из избранного</button>}
       </div>}
     </div>;
   }
@@ -159,6 +177,35 @@ export default function Sidebar({
     if(!node.children.size)return node.folder?row(node.folder):null;
     const open=expanded[key]??false;
     return <div key={key}><div className="flex items-center"><button className="w-5 shrink-0 text-xs text-[var(--muted)]" aria-label={open?"Свернуть":"Развернуть"} aria-expanded={open} onClick={()=>toggleExpanded(key,open)}>{open?"▾":"▸"}</button><div className="min-w-0 flex-1">{node.folder?row(node.folder):<button className="truncate text-xs" onClick={()=>toggleExpanded(key,open)}>{node.label}</button>}</div></div>{open&&<div className="pl-3">{Array.from(node.children.entries()).map(([k,v])=>tree(v,key+"/"+k))}</div>}</div>;
+  }
+  const [newLabelOpen,setNewLabelOpen]=useState(false);
+  const [newLabelName,setNewLabelName]=useState("");
+  const [newLabelColor,setNewLabelColor]=useState("#5271ff");
+  const [folderBusy,setFolderBusy]=useState(false);
+  const [folderError,setFolderError]=useState("");
+  async function createFolderFor(accountLogin:string, parent:string, delimiter:string){
+    if(!onCreateFolder||folderBusy)return;
+    const name=window.prompt(parent?"Название вложенной папки в «"+folderName(parent)+"»":"Название новой папки")?.trim();
+    if(!name)return;
+    setFolderBusy(true);setFolderError("");
+    try{await onCreateFolder(accountLogin,parent,name,delimiter);}catch(e){setFolderError(String(e));window.alert("Не удалось создать папку: "+String(e));}finally{setFolderBusy(false);}
+  }
+  async function renameFolderFor(f:RemoteFolder){
+    if(!onRenameFolder||folderBusy)return;
+    const delimiter=f.delimiter||"/";
+    const current=f.name;
+    const leaf=current.split(delimiter).at(-1)||current;
+    const next=window.prompt("Новое имя папки (можно указать путь с разделителем для перемещения)",leaf)?.trim();
+    if(!next||next===leaf)return;
+    const parent=current.includes(delimiter)?current.slice(0,current.lastIndexOf(delimiter)+1):"";
+    const full=parent+next;
+    if(!window.confirm("Переименовать/переместить папку «"+folderName(current)+"» на сервере? Связи писем, меток и документов сохранятся."))return;
+    setFolderBusy(true);setFolderError("");
+    try{await onRenameFolder(f.account||account,current,full,delimiter);}catch(e){setFolderError(String(e));window.alert("Не удалось изменить папку: "+String(e));}finally{setFolderBusy(false);}
+  }
+  function isSystemFolder(f:RemoteFolder){
+    if(f.name.toUpperCase()==="INBOX")return true;
+    return f.attributes.some(a=>/^(\\|\\)?(inbox|sent|drafts|trash|junk|archive|all|flagged)$/i.test(a)||/noselect/i.test(a));
   }
   if(collapsed)return <aside aria-label="Быстрая навигация" className="mail-navigation flex h-full flex-col items-center gap-2 bg-[var(--sidebar)] py-3">
     <button title="Показать папки и письма" aria-label="Показать папки и письма" onClick={onExpandWorkspace} className="rounded-lg p-2 hover:bg-[var(--hover)]"><PanelLeftOpen size={20}/></button>
@@ -186,6 +233,24 @@ export default function Sidebar({
       {/* Папки */}
       <nav className="min-h-0 flex-1 overflow-y-auto space-y-0 px-2">
         <input id="folder-search" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Найти папку" className="my-2 w-full rounded border border-[var(--border)] bg-transparent px-2 py-1 text-xs"/>
+        {!query.trim()&&<div className="mb-3 border-b border-[var(--border)] pb-2">
+          <div className="flex items-center gap-1 px-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+            <Tag size={11}/><span className="flex-1">Метки</span>
+            {onCreateLabel&&<button title="Создать метку" aria-label="Создать метку" onClick={()=>setNewLabelOpen(v=>!v)} className="rounded p-0.5 hover:bg-[var(--hover)]"><Plus size={13}/></button>}
+          </div>
+          {newLabelOpen&&<form className="mb-1 flex items-center gap-1 px-1" onSubmit={async e=>{e.preventDefault();const name=newLabelName.trim();if(!name||!onCreateLabel)return;try{await onCreateLabel(name,newLabelColor);setNewLabelName("");setNewLabelOpen(false);}catch(err){window.alert(String(err));}}}>
+            <input autoFocus value={newLabelName} onChange={e=>setNewLabelName(e.target.value)} placeholder="Название" className="h-6 min-w-0 flex-1 rounded border border-[var(--border)] bg-transparent px-1 text-xs"/>
+            <input type="color" aria-label="Цвет метки" value={newLabelColor} onChange={e=>setNewLabelColor(e.target.value)} className="h-6 w-6 border-0 bg-transparent p-0"/>
+            <button type="submit" className="rounded bg-[var(--accent)] px-1.5 py-0.5 text-[10px] text-white">ОК</button>
+          </form>}
+          {labels.map(l=><div key={l.id} className="group flex items-center gap-1">
+            <button title={"Показать письма с меткой «"+l.name+"»"} aria-pressed={activeLabelId===l.id} onClick={()=>onLabelSelect?.(activeLabelId===l.id?null:l)} className={`flex h-[26px] min-w-0 flex-1 items-center gap-2 rounded px-2 text-left text-[13px] ${activeLabelId===l.id?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>
+              <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{background:l.color}}/><span className="truncate">{l.name}</span>
+            </button>
+            {onUpdateLabel&&<button title="Изменить метку" aria-label={"Изменить метку "+l.name} onClick={()=>{const name=window.prompt("Название метки",l.name)?.trim();if(!name)return;const color=window.prompt("Цвет метки (#RRGGBB)",l.color)?.trim()||l.color;if(!/^#[0-9a-fA-F]{6}$/.test(color)){window.alert("Некорректный цвет");return;}void onUpdateLabel({...l,name,color});}} className="hidden rounded p-1 text-[var(--muted)] hover:text-[var(--text)] group-hover:block"><Pencil size={11}/></button>}
+          </div>)}
+          {folderError&&<p className="px-1 text-[10px] text-red-400">{folderError}</p>}
+        </div>}
         {query.trim()?remoteFolders.filter(f=>label(f).toLowerCase().includes(query.toLowerCase())).map(f=>row(f)): sectionOrder.map((section,index)=> (section==="hidden"&&!layout.hidden.length)||(section==="favorites"&&!favorites.length)?null:<section key={section} className="mb-3 border-t border-[var(--border)] pt-2" onDragOver={e=>{if(e.dataTransfer.types.includes("application/x-barabachka-section")){e.preventDefault();e.dataTransfer.dropEffect="move";}}} onDrop={e=>{const source=e.dataTransfer.getData("application/x-barabachka-section");if(!isSection(source))return;e.preventDefault();e.stopPropagation();reorderSection(source,index);}}>
           <div className="group flex items-center gap-1 px-2 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
             <span draggable onDragStart={e=>{e.dataTransfer.setData("application/x-barabachka-section",section);e.dataTransfer.effectAllowed="move";}} className="flex flex-1 cursor-grab items-center gap-1 active:cursor-grabbing" title="Перетащить раздел"><GripVertical size={11} className="hidden group-hover:block"/>{sectionLabels[section]}</span>
@@ -210,13 +275,19 @@ export default function Sidebar({
 
 </>}
           {section==="accounts"&&<>        
-        {accounts.map(a=><details key={a} open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-[var(--text)]">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>)}
+        {accounts.map(a=>{const rootFolders=remoteFolders.filter(f=>f.account===a);const delim=rootFolders.find(f=>f.delimiter)?.delimiter||"/";return <div key={a}>
+          <details open={a===account}><summary className="cursor-pointer truncate py-2 text-xs text-[var(--text)]">{a}</summary><div className="pl-2">{Array.from(rootFor(a).children.entries()).map(([k,v])=>tree(v,a+"/"+k))}</div></details>
+          {onCreateFolder&&<button title="Новая папка в корне аккаунта" onClick={()=>void createFolderFor(a,"",delim)} disabled={folderBusy} className="mb-1 ml-2 flex items-center gap-1 rounded px-2 py-1 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]"><FolderPlus size={12}/>Новая папка</button>}
+        </div>;})}
 </>}
           {section==="hidden"&&<>        {layout.hidden.length>0&&<details><summary className="px-2 text-xs text-[var(--muted)]">Скрытые папки</summary>{layout.hidden.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f))}</details>}
 </>}
         </section>)}
       </nav>
-
+      {(onOpenTemplates||onOpenRules)&&<div className="flex shrink-0 gap-1 border-t border-[var(--border)] px-2 py-2">
+        {onOpenTemplates&&<button type="button" onClick={onOpenTemplates} className="flex-1 rounded px-2 py-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">Шаблоны</button>}
+        {onOpenRules&&<button type="button" onClick={onOpenRules} className="flex-1 rounded px-2 py-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">Правила</button>}
+      </div>}
       </div>
     </aside>
   );

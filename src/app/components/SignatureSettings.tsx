@@ -1,0 +1,94 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Plus, Trash2, Check } from "lucide-react";
+import type { Signature } from "./workspaceTypes";
+import HtmlEditor from "./HtmlEditor";
+import { htmlToText, sanitizeHtml } from "./sanitize";
+
+function blank(account: string, name = "Новая подпись"): Signature {
+  return { id: "", account, name, bodyHtml: "", bodyText: "", isDefaultNew: false, isDefaultReply: false, isDefaultForward: false };
+}
+
+export default function SignatureSettings({ accountKey, login }: { accountKey: string; login: string }) {
+  const [items, setItems] = useState<Signature[]>([]);
+  const [editing, setEditing] = useState<Signature | null>(null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = async () => {
+    try {
+      const rows = await invoke<Signature[]>("list_signatures", { account: accountKey });
+      setItems(rows);
+      if (!editing && rows[0]) setEditing(rows[0]);
+    } catch (e) { setError(String(e)); }
+  };
+  useEffect(() => { void load(); }, [accountKey]);
+  async function save() {
+    if (!editing) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const saved = await invoke<Signature>("save_signature", { signature: { ...editing, account: accountKey } });
+      setNotice("Подпись сохранена");
+      setEditing(saved);
+      await load();
+    } catch (e) { setError(String(e)); } finally { setBusy(false); }
+  }
+  async function remove(id: string) {
+    if (!window.confirm("Удалить эту подпись?")) return;
+    try {
+      await invoke("delete_signature", { id });
+      if (editing?.id === id) setEditing(null);
+      await load();
+    } catch (e) { setError(String(e)); }
+  }
+  function patch(next: Partial<Signature>) { if (editing) setEditing({ ...editing, ...next }); }
+  const field = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm";
+  return (
+    <div className="mt-3 border-t border-[var(--border)] pt-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h4 className="text-sm font-medium">Подписи · {login}</h4>
+        <span className="text-[11px] text-[var(--muted)]">HTML и обычный текст, отдельные варианты для письма, ответа и пересылки</span>
+        <div className="ml-auto flex gap-1">
+          <button type="button" className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]" onClick={() => setEditing(blank(accountKey, "Полная подпись"))}><Plus size={12} />Полная</button>
+          <button type="button" className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]" onClick={() => setEditing(blank(accountKey, "Краткая подпись"))}><Plus size={12} />Краткая</button>
+        </div>
+      </div>
+      <div className="mt-2 grid grid-cols-[150px_minmax(0,1fr)] gap-3">
+        <div className="max-h-64 overflow-y-auto rounded border border-[var(--border)] p-1">
+          {items.length === 0 && <p className="p-2 text-xs text-[var(--muted)]">Подписей пока нет</p>}
+          {items.map(item => (
+            <button type="button" key={item.id} onClick={() => { setEditing(item); setNotice(""); setError(""); }} className={`mb-0.5 flex w-full items-center gap-1 rounded px-2 py-1.5 text-left text-xs ${editing?.id === item.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
+              <span className="min-w-0 flex-1 truncate">{item.name}</span>
+              {(item.isDefaultNew || item.isDefaultReply || item.isDefaultForward) && <Check size={12} className="shrink-0 text-emerald-400" />}
+            </button>
+          ))}
+        </div>
+        <div className="min-w-0">
+          {editing ? (
+            <div className="space-y-2">
+              <label className="block text-xs">Название<input className={field} value={editing.name} onChange={e => patch({ name: e.target.value })} /></label>
+              <div className="text-xs text-[var(--muted)]">HTML-содержимое (поддерживаются ссылки, контакты, изображения)</div>
+              <HtmlEditor html={editing.bodyHtml} onChange={(html, text) => patch({ bodyHtml: html, bodyText: text || htmlToText(html) })} minHeightClass="min-h-24" compact ariaLabel="Подпись HTML" />
+              <details className="text-xs text-[var(--muted)]"><summary className="cursor-pointer">Обычный текст подписи</summary><textarea rows={3} className={field + " mt-1 resize-y"} value={editing.bodyText} onChange={e => patch({ bodyText: e.target.value })} /></details>
+              <div className="text-xs text-[var(--muted)]">Предпросмотр</div>
+              <div className="max-h-32 overflow-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-sm" dangerouslySetInnerHTML={{ __html: sanitizeHtml(editing.bodyHtml) || `<span class="text-[var(--muted)]">Пустая подпись</span>` }} />
+              <div className="flex flex-wrap gap-3 text-xs">
+                <label className="flex items-center gap-1"><input type="checkbox" checked={editing.isDefaultNew} onChange={e => patch({ isDefaultNew: e.target.checked })} />Новое письмо</label>
+                <label className="flex items-center gap-1"><input type="checkbox" checked={editing.isDefaultReply} onChange={e => patch({ isDefaultReply: e.target.checked })} />Ответ</label>
+                <label className="flex items-center gap-1"><input type="checkbox" checked={editing.isDefaultForward} onChange={e => patch({ isDefaultForward: e.target.checked })} />Пересылка</label>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white disabled:opacity-50">Сохранить подпись</button>
+                {editing.id && <button type="button" onClick={() => void remove(editing.id)} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1.5 text-xs text-red-400"><Trash2 size={12} />Удалить</button>}
+              </div>
+            </div>
+          ) : <p className="text-xs text-[var(--muted)]">Выберите подпись или создайте новую</p>}
+        </div>
+      </div>
+      {notice && <p role="status" className="mt-2 text-xs text-emerald-400">{notice}</p>}
+      {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}

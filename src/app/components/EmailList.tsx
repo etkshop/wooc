@@ -4,6 +4,8 @@ import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
 import { Search, Reply, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
 import { folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
+import AdvancedSearch from "./AdvancedSearch";
+import type { Label, SearchFilters } from "./workspaceTypes";
 
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
@@ -172,6 +174,17 @@ interface EmailListProps {
   onSelect: (email: Email) => void;
   onStar: (id: number) => void;
   onUnread: (id: number) => void;
+  filters?: SearchFilters;
+  onFiltersChange?: (next: SearchFilters) => void;
+  labels?: Label[];
+  mailLabels?: Record<number, Label[]>;
+  onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
+  accounts?: { login: string; key: string }[];
+  searchNotice?: string;
+  activeLabel?: Label | null;
+  onClearLabel?: () => void;
+  selectedIds?: number[];
+  onCheck?: (id: number, checked: boolean) => void;
 }
 
 type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove">;
@@ -179,7 +192,7 @@ const syncLabels:Record<string,string>={
  queued:"В очереди",dispatch:"Синхронизация",verify:"Сверка",review:"Проверьте перемещение",
  sending:"Отправляется",uncertain:"Отправка не подтверждена",accepted:"Отправлено",append_pending:"Отправлено",synced:"Отправлено",
 };
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>}){
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,checked,onCheck}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];checked:boolean;onCheck:(id:number,checked:boolean)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onMove}=actions;
   return (
@@ -211,6 +224,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       <div className="absolute inset-y-0 left-0 w-0.5 bg-[#5271ff]" />
                     )}
 
+                    <input type="checkbox" checked={checked} onChange={e=>onCheck(email.id,e.target.checked)} onClick={e=>e.stopPropagation()} aria-label={"Выбрать письмо: "+email.subject} className={`mt-1 h-3.5 w-3.5 shrink-0 self-start accent-[var(--accent)] ${checked?"":"opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}/>
                     <div
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
                       style={{ backgroundColor: email.color }}
@@ -234,6 +248,11 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           {email.sender}
                         </span>
 
+                        {labels.slice(0, 3).map(l => (
+                          <span key={l.id} title={l.name} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full px-1.5 text-[10px] font-medium text-white" style={{ backgroundColor: l.color }}>
+                            <span className="truncate">{l.name}</span>
+                          </span>
+                        ))}
                         <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
                           {email.date}
                         </span>
@@ -304,10 +323,22 @@ export default function EmailList({
   onSelect,
   onStar,
   onUnread,
+  filters,
+  onFiltersChange,
+  labels = [],
+  mailLabels = {},
+  onToggleLabel,
+  accounts = [],
+  searchNotice,
+  activeLabel,
+  onClearLabel,
+  selectedIds = [],
+  onCheck,
 }: EmailListProps) {
   const actionsRef=useRef<RowActions>({onSelect,onStar,onUnread,onMove});
   actionsRef.current={onSelect,onStar,onUnread,onMove};
   const stableActions=useMemo<RowActions>(()=>({onSelect:e=>actionsRef.current.onSelect(e),onStar:id=>actionsRef.current.onStar(id),onUnread:id=>actionsRef.current.onUnread(id),onMove:(id,f)=>actionsRef.current.onMove(id,f)}),[]);
+  const filtering = !!search.trim() || !!filters && [filters.subject,filters.sender,filters.recipient,filters.body,filters.attachmentName,filters.attachmentType,filters.folder].some(v=>!!v?.trim()) || !!filters?.account || !!filters?.labels?.length || filters?.hasAttachment != null || filters?.unread != null || filters?.starred != null || !!filters?.dateFrom || !!filters?.dateTo;
   const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
   useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
   const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
@@ -328,7 +359,7 @@ export default function EmailList({
     const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
     return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
   },[stableActions]);
-  const searching = !!search.trim();
+  const searching = filtering;
   const viewport=useRef<HTMLDivElement>(null);
   const [scrollTop,setScrollTop]=useState(0);
   const [viewportHeight,setViewportHeight]=useState(600);
@@ -383,6 +414,7 @@ export default function EmailList({
           {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
         </h1>
 
+        {selectedIds.length>0&&<span className="mr-2 text-[11px] text-[var(--accent)]">Выбрано: {selectedIds.length} · ПКМ → метки</span>}
         <span className="text-xs tabular-nums text-[var(--muted)]">
           {emails.length}
         </span>
@@ -404,7 +436,24 @@ export default function EmailList({
           <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
             /
           </kbd>
+          {filters && onFiltersChange && (
+            <AdvancedSearch
+              filters={filters}
+              onChange={onFiltersChange}
+              labels={labels}
+              accounts={accounts}
+              folders={Array.from(new Set(folders.filter(f => !f.attributes.some(a => /noselect/i.test(a))).map(f => f.name)))}
+            />
+          )}
         </div>
+        {activeLabel && (
+          <div className="mt-1.5 flex items-center gap-1.5 text-[11px]">
+            <span className="text-[var(--muted)]">Метка:</span>
+            <span className="flex items-center gap-1 rounded-full px-2 py-0.5 text-white" style={{ background: activeLabel.color }}>{activeLabel.name}</span>
+            <button type="button" onClick={onClearLabel} className="text-[var(--muted)] underline">сбросить</button>
+          </div>
+        )}
+        {searchNotice && <p role="status" className="mt-1.5 text-[11px] text-amber-400">{searchNotice}</p>}
       </div>
 
       {/* Письма */}
@@ -422,14 +471,18 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? []} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? (()=>{})}/>;
           })}
         </div>
       </div>
 
       {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
-      {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
-        <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button><div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
+      {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-96 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
+        <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button>
+        {labels.length > 0 && <><div className="px-3 py-2 text-xs text-[var(--muted)]">Метки</div>
+        {labels.map(l => { const assigned = (mailLabels[menu.email.id] ?? []).some(x => x.id === l.id); return <button role="menuitemcheckbox" aria-checked={assigned} key={l.id} className="flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onToggleLabel?.(menu.email.id, l.id, !assigned);}}><span className="h-2.5 w-2.5 rounded-full" style={{background:l.color}}/><span className="min-w-0 flex-1 truncate">{l.name}</span>{assigned&&<span className="text-[var(--accent)]">✓</span>}</button>; })}
+        </>}
+        <div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
         {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.localFolder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">

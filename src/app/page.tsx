@@ -37,6 +37,14 @@ import type { ImapConfig } from "./components/ConnectModal";
 import SettingsModal from "./components/SettingsModal";
 import ComposeModal from "./components/ComposeModal";
 import type { Draft } from "./components/ComposeModal";
+import TemplatesModal from "./components/TemplatesModal";
+import RulesModal from "./components/RulesModal";
+import HtmlEditor from "./components/HtmlEditor";
+import RecipientInput from "./components/RecipientInput";
+import TemplatePicker, { renderTemplate } from "./components/TemplatePicker";
+import { textToHtml, sanitizeHtml } from "./components/sanitize";
+import type { Label, MailTemplate, SearchFilters, Signature } from "./components/workspaceTypes";
+import { EMPTY_SEARCH_FILTERS, activeFilterCount } from "./components/workspaceTypes";
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -54,6 +62,8 @@ const EMPTY_DRAFT: Draft = {
   bcc: "",
   subject: "",
   body: "",
+  html: "",
+  signatureContext: "new",
 };
 
 type IncomingHeader={local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
@@ -158,6 +168,35 @@ export default function MailPage() {
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [filters, setFilters] = useState<SearchFilters>({ ...EMPTY_SEARCH_FILTERS, labels: [] });
+  const [labels, setLabels] = useState<Label[]>([]);
+  const [mailLabels, setMailLabels] = useState<Record<number, Label[]>>({});
+  const [activeLabelId, setActiveLabelId] = useState<number | null>(null);
+  const [templates, setTemplates] = useState<MailTemplate[]>([]);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [searchNotice, setSearchNotice] = useState("");
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [labelsVersion, setLabelsVersion] = useState(0);
+  const [folderRefresh, setFolderRefresh] = useState(0);
+  const loadLabels = useCallback(async () => {
+    try { setLabels(await invoke<Label[]>("list_labels")); } catch { /* cache may not be migrated yet */ }
+  }, []);
+  const loadTemplates = useCallback(async () => {
+    try { setTemplates(await invoke<MailTemplate[]>("list_templates")); } catch { /* ignore */ }
+  }, []);
+  useEffect(() => {
+    void loadLabels();
+    void loadTemplates();
+    let disposed = false;
+    const offs: (() => void)[] = [];
+    const bind = (event: string, handler: () => void) => {
+      void listen(event, () => { if (!disposed) handler(); }).then(off => { if (disposed) off(); else offs.push(off); }).catch(console.error);
+    };
+    bind("labels-changed", () => { void loadLabels(); setLabelsVersion(v => v + 1); });
+    bind("folders-changed", () => setFolderRefresh(v => v + 1));
+    return () => { disposed = true; offs.forEach(off => off()); };
+  }, [loadLabels, loadTemplates]);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [initialDraft, setInitialDraft] =
@@ -208,8 +247,8 @@ export default function MailPage() {
         }));
         if(cancelled)return;
         setRemoteFolders(cached.flat());
-        const drafts=await invoke<{id:string;updated_at:number;account_key:string|null;draft:{to:string[];cc:string[];bcc:string[];subject:string;body:string;in_reply_to?:string;references?:string;attachments?:Draft['attachments']};operation_id:string|null}[]>("list_outgoing_drafts");
-        if(!cancelled)setEmails(old=>[...old.filter(e=>!e.localDraft),...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,inReplyTo:d.draft.in_reply_to,references:d.draft.references,attachments:d.draft.attachments},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
+        const drafts=await invoke<{id:string;updated_at:number;account_key:string|null;draft:{to:string[];cc:string[];bcc:string[];subject:string;body:string;html?:string|null;signature_id?:string|null;in_reply_to?:string;references?:string;attachments?:Draft['attachments']};operation_id:string|null}[]>("list_outgoing_drafts");
+        if(!cancelled)setEmails(old=>[...old.filter(e=>!e.localDraft),...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,html:d.draft.html??undefined,signatureId:d.draft.signature_id===null||d.draft.signature_id===undefined?undefined:d.draft.signature_id,inReplyTo:d.draft.in_reply_to,references:d.draft.references,attachments:d.draft.attachments},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
         setInitializing(false);
         // Start retrying listeners even if the network is down at launch.
         setAccounts(saved.filter(a=>a.password));
@@ -321,11 +360,18 @@ export default function MailPage() {
     void invoke("prioritize_mail_folder",{...job.config,folder:name,token:job.token}).catch(console.error);
     return ()=>{void invoke("clear_priority_mail_folder").catch(console.error);};
   },[priorityKey,connected,syncListenerReady,accounts,remoteFolders]);
-  const searchQuery=debouncedSearch.trim();
-  const pageEnabled=!!searchQuery||!!pageTarget&&!search.trim();
-  const pageKey=JSON.stringify([pageEnabled,searchQuery,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
+  const filtersActive=activeFilterCount(filters)>0||!!debouncedSearch.trim()||!!(filters.query??"").trim();
+  const searchQuery=debouncedSearch.trim()||(filters.query??"").trim();
+  const pageEnabled=filtersActive||!!pageTarget&&!search.trim();
+  const pageKey=JSON.stringify([pageEnabled,searchQuery,filters,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login,folderRefresh]);
   const pages=useMailPages<PageEntry,PageCursor>(pageKey,async cursor=>{
-    if(searchQuery)return invoke<import("./mailPages").Page<PageEntry,InboxCursor>>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,cursor,limit:100});
+    if(filtersActive){
+      const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters,cursor,limit:100});
+      const missing=result.unindexed_bodies??0;
+      setSearchNotice(missing>0?`Тексты писем ещё не загружены локально (${missing} шт.): поиск по содержимому и вложениям может быть неполным.`:"");
+      return {items:result.items,next_cursor:result.next_cursor};
+    }
+    setSearchNotice("");
     if(!pageEnabled||!pageTarget||!savedAccounts.length)return {items:[],next_cursor:null};
     if(pageTarget.kind==="all")return fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
     const result=await fetchFolderPage<IncomingHeader>(pageTarget.owner,pageTarget.name,cursor as FolderCursor|null);
@@ -343,7 +389,7 @@ export default function MailPage() {
       }
       revisions.current.set(payload.local_id,payload.revision);
       const name=payload.local_folder;
-      const include=searchQuery?null:pageTarget?.kind==="all"?name.toUpperCase()==="INBOX":
+      const include=filtersActive?null:pageTarget?.kind==="all"?name.toUpperCase()==="INBOX":
         pageTarget?.owner.login===owner.login&&pageTarget?.name===name;
       const row={login:owner.login,header:payload};
       if(payload.outgoing_id){
@@ -407,6 +453,10 @@ export default function MailPage() {
   },[pages.items]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(r=>r.header.local_id)),[pages.items]);
   const filteredEmails = useMemo(() => {
+    const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
+    if(filtersActive){
+      return emails.filter(e=>pageLocations.has(e.id)).sort((a,b)=>timestamp(b)-timestamp(a)||(b.remote?.uid??0)-(a.remote?.uid??0));
+    }
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
@@ -425,14 +475,21 @@ export default function MailPage() {
           value.toLowerCase().includes(query)
         );
       })
-      .sort((a, b) => {
+      .sort((a, b) => timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0));
+  }, [emails, folder, debouncedSearch, session, pageLocations, remoteFolders, filtersActive]);
 
-        const timestamp=(e:Email)=>e.timestamp ?? (!e.remote && e.id>0 ? e.id : 0);
-        return timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0);
-      });
-  }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
-
-  const visibleEmails=useMemo(()=>filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations]);
+  const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations,filtersActive]);
+  const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
+  const labelIdsSig = useMemo(()=>visibleEmails.filter(e=>e.id>0).slice(0,400).map(e=>e.id).join(","),[visibleEmails]);
+  useEffect(()=>{
+    if(!labelIdsSig){setMailLabels({});return;}
+    let active=true;
+    const ids=labelIdsSig.split(",").map(Number);
+    void invoke<{mail_id:number;labels:Label[]}[]>("labels_for_mails",{mailIds:ids}).then(rows=>{
+      if(active)setMailLabels(Object.fromEntries(rows.map(r=>[r.mail_id,r.labels])));
+    }).catch(()=>{});
+    return ()=>{active=false;};
+  },[labelIdsSig, labelsVersion]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -634,6 +691,68 @@ export default function MailPage() {
     }catch(error){window.alert("Перемещение не сохранено: "+String(error));}
   },[emails,savedAccounts,remoteFolders]);
 
+  async function handleToggleLabel(mailId:number,labelId:number,add:boolean){
+    const mailIds=selectedIds.length>1&&selectedIds.includes(mailId)?selectedIds:[mailId];
+    try{
+      await invoke("set_mail_labels",{mailIds,add:add?[labelId]:[],remove:add?[]:[labelId]});
+      setLabelsVersion(v=>v+1);
+    }catch(e){window.alert("Не удалось изменить метки: "+String(e));}
+  }
+  async function createLabel(name:string,color:string){
+    const created=await invoke<Label>("save_label",{name,color});
+    await loadLabels();
+    return created;
+  }
+  async function updateLabel(label:Label){
+    await invoke("save_label",{id:label.id,name:label.name,color:label.color});
+    await loadLabels();
+  }
+  function selectLabel(label:Label|null){
+    setActiveLabelId(label?.id??null);
+    setFilters(prev=>({...prev,labels:label?[label.id]:[]}));
+    setSearch("");
+    setDebouncedSearch("");
+    setSelectedId(null);
+  }
+  function handleFiltersChange(next:SearchFilters){
+    setFilters(next);
+    const nextQuery=next.query??"";
+    if(nextQuery!==search){setSearch(nextQuery);}
+    const labelList=next.labels??[];
+    if(labelList.length!==1||labelList[0]!==activeLabelId)setActiveLabelId(null);
+  }
+  async function reloadFolders(acct:ImapConfig){
+    const items=await invoke<RemoteFolder[]>("list_folders",{host:acct.host,port:acct.port,login:acct.login,password:acct.password});
+    setRemoteFolders(old=>[...old.filter(f=>f.account!==acct.login),...items.map(f=>({...f,account:acct.login}))]);
+    setFolderRefresh(v=>v+1);
+  }
+  async function createFolder(accountLogin:string,parent:string,name:string,delimiter:string){
+    const acct=savedAccounts.find(a=>a.login===accountLogin);
+    if(!acct?.password)throw Error("Пароль аккаунта недоступен. Переподключите аккаунт в настройках.");
+    await invoke("create_imap_folder",{host:acct.host,port:acct.port,login:acct.login,password:acct.password,parent,delimiter,name});
+    await reloadFolders(acct);
+  }
+  async function renameFolder(accountLogin:string,oldName:string,newName:string,delimiter:string){
+    const acct=savedAccounts.find(a=>a.login===accountLogin);
+    if(!acct?.password)throw Error("Пароль аккаунта недоступен. Переподключите аккаунт в настройках.");
+    await invoke("rename_imap_folder",{host:acct.host,port:acct.port,login:acct.login,password:acct.password,delimiter,oldName,newName});
+    await reloadFolders(acct);
+    const prefix=oldName+delimiter;
+    const nextFolder=(value?:string)=>!value?undefined:value===oldName?newName:value.startsWith(prefix)?newName+value.slice(oldName.length):undefined;
+    setEmails(old=>old.map(e=>{
+      if(e.account!==accountLogin)return e;
+      const next=nextFolder(e.localFolder??e.remote?.folder);
+      if(!next)return e;
+      const folderKey=next.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([accountLogin,next])}` as Folder;
+      return {...e,localFolder:next,folder:folderKey,remote:e.remote?{...e.remote,folder:next}:undefined};
+    }));
+    if(folder.startsWith("mailbox:")){
+      const [login,current]=JSON.parse(folder.slice(8)) as [string,string];
+      const next=login===accountLogin?nextFolder(current):undefined;
+      if(next)setFolder(`mailbox:${JSON.stringify([login,next])}`);
+    }
+    setFolderRefresh(v=>v+1);
+  }
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
     if(nextFolder.startsWith("account:") || nextFolder.startsWith("mailbox:")) {
@@ -642,8 +761,12 @@ export default function MailPage() {
     }
     setFolder(nextFolder);
     setSelectedId(null);
+    setSelectedIds([]);
     setSearch("");
     setDebouncedSearch("");
+    setFilters({...EMPTY_SEARCH_FILTERS,labels:[]});
+    setActiveLabelId(null);
+    setSearchNotice("");
   }
 
   async function handleConnected(nextConfig:ImapConfig, rememberPassword:boolean){
@@ -672,6 +795,23 @@ export default function MailPage() {
   const [inlineSaveStatus,setInlineSaveStatus]=useState("");
   const [inlineOperations,setInlineOperations]=useState<Record<number,string>>({});
   const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
+  const [inlineSignatures,setInlineSignatures]=useState<Signature[]>([]);
+  const [inlineSignaturesFor,setInlineSignaturesFor]=useState("");
+  useEffect(()=>{
+    setInlineSignatures([]);setInlineSignaturesFor("");
+    if(!inlineAccount)return;
+    let active=true;
+    void invoke<Signature[]>("list_signatures",{account:"smtp:"+inlineAccount}).then(rows=>{if(active){setInlineSignatures(rows);setInlineSignaturesFor(inlineAccount);}}).catch(()=>{if(active){setInlineSignatures([]);setInlineSignaturesFor(inlineAccount);}});
+    return ()=>{active=false;};
+  },[inlineAccount]);
+  useEffect(()=>{
+    if(selectedId===null||!inlineAccount||inlineSignaturesFor!==inlineAccount)return;
+    const draft=inlineReplies[selectedId];
+    if(!draft||draft.signatureId!==undefined)return;
+    const ctx=draft.signatureContext??"reply";
+    const chosen=inlineSignatures.find(s=>ctx==="reply"?s.isDefaultReply:ctx==="forward"?s.isDefaultForward:s.isDefaultNew);
+    setInlineReplies(old=>old[selectedId]&&old[selectedId].signatureId===undefined?{...old,[selectedId]:{...old[selectedId],signatureId:chosen?.id??""}}:old);
+  },[selectedId,inlineReplies,inlineAccount,inlineSignatures,inlineSignaturesFor]);
   async function markReplyAccepted(email:Email){
     const owner=accounts.find(a=>a.login===email.account);
     if(!owner||!email.remote)return;
@@ -701,7 +841,7 @@ export default function MailPage() {
       await inlineQueue.current.catch(()=>{});
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
       const references=[email.references,email.messageId].filter(Boolean).join(" ");
-      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:email.messageId??null,references:references||null}});
+      const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+inlineAccount,operationId,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,html:draft.html??textToHtml(draft.body),signature_id:draft.signatureId===undefined?null:draft.signatureId,in_reply_to:email.messageId??null,references:references||null}});
       const status=submission.status;
       setInlineOperations(old=>({...old,[email.id]:submission.operation_id}));
       setInlineStatuses(old=>({...old,[email.id]:status}));
@@ -727,18 +867,22 @@ export default function MailPage() {
     const outgoing=own.has(email.address.trim().toLowerCase());
     const primary=unique(outgoing?(email.to??[]):email.replyTo?.length?email.replyTo:[email.address]);
     const copies=mode==="all"?unique([...(email.to??[]),...(email.cc??[])]).filter(v=>!primary.some(p=>p.toLowerCase()===v.toLowerCase())):[];
-    const draft:Draft={id:crypto.randomUUID(),inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),to:forward?"":primary.join(", "),cc:forward?"":copies.join(", "),bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:""};
+    const owner=accounts.find(a=>a.login===email.account);
+    const accountKey=owner?`smtp:${JSON.stringify([owner.host,owner.port,owner.login])}`:undefined;
+    const draft:Draft={id:crypto.randomUUID(),accountKey,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),to:forward?"":primary.join(", "),cc:forward?"":copies.join(", "),bcc:"",subject:`${forward?"Fwd:":"Re:"} ${email.subject.replace(/^(?:(?:Re|Fwd):\s*)+/i,"").trim()}`,body:"",html:"",signatureContext:forward?"forward":"reply"};
     if(mode==="reply"&&email.id===selectedId){
       setInlineReplies(old=>old[email.id]?old:{...old,[email.id]:draft});
       setInlineError("");
       setInlineStatuses(old=>{const next={...old};if(!inlineOperations[email.id])delete next[email.id];return next;});
     }else{
-      setInitialDraft({...draft,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),body:"\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n")});
+      const quoted="\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n");
+      setInitialDraft({...draft,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),body:quoted,html:textToHtml(quoted)});
       setComposeOpen(true);
     }
   },[selectedId,accounts,inlineOperations]);
   const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
   const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
+  const updateInlineBody=(html:string,text:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId],html,body:text}}));};
   const closeInline=(id:number)=>setInlineReplies(old=>{const next={...old};delete next[id];return next;});
 
   function persistInline(draft:Draft){
@@ -797,7 +941,7 @@ export default function MailPage() {
     };
 
     const split=(value:string)=>value.split(/[;,]/).map(v=>v.trim()).filter(Boolean);
-    await invoke("save_outgoing_draft",{id:storedDraft.id,accountKey:draft.accountKey??null,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
+    await invoke("save_outgoing_draft",{id:storedDraft.id,accountKey:draft.accountKey??null,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,html:draft.html??null,signature_id:draft.signatureId===undefined?null:draft.signatureId,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
     setEmails((previous) => [newEmail, ...previous.filter(e=>e.localDraft?.id!==storedDraft.id)]);
     if(stay)return;
     setComposeOpen(false);
@@ -1009,6 +1153,15 @@ export default function MailPage() {
                   collapsed={workspaceFocus||collapsed}
                   onExpandWorkspace={()=>{setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
+                  labels={labels}
+                  activeLabelId={activeLabelId}
+                  onLabelSelect={selectLabel}
+                  onCreateLabel={createLabel}
+                  onUpdateLabel={updateLabel}
+                  onCreateFolder={createFolder}
+                  onRenameFolder={renameFolder}
+                  onOpenTemplates={()=>setTemplatesOpen(true)}
+                  onOpenRules={()=>setRulesOpen(true)}
                 />
               </Panel>
 
@@ -1040,6 +1193,17 @@ export default function MailPage() {
                   onSearch={setSearch}
                   onSelect={handleSelect}
                   onStar={handleStar} onUnread={handleUnread}
+                  filters={filters}
+                  onFiltersChange={handleFiltersChange}
+                  labels={labels}
+                  mailLabels={mailLabels}
+                  onToggleLabel={handleToggleLabel}
+                  accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
+                  searchNotice={searchNotice}
+                  activeLabel={activeLabel}
+                  onClearLabel={()=>selectLabel(null)}
+                  selectedIds={selectedIds}
+                  onCheck={(id,checked)=>setSelectedIds(old=>checked?Array.from(new Set([...old,id])):old.filter(v=>v!==id))}
                 />
                 </div><button className="p-2 text-xs text-[var(--muted)] hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
               </Panel>
@@ -1068,14 +1232,21 @@ export default function MailPage() {
                   onStar={handleStar} onUnread={handleUnread}
                   onMove={handleMove}
                   onReply={handleReply}
+                  labels={labels}
+                  mailLabels={selectedEmail?mailLabels[selectedEmail.id]??[]:[]}
+                  onToggleLabel={handleToggleLabel}
                 />
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
                   {inlineStatuses[selectedEmail.id]&&<div className="mb-2 text-xs" role="status">{["accepted","synced"].includes(inlineStatuses[selectedEmail.id])?"Письмо принято сервером":["queued","sending"].includes(inlineStatuses[selectedEmail.id])?"Отправляется":"Результат отправки не подтверждён. Не отправляйте повторно."}<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button></div>}{!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
-                    <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--accent)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,true)}>Развернуть</button></div>
-                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>updateInline("accountKey",e.target.value?"smtp:"+e.target.value:"")}><option value="">Выберите аккаунт</option>{savedAccounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
-                    <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/>
-                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--muted)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>Закрыть</button><span className="text-xs text-[var(--muted)]">{inlineSaveStatus||"Локальный черновик"}</span></div>
+                    <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><RecipientInput id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={value=>updateInline("to",value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--accent)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,true)}>Развернуть</button></div>
+                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>setInlineReplies(old=>selectedId===null?old:{...old,[selectedId]:{...old[selectedId],accountKey:e.target.value?"smtp:"+e.target.value:"",signatureId:undefined}})}><option value="">Выберите аккаунт</option>{savedAccounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <TemplatePicker templates={templates} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} compact onManage={()=>setTemplatesOpen(true)} vars={{recipient_name:(()=>{const first=inlineDraft.to.split(/[;,]/)[0]?.trim()??"";const m=first.match(/^([^<]+)<[^>]+>$/);return m?m[1].trim():undefined;})(),recipient_email:inlineDraft.to.split(/[;,]/)[0]?.trim()||undefined,sender_name:undefined,organization:undefined,current_date:new Date().toLocaleDateString("ru-RU")}} onInsert={(t,html,text,subject)=>{if(inlineDraft.body.trim()&&!window.confirm("Заменить уже написанный текст шаблоном «"+t.name+"»?"))return;if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId],html:sanitizeHtml(html)||textToHtml(text),body:text,subject:subject&&(!old[selectedId].subject.trim()||window.confirm("Заменить тему письма темой шаблона?"))?subject:old[selectedId].subject}}));}}/>
+                      {inlineSignatures.length>0&&<select aria-label="Подпись ответа" disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="h-7 max-w-48 rounded border border-[var(--border)] bg-[var(--input)] px-1 text-xs text-[var(--text)]" value={inlineDraft.signatureId??""} onChange={e=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId],signatureId:e.target.value}}));}}><option value="">Без подписи</option>{inlineSignatures.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select>}
+                    </div>
+                    <HtmlEditor html={inlineDraft.html??textToHtml(inlineDraft.body)} onChange={updateInlineBody} placeholder="Напишите ответ…" minHeightClass="min-h-24" ariaLabel="Текст ответа" disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/>
+                    <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||(!inlineDraft.body.trim()&&!sanitizeHtml(inlineDraft.html??"").replace(/<[^>]*>/g,"").trim())} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||(!inlineDraft.body.trim()&&!inlineDraft.html?.trim())} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--muted)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>Закрыть</button><span className="text-xs text-[var(--muted)]">{inlineSaveStatus||"Локальный черновик"}</span></div>
                     {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
                   </div>}
                 </div>}
@@ -1109,7 +1280,12 @@ export default function MailPage() {
         onSave={handleSaveDraft}
         onAccepted={draft=>{void refreshLocalSent();if(!draft.inReplyTo)return;const original=emails.find(e=>e.messageId===draft.inReplyTo&&e.remote);if(original)void markReplyAccepted(original);}}
         onSubmitted={id=>{setEmails(old=>old.filter(e=>e.localDraft?.id!==id));}}
+        templates={templates}
+        onManageTemplates={()=>{setTemplatesOpen(true);}}
+        onReloadTemplates={()=>{void loadTemplates();}}
       />
+      <TemplatesModal open={templatesOpen} onClose={()=>{setTemplatesOpen(false);void loadTemplates();}}/>
+      <RulesModal open={rulesOpen} onClose={()=>setRulesOpen(false)} labels={labels} folders={Array.from(new Set(remoteFolders.filter(f=>!f.attributes.some(a=>/noselect|trash/i.test(a))).map(f=>f.name)))} selectedIds={selectedIds} onChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}}/>
     </main>
   );
 }

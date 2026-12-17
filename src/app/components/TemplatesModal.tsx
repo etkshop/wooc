@@ -1,0 +1,104 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { X, Plus, Star, Trash2, Search } from "lucide-react";
+import type { MailTemplate } from "./workspaceTypes";
+import HtmlEditor from "./HtmlEditor";
+import { htmlToText, sanitizeHtml } from "./sanitize";
+
+function blank(): MailTemplate {
+  return { id: "", name: "", subject: "", bodyText: "", bodyHtml: "", category: "", favorite: false };
+}
+
+export default function TemplatesModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [items, setItems] = useState<MailTemplate[]>([]);
+  const [editing, setEditing] = useState<MailTemplate | null>(null);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    try { setItems(await invoke<MailTemplate[]>("list_templates")); } catch (e) { setError(String(e)); }
+  }
+  useEffect(() => { if (open) { void load(); setError(""); setNotice(""); } }, [open]);
+  const categories = useMemo(() => Array.from(new Set(items.map(i => i.category).filter(Boolean))), [items]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter(t => {
+      if (category && t.category !== category) return false;
+      if (!q) return true;
+      return [t.name, t.category, t.subject, t.bodyText].some(v => v.toLowerCase().includes(q));
+    });
+  }, [items, query, category]);
+
+  async function save() {
+    if (!editing) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const saved = await invoke<MailTemplate>("save_template", { template: { ...editing, bodyText: editing.bodyText || htmlToText(editing.bodyHtml) } });
+      setEditing(saved); setNotice("Шаблон сохранён"); await load();
+    } catch (e) { setError(String(e)); } finally { setBusy(false); }
+  }
+  function patch(next: Partial<MailTemplate>) { if (editing) setEditing({ ...editing, ...next }); }
+  const field = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm";
+  if (!open) return null;
+  return (
+    <dialog open className="fixed inset-0 z-[80] m-auto flex h-[min(720px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
+      <header className="flex items-center gap-3 border-b border-[var(--border)] px-4 py-3">
+        <span className="font-semibold">Шаблоны и быстрые ответы</span>
+        <span className="text-xs text-[var(--muted)]">Переменные: {"{{recipient_name}}"}, {"{{sender_name}}"}, {"{{organization}}"}, {"{{current_date}}"}</span>
+        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
+      </header>
+      <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)]">
+        <div className="flex min-h-0 flex-col border-r border-[var(--border)] p-3">
+          <button type="button" onClick={() => { setEditing(blank()); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white"><Plus size={13} />Новый шаблон</button>
+          <div className="mb-2 flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2">
+            <Search size={13} className="text-[var(--muted)]" />
+            <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Поиск шаблонов…" className="h-7 min-w-0 flex-1 bg-transparent text-xs" />
+          </div>
+          <div className="mb-2 flex flex-wrap gap-1">
+            <button type="button" onClick={() => setCategory("")} className={`rounded px-1.5 py-0.5 text-[11px] ${!category ? "bg-[var(--selected)]" : "text-[var(--muted)]"}`}>Все</button>
+            {categories.map(c => <button type="button" key={c} onClick={() => setCategory(c)} className={`rounded px-1.5 py-0.5 text-[11px] ${category === c ? "bg-[var(--selected)]" : "text-[var(--muted)]"}`}>{c}</button>)}
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {filtered.map(t => (
+              <div key={t.id} className={`mb-0.5 flex items-center gap-1 rounded px-1 ${editing?.id === t.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
+                <button type="button" className="min-w-0 flex-1 py-1.5 text-left text-xs" onClick={() => { setEditing({ ...t }); setNotice(""); setError(""); }}>
+                  <span className="block truncate">{t.favorite ? "★ " : ""}{t.name}</span>
+                  <span className="block truncate text-[10px] text-[var(--muted)]">{t.category || "Без категории"}{t.subject ? ` · ${t.subject}` : ""}</span>
+                </button>
+                <button type="button" title={t.favorite ? "Убрать из избранного" : "В избранное"} onClick={async () => { await invoke("save_template", { template: { ...t, favorite: !t.favorite } }); await load(); }} className={`p-1 ${t.favorite ? "text-amber-400" : "text-[var(--muted)]"}`}><Star size={12} fill={t.favorite ? "currentColor" : "none"} /></button>
+              </div>
+            ))}
+            {filtered.length === 0 && <p className="p-3 text-center text-xs text-[var(--muted)]">Шаблонов нет</p>}
+          </div>
+        </div>
+        <div className="min-h-0 overflow-y-auto p-4">
+          {editing ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-xs">Название<input className={field} value={editing.name} onChange={e => patch({ name: e.target.value })} /></label>
+                <label className="text-xs">Категория<input className={field} list="template-categories" value={editing.category} onChange={e => patch({ category: e.target.value })} placeholder="Например, Быстрый ответ" /><datalist id="template-categories">{categories.map(c => <option key={c} value={c} />)}</datalist></label>
+              </div>
+              <label className="block text-xs">Тема (необязательно)<input className={field} value={editing.subject} onChange={e => patch({ subject: e.target.value })} /></label>
+              <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={editing.favorite} onChange={e => patch({ favorite: e.target.checked })} />Избранный шаблон</label>
+              <div className="text-xs text-[var(--muted)]">Содержимое</div>
+              <HtmlEditor html={editing.bodyHtml} onChange={(html, text) => patch({ bodyHtml: html, bodyText: text })} minHeightClass="min-h-40" ariaLabel="Содержимое шаблона" />
+              <details className="text-xs text-[var(--muted)]"><summary className="cursor-pointer">Обычный текст</summary><textarea rows={4} className={field + " mt-1 resize-y"} value={editing.bodyText} onChange={e => patch({ bodyText: e.target.value })} /></details>
+              <div className="text-xs text-[var(--muted)]">Предпросмотр</div>
+              <div className="max-h-40 overflow-auto rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-sm" dangerouslySetInnerHTML={{ __html: sanitizeHtml(editing.bodyHtml) || "<span class='text-[var(--muted)]'>Пусто</span>" }} />
+              <div className="flex gap-2">
+                <button type="button" disabled={busy || !editing.name.trim()} onClick={() => void save()} className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white disabled:opacity-50">{busy ? "Сохранение…" : "Сохранить шаблон"}</button>
+                {notice && <span role="status" className="text-xs text-emerald-400">{notice}</span>}
+              </div>
+            </div>
+          ) : <p className="text-sm text-[var(--muted)]">Выберите шаблон или создайте новый. Шаблон вставляется только по явному действию и никогда не отправляется автоматически.</p>}
+          {error && <p role="alert" className="mt-2 text-xs text-red-400">{error}</p>}
+        </div>
+      </div>
+    </dialog>
+  );
+}
