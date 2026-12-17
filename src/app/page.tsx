@@ -430,6 +430,8 @@ export default function MailPage() {
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
   },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
   const [optimisticMoves,setOptimisticMoves]=useState<Record<number,{email:Email;target:string;confirmed:boolean}>>({});
+  const moveKey=(email:Email)=>JSON.stringify([email.account,email.remote?.folder,email.remote?.validity,email.remote?.uid]);
+  useEffect(()=>{let disposed=false;void invoke<{email:Email;target:string;confirmed:boolean}[]>("local_mail_moves").then(rows=>{if(disposed)return;setOptimisticMoves(old=>{const next={...old};for(const row of rows){if(Object.values(next).some(m=>moveKey(m.email)===moveKey(row.email)))continue;const id=--nextId.current;next[id]={...row,email:{...row.email,id}};}return next;});}).catch(console.error);return()=>{disposed=true;};},[]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -457,7 +459,7 @@ export default function MailPage() {
       });
   }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
 
-  const visibleEmails=filteredEmails.filter(e=>{if(optimisticMoves[e.id])return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
+  const visibleEmails=filteredEmails.filter(e=>{if(e.remote&&Object.values(optimisticMoves).some(m=>moveKey(m.email)===moveKey(e)))return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
 
   // Match only a destination actually visible in the current SQLite page.
   const destinationVisible=(m:{email:Email;target:string})=>!!m.email.messageId&&visibleEmails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId);
@@ -468,7 +470,8 @@ export default function MailPage() {
     const matches=folder===destination||(inbox&&(folder==="all-inbox"||folder===`account:${email.account}`||(folder==="inbox"&&session?.login===email.account)))||(pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target);
     return !searchQuery&&matches&&!destinationVisible(m);
   }).map(({email,target})=>({...email,folder:target.toUpperCase()==="INBOX"?"inbox" as const:`mailbox:${JSON.stringify([email.account,target])}` as Folder,remote:undefined,subject:email.subject+" · Перемещение"}));
-  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(m.confirmed&&destinationVisible(m)){delete next[Number(id)];changed=true;}}return changed?next:old;});});
+  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(destinationVisible(m)){delete next[Number(id)];changed=true;}}return changed?next:old;});});
+  useEffect(()=>{for(const m of Object.values(optimisticMoves)){if(destinationVisible(m))void invoke("clear_local_mail_move",{key:moveKey(m.email)}).catch(console.error);}},[optimisticMoves,visibleEmails]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -663,12 +666,13 @@ export default function MailPage() {
     setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
     setSelectedId(old=>old===id?null:old);
     try{
+      await invoke("stage_mail_move",{key:moveKey(email),payload:JSON.stringify({email,target,confirmed:false})});
       await invoke("move_mail",{...owner,...email.remote,target});
       setOptimisticMoves(old=>old[id]?{...old,[id]:{...old[id],confirmed:true}}:old);
       setEmails(old=>old.filter(e=>e.id!==id));
       setSelectedId(old=>old===id?null:old);
       reloadPages();
-    }catch(e){setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});reloadPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
+    }catch(e){void invoke("clear_local_mail_move",{key:moveKey(email)}).catch(console.error);setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});reloadPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
   },[emails,accounts,remoteFolders,reloadPages,optimisticMoves]);
 
   function handleFolderChange(nextFolder: Folder) {
