@@ -422,7 +422,8 @@ export default function MailPage() {
       if(!searchQuery&&pageTarget&&(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name))return;
       if(disposed)return;
       if(timer!==undefined){if(!urgent)return;window.clearTimeout(timer);}
-      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},urgent?250:10000);
+      // Coalesce bursts without holding newly indexed mail for ten seconds.
+      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},urgent?250:500);
     };
     void listen<{account:string;folder:string}>("new-email",event=>schedule(event)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     void listen<{account:string;folder:string}>("mail-locations-changed",event=>schedule(event,true)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
