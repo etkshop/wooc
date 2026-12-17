@@ -82,3 +82,10 @@
 4. Довести документный pipeline и перейти к этапам 5–8 по мере готовности.
 
 Состояние и ограничения: [PROJECT.md](PROJECT.md). Исторический технический план: [docs/stage-3-plan.md](docs/stage-3-plan.md).
+
+## Актуальный CI baseline 2026-12-17
+
+- [x] Исправлены TS ошибки `local-sent` и несогласованность Cargo.lock.
+- [x] **Проверено macOS CI** на [`4a18da49`](https://github.com/etkshop/wooc/commit/4a18da49bb55152a701266e4a56fc73a95ed845e), workflow [49979437048](https://github.com/etkshop/wooc/actions/runs/49979437048): TS, Rust check/test, Next production build и Rust release build — success.
+- [ ] Повторить CI после изменений сверх проверенного SHA.
+- [ ] Ручной IMAP/SMTP regression smoke (mail.ru и Jino), проверка миграции старой БД, целостности и UI на macOS. До этого стадия 3 не принята пользователем.
