@@ -87,3 +87,7 @@ npm run tauri dev
 
 **Важно:** при локальном изменении `src-tauri/Cargo.lock` сначала сохранить/сравнить diff, не выполнять `git reset --hard` и не затирать пользовательские изменения.  
 См. также [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [docs/stage-3-plan.md](docs/stage-3-plan.md).
+
+## Результат исправления CI — 2026-12-17
+
+Коммит [`4a18da49`](https://github.com/etkshop/wooc/commit/4a18da49bb55152a701266e4a56fc73a95ed845e): исправлены тип `local-sent` в `Sidebar.tsx` и рассогласование `Cargo.lock`/`Cargo.toml` (удалён устаревший `tauri-plugin-log`, внесён точно установленный Cargo resolver diff). Workflow [49979437048](https://github.com/etkshop/wooc/actions/runs/49979437048) **success** на `4a18da49`: `npx tsc --noEmit`, `cargo check --locked`, `cargo test --lib --locked`, `npm run build`, `cargo build --release --locked` успешно. Это статическая/сборочная проверка на macOS CI, **не** E2E-проверка реальных почтовых серверов или миграции пользовательской базы. Указанный ранее CI failure относится к исходному HEAD и устранён на этом проверенном коммите. Любой последующий коммит документации или кода требует собственной проверки CI для нового HEAD.
