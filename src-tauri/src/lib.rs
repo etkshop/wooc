@@ -38,6 +38,29 @@ struct OutgoingOperationSummary {
     recipient:String,
 }
 #[tauri::command(async)]
+fn local_sent_messages(app_handle:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
+    use mailparse::MailHeaderMap;
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations WHERE status IN ('accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,Vec<u8>>(4)?))).map_err(|e|e.to_string())?;
+    let mut result=Vec::new();
+    for row in rows{
+        let (id,key,date,status,raw)=row.map_err(|e|e.to_string())?;
+        let Ok((_,_,login))=serde_json::from_str::<(String,u16,String)>(key.strip_prefix("smtp:").unwrap_or("")) else {continue;};
+        let Ok(mail)=mailparse::parse_mail(&raw) else {continue;};
+        let header=|name:&str|mail.headers.get_first_value(name).unwrap_or_default();
+        let body=if mail.subparts.is_empty(){mail.get_body().unwrap_or_default()}else{mail.subparts.iter().find(|p|p.ctype.mimetype=="text/plain").and_then(|p|p.get_body().ok()).unwrap_or_default()};
+        let message_id=header("Message-ID");
+        if message_id.is_empty(){continue;}
+        let account=key.strip_prefix("smtp:").unwrap_or("");
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND json_extract(payload,'$.message_id')=?2)",params![account,message_id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if exists{continue;}
+        result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body}));
+    }
+    Ok(result)
+}
+
+#[tauri::command(async)]
 fn list_outgoing_operations(app_handle:tauri::AppHandle)->Result<Vec<OutgoingOperationSummary>,String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT operation_id,account_key,status,created_at,error,raw FROM outgoing_operations ORDER BY created_at DESC,operation_id LIMIT 500").map_err(|e|e.to_string())?;
