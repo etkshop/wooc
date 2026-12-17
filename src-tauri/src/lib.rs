@@ -54,7 +54,7 @@ fn local_sent_messages(app_handle:tauri::AppHandle)->Result<Vec<serde_json::Valu
         if message_id.is_empty(){continue;}
         let account=key.strip_prefix("smtp:").unwrap_or("");
         let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM headers WHERE account=?1 AND json_extract(payload,'$.message_id')=?2)",params![account,message_id],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if exists{continue;}
+        if exists && status=="synced"{continue;}
         result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body}));
     }
     Ok(result)
@@ -221,7 +221,11 @@ async fn reconcile_sent_message(operation_id:String, app_handle:tauri::AppHandle
                 db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
             };
             if claimed {
-                session.append(&sent[0],Some("\\Seen"),None,&raw).await.map_err(|e|e.to_string())?;
+                if let Err(e)=session.append(&sent[0],Some("(\\Seen)"),None,&raw).await {
+                    let db=open_cache(&path)?;
+                    db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1",params![operation_id,e.to_string()]).map_err(|e|e.to_string())?;
+                    return Err(e.to_string());
+                }
                 let _=session.logout().await;
                 return Ok::<bool,String>(true);
             }
