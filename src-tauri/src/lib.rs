@@ -574,10 +574,12 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                         let mut pending:Vec<u32>=ids.difference(&known).copied().collect();
                         pending.sort_unstable_by(|a,b|b.cmp(a));
                         pending.truncate(10);
-                        for uid in pending {
-                            let mut stream=session.uid_fetch(uid.to_string(),"(UID ENVELOPE FLAGS)").await.map_err(|e|e.to_string())?;
+                        if !pending.is_empty() {
+                            let sequence=pending.iter().map(|uid|uid.to_string()).collect::<Vec<_>>().join(",");
+                            let mut stream=session.uid_fetch(sequence,"(UID ENVELOPE FLAGS)").await.map_err(|e|e.to_string())?;
                             while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
-                                if item.uid!=Some(uid){continue;}
+                                let Some(uid)=item.uid else {continue;};
+                                if !pending.contains(&uid){continue;}
                                 let Some(env)=item.envelope() else{continue;};
                                 let from=env.from.as_ref().and_then(|v|v.first());
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
@@ -598,9 +600,8 @@ fn spawn_live_flags(host:String,port:u16,login:String,password:String,folder:Str
                             {let (wait,_interrupt)=idle.wait_with_timeout(Duration::from_secs(60));wait.await.map_err(|e|e.to_string())?;}
                             session=tokio::time::timeout(Duration::from_secs(30),idle.done()).await.map_err(|_|"IMAP IDLE done timeout".to_string())?.map_err(|e|e.to_string())?;
                         }else{
-                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 }.await;
                 if let Err(error)=result{log::warn!("Live IMAP [{} / {}]: {}",login,folder,error);}
