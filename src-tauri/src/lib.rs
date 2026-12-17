@@ -307,7 +307,16 @@ async fn send_smtp_message(account_key:String, operation_id:String, draft:Outgoi
         let password=load_smtp_password(account_key.clone())?.ok_or("SMTP password missing")?;
         let transport=smtp_transport(&config,password)?;
         let payload=serde_json::to_string(&draft).map_err(|e|e.to_string())?;
-        let message=build_outgoing(&config.login,draft)?;
+        let mut draft=draft;
+        let name=config.display_name.trim();
+        if name.contains(['\r','\n']) {return Err("Invalid sender name".into());}
+        let address:lettre::Address=config.login.parse::<lettre::Address>().map_err(|e|e.to_string())?;
+        let from=lettre::message::Mailbox::new(if name.is_empty(){None}else{Some(name.to_owned())},address);
+        let signature=config.signature.trim();
+        if !signature.is_empty() && !draft.body.trim_end().ends_with(signature) {
+            draft.body=format!("{}\n\n-- \n{}",draft.body.trim_end(),signature);
+        }
+        let message=build_outgoing(&from.to_string(),draft)?;
         let raw=message.formatted();
         db.execute_batch("BEGIN IMMEDIATE").map_err(|e|e.to_string())?;
         {
@@ -363,6 +372,10 @@ struct SmtpConfig {
     port: u16,
     login: String,
     security: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    signature: String,
 }
 fn smtp_transport(config: &SmtpConfig, password: String) -> Result<lettre::SmtpTransport, String> {
     use lettre::transport::smtp::authentication::Credentials;
