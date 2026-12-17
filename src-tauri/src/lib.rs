@@ -2082,6 +2082,15 @@ async fn mail_move_worker(app:tauri::AppHandle){
     }
    }
   }
+  let cleaned=(||->Result<usize,String>{
+   let mut db=open_cache(&cache_path(&app)?)?;
+   let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+   let n=tx.execute("DELETE FROM settings WHERE key IN (SELECT 'local-move:' || substr(s.key,16) FROM settings s WHERE s.key LIKE 'move-confirmed:%' AND EXISTS (SELECT 1 FROM mail_locations l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE l.account=json_extract(s.payload,'$.account') AND l.folder=json_extract(s.payload,'$.target') AND l.message_id=json_extract(s.payload,'$.message_id')))",[]).map_err(|e|e.to_string())?;
+   tx.execute("DELETE FROM settings WHERE key LIKE 'move-confirmed:%' AND NOT EXISTS (SELECT 1 FROM settings p WHERE p.key='local-move:' || substr(settings.key,16))",[]).map_err(|e|e.to_string())?;
+   tx.commit().map_err(|e|e.to_string())?;
+   Ok(n)
+  })();
+  if matches!(cleaned,Ok(n) if n>0){let _=app.emit("local-mail-moves-changed",());}
   tokio::time::sleep(Duration::from_secs(1)).await;
  }
 }
@@ -2174,6 +2183,7 @@ async fn move_mail(host:String,port:u16,login:String,password:String,folder:Stri
  let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
  tx.execute("DELETE FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid]).map_err(|e|e.to_string())?;
  for table in ["headers","bodies","raw_messages","remote_message_structure","remote_mime_parts"] {tx.execute(&format!("DELETE FROM {table} WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4"),params![account,folder,validity,uid]).map_err(|e|e.to_string())?;}
+ tx.execute("INSERT OR REPLACE INTO settings(key,payload) SELECT ?1,json_object('account',?2,'target',?3,'message_id',message_id) FROM pending_mail_moves WHERE account=?2 AND source_folder=?4 AND source_validity=?5 AND source_uid=?6",params![format!("move-confirmed:{}",serde_json::json!([login,folder,validity,uid])),account,target,folder,validity,uid]).map_err(|e|e.to_string())?;
  tx.commit().map_err(|e|e.to_string())
 }
 
