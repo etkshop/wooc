@@ -6,6 +6,8 @@ mod invoice_parser;
 mod local;
 mod mail_sync;
 mod outbox;
+mod search;
+mod stage3;
 use local::mail_move_worker;
 
 fn parse_participant_addresses(value: &str) -> Vec<String> {
@@ -188,6 +190,8 @@ fn migrate_legacy_drafts(db: &Connection) -> Result<(), String> {
                 bcc: split(field("bcc")),
                 subject: field("subject"),
                 body: field("body"),
+                html: None,
+                signature_id: None,
                 in_reply_to: row
                     .get("inReplyTo")
                     .and_then(|v| v.as_str())
@@ -479,6 +483,10 @@ struct OutgoingDraft {
     bcc: Vec<String>,
     subject: String,
     body: String,
+    #[serde(default)]
+    html: Option<String>,
+    #[serde(default)]
+    signature_id: Option<String>,
     in_reply_to: Option<String>,
     references: Option<String>,
 }
@@ -513,15 +521,32 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message, S
         }
         builder = builder.references(value);
     }
-    if draft.attachments.is_empty() {
-        return builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(draft.body)
-            .map_err(|e| e.to_string());
-    }
     use lettre::message::{Attachment, MultiPart, SinglePart};
+    let html = draft
+        .html
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(stage3::sanitize_html);
+    let body_part = match html {
+        Some(html) => MultiPart::alternative()
+            .singlepart(SinglePart::plain(draft.body.clone()))
+            .singlepart(SinglePart::html(html)),
+        None => {
+            if draft.attachments.is_empty() {
+                return builder
+                    .header(ContentType::TEXT_PLAIN)
+                    .body(draft.body)
+                    .map_err(|e| e.to_string());
+            }
+            MultiPart::mixed().singlepart(SinglePart::plain(draft.body))
+        }
+    };
+    if draft.attachments.is_empty() {
+        return builder.multipart(body_part).map_err(|e| e.to_string());
+    }
     let mut total = 0usize;
-    let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(draft.body));
+    let mut multipart = MultiPart::mixed().multipart(body_part);
     for file in draft.attachments {
         total = total
             .checked_add(file.bytes.len())
@@ -538,6 +563,30 @@ fn build_outgoing(from: &str, draft: OutgoingDraft) -> Result<lettre::Message, S
     }
     builder.multipart(multipart).map_err(|e| e.to_string())
 }
+
+/// Adds the selected signature once to HTML and plain-text parts.
+fn append_signature(draft: &mut OutgoingDraft, sig_html: &str, sig_text: &str) {
+    let sig_html = stage3::sanitize_html(sig_html);
+    let sig_text = sig_text.trim();
+    if draft.html.is_some() {
+        let html = draft.html.take().unwrap_or_default();
+        let already = html.contains("data-barabachka-signature=\"true\"");
+        if !sig_html.trim().is_empty() && !already {
+            draft.html = Some(format!(
+                "{}<div data-barabachka-signature=\"true\"><br>-- <br>{}</div>",
+                html, sig_html
+            ));
+        } else {
+            draft.html = Some(html);
+        }
+        if !sig_text.is_empty() && !draft.body.trim_end().ends_with(sig_text) {
+            draft.body = format!("{}\n\n-- \n{}", draft.body.trim_end(), sig_text);
+        }
+    } else if !sig_text.is_empty() && !draft.body.trim_end().ends_with(sig_text) {
+        draft.body = format!("{}\n\n-- \n{}", draft.body.trim_end(), sig_text);
+    }
+}
+
 #[tauri::command]
 async fn send_smtp_message(
     account_key: String,
@@ -561,9 +610,28 @@ async fn send_smtp_message(
         if name.contains(['\r','\n']) {return Err("Invalid sender name".into());}
         let address:lettre::Address=config.login.parse::<lettre::Address>().map_err(|e|e.to_string())?;
         let from=lettre::message::Mailbox::new(if name.is_empty(){None}else{Some(name.to_owned())},address);
-        let signature=config.signature.trim();
-        if !signature.is_empty() && !draft.body.trim_end().ends_with(signature) {
-            draft.body=format!("{}\n\n-- \n{}",draft.body.trim_end(),signature);
+        match draft.signature_id.as_deref() {
+            Some("") => {}
+            Some(signature_id) => {
+                let row: Option<(String,String)> = db
+                    .query_row(
+                        "SELECT body_html,body_text FROM signatures WHERE id=?1 AND account=?2",
+                        params![signature_id, account_key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some((sig_html, sig_text)) = row else {
+                    return Err("Выбранная подпись не найдена. Выберите подпись заново.".into());
+                };
+                append_signature(&mut draft, &sig_html, &sig_text);
+            }
+            None => {
+                let signature=config.signature.trim();
+                if draft.html.is_none() && !signature.is_empty() && !draft.body.trim_end().ends_with(signature) {
+                    draft.body=format!("{}\n\n-- \n{}",draft.body.trim_end(),signature);
+                }
+            }
         }
         let message=build_outgoing(&from.to_string(),draft)?;
         let raw=message.formatted();
@@ -733,6 +801,7 @@ pub fn run() {
             tauri::async_runtime::spawn(outbox::worker(app.handle().clone()));
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(mail_move_worker(app.handle().clone()));
+            tauri::async_runtime::spawn(stage3::rules_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     let p = path.clone();
@@ -836,7 +905,24 @@ pub fn run() {
             export_remote_attachment,
             storage_usage,
             compact_storage,
-            reclaim_storage
+            reclaim_storage,
+            search::recipient_suggestions_cmd,
+            stage3::list_labels,
+            stage3::save_label,
+            stage3::labels_for_mails,
+            stage3::set_mail_labels,
+            stage3::list_templates,
+            stage3::save_template,
+            stage3::list_signatures,
+            stage3::save_signature,
+            stage3::delete_signature,
+            stage3::list_rules,
+            stage3::save_rule,
+            stage3::delete_rule,
+            stage3::preview_rule,
+            stage3::apply_rules,
+            stage3::create_imap_folder,
+            stage3::rename_imap_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1828,13 +1914,25 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         .map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
+    // SQLite lower() only folds ASCII; Cyrillic filters need Unicode case folding.
+    db.create_scalar_function(
+        "barabachka_lower",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let value: Option<String> = ctx.get(0)?;
+            Ok(value.map(|v| v.to_lowercase()))
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 17 {
+    if version == 18 {
         return Ok(db);
     }
-    if version > 17 {
+    if version > 18 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1842,14 +1940,18 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 17 {
+    if version == 18 {
         return Ok(db);
     }
-    if version > 17 {
+    if version > 18 {
         return Err("Unsupported newer cache schema".into());
     }
+    if version == 17 {
+        return stage3::migrate(db);
+    }
     if version == 16 {
-        return local::migrate(db);
+        let db = local::migrate(db)?;
+        return stage3::migrate(db);
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -1995,7 +2097,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_chronological ON headers(account,folder,validity,coalesce(json_extract(payload,'$.starred'),0) DESC,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(13);").map_err(|e|e.to_string())?;
     db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject') OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender') OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address') BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; INSERT OR IGNORE INTO storage_migrations VALUES(14);").map_err(|e|e.to_string())?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); CREATE TABLE IF NOT EXISTS missing_mail_locations(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(16); PRAGMA user_version=16; COMMIT;").map_err(|e| e.to_string())?;
-    local::migrate(db)
+    let db = local::migrate(db)?;
+    stage3::migrate(db)
 }
 
 fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<(), String> {
@@ -3282,95 +3385,20 @@ fn inline_image_paths(part: &mailparse::ParsedMail<'_>, path: &str, paths: &mut 
 fn search_cache_page(
     accounts: Vec<MailPageAccount>,
     query: String,
+    filters: Option<search::SearchFilters>,
     cursor: Option<UnifiedMailCursor>,
     limit: Option<u32>,
     app_handle: tauri::AppHandle,
-) -> Result<UnifiedMailPage, String> {
+) -> Result<search::SearchPage, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    let size = limit.unwrap_or(100).clamp(1, 500) as usize;
-    let terms = query
-        .split_whitespace()
-        .map(|s| format!("\"{}\"*", s.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    if terms.is_empty() {
-        return Ok(UnifiedMailPage {
-            items: Vec::new(),
-            next_cursor: None,
-        });
-    }
-    let keys: Vec<String> = accounts
-        .iter()
-        .map(|a| serde_json::json!([a.host, a.port, a.login]).to_string())
-        .collect();
-    let logins: std::collections::HashMap<String, String> = keys
-        .iter()
-        .cloned()
-        .zip(accounts.iter().map(|a| a.login.clone()))
-        .collect();
-    let keys_json = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
-    let mut stmt=db.prepare("WITH allowed AS (SELECT value FROM json_each(?1)), matches AS (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?2 AND account IN allowed UNION SELECT account,folder,validity,uid FROM remote_mime_parts WHERE account IN allowed AND is_attachment=1 AND instr(lower(filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account IN allowed AND instr(lower(a.filename),lower(?3))>0 UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN invoice_sources src ON src.message_id=l.message_id JOIN invoice_revisions rev ON rev.id=src.revision_id JOIN invoices i ON i.id=rev.invoice_id JOIN organizations o ON o.id=rev.buyer_id WHERE l.account IN allowed AND (instr(lower(i.number),lower(?3))>0 OR instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0 OR EXISTS(SELECT 1 FROM invoice_items it WHERE it.revision_id=rev.id AND (instr(lower(it.code),lower(?3))>0 OR instr(lower(it.name),lower(?3))>0))) UNION SELECT l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN organization_messages om ON om.message_id=l.message_id JOIN organizations o ON o.id=om.organization_id WHERE l.account IN allowed AND (instr(o.inn,?3)>0 OR instr(lower(o.name),lower(?3))>0)) SELECT h.payload,h.account,h.folder,h.validity,h.uid,0+0,h.date_utc FROM matches JOIN local_headers h USING(account,folder,validity,uid) WHERE 1 AND (?4 IS NULL OR (0+0,h.date_utc,h.account,h.folder,h.validity,h.uid)<(?4,?5,?6,?7,?8,?9)) ORDER BY 0+0 DESC,h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC LIMIT ?10").map_err(|e|e.to_string())?;
-    let rows = stmt
-        .query_map(
-            params![
-                keys_json,
-                terms,
-                query.trim(),
-                cursor.as_ref().map(|c| c.starred),
-                cursor.as_ref().map(|c| c.date_utc),
-                cursor.as_ref().map(|c| c.account_key.as_str()),
-                cursor.as_ref().map(|c| c.folder.as_str()),
-                cursor.as_ref().map(|c| c.validity),
-                cursor.as_ref().map(|c| c.uid),
-                size + 1
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, u32>(3)?,
-                    r.get::<_, u32>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                ))
-            },
-        )
-        .map_err(|e| e.to_string())?;
-    let mut items = Vec::new();
-    let mut last = None;
-    let mut more = false;
-    for row in rows {
-        let (payload, account_key, folder, validity, uid, starred, date_utc) =
-            row.map_err(|e| e.to_string())?;
-        if items.len() == size {
-            more = true;
-            break;
-        }
-        let mut header: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        header.preview.clear();
-        let login = logins
-            .get(&account_key)
-            .cloned()
-            .ok_or("Unknown cached account")?;
-        items.push(UnifiedMailItem {
-            account_key: account_key.clone(),
-            login,
-            header,
-        });
-        last = Some(UnifiedMailCursor {
-            starred,
-            date_utc,
-            account_key,
-            folder,
-            validity,
-            uid,
-        });
-    }
-    Ok(UnifiedMailPage {
-        items,
-        next_cursor: if more { last } else { None },
-    })
+    search::search_cache_extended(
+        &db,
+        &accounts,
+        &query,
+        filters.as_ref(),
+        cursor.as_ref(),
+        limit.unwrap_or(100),
+    )
 }
 
 // Only explicitly selected processing folders may persist full MIME messages.
@@ -4251,7 +4279,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 17),
+                ("storage_migrations", 18),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -4267,7 +4295,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                17
+                18
             );
             assert_eq!(
                 db.query_row(
@@ -4507,7 +4535,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 17);
+        assert_eq!(count("storage_migrations"), 18);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -4709,4 +4737,110 @@ fn crm_link_contact(
     .map_err(|e| e.to_string())?;
     tx.execute("INSERT OR IGNORE INTO organization_contacts SELECT o.id,c.id FROM organizations o,contacts c WHERE o.inn=?1 AND c.email=?2",params![inn,address]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod stage3_outgoing_tests {
+    use super::*;
+
+    fn draft(html: Option<&str>) -> OutgoingDraft {
+        OutgoingDraft {
+            attachments: Vec::new(),
+            to: vec!["to@example.test".into()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Тема".into(),
+            body: "Привет".into(),
+            html: html.map(str::to_owned),
+            signature_id: None,
+            in_reply_to: None,
+            references: None,
+        }
+    }
+
+    #[test]
+    fn append_signature_is_sanitized_and_never_duplicated() {
+        let mut d = draft(Some("<p>Привет</p>"));
+        append_signature(&mut d, "<b>Alex</b><script>alert(1)</script>", "Alex");
+        append_signature(&mut d, "<b>Alex</b><script>alert(1)</script>", "Alex");
+        let html = d.html.unwrap();
+        assert_eq!(html.matches("data-barabachka-signature=\"true\"").count(), 1);
+        assert_eq!(html.matches("<b>Alex</b>").count(), 1);
+        assert!(!html.to_lowercase().contains("<script"));
+        assert_eq!(d.body.matches("-- \nAlex").count(), 1);
+        assert!(d.body.ends_with("-- \nAlex"));
+
+        let mut plain = draft(None);
+        append_signature(&mut plain, "<b>Alex</b>", "Alex");
+        append_signature(&mut plain, "<b>Alex</b>", "Alex");
+        assert!(plain.html.is_none());
+        assert_eq!(plain.body.matches("-- \nAlex").count(), 1);
+
+        let mut html_only = draft(Some("<p>Hi</p>"));
+        append_signature(&mut html_only, "", "Текстом");
+        assert!(html_only.html.unwrap().contains("<p>Hi</p>"));
+        assert!(html_only.body.ends_with("-- \nТекстом"));
+        assert!(!html_only.body.contains("-- \n-- \n"));
+
+        let mut unchanged = draft(Some("<p>Hi</p>"));
+        append_signature(&mut unchanged, "", "");
+        assert_eq!(unchanged.html.as_deref(), Some("<p>Hi</p>"));
+        assert_eq!(unchanged.body, "Привет");
+    }
+
+    #[test]
+    fn outgoing_builds_alternative_and_mixed_messages() {
+        let mut d = draft(Some("<p>Привет<script>alert(1)</script></p>"));
+        d.in_reply_to = Some("<root@example.test>".into());
+        d.references = Some("<root@example.test> <parent@example.test>".into());
+        let message = build_outgoing("Alex <alex@example.test>", d).unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        let low = raw.to_lowercase();
+        assert!(low.contains("multipart/alternative"));
+        assert!(low.contains("text/plain"));
+        assert!(low.contains("text/html"));
+        assert!(!low.contains("<script"));
+        assert!(low.contains("in-reply-to:"));
+        assert!(low.contains("references:"));
+
+        let mut d = draft(Some("<p>Привет</p>"));
+        d.attachments = vec![OutgoingAttachment {
+            name: "doc.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"hello".to_vec(),
+        }];
+        let message = build_outgoing("alex@example.test", d).unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        let low = raw.to_lowercase();
+        assert!(low.contains("multipart/mixed"));
+        assert!(low.contains("multipart/alternative"));
+        assert!(low.contains("doc.txt"));
+        assert!(low.contains("content-disposition: attachment"));
+
+        let message = build_outgoing("alex@example.test", draft(None)).unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        assert!(!raw.to_lowercase().contains("multipart/"));
+        assert!(raw.to_lowercase().contains("text/plain"));
+
+        let mut big = draft(None);
+        big.attachments = vec![OutgoingAttachment {
+            name: "big.bin".into(),
+            mime: "application/octet-stream".into(),
+            bytes: vec![0; 16 * 1024 * 1024 + 1],
+        }];
+        assert!(build_outgoing("alex@example.test", big).is_err());
+        let mut bad = draft(None);
+        bad.attachments = vec![OutgoingAttachment {
+            name: "../evil".into(),
+            mime: "text/plain".into(),
+            bytes: vec![1],
+        }];
+        assert!(build_outgoing("alex@example.test", bad).is_err());
+        let mut no_to = draft(None);
+        no_to.to.clear();
+        assert!(build_outgoing("alex@example.test", no_to).is_err());
+        let mut header_injection = draft(None);
+        header_injection.in_reply_to = Some("<a>\r\nBcc: evil@example.test".into());
+        assert!(build_outgoing("alex@example.test", header_injection).is_err());
+    }
 }

@@ -127,6 +127,8 @@ mod tests {
             subject: "test".into(),
             body: "test".into(),
             attachments: vec![],
+            html: None,
+            signature_id: None,
             in_reply_to: None,
             references: None,
         };

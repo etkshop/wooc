@@ -10,6 +10,10 @@ fn err(e: impl ToString) -> String {
     e.to_string()
 }
 
+pub(super) fn notify_move() {
+    WAKE.notify_one();
+}
+
 pub(super) fn trace(id: &str, stage: &str) {
     if std::env::var_os("BARABACHKA_TRACE").is_some() {
         let ms = std::time::SystemTime::now()
@@ -66,7 +70,7 @@ fn protected(target: &str) -> bool {
         })
 }
 
-fn enqueue(db: &mut Connection, id: i64, target: &str) -> Result<Incoming, String> {
+pub(super) fn enqueue(db: &mut Connection, id: i64, target: &str) -> Result<Incoming, String> {
     if protected(target) {
         return Err("Protected mailbox".into());
     }
@@ -169,10 +173,18 @@ fn bind(db: &mut Connection, j: &Job, v: u32, u: u32) -> Result<Option<i64>, Str
         .optional()
         .map_err(err)?;
     if let Some(other) = prior {
-        // A concurrently indexed destination may already exist. Never displace
-        // another user's pending intent (the FK rejects that case).
-        tx.execute("DELETE FROM local_mail WHERE id=?", [other])
+        // A concurrently indexed destination may already exist. Preserve labels
+        // before removing it; never displace another user's pending intent
+        // (the FK rejects that case).
+        if other != j.mail {
+            tx.execute(
+                "INSERT OR IGNORE INTO mail_labels(mail_id,label_id) SELECT ?1,label_id FROM mail_labels WHERE mail_id=?2",
+                params![j.mail, other],
+            )
             .map_err(err)?;
+            tx.execute("DELETE FROM local_mail WHERE id=?", [other])
+                .map_err(err)?;
+        }
     }
     tx.execute(
         "INSERT OR IGNORE INTO retired_locations VALUES(?1,?2,?3,?4)",
@@ -537,6 +549,84 @@ mod tests {
             2
         );
     }
+    #[test]
+    fn bind_preserves_labels_and_merges_prior_destination_labels() {
+        let mut db = memory();
+        let mail = fixture(&db, 4);
+        let label_a: i64 = {
+            db.execute("INSERT INTO labels(name,color) VALUES('A','#111111')", [])
+                .unwrap();
+            db.last_insert_rowid()
+        };
+        let label_b: i64 = {
+            db.execute("INSERT INTO labels(name,color) VALUES('B','#222222')", [])
+                .unwrap();
+            db.last_insert_rowid()
+        };
+        db.execute(
+            "INSERT INTO mail_labels(mail_id,label_id) VALUES(?1,?2)",
+            params![mail, label_a],
+        )
+        .unwrap();
+        let raw = serde_json::json!({"account":ACCOUNT,"folder":"Orders","validity":9,"uid":55,"key":"9:55","sender":"test","address":"y@example.test","subject":"destination","date":"","message_id":"<dest@example.test>","unread":true,"starred":false});
+        db.execute(
+            "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Orders',9,55,?2,100)",
+            params![ACCOUNT, raw.to_string()],
+        )
+        .unwrap();
+        let prior: i64 = db
+            .query_row(
+                "SELECT id FROM local_mail WHERE account=?1 AND folder='Orders' AND validity=9 AND uid=55",
+                [ACCOUNT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO mail_labels(mail_id,label_id) VALUES(?1,?2)",
+            params![prior, label_b],
+        )
+        .unwrap();
+        enqueue(&mut db, mail, "Orders").unwrap();
+        db.execute(
+            "UPDATE move_jobs SET phase='dispatch',dest_validity=9,first_uid=55 WHERE mail_id=?1",
+            [mail],
+        )
+        .unwrap();
+        let job = next(&db).unwrap().unwrap();
+        let removed = bind(&mut db, &job, 9, 55).unwrap();
+        assert_eq!(removed, Some(prior));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM local_mail WHERE id=?1", [prior], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let (folder, validity, uid): (String, i64, i64) = db
+            .query_row(
+                "SELECT folder,validity,uid FROM local_mail WHERE id=?1",
+                [mail],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((folder.as_str(), validity, uid), ("Orders", 9, 55));
+        let labels: Vec<i64> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT label_id FROM mail_labels WHERE mail_id=?1 ORDER BY label_id",
+                )
+                .unwrap();
+            let rows = stmt.query_map([mail], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(labels, vec![label_a, label_b]);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn restart_before_and_after_dispatch() {
         let path = std::env::temp_dir().join(format!(
