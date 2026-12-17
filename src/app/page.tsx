@@ -613,10 +613,11 @@ export default function MailPage() {
     if(remote&&!owner)return;
     const timer = window.setTimeout(() => {
       if(manualUnread.current===id)return;
+      setEmails(previous=>previous.map(e=>e.id===id?{...e,unread:false}:e));
       const mark = remote ? invoke("mark_read", {...owner, ...remote}) : Promise.resolve();
       readInFlight.current.set(id,mark);
       void mark.then(() => {if(manualUnread.current!==id)setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e));}).catch(console.error).finally(()=>{if(readInFlight.current.get(id)===mark)readInFlight.current.delete(id);});
-    }, 2000);
+    }, 0);
     return () => window.clearTimeout(timer);
   }, [selectedId, selectedEmail?.unread, session, accounts]);
 
@@ -626,11 +627,12 @@ export default function MailPage() {
     const owner=accounts.find(a=>a.login===email.account);
     if(email.remote&&!owner){window.alert("Подключите почтовый аккаунт");return;}
     if(selectedId===id)manualUnread.current=id;
+    setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
     try{
       await readInFlight.current.get(id)?.catch(()=>{});
       if(email.remote&&owner)await invoke("mark_unread",{...owner,...email.remote});
       setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
-    }catch(error){if(manualUnread.current===id)manualUnread.current=null;window.alert("Не удалось отметить письмо непрочитанным: "+String(error));}
+    }catch(error){setEmails(old=>old.map(e=>e.id===id?{...e,unread:email.unread}:e));if(manualUnread.current===id)manualUnread.current=null;window.alert("Не удалось отметить письмо непрочитанным: "+String(error));}
   };
 
   const handleStar = useCallback(async (id: number) => {
@@ -639,7 +641,6 @@ export default function MailPage() {
     const starred=!email.starred;
     const owner=accounts.find(a=>a.login===email.account);
     if(email?.remote&&!owner){window.alert("Для изменения флага требуется подключение аккаунта");return;}
-    if(email?.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred});}catch(e){console.error(e);return;}}
     setEmails((previous) =>
       previous.map((email) =>
         email.id === id
@@ -647,6 +648,7 @@ export default function MailPage() {
           : email
       )
     );
+    if(email.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred});}catch(e){setEmails(old=>old.map(item=>item.id===id&&item.starred===starred?{...item,starred:!starred}:item));console.error(e);}}
   }, [emails,accounts]);
 
   const handleMove = useCallback(async (id:number,targetFolder:Folder)=>{
