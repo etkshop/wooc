@@ -1692,6 +1692,12 @@ fn folder_keeps_content(path: &std::path::Path, account: &str, folder: &str) -> 
 }
 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
+    // Yield background MIME processing while a user MOVE is waiting or executing.
+    {
+        let db=open_cache(path)?;
+        let busy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key LIKE 'move-queue:%' OR key LIKE 'move-running:%')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if busy {return Ok(());}
+    }
     let mut db = open_cache(path)?;
     let ids = {
         let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
@@ -1920,6 +1926,9 @@ async fn export_attachment(id: i64, preview: Option<bool>, app_handle: tauri::Ap
 // Clear dispatch guards only when the exact original has been linked to its destination.
 fn finish_move_dispatch(tx:&rusqlite::Transaction<'_>,account:&str,folder:&str,id:&str)->Result<(),String>{
  tx.execute("DELETE FROM settings WHERE key IN (SELECT 'move-dispatch:' || json_array(account,source_folder,source_validity,source_uid) FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3)",params![account,folder,id]).map_err(|e|e.to_string())?;
+ // Queue keys use the UI login rather than the serialized backend account.
+ // Remove review records only for the exact source identity and destination.
+ tx.execute("DELETE FROM settings WHERE (key LIKE 'move-review:%' OR key LIKE 'move-running:%') AND json_valid(payload) AND EXISTS (SELECT 1 FROM pending_mail_moves p WHERE p.account=?1 AND p.target_folder=?2 AND p.message_id=?3 AND json_extract(settings.payload,'$.host')=json_extract(p.account,'$[0]') AND json_extract(settings.payload,'$.port')=json_extract(p.account,'$[1]') AND json_extract(settings.payload,'$.login')=json_extract(p.account,'$[2]') AND json_extract(settings.payload,'$.folder')=p.source_folder AND json_extract(settings.payload,'$.validity')=p.source_validity AND json_extract(settings.payload,'$.uid')=p.source_uid AND json_extract(settings.payload,'$.target')=p.target_folder)",params![account,folder,id]).map_err(|e|e.to_string())?;
  Ok(())
 }
 
