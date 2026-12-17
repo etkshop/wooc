@@ -1914,6 +1914,12 @@ async fn export_attachment(id: i64, preview: Option<bool>, app_handle: tauri::Ap
     }).await.map_err(|e|e.to_string())?
 }
 
+// Clear dispatch guards only when the exact original has been linked to its destination.
+fn finish_move_dispatch(tx:&rusqlite::Transaction<'_>,account:&str,folder:&str,id:&str)->Result<(),String>{
+ tx.execute("DELETE FROM settings WHERE key IN (SELECT 'move-dispatch:' || json_array(account,source_folder,source_validity,source_uid) FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3)",params![account,folder,id]).map_err(|e|e.to_string())?;
+ Ok(())
+}
+
 fn reconcile_pending_original(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,raw:&[u8])->Result<bool,String>{
  use rusqlite::OptionalExtension;
  let mut db=open_cache(path)?;
@@ -1921,7 +1927,8 @@ fn reconcile_pending_original(path:&std::path::Path,account:&str,folder:&str,val
  let id:Option<String>=tx.query_row("SELECT p.message_id FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2 AND m.account=p.account AND m.raw=?3 LIMIT 1",params![account,folder,raw],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
  if let Some(id)=id {
    tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
-   tx.execute("DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",params![account,folder,id]).map_err(|e|e.to_string())?;
+   finish_move_dispatch(&tx,account,folder,&id)?;
+ tx.execute("DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",params![account,folder,id]).map_err(|e|e.to_string())?;
    tx.commit().map_err(|e|e.to_string())?;
    return Ok(true);
  }
@@ -1955,6 +1962,7 @@ fn save_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32,
  tx.execute("INSERT OR IGNORE INTO mail_messages(account,raw) VALUES (?1,?2)",params![account,raw]).map_err(|e|e.to_string())?;
  let id:String=tx.query_row("SELECT id FROM mail_messages WHERE account=?1 AND raw=?2",params![account,raw],|r|r.get(0)).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
+ finish_move_dispatch(&tx,account,folder,&id)?;
  tx.execute("DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",params![account,folder,id]).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind) VALUES (?1,'mime')",[id]).map_err(|e|e.to_string())?;
  tx.commit().map_err(|e|e.to_string())
