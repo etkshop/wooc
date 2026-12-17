@@ -228,7 +228,11 @@ export default function EmailView({
   return (
     <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[var(--background)]`}>
       {/* Панель действий */}
-      <header className={`flex ${compact?"h-10":"h-11"} shrink-0 flex-wrap items-center gap-0.5 border-b border-[var(--border)] px-2`}>
+      <header className={`flex ${compact?"min-h-10":"min-h-11"} shrink-0 flex-wrap items-center gap-0.5 border-b border-[var(--border)] px-2 py-1`}>
+        {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
+          <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("mail")}>Письмо</button>
+          <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("dialog")}>Диалог</button>
+        </div>}
         <button title="Ответить (R)" aria-label="Ответить" className={iconButton} onClick={() => onReply(email, "reply")}><Reply size={17}/></button>
         <button title="Ответить всем (A)" aria-label="Ответить всем" className={iconButton} onClick={() => onReply(email, "all")}><ReplyAll size={17}/></button>
         <button title="Переслать (F)" aria-label="Переслать" className={iconButton} onClick={() => onReply(email, "forward")}><Forward size={17}/></button>
@@ -254,7 +258,6 @@ export default function EmailView({
           {moreOpen&&<div role="menu" className="absolute left-0 top-full z-30 mt-1 w-56 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]">
             <button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onUnread(email.id);}}>Отметить непрочитанным</button>
             <button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onMove(email.id,isSpam?"inbox":"spam");}}>{isSpam?"Не спам — вернуть во входящие":"Отметить как спам"}</button>
-            {onMode&&<><div className="my-1 border-t border-[var(--border)]"/><button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onMode("mail");}}>Режим «Письмо»</button><button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onMode("dialog");}}>Режим «Диалог»</button></>}
             {!!email.attachments?.length&&<><div className="my-1 border-t border-[var(--border)]"/><button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);setDocumentsOnly(true);}}>Документы ({email.attachments.length})</button></>}
             {onOpenRules&&<><div className="my-1 border-t border-[var(--border)]"/><button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onOpenRules();}}>Правила сортировки…</button></>}
           </div>}
