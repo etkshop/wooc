@@ -21,6 +21,7 @@ export type Folder =
   | `account:${string}`
   | "inbox"
   | "sent"
+  | "local-sent"
   | "drafts"
   | "archive"
   | "trash"
