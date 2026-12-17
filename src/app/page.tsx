@@ -230,6 +230,7 @@ export default function MailPage() {
 
   const syncJobs=useRef(new Map<string,{token:string;config:ImapConfig;folder:Folder}>());
   const [syncListenerReady,setSyncListenerReady]=useState(false);
+  const [liveLocations,setLiveLocations]=useState<Set<string>>(()=>new Set());
   useEffect(()=>{
     let cancelled=false;
     let unsubscribe:(()=>void)|undefined;
@@ -243,6 +244,7 @@ export default function MailPage() {
       const batch=new Map(Array.from(pending).filter(([,v])=>active.has(v.token)));
       pending.clear();
       if(!batch.size)return;
+      setLiveLocations(old=>{const next=new Set(old);for(const key of batch.keys())next.add(key);while(next.size>200){const first=next.values().next().value;if(first===undefined)break;next.delete(first);}return next;});
       setEmails(old=>{
         const remaining=new Map(batch);
         const updated=old.map(e=>{
@@ -253,8 +255,8 @@ export default function MailPage() {
           const email=entry.email;
           return {...e,folder:email.folder,unread:email.unread,starred:email.starred,answered:email.answered,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo};
         });
-        // New locations are loaded through SQLite pages, not accumulated from sync events.
-        return updated;
+        // Events are emitted after SQLite commits; display the committed header immediately.
+        return [...updated,...Array.from(remaining.values(),entry=>entry.email)];
       });
     }
     async function subscribe(){
@@ -432,6 +434,7 @@ export default function MailPage() {
   const moveKey=(email:Email)=>JSON.stringify([email.account,email.remote?.folder,email.remote?.validity,email.remote?.uid]);
   useEffect(()=>{let disposed=false;void invoke<{email:Email;target:string;confirmed:boolean}[]>("local_mail_moves").then(rows=>{if(disposed)return;setOptimisticMoves(old=>{const next={...old};for(const row of rows){if(Object.values(next).some(m=>moveKey(m.email)===moveKey(row.email)))continue;const id=--nextId.current;next[id]={...row,email:{...row.email,id}};}return next;});}).catch(console.error);return()=>{disposed=true;};},[]);
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
+  useEffect(()=>{setLiveLocations(old=>{const next=new Set(old);for(const key of pageLocations)next.delete(key);return next.size===old.size?old:next;});},[pageLocations]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
 
@@ -458,7 +461,7 @@ export default function MailPage() {
       });
   }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
 
-  const visibleEmails=filteredEmails.filter(e=>{if(e.remote&&Object.values(optimisticMoves).some(m=>moveKey(m.email)===moveKey(e)))return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
+  const visibleEmails=filteredEmails.filter(e=>{if(e.remote&&Object.values(optimisticMoves).some(m=>moveKey(m.email)===moveKey(e)))return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key)||(!searchQuery&&liveLocations.has(key)));});
 
   // Match only a destination actually visible in the current SQLite page.
   const destinationVisible=(m:{email:Email;target:string})=>!!m.email.messageId&&visibleEmails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId);
@@ -513,7 +516,7 @@ export default function MailPage() {
     setEmails(old=>{
       const protectedIds=new Set<number>([...(selectedId==null?[]:[selectedId])]);
       const retained=old.filter(e=>!e.remote||protectedIds.has(e.id)||
-        pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||
+        pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||liveLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||
         (mailView==="dialog"&&threadResult?.seed===selectedId&&e.account===threadAccount&&
           threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))));
       const ids=new Set(retained.map(e=>e.id));
@@ -521,7 +524,7 @@ export default function MailPage() {
       const keep=new Set([...ids,...recent.map(e=>e.id)]);
       return keep.size===old.length?old:old.filter(e=>keep.has(e.id));
     });
-  },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount]);
+  },[pageEnabled,pages.loading,pages.error,pageLocations,liveLocations,selectedId,mailView,threadResult,threadAccount]);
 
   const [cachedUnread,setCachedUnread]=useState<number|null>(null);
   const unreadSignature=useMemo(()=>JSON.stringify(emails.filter(e=>e.remote&&e.remote.folder.toUpperCase()==="INBOX").map(e=>[e.id,e.unread])),[emails]);
