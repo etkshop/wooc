@@ -668,10 +668,7 @@ export default function MailPage() {
     setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
     setSelectedId(old=>old===id?null:old);
     try{
-      await invoke("stage_mail_move",{key:moveKey(email),payload:JSON.stringify({email,target,confirmed:false})});
-      await invoke("move_mail",{...owner,...email.remote,target});
-      setOptimisticMoves(old=>old[id]?{...old,[id]:{...old[id],confirmed:true}}:old);
-      setEmails(old=>old.filter(e=>e.id!==id));
+      await invoke("enqueue_mail_move",{key:moveKey(email),payload:JSON.stringify({email,target,confirmed:false}),operation:{host:owner.host,port:owner.port,login:owner.login,...email.remote,target}});
       setSelectedId(old=>old===id?null:old);
       reloadPages();
     }catch(e){void invoke("clear_local_mail_move",{key:moveKey(email)}).catch(console.error);setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});reloadPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
