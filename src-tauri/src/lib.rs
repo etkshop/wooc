@@ -2026,10 +2026,17 @@ struct QueuedMove { host:String, port:u16, login:String, folder:String, uid:u32,
 fn enqueue_mail_move(key:String,payload:String,operation:QueuedMove,app_handle:tauri::AppHandle)->Result<(),String>{
  let mut db=open_cache(&cache_path(&app_handle)?)?;
  let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+ // A source location may have only one outstanding operation, including uncertain ones.
+ let expected=serde_json::json!([operation.login,operation.folder,operation.validity,operation.uid]).to_string();
+ if key!=expected {return Err("MOVE identity mismatch".into());}
+ let existing:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key IN (?1,?2,?3,?4))",params![format!("move-queue:{}",key),format!("move-running:{}",key),format!("move-review:{}",key),format!("local-move:{}",key)],|r|r.get(0)).map_err(|e|e.to_string())?;
+ if existing {return Err("MOVE already pending".into());}
  let job=serde_json::json!({"host":operation.host,"port":operation.port,"login":operation.login,"folder":operation.folder,"uid":operation.uid,"validity":operation.validity,"target":operation.target});
  tx.execute("INSERT INTO settings(key,payload) VALUES(?1,?2)",params![format!("move-queue:{}",key),job.to_string()]).map_err(|e|e.to_string())?;
  tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",params![format!("local-move:{}",key),payload]).map_err(|e|e.to_string())?;
- tx.commit().map_err(|e|e.to_string())
+ tx.commit().map_err(|e|e.to_string())?;
+ let _=app_handle.emit("local-mail-moves-changed",());
+ Ok(())
 }
 
 async fn mail_move_worker(app:tauri::AppHandle){
