@@ -7,6 +7,7 @@ mod local;
 mod mail_sync;
 mod outbox;
 mod search;
+mod secrets;
 mod stage3;
 use local::mail_move_worker;
 
@@ -693,6 +694,55 @@ fn load_smtp_password(account_key: String) -> Result<Option<String>, String> {
     }
 }
 
+#[derive(Serialize)]
+struct DadataKeyStatus {
+    configured: bool,
+}
+
+#[tauri::command(async)]
+async fn dadata_key_status(app_handle: tauri::AppHandle) -> Result<DadataKeyStatus, String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let store = secrets::KeychainStore;
+    let configured = secrets::read_dadata_token(&db, &store)?.is_some();
+    Ok(DadataKeyStatus { configured })
+}
+
+#[tauri::command(async)]
+async fn save_dadata_key(token: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    use secrets::SecretStore;
+    let token = secrets::validate_dadata_token(&token)?;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let store = secrets::KeychainStore;
+    // Never leave a legacy SQLite copy behind when replacing the key.
+    secrets::migrate_dadata_token(&db, &store)?;
+    store.set(secrets::DADATA_SERVICE, secrets::DADATA_ACCOUNT, &token)?;
+    let read_back = store.get(secrets::DADATA_SERVICE, secrets::DADATA_ACCOUNT)?;
+    if read_back.as_deref() != Some(token.as_str()) {
+        return Err("Не удалось проверить сохранение ключа DaData в Keychain".into());
+    }
+    db.execute(
+        "DELETE FROM settings WHERE key=?1",
+        params![secrets::DADATA_SETTING_KEY],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(async)]
+async fn clear_dadata_key(app_handle: tauri::AppHandle) -> Result<(), String> {
+    use secrets::SecretStore;
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let store = secrets::KeychainStore;
+    secrets::migrate_dadata_token(&db, &store)?;
+    store.delete(secrets::DADATA_SERVICE, secrets::DADATA_ACCOUNT)?;
+    db.execute(
+        "DELETE FROM settings WHERE key=?1",
+        params![secrets::DADATA_SETTING_KEY],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 struct SmtpConfig {
     host: String,
@@ -797,6 +847,11 @@ pub fn run() {
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
             let document_path = path.clone();
+            if let Ok(db) = open_cache(&path) {
+                if let Err(e) = secrets::migrate_dadata_token(&db, &secrets::KeychainStore) {
+                    log::warn!("DaData Keychain migration: {}", e);
+                }
+            }
             outbox::startup(&path).map_err(std::io::Error::other)?;
             tauri::async_runtime::spawn(outbox::worker(app.handle().clone()));
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
@@ -840,7 +895,7 @@ pub fn run() {
                     let p = enrich_path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(db) = open_cache(&p) {
-                            let _ = enrich_clients(&db);
+                            let _ = enrich_clients(&db, &secrets::KeychainStore);
                         }
                     })
                     .await;
@@ -864,6 +919,9 @@ pub fn run() {
             send_smtp_message,
             store_smtp_password,
             load_smtp_password,
+            dadata_key_status,
+            save_dadata_key,
+            clear_dadata_key,
             test_smtp_connection,
             test_imap_connection,
             start_listening,
@@ -904,6 +962,7 @@ pub fn run() {
             export_attachment,
             export_remote_attachment,
             storage_usage,
+            storage_diagnostics,
             compact_storage,
             reclaim_storage,
             search::recipient_suggestions_cmd,
@@ -2327,6 +2386,10 @@ fn save_layout(
 
 #[tauri::command(async)]
 fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
+    if key == secrets::DADATA_SETTING_KEY {
+        // Secrets are never returned from SQLite; use dadata_key_status instead.
+        return Ok(None);
+    }
     use rusqlite::OptionalExtension;
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.query_row(
@@ -2337,7 +2400,12 @@ fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<Stri
     .optional()
     .map_err(|e| e.to_string())
 }
-// Only report reclaimable originals with a complete remote index and no dependent records.
+
+const RECLAIM_DISABLED_REASON: &str = "Очистка локальных оригиналов отключена: текущая схема не позволяет доказать, что удаление mail_messages/mail_locations не затронет local_mail, очередь MOVE, отправленные письма и связанные CRM-документы. Данные сохранены; используйте только явное сжатие базы.";
+
+// Historical selection query kept only for regression coverage of the old candidate rules.
+// Production reclaim is disabled because that query does not cover every dependent table.
+#[cfg(test)]
 const RECLAIMABLE_RAW: &str = "FROM mail_messages m WHERE
  (SELECT count(*) FROM mail_locations l WHERE l.message_id=m.id)=1
  AND NOT EXISTS(SELECT 1 FROM mail_locations l WHERE l.message_id=m.id AND (
@@ -2352,6 +2420,25 @@ const RECLAIMABLE_RAW: &str = "FROM mail_messages m WHERE
  AND NOT EXISTS(SELECT 1 FROM invoice_sources a WHERE a.message_id=m.id)
  AND NOT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.status NOT IN ('pending','failed'))";
 
+#[derive(Serialize, Clone, Debug)]
+struct StorageCategory {
+    id: String,
+    label: String,
+    bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+struct StorageLogical {
+    headers_bytes: i64,
+    bodies_bytes: i64,
+    eml_bytes: i64,
+    attachments_bytes: i64,
+    segments_bytes: i64,
+    drafts_outbox_bytes: i64,
+    settings_templates_bytes: i64,
+    total_bytes: i64,
+}
+
 #[derive(Serialize)]
 struct StorageUsage {
     database_bytes: u64,
@@ -2361,6 +2448,613 @@ struct StorageUsage {
     attachment_bytes: i64,
     reclaimable_messages: i64,
     reclaimable_bytes: i64,
+    page_size: u64,
+    page_count: u64,
+    free_pages: u64,
+    dbstat_available: bool,
+    dbstat_message: Option<String>,
+    physical_total_bytes: u64,
+    categories: Vec<StorageCategory>,
+    logical: StorageLogical,
+    reclaim_enabled: bool,
+    reclaim_reason: String,
+}
+
+fn table_exists(db: &Connection, table: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?1)",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        != 0
+}
+
+fn sum_length(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+fn read_logical_usage(db: &Connection) -> StorageLogical {
+    let len = |table: &str, expr: &str| -> i64 {
+        if table_exists(db, table) {
+            sum_length(
+                db,
+                &format!("SELECT coalesce(sum(length(CAST({expr} AS BLOB))),0) FROM {table}"),
+            )
+        } else {
+            0
+        }
+    };
+    let mut logical = StorageLogical {
+        headers_bytes: len("headers", "payload"),
+        bodies_bytes: len("bodies", "payload"),
+        eml_bytes: len("raw_messages", "raw") + len("mail_messages", "raw"),
+        attachments_bytes: len("attachments", "content"),
+        segments_bytes: len("mail_body_segments", "payload"),
+        drafts_outbox_bytes: len("outgoing_drafts", "payload") + len("outgoing_operations", "raw"),
+        settings_templates_bytes: len("settings", "payload")
+            + len("templates", "body_html")
+            + len("templates", "body_text")
+            + len("signatures", "body_html")
+            + len("signatures", "body_text")
+            + len("mail_rules", "name"),
+        ..Default::default()
+    };
+    logical.total_bytes = logical.headers_bytes
+        + logical.bodies_bytes
+        + logical.eml_bytes
+        + logical.attachments_bytes
+        + logical.segments_bytes
+        + logical.drafts_outbox_bytes
+        + logical.settings_templates_bytes;
+    logical
+}
+
+fn storage_category_id(table: &str) -> &'static str {
+    if table.starts_with("mail_search") {
+        return "fts";
+    }
+    match table {
+        "headers" | "local_mail" => "headers",
+        "bodies" => "text",
+        "raw_messages" | "mail_messages" => "eml",
+        "attachments" => "attachments",
+        "mail_body_segments" => "segments",
+        "mail_thread_keys" => "threads",
+        "remote_mime_parts" | "remote_message_structure" => "mime",
+        "outgoing_drafts" | "outgoing_operations" | "outgoing_sync_schedule" | "smtp_envelopes"
+        | "sent_links" => "outbox",
+        "documents" | "document_extractions" | "document_blocks" | "document_tables"
+        | "document_cells" | "analysis_runs" | "sales_requests" | "sales_request_items"
+        | "sales_request_sources" | "sales_item_evidence" | "sales_request_revisions"
+        | "organizations" | "own_organizations" | "contacts" | "organization_contacts"
+        | "organization_messages" | "organization_identification" | "products" | "invoices"
+        | "invoice_revisions" | "invoice_items" | "invoice_sources" | "delivery_terms" => {
+            "crm_documents"
+        }
+        _ => "service",
+    }
+}
+
+const STORAGE_CATEGORIES: &[(&str, &str)] = &[
+    ("headers", "Заголовки и локальный индекс"),
+    ("text", "Текст и HTML писем"),
+    ("eml", "Оригиналы EML"),
+    ("attachments", "Вложения"),
+    ("fts", "Полнотекстовый поиск (FTS)"),
+    ("segments", "Сегменты писем и цитаты"),
+    ("threads", "Индексы разговоров"),
+    ("mime", "Структура MIME на сервере"),
+    ("outbox", "Черновики и исходящие"),
+    ("crm_documents", "CRM и документы"),
+    ("service", "Служебные таблицы и настройки"),
+    ("free", "Свободные страницы SQLite"),
+];
+
+fn read_dbstat_categories(
+    db: &Connection,
+    page_size: u64,
+    free_pages: u64,
+) -> Result<Vec<StorageCategory>, String> {
+    let mut stmt = db
+        .prepare("SELECT name, pagetype, pgsize FROM dbstat")
+        .map_err(|e| format!("Модуль dbstat недоступен в этой сборке SQLite: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| format!("dbstat: {e}"))?;
+    let mut schema = std::collections::HashMap::new();
+    {
+        let mut names = db
+            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type IN ('table','index')")
+            .map_err(|e| e.to_string())?;
+        let name_rows = names
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in name_rows {
+            let (name, table) = row.map_err(|e| e.to_string())?;
+            schema.insert(name, table);
+        }
+    }
+    let mut totals: std::collections::HashMap<&'static str, u64> = STORAGE_CATEGORIES
+        .iter()
+        .map(|(id, _)| (*id, 0u64))
+        .collect();
+    let mut free_from_dbstat = 0u64;
+    for row in rows {
+        let (name, pagetype, pgsize) = row.map_err(|e| e.to_string())?;
+        let bytes = pgsize.max(0) as u64;
+        let pagetype = pagetype.unwrap_or_default();
+        let name = name.unwrap_or_default();
+        if name.is_empty() || pagetype.eq_ignore_ascii_case("freelist") {
+            free_from_dbstat = free_from_dbstat.saturating_add(bytes);
+            continue;
+        }
+        let table = schema.get(&name).map(String::as_str).unwrap_or(name.as_str());
+        let id = storage_category_id(table);
+        *totals.entry(id).or_insert(0) += bytes;
+    }
+    let free_bytes = if free_from_dbstat > 0 {
+        free_from_dbstat
+    } else {
+        page_size.saturating_mul(free_pages)
+    };
+    *totals.entry("free").or_insert(0) += free_bytes;
+    Ok(STORAGE_CATEGORIES
+        .iter()
+        .map(|(id, label)| StorageCategory {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            bytes: *totals.get(id).unwrap_or(&0),
+        })
+        .collect())
+}
+
+fn storage_usage_at(path: &std::path::Path) -> Result<StorageUsage, String> {
+    let db = open_cache(path)?;
+    let page_size: u64 = db
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let page_count: u64 = db
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let free: u64 = db
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let logical = read_logical_usage(&db);
+    let dbstat = read_dbstat_categories(&db, page_size, free);
+    let (dbstat_available, dbstat_message, categories) = match dbstat {
+        Ok(categories) => (true, None, categories),
+        Err(message) => (false, Some(message), Vec::new()),
+    };
+    let physical_total_bytes = page_size.saturating_mul(page_count);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    Ok(StorageUsage {
+        database_bytes: std::fs::metadata(path)
+            .map_err(|e| e.to_string())?
+            .len(),
+        wal_bytes: std::fs::metadata(std::path::PathBuf::from(wal))
+            .map(|m| m.len())
+            .unwrap_or(0),
+        reusable_bytes: page_size.saturating_mul(free),
+        raw_bytes: logical
+            .eml_bytes
+            .max(sum_length(
+                &db,
+                "SELECT coalesce(sum(length(raw)),0) FROM mail_messages",
+            )),
+        attachment_bytes: logical.attachments_bytes,
+        reclaimable_messages: 0,
+        reclaimable_bytes: 0,
+        page_size,
+        page_count,
+        free_pages: free,
+        dbstat_available,
+        dbstat_message,
+        physical_total_bytes,
+        categories,
+        logical,
+        reclaim_enabled: false,
+        reclaim_reason: RECLAIM_DISABLED_REASON.to_string(),
+    })
+}
+
+#[derive(Serialize)]
+struct TableCount {
+    table: String,
+    rows: i64,
+}
+
+#[derive(Serialize)]
+struct KeyIssue {
+    id: String,
+    label: String,
+    count: i64,
+}
+
+#[derive(Serialize)]
+struct StatusCount {
+    status: String,
+    count: i64,
+}
+
+#[derive(Serialize)]
+struct ForeignKeyViolation {
+    table: String,
+    rowid: Option<i64>,
+    parent: String,
+    fkid: i64,
+}
+
+#[derive(Serialize)]
+struct OriginalStats {
+    mail_messages: i64,
+    mail_messages_bytes: i64,
+    raw_messages: i64,
+    raw_messages_bytes: i64,
+    mail_locations: i64,
+    missing_originals_by_location: i64,
+}
+
+#[derive(Serialize)]
+struct AttachmentStats {
+    attachments: i64,
+    attachments_bytes: i64,
+    orphan_attachments: i64,
+    remote_parts: i64,
+    remote_attachments: i64,
+    remote_parts_missing_header: i64,
+}
+
+#[derive(Serialize)]
+struct DraftOutboxStats {
+    drafts_total: i64,
+    drafts_linked: i64,
+    drafts_unlinked: i64,
+    operations_total: i64,
+    operations_by_status: Vec<StatusCount>,
+    unknown_operations: i64,
+    smtp_envelopes: i64,
+    orphan_smtp_envelopes: i64,
+    sent_links: i64,
+    orphan_sent_links: i64,
+}
+
+#[derive(Serialize)]
+struct MoveStats {
+    move_jobs_by_phase: Vec<StatusCount>,
+    ready_moves: i64,
+    orphan_move_jobs: i64,
+    pending_mail_moves: i64,
+    pending_moves_missing_message: i64,
+    pending_moves_missing_local_mail: i64,
+    legacy_moves: i64,
+    missing_mail_locations: i64,
+}
+
+#[derive(Serialize)]
+struct StorageDiagnostics {
+    quick_check_ok: bool,
+    quick_check: Vec<String>,
+    foreign_key_violations: i64,
+    foreign_key_samples: Vec<ForeignKeyViolation>,
+    counts: Vec<TableCount>,
+    composite_key_issues: Vec<KeyIssue>,
+    duplicate_originals: i64,
+    originals: OriginalStats,
+    attachments: AttachmentStats,
+    drafts_outbox: DraftOutboxStats,
+    moves: MoveStats,
+    processing_jobs: Vec<StatusCount>,
+}
+
+fn scalar_i64(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+fn status_counts(db: &Connection, sql: &str) -> Vec<StatusCount> {
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(StatusCount {
+            status: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            count: r.get::<_, i64>(1)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+fn storage_diagnostics_at(path: &std::path::Path) -> Result<StorageDiagnostics, String> {
+    if !path.exists() {
+        return Err("Файл базы данных ещё не создан".into());
+    }
+    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    // Read-only diagnostics: query_only blocks any accidental write on this connection.
+    db.execute_batch("PRAGMA query_only=ON;")
+        .map_err(|e| e.to_string())?;
+
+    let mut quick_check = Vec::new();
+    {
+        let mut stmt = db.prepare("PRAGMA quick_check").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            if quick_check.len() < 200 {
+                quick_check.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+    }
+    let quick_check_ok = quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
+
+    let mut foreign_key_violations = 0i64;
+    let mut foreign_key_samples = Vec::new();
+    {
+        let mut stmt = db
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ForeignKeyViolation {
+                    table: r.get(0)?,
+                    rowid: r.get(1).ok(),
+                    parent: r.get(2)?,
+                    fkid: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let item = row.map_err(|e| e.to_string())?;
+            foreign_key_violations += 1;
+            if foreign_key_samples.len() < 50 {
+                foreign_key_samples.push(item);
+            }
+        }
+    }
+
+    let count_tables = [
+        "headers",
+        "bodies",
+        "raw_messages",
+        "mail_messages",
+        "mail_locations",
+        "local_mail",
+        "attachments",
+        "remote_mime_parts",
+        "remote_message_structure",
+        "mail_body_segments",
+        "mail_thread_keys",
+        "outgoing_drafts",
+        "outgoing_operations",
+        "smtp_envelopes",
+        "sent_links",
+        "pending_mail_moves",
+        "move_jobs",
+        "processing_jobs",
+        "labels",
+        "mail_labels",
+        "mail_rules",
+        "templates",
+        "signatures",
+        "documents",
+        "organization_messages",
+        "organizations",
+        "invoices",
+    ];
+    let counts = count_tables
+        .iter()
+        .filter(|table| table_exists(&db, table))
+        .map(|table| TableCount {
+            table: (*table).to_string(),
+            rows: scalar_i64(&db, &format!("SELECT count(*) FROM {table}")),
+        })
+        .collect();
+
+    let issues: Vec<KeyIssue> = [
+        (
+            "headers_missing_body",
+            "Заголовки без текста/HTML (составной ключ)",
+            "SELECT count(*) FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE b.account IS NULL",
+        ),
+        (
+            "bodies_missing_header",
+            "Тексты без заголовка (составной ключ)",
+            "SELECT count(*) FROM bodies b LEFT JOIN headers h USING(account,folder,validity,uid) WHERE h.account IS NULL",
+        ),
+        (
+            "local_mail_missing_header",
+            "local_mail без заголовка (составной ключ)",
+            "SELECT count(*) FROM local_mail l LEFT JOIN headers h USING(account,folder,validity,uid) WHERE h.account IS NULL",
+        ),
+        (
+            "headers_missing_local_mail",
+            "Заголовки без записи local_mail",
+            "SELECT count(*) FROM headers h LEFT JOIN local_mail l USING(account,folder,validity,uid) WHERE l.id IS NULL",
+        ),
+        (
+            "segments_missing_body",
+            "Сегменты без текста письма",
+            "SELECT count(*) FROM mail_body_segments s LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE b.account IS NULL",
+        ),
+        (
+            "thread_keys_missing_header",
+            "Индекс разговоров без заголовка",
+            "SELECT count(*) FROM mail_thread_keys t LEFT JOIN headers h USING(account,folder,validity,uid) WHERE h.account IS NULL",
+        ),
+        (
+            "remote_parts_missing_header",
+            "Структура MIME без заголовка",
+            "SELECT count(*) FROM remote_mime_parts r LEFT JOIN headers h USING(account,folder,validity,uid) WHERE h.account IS NULL",
+        ),
+        (
+            "locations_missing_message",
+            "Позиции писем без оригинала mail_messages",
+            "SELECT count(*) FROM mail_locations l LEFT JOIN mail_messages m ON m.id=l.message_id WHERE m.id IS NULL",
+        ),
+        (
+            "pending_moves_missing_message",
+            "Ожидающие MOVE без оригинала",
+            "SELECT count(*) FROM pending_mail_moves p LEFT JOIN mail_messages m ON m.id=p.message_id WHERE m.id IS NULL",
+        ),
+        (
+            "pending_moves_missing_local_mail",
+            "Ожидающие MOVE без записи local_mail",
+            "SELECT count(*) FROM pending_mail_moves p LEFT JOIN local_mail l ON l.account=p.account AND l.folder=p.source_folder AND l.validity=p.source_validity AND l.uid=p.source_uid WHERE l.id IS NULL",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, sql)| KeyIssue {
+        id: id.to_string(),
+        label: label.to_string(),
+        count: scalar_i64(&db, sql),
+    })
+    .collect();
+
+    let duplicate_originals = scalar_i64(
+        &db,
+        "SELECT count(*) FROM raw_messages r WHERE EXISTS(SELECT 1 FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE l.account=r.account AND l.folder=r.folder AND l.validity=r.validity AND l.uid=r.uid AND m.raw=r.raw)",
+    );
+
+    let originals = OriginalStats {
+        mail_messages: scalar_i64(&db, "SELECT count(*) FROM mail_messages"),
+        mail_messages_bytes: scalar_i64(
+            &db,
+            "SELECT coalesce(sum(length(raw)),0) FROM mail_messages",
+        ),
+        raw_messages: scalar_i64(&db, "SELECT count(*) FROM raw_messages"),
+        raw_messages_bytes: scalar_i64(
+            &db,
+            "SELECT coalesce(sum(length(raw)),0) FROM raw_messages",
+        ),
+        mail_locations: scalar_i64(&db, "SELECT count(*) FROM mail_locations"),
+        missing_originals_by_location: scalar_i64(
+            &db,
+            "SELECT count(*) FROM mail_locations l LEFT JOIN mail_messages m ON m.id=l.message_id WHERE m.id IS NULL",
+        ),
+    };
+
+    let attachments = AttachmentStats {
+        attachments: scalar_i64(&db, "SELECT count(*) FROM attachments"),
+        attachments_bytes: scalar_i64(
+            &db,
+            "SELECT coalesce(sum(length(content)),0) FROM attachments",
+        ),
+        orphan_attachments: scalar_i64(
+            &db,
+            "SELECT count(*) FROM attachments a LEFT JOIN mail_messages m ON m.id=a.message_id WHERE m.id IS NULL",
+        ),
+        remote_parts: scalar_i64(&db, "SELECT count(*) FROM remote_mime_parts"),
+        remote_attachments: scalar_i64(
+            &db,
+            "SELECT count(*) FROM remote_mime_parts WHERE is_attachment=1",
+        ),
+        remote_parts_missing_header: scalar_i64(
+            &db,
+            "SELECT count(*) FROM remote_mime_parts r LEFT JOIN headers h USING(account,folder,validity,uid) WHERE h.account IS NULL",
+        ),
+    };
+
+    let drafts_outbox = DraftOutboxStats {
+        drafts_total: scalar_i64(&db, "SELECT count(*) FROM outgoing_drafts"),
+        drafts_linked: scalar_i64(
+            &db,
+            "SELECT count(*) FROM outgoing_drafts WHERE operation_id IS NOT NULL",
+        ),
+        drafts_unlinked: scalar_i64(
+            &db,
+            "SELECT count(*) FROM outgoing_drafts WHERE operation_id IS NULL",
+        ),
+        operations_total: scalar_i64(&db, "SELECT count(*) FROM outgoing_operations"),
+        operations_by_status: status_counts(
+            &db,
+            "SELECT status, count(*) FROM outgoing_operations GROUP BY status ORDER BY status",
+        ),
+        unknown_operations: scalar_i64(
+            &db,
+            "SELECT count(*) FROM outgoing_operations WHERE status IS NULL OR lower(trim(status)) NOT IN ('queued','sending','uncertain','accepted','append_pending','synced','failed','sent','cancelled','expired')",
+        ),
+        smtp_envelopes: scalar_i64(&db, "SELECT count(*) FROM smtp_envelopes"),
+        orphan_smtp_envelopes: scalar_i64(
+            &db,
+            "SELECT count(*) FROM smtp_envelopes e LEFT JOIN outgoing_operations o ON o.operation_id=e.operation_id WHERE o.operation_id IS NULL",
+        ),
+        sent_links: scalar_i64(&db, "SELECT count(*) FROM sent_links"),
+        orphan_sent_links: scalar_i64(
+            &db,
+            "SELECT count(*) FROM sent_links s LEFT JOIN outgoing_operations o ON o.operation_id=s.operation_id LEFT JOIN headers h ON h.account=s.account AND h.folder=s.folder AND h.validity=s.validity AND h.uid=s.uid WHERE o.operation_id IS NULL OR h.account IS NULL",
+        ),
+    };
+
+    let moves = MoveStats {
+        move_jobs_by_phase: status_counts(
+            &db,
+            "SELECT phase, count(*) FROM move_jobs GROUP BY phase ORDER BY phase",
+        ),
+        ready_moves: scalar_i64(
+            &db,
+            "SELECT count(*) FROM move_jobs WHERE due<=unixepoch() AND phase IN ('queued','dispatch','review')",
+        ),
+        orphan_move_jobs: scalar_i64(
+            &db,
+            "SELECT count(*) FROM move_jobs j LEFT JOIN local_mail l ON l.id=j.mail_id WHERE l.id IS NULL",
+        ),
+        pending_mail_moves: scalar_i64(&db, "SELECT count(*) FROM pending_mail_moves"),
+        pending_moves_missing_message: scalar_i64(
+            &db,
+            "SELECT count(*) FROM pending_mail_moves p LEFT JOIN mail_messages m ON m.id=p.message_id WHERE m.id IS NULL",
+        ),
+        pending_moves_missing_local_mail: scalar_i64(
+            &db,
+            "SELECT count(*) FROM pending_mail_moves p LEFT JOIN local_mail l ON l.account=p.account AND l.folder=p.source_folder AND l.validity=p.source_validity AND l.uid=p.source_uid WHERE l.id IS NULL",
+        ),
+        legacy_moves: scalar_i64(&db, "SELECT count(*) FROM legacy_moves"),
+        missing_mail_locations: scalar_i64(&db, "SELECT count(*) FROM missing_mail_locations"),
+    };
+
+    let processing_jobs = status_counts(
+        &db,
+        "SELECT kind || ':' || status, count(*) FROM processing_jobs GROUP BY kind, status ORDER BY kind, status",
+    );
+
+    Ok(StorageDiagnostics {
+        quick_check_ok,
+        quick_check,
+        foreign_key_violations,
+        foreign_key_samples,
+        counts,
+        composite_key_issues: issues,
+        duplicate_originals,
+        originals,
+        attachments,
+        drafts_outbox,
+        moves,
+        processing_jobs,
+    })
+}
+
+#[tauri::command(async)]
+async fn storage_diagnostics(app_handle: tauri::AppHandle) -> Result<StorageDiagnostics, String> {
+    let path = cache_path(&app_handle)?;
+    tokio::task::spawn_blocking(move || storage_diagnostics_at(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // Explicit maintenance only: never compact automatically on startup or folder changes.
@@ -2392,140 +3086,25 @@ async fn compact_storage(app_handle: tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-// Verify byte-for-byte recoverability before removing an unprocessed local original.
-#[tauri::command]
-async fn reclaim_storage(app_handle: tauri::AppHandle) -> Result<u64, String> {
-    let path = cache_path(&app_handle)?;
-    let candidates: Vec<(String, String, String, u32, u32)> = {
-        let db = open_cache(&path)?;
-        let mut stmt=db.prepare(&format!("SELECT m.id,l.account,l.folder,l.validity,l.uid FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE m.id IN (SELECT m.id {RECLAIMABLE_RAW}) ORDER BY m.id LIMIT 20")).map_err(|e|e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
-    };
-    let mut reclaimed = 0u64;
-    for (id, account, folder, validity, uid) in candidates {
-        let (host, port, login): (String, u16, String) =
-            serde_json::from_str(&account).map_err(|e| e.to_string())?;
-        let Some(password) = load_password(login.clone())? else {
-            continue;
-        };
-        let verified: Result<Vec<u8>, String> = async {
-            let _slot = mail_sync::permit(
-                &serde_json::json!([host, port, login]).to_string(),
-                mail_sync::Lane::Maintenance,
-            )
-            .await?;
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|e| e.to_string())?;
-            let tls = TlsConnector::new()
-                .connect(host.as_str(), tcp.compat())
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut session = Client::new(tls)
-                .login(&login, &password)
-                .await
-                .map_err(|(e, _)| e.to_string())?;
-            let mailbox = session.examine(&folder).await.map_err(|e| e.to_string())?;
-            if mailbox.uid_validity != Some(validity) {
-                return Err("UIDVALIDITY changed".into());
-            }
-            let raw = {
-                let mut stream = session
-                    .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut raw = None;
-                while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
-                    if item.uid == Some(uid) {
-                        if let Some(bytes) = item.body() {
-                            raw = Some(bytes.to_vec());
-                        }
-                    }
-                }
-                raw.ok_or("Original unavailable")?
-            };
-            let _ = session.logout().await;
-            Ok(raw)
-        }
-        .await;
-        let Ok(raw) = verified else {
-            continue;
-        };
-        let mut db = open_cache(&path)?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        // Restrict to a single location: shared originals require verification of every location.
-        let eligible:bool=tx.query_row(&format!("SELECT EXISTS(SELECT 1 {RECLAIMABLE_RAW} AND m.id=?1 AND m.raw=?2 AND (SELECT count(*) FROM mail_locations WHERE message_id=m.id)=1 AND EXISTS(SELECT 1 FROM mail_locations WHERE message_id=m.id AND account=?3 AND folder=?4 AND validity=?5 AND uid=?6))"),params![id,raw,account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if !eligible {
-            continue;
-        }
-        tx.execute("DELETE FROM processing_jobs WHERE message_id=?1", [&id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM mail_locations WHERE message_id=?1", [&id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM mail_messages WHERE id=?1", [&id])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        reclaimed += 1;
-    }
-    Ok(reclaimed)
+// Deletion of local originals is disabled until the safety proof covers every dependent table.
+#[tauri::command(async)]
+async fn reclaim_storage(_app_handle: tauri::AppHandle) -> Result<u64, String> {
+    Err(RECLAIM_DISABLED_REASON.into())
 }
 
-#[tauri::command(async)]
-fn storage_usage(app_handle: tauri::AppHandle) -> Result<StorageUsage, String> {
+#[tauri::command]
+async fn storage_usage(app_handle: tauri::AppHandle) -> Result<StorageUsage, String> {
     let path = cache_path(&app_handle)?;
-    let db = open_cache(&path)?;
-    let page_size: u64 = db
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let free: u64 = db
-        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let raw_bytes = db
-        .query_row(
-            "SELECT coalesce(sum(length(raw)),0) FROM mail_messages",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let attachment_bytes = db
-        .query_row(
-            "SELECT coalesce(sum(length(content)),0) FROM attachments",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    let (reclaimable_messages, reclaimable_bytes) = db
-        .query_row(
-            &format!("SELECT count(*),coalesce(sum(length(m.raw)),0) {RECLAIMABLE_RAW}"),
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map_err(|e| e.to_string())?;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    Ok(StorageUsage {
-        database_bytes: std::fs::metadata(&path).map_err(|e| e.to_string())?.len(),
-        wal_bytes: std::fs::metadata(std::path::PathBuf::from(wal))
-            .map(|m| m.len())
-            .unwrap_or(0),
-        reusable_bytes: page_size.saturating_mul(free),
-        raw_bytes,
-        attachment_bytes,
-        reclaimable_messages,
-        reclaimable_bytes,
-    })
+    tokio::task::spawn_blocking(move || storage_usage_at(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if key == secrets::DADATA_SETTING_KEY {
+        return Err("Ключ DaData хранится в macOS Keychain и не сохраняется в SQLite".into());
+    }
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.execute(
         "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
@@ -4601,16 +5180,11 @@ fn crm_contact(
 #[tauri::command(async)]
 fn crm_enrich(app_handle: tauri::AppHandle) -> Result<usize, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    enrich_clients(&db)
+    enrich_clients(&db, &secrets::KeychainStore)
 }
-fn enrich_clients(db: &Connection) -> Result<usize, String> {
-    let token: String = db
-        .query_row(
-            "SELECT payload FROM settings WHERE key='dadata-token'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| "Укажите ключ DaData в настройках".to_string())?;
+fn enrich_clients(db: &Connection, store: &dyn secrets::SecretStore) -> Result<usize, String> {
+    let token = secrets::read_dadata_token(db, store)?
+        .ok_or_else(|| "Укажите ключ DaData в настройках".to_string())?;
     if token.trim().is_empty() {
         return Err("Укажите ключ DaData".into());
     }
@@ -4842,5 +5416,108 @@ mod stage3_outgoing_tests {
         let mut header_injection = draft(None);
         header_injection.in_reply_to = Some("<a>\r\nBcc: evil@example.test".into());
         assert!(build_outgoing("alex@example.test", header_injection).is_err());
+    }
+}
+
+#[cfg(test)]
+mod storage_diagnostic_tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "barabachka-{label}-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn storage_usage_separates_physical_logical_and_handles_dbstat_absence() {
+        let path = temp_path("usage");
+        {
+            let db = open_cache(&path).unwrap();
+            db.execute(
+                "INSERT INTO settings VALUES('theme',?1)",
+                ["a".repeat(4096)],
+            )
+            .unwrap();
+            db.execute_batch(
+                "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"hello\"}',0);
+                 INSERT INTO bodies(account,folder,validity,uid,payload) VALUES('a','INBOX',1,1,'{\"text\":\"hello body\"}');",
+            )
+            .unwrap();
+        }
+        let usage = storage_usage_at(&path).unwrap();
+        assert!(usage.database_bytes > 0);
+        assert!(usage.page_size > 0);
+        assert!(usage.page_count > 0);
+        assert_eq!(
+            usage.physical_total_bytes,
+            usage.page_size * usage.page_count
+        );
+        assert_eq!(usage.reusable_bytes, usage.page_size * usage.free_pages);
+        assert!(!usage.reclaim_enabled);
+        assert!(!usage.reclaim_reason.is_empty());
+        assert_eq!(usage.reclaimable_messages, 0);
+        assert_eq!(usage.reclaimable_bytes, 0);
+        assert!(usage.logical.headers_bytes > 0);
+        assert!(usage.logical.bodies_bytes > 0);
+        assert!(usage.logical.total_bytes >= usage.logical.headers_bytes + usage.logical.bodies_bytes);
+        if usage.dbstat_available {
+            assert_eq!(
+                usage.categories.iter().map(|c| c.bytes).sum::<u64>(),
+                usage.physical_total_bytes
+            );
+            assert!(usage.categories.iter().any(|c| c.id == "service" && c.bytes > 0));
+            assert!(usage.categories.iter().any(|c| c.id == "free"));
+            assert!(usage.dbstat_message.is_none());
+        } else {
+            assert!(usage.categories.is_empty());
+            assert!(usage.dbstat_message.is_some());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn storage_diagnostics_reports_integrity_and_inconsistent_rows() {
+        let path = temp_path("diagnostics");
+        drop(open_cache(&path).unwrap());
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"one\"}',0);
+                 INSERT INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES('a','INBOX',1,2,'INBOX',0,0);
+                 INSERT INTO mail_messages(id,account,raw) VALUES('m1','a',x'0102');
+                 INSERT INTO raw_messages(account,folder,validity,uid,raw) VALUES('a','INBOX',1,9,x'0102');
+                 INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES('a','INBOX',1,9,'m1');
+                 INSERT INTO pending_mail_moves(account,source_folder,source_validity,source_uid,target_folder,message_id,moved_at) VALUES('a','INBOX',1,3,'Archive','missing',0);
+                 INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('op1','a',x'00','mystery-status',0);",
+            )
+            .unwrap();
+        }
+        let report = storage_diagnostics_at(&path).unwrap();
+        assert!(report.quick_check_ok, "{:?}", report.quick_check);
+        let issue = |id: &str| {
+            report
+                .composite_key_issues
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.count)
+                .unwrap_or(0)
+        };
+        assert!(issue("headers_missing_body") >= 1);
+        assert!(issue("local_mail_missing_header") >= 1);
+        assert!(issue("pending_moves_missing_message") >= 1);
+        assert!(report.duplicate_originals >= 1);
+        assert!(report.foreign_key_violations >= 1);
+        assert!(report.drafts_outbox.unknown_operations >= 1);
+        assert!(report.originals.mail_locations >= 1);
+        assert_eq!(report.moves.pending_mail_moves, 1);
+        assert!(report.counts.iter().any(|c| c.table == "headers" && c.rows == 1));
+        let _ = std::fs::remove_file(&path);
     }
 }

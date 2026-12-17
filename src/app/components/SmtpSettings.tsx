@@ -1,28 +1,37 @@
 "use client";
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import type {ImapConfig} from "./ConnectModal";
 import SignatureSettings from "./SignatureSettings";
 type Config={host:string;port:number;login:string;security:"tls"|"starttls";sent_mode?:"server"|"client";sent_folder?:string;display_name?:string;signature?:string};
-export default function SmtpSettings({account,folders,showSignatures=true}:{account:ImapConfig;folders:{name:string;attributes:string[]}[];showSignatures?:boolean}){
+export default function SmtpSettings({account,folders,showSignatures=true,onDirtyChange,onRegisterSave}:{account:ImapConfig;folders:{name:string;attributes:string[]}[];showSignatures?:boolean;onDirtyChange?:(dirty:boolean)=>void;onRegisterSave?:(handler:(()=>Promise<boolean>)|null)=>void}){
  const key="smtp:"+JSON.stringify([account.host,account.port,account.login]);
  const [config,setConfig]=useState<Config>({host:"",port:465,login:account.login,security:"tls"});
+ const [baseline,setBaseline]=useState(JSON.stringify({host:"",port:465,login:account.login,security:"tls"}));
  const [password,setPassword]=useState("");
  const [ready,setReady]=useState(false);
  const [busy,setBusy]=useState(false);
  const [notice,setNotice]=useState("");
  const [error,setError]=useState("");
- useEffect(()=>{let active=true;setReady(false);setError("");setNotice("");setPassword("");void invoke<string|null>("load_setting",{key}).then(raw=>{if(active){setConfig(raw?JSON.parse(raw):{host:"",port:465,login:account.login,security:"tls"});setReady(true);}}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;};},[key,account.login]);
+ const dirty=ready&&(JSON.stringify(config)!==baseline||password.length>0);
+ useEffect(()=>{onDirtyChange?.(dirty);},[dirty,onDirtyChange]);
+ useEffect(()=>()=>onDirtyChange?.(false),[onDirtyChange]);
+ useEffect(()=>{let active=true;setReady(false);setError("");setNotice("");setPassword("");void invoke<string|null>("load_setting",{key}).then(raw=>{if(active){const loaded:Config=raw?JSON.parse(raw):{host:"",port:465,login:account.login,security:"tls"};setConfig(loaded);setBaseline(JSON.stringify(loaded));setReady(true);}}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;};},[key,account.login]);
  const valid=!!config.host.trim()&&!!config.login.trim()&&Number.isInteger(config.port)&&config.port>0&&config.port<=65535;
  const field="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm";
- const run=async(save:boolean)=>{setBusy(true);setError("");setNotice("");try{
+ const run=async(save:boolean):Promise<boolean>=>{setBusy(true);setError("");setNotice("");try{
+ if(!valid)throw new Error("Проверьте параметры SMTP");
  const secret=password||await invoke<string|null>("load_smtp_password",{accountKey:key})||(config.login===account.login?account.password:"");
  if(!secret)throw new Error("Введите пароль SMTP");
  await invoke("test_smtp_connection",{config,password:secret});
- if(save){await invoke("store_smtp_password",{accountKey:key,password:secret});await invoke("save_setting",{key,payload:JSON.stringify(config)});setPassword("");}
+ if(save){await invoke("store_smtp_password",{accountKey:key,password:secret});await invoke("save_setting",{key,payload:JSON.stringify(config)});setPassword("");setBaseline(JSON.stringify(config));}
  setNotice(save?"Настройки сохранены":"Подключение успешно");
- }catch(e){setError(String(e));}finally{setBusy(false);}};
- return <details className="mt-3 border-t border-[var(--border)] pt-3"><summary className="cursor-pointer text-sm font-medium">Исходящая почта (SMTP)</summary>
+ return true;
+ }catch(e){setError(String(e));return false;}finally{setBusy(false);}};
+ const runRef=useRef(run);runRef.current=run;
+ const registerRef=useRef(onRegisterSave);registerRef.current=onRegisterSave;
+ useEffect(()=>{const handler=()=>runRef.current(true);registerRef.current?.(handler);return()=>registerRef.current?.(null);},[]);
+ return <details className="mt-3 border-t border-[var(--border)] pt-3"><summary className="cursor-pointer text-sm font-medium">Исходящая почта (SMTP){dirty&&<span className="ml-2 rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] text-[var(--warning)]">Не сохранено</span>}</summary>
  <fieldset disabled={!ready||busy} className="mt-3 grid grid-cols-2 gap-3 disabled:opacity-60">
  <label className="col-span-2 text-xs">SMTP-сервер<input className={field} value={config.host} onChange={e=>setConfig(c=>({...c,host:e.target.value}))} placeholder="smtp.example.com"/></label>
  <label className="text-xs">Шифрование<select className={field} value={config.security} onChange={e=>{const security=e.target.value as Config["security"];setConfig(c=>({...c,security,port:security==="tls"?465:587}));}}><option value="tls">TLS</option><option value="starttls">STARTTLS</option></select></label>

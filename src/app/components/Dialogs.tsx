@@ -46,6 +46,16 @@ export interface AlertOptions {
   tone?: DialogTone;
 }
 
+export interface UnsavedOptions {
+  title: string;
+  message?: string;
+  saveLabel?: string;
+  discardLabel?: string;
+  cancelLabel?: string;
+}
+
+export type UnsavedChoice = "save" | "discard" | "cancel";
+
 export interface ToastOptions {
   tone?: DialogTone;
   persistent?: boolean;
@@ -55,6 +65,7 @@ export interface ToastOptions {
 export interface DialogsApi {
   promptText: (options: PromptOptions) => Promise<string | null>;
   confirm: (options: ConfirmOptions) => Promise<boolean>;
+  confirmUnsaved: (options: UnsavedOptions) => Promise<UnsavedChoice>;
   alert: (options: AlertOptions) => Promise<void>;
   notify: (message: string, tone?: DialogTone, options?: ToastOptions) => number;
   dismiss: (id: number) => void;
@@ -63,6 +74,7 @@ export interface DialogsApi {
 type DialogRequest =
   | { id: number; kind: "prompt"; options: PromptOptions; resolve: (value: string | null) => void }
   | { id: number; kind: "confirm"; options: ConfirmOptions; resolve: (value: boolean) => void }
+  | { id: number; kind: "unsaved"; options: UnsavedOptions; resolve: (value: UnsavedChoice) => void }
   | { id: number; kind: "alert"; options: AlertOptions; resolve: () => void };
 
 interface ToastItem {
@@ -108,11 +120,12 @@ function DialogView({
   onFinish,
 }: {
   request: DialogRequest;
-  onFinish: (request: DialogRequest, result: string | null | boolean) => void;
+  onFinish: (request: DialogRequest, result: string | null | boolean | UnsavedChoice) => void;
 }) {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const initial = request.kind === "prompt" ? request.options.initialValue ?? "" : "";
   const [value, setValue] = useState(initial);
@@ -122,22 +135,32 @@ function DialogView({
 
   useEffect(() => {
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+    }
     const timer = window.requestAnimationFrame(() => {
       if (request.kind === "prompt") inputRef.current?.focus();
+      else if (request.kind === "unsaved") cancelRef.current?.focus();
       else confirmRef.current?.focus();
     });
     return () => {
       window.cancelAnimationFrame(timer);
+      if (dialog?.open) dialog.close();
       const previous = returnFocus.current;
       if (previous && document.contains(previous)) {
-        window.requestAnimationFrame(() => previous.focus());
+        window.requestAnimationFrame(() => {
+          if (!document.querySelector('dialog[data-app-dialog="true"][open]')) previous.focus();
+        });
       }
     };
-  }, [request.kind]);
+  }, [request.id, request.kind]);
 
   const cancel = () => {
     if (request.kind === "prompt") onFinish(request, null);
     else if (request.kind === "confirm") onFinish(request, false);
+    else if (request.kind === "unsaved") onFinish(request, "cancel");
     else onFinish(request, null);
   };
 
@@ -153,18 +176,13 @@ function DialogView({
       return;
     }
     if (request.kind === "confirm") onFinish(request, true);
+    else if (request.kind === "unsaved") onFinish(request, "save");
     else onFinish(request, null);
   };
 
-  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      cancel();
-      return;
-    }
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDialogElement>) => {
     if (event.key === "Tab") {
-      const items = focusable(containerRef.current);
+      const items = focusable(dialogRef.current);
       if (!items.length) return;
       const first = items[0];
       const last = items[items.length - 1];
@@ -182,121 +200,134 @@ function DialogView({
   const message = request.options.message;
   const danger = request.kind === "confirm" && request.options.danger;
   const confirmLabel =
-    request.options.confirmLabel ?? (request.kind === "confirm" ? "Подтвердить" : "ОК");
+    request.kind === "unsaved"
+      ? request.options.saveLabel ?? "Сохранить"
+      : request.options.confirmLabel ?? (request.kind === "confirm" ? "Подтвердить" : "ОК");
   const cancelLabel =
     request.kind === "confirm"
       ? request.options.cancelLabel ?? "Отмена"
       : request.kind === "prompt"
         ? request.options.cancelLabel ?? "Отмена"
-        : null;
+        : request.kind === "unsaved"
+          ? request.options.cancelLabel ?? "Отмена"
+          : null;
 
   return (
-    <div
-      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+    <dialog
+      ref={dialogRef}
+      aria-labelledby={titleId}
+      aria-describedby={messageId}
+      data-app-dialog="true"
+      onCancel={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) cancel();
       }}
       onKeyDown={onKeyDown}
+      className="dialog-enter m-auto w-[min(448px,calc(100vw-32px))] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation)] backdrop:bg-black/55 backdrop:backdrop-blur-sm"
     >
-      <div
-        ref={containerRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={messageId}
-        data-app-dialog="true"
-        className="dialog-enter w-full max-w-md rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--elevation)]"
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          accept();
+        }}
       >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            accept();
-          }}
-        >
-          <header className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
-            <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-semibold">
-              {title}
-            </h2>
-            <button
-              type="button"
-              aria-label="Закрыть"
-              onClick={cancel}
-              className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
-            >
-              <X size={16} />
-            </button>
-          </header>
-          <div className="space-y-3 px-4 py-4">
-            {message && (
-              <p id={messageId} className="whitespace-pre-wrap text-[13px] leading-5 text-[var(--text-secondary)]">
-                {message}
-              </p>
-            )}
-            {request.kind === "prompt" && (
-              <div className="space-y-2">
-                {request.options.label && (
-                  <label htmlFor={`app-dialog-input-${request.id}`} className="block text-xs text-[var(--muted)]">
-                    {request.options.label}
-                  </label>
-                )}
-                <div className="flex items-center gap-2">
-                  {request.options.inputType === "color" && (
-                    <input
-                      type="color"
-                      aria-label="Выбор цвета"
-                      value={/^#[0-9a-fA-F]{6}$/.test(value) ? value : "#5271ff"}
-                      onChange={(event) => {
-                        setValue(event.target.value);
-                        setError("");
-                      }}
-                      className="h-9 w-10 shrink-0 cursor-pointer rounded border border-[var(--border)] bg-[var(--input)] p-1"
-                    />
-                  )}
+        <header className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+          <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-semibold">
+            {title}
+          </h2>
+          <button
+            type="button"
+            aria-label="Закрыть"
+            onClick={cancel}
+            className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+          >
+            <X size={16} />
+          </button>
+        </header>
+        <div className="space-y-3 px-4 py-4">
+          {message && (
+            <p id={messageId} className="whitespace-pre-wrap text-[13px] leading-5 text-[var(--text-secondary)]">
+              {message}
+            </p>
+          )}
+          {request.kind === "prompt" && (
+            <div className="space-y-2">
+              {request.options.label && (
+                <label htmlFor={`app-dialog-input-${request.id}`} className="block text-xs text-[var(--muted)]">
+                  {request.options.label}
+                </label>
+              )}
+              <div className="flex items-center gap-2">
+                {request.options.inputType === "color" && (
                   <input
-                    ref={inputRef}
-                    id={`app-dialog-input-${request.id}`}
-                    value={value}
-                    placeholder={request.options.placeholder}
+                    type="color"
+                    aria-label="Выбор цвета"
+                    value={/^#[0-9a-fA-F]{6}$/.test(value) ? value : "#5271ff"}
                     onChange={(event) => {
                       setValue(event.target.value);
                       setError("");
                     }}
-                    aria-invalid={!!error}
-                    aria-describedby={error ? `app-dialog-error-${request.id}` : undefined}
-                    className="h-9 min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--input)] px-2 text-sm text-[var(--text)] placeholder:text-[var(--muted)]"
+                    className="h-9 w-10 shrink-0 cursor-pointer rounded border border-[var(--border)] bg-[var(--input)] p-1"
                   />
-                </div>
-                {error && (
-                  <p id={`app-dialog-error-${request.id}`} role="alert" className="text-xs text-[var(--error)]">
-                    {error}
-                  </p>
                 )}
+                <input
+                  ref={inputRef}
+                  id={`app-dialog-input-${request.id}`}
+                  value={value}
+                  placeholder={request.options.placeholder}
+                  onChange={(event) => {
+                    setValue(event.target.value);
+                    setError("");
+                  }}
+                  aria-invalid={!!error}
+                  aria-describedby={error ? `app-dialog-error-${request.id}` : undefined}
+                  className="h-9 min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--input)] px-2 text-sm text-[var(--text)] placeholder:text-[var(--muted)]"
+                />
               </div>
-            )}
-          </div>
-          <footer className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-4 py-3">
-            {cancelLabel && (
-              <button
-                type="button"
-                onClick={cancel}
-                className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--hover)]"
-              >
-                {cancelLabel}
-              </button>
-            )}
+              {error && (
+                <p id={`app-dialog-error-${request.id}`} role="alert" className="text-xs text-[var(--error)]">
+                  {error}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+        <footer className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-4 py-3">
+          {cancelLabel && (
             <button
-              ref={confirmRef}
-              type="submit"
-              className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)] ${
-                danger ? "bg-[var(--error)]" : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
-              }`}
+              ref={request.kind === "unsaved" ? cancelRef : undefined}
+              type="button"
+              onClick={cancel}
+              className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--hover)]"
             >
-              {confirmLabel}
+              {cancelLabel}
             </button>
-          </footer>
-        </form>
-      </div>
-    </div>
+          )}
+          {request.kind === "unsaved" && (
+            <button
+              type="button"
+              onClick={() => onFinish(request, "discard")}
+              className="rounded-[var(--radius-sm)] border border-[var(--error)]/40 px-3 py-1.5 text-xs text-[var(--error)] hover:bg-[var(--error-bg)]"
+            >
+              {request.options.discardLabel ?? "Не сохранять"}
+            </button>
+          )}
+          <button
+            ref={request.kind === "unsaved" ? undefined : confirmRef}
+            type="submit"
+            className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)] ${
+              danger ? "bg-[var(--error)]" : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
+            }`}
+          >
+            {confirmLabel}
+          </button>
+        </footer>
+      </form>
+    </dialog>
   );
 }
 
@@ -352,11 +383,12 @@ export function DialogProvider({ children }: { children: React.ReactNode }) {
     setActive(request);
   }, []);
 
-  const finish = useCallback((request: DialogRequest, result: string | null | boolean) => {
+  const finish = useCallback((request: DialogRequest, result: string | null | boolean | UnsavedChoice) => {
     if (activeRef.current?.id !== request.id) return;
     activeRef.current = null;
     if (request.kind === "prompt") request.resolve(typeof result === "string" ? result : null);
     else if (request.kind === "confirm") request.resolve(result === true);
+    else if (request.kind === "unsaved") request.resolve(result === "save" || result === "discard" ? result : "cancel");
     else request.resolve();
     const next = queueRef.current.shift() ?? null;
     if (next) {
@@ -376,6 +408,10 @@ export function DialogProvider({ children }: { children: React.ReactNode }) {
       confirm: (options) =>
         new Promise<boolean>((resolve) => {
           show({ id: idRef.current++, kind: "confirm", options, resolve });
+        }),
+      confirmUnsaved: (options) =>
+        new Promise<UnsavedChoice>((resolve) => {
+          show({ id: idRef.current++, kind: "unsaved", options, resolve });
         }),
       alert: (options) =>
         new Promise<void>((resolve) => {

@@ -80,6 +80,12 @@ function mergeHeader(old:Email,h:IncomingHeader,login:string):Email{
 export default function MailPage() {
   const dialogs = useDialogs();
   const containerRef = useRef<HTMLDivElement>(null);
+  const settingWriteQueue = useRef<Promise<void>>(Promise.resolve());
+  const saveSettingQueued = useCallback((key: string, payload: string) => {
+    const task = settingWriteQueue.current.catch(() => {}).then(() => invoke<void>("save_setting", { key, payload }));
+    settingWriteQueue.current = task.catch(() => {});
+    return task;
+  }, []);
 
   const [containerWidth, setContainerWidth] = useState(1920);
 
@@ -100,12 +106,12 @@ export default function MailPage() {
   const [contactOpen,setContactOpen]=useState(false);
   const [contactPinned,setContactPinned]=useState(false);
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-pinned"}).then(v=>{if(active)setContactPinned(v==="true");}).catch(console.error);return()=>{active=false;};},[]);
-  const toggleContactPin=()=>{const next=!contactPinned;setContactPinned(next);void invoke("save_setting",{key:"contact-panel-pinned",payload:String(next)}).catch(console.error);};
+  const toggleContactPin=()=>{const next=!contactPinned;setContactPinned(next);void saveSettingQueued("contact-panel-pinned",String(next)).catch(console.error);};
   const [contactWidth,setContactWidth]=useState(380);
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-width"}).then(v=>{const n=Number(v);if(active&&n>=220&&n<=440)setContactWidth(n);}).catch(console.error);return()=>{active=false;};},[]);
-  const saveContactWidth=(n:number)=>{setContactWidth(n);void invoke("save_setting",{key:"contact-panel-width",payload:String(n)}).catch(console.error);};
+  const saveContactWidth=(n:number)=>{setContactWidth(n);void saveSettingQueued("contact-panel-width",String(n)).catch(console.error);};
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"contact-panel-open"}).then(v=>{if(active)setContactOpen(v==="true");}).catch(console.error);return()=>{active=false;};},[]);
-  const toggleContact=(open:boolean)=>{setContactOpen(open);void invoke("save_setting",{key:"contact-panel-open",payload:String(open)}).catch(console.error);};
+  const toggleContact=(open:boolean)=>{setContactOpen(open);void saveSettingQueued("contact-panel-open",String(open)).catch(console.error);};
   const [mailView,setMailView]=useState<"mail"|"dialog">("mail");
   const [theme,setTheme]=useState<"light"|"dark"|"system">("dark");
   useEffect(()=>{
@@ -350,7 +356,21 @@ export default function MailPage() {
   const contactFocus=contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
   const workspaceFocus=contactFocus||readingFocus;
   const contactTargetWidth=Math.min(contactWidth,Math.floor((containerWidth-64)*0.55));
-  const {groupRef,onLayout:handleWorkspaceLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void invoke("save_setting",{key:"panel-layout",payload:JSON.stringify(sizes)}).catch(console.error);},panelLayout);
+  const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout);
+  const applyWorkspaceSettings=useCallback(async(next:{width:number;pinned:boolean})=>{
+    setContactWidth(next.width);setContactPinned(next.pinned);
+    let ok=true;
+    try{await saveSettingQueued("contact-panel-width",String(next.width));}catch(e){console.error(e);ok=false;}
+    try{await saveSettingQueued("contact-panel-pinned",String(next.pinned));}catch(e){console.error(e);ok=false;}
+    return ok;
+  },[saveSettingQueued]);
+  const resetPanelLayout=useCallback(async()=>{
+    const sizes=[13,29,58];
+    setReadingFocus(false);
+    setPanelLayout(sizes);
+    applyLayout(sizes);
+    try{await saveSettingQueued("panel-layout",JSON.stringify(sizes));return true;}catch(e){console.error(e);return false;}
+  },[applyLayout,saveSettingQueued]);
 
   type PageEntry={login:string;header:IncomingHeader};
   type PageCursor=FolderCursor|InboxCursor;
@@ -1286,7 +1306,7 @@ export default function MailPage() {
       </div>
 
       {journalOpen&&<OutgoingJournal onClose={()=>setJournalOpen(false)}/>}
-      <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
+      <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} workspaceWidth={contactWidth} workspacePinned={contactPinned} onWorkspaceSettings={applyWorkspaceSettings} onWorkspaceReset={resetPanelLayout} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
       <ConnectModal
         open={connectOpen}
         connected={true}

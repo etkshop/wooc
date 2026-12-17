@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Mail,
@@ -32,7 +32,14 @@ import type { Label } from "./workspaceTypes";
 import type { MailStatus } from "./Sidebar";
 import { useDialogs } from "./Dialogs";
 
-type StorageUsage={database_bytes:number;wal_bytes:number;reusable_bytes:number;raw_bytes:number;attachment_bytes:number;reclaimable_messages:number;reclaimable_bytes:number};
+type StorageCategory={id:string;label:string;bytes:number};
+type StorageLogical={headers_bytes:number;bodies_bytes:number;eml_bytes:number;attachments_bytes:number;segments_bytes:number;drafts_outbox_bytes:number;settings_templates_bytes:number;total_bytes:number};
+type StorageUsage={database_bytes:number;wal_bytes:number;reusable_bytes:number;raw_bytes:number;attachment_bytes:number;reclaimable_messages:number;reclaimable_bytes:number;page_size:number;page_count:number;free_pages:number;dbstat_available:boolean;dbstat_message:string|null;physical_total_bytes:number;categories:StorageCategory[];logical:StorageLogical;reclaim_enabled:boolean;reclaim_reason:string};
+type TableCount={table:string;rows:number};
+type KeyIssue={id:string;label:string;count:number};
+type StatusCount={status:string;count:number};
+type ForeignKeyViolation={table:string;rowid:number|null;parent:string;fkid:number};
+type StorageDiagnostics={quick_check_ok:boolean;quick_check:string[];foreign_key_violations:number;foreign_key_samples:ForeignKeyViolation[];counts:TableCount[];composite_key_issues:KeyIssue[];duplicate_originals:number;originals:{mail_messages:number;mail_messages_bytes:number;raw_messages:number;raw_messages_bytes:number;mail_locations:number;missing_originals_by_location:number};attachments:{attachments:number;attachments_bytes:number;orphan_attachments:number;remote_parts:number;remote_attachments:number;remote_parts_missing_header:number};drafts_outbox:{drafts_total:number;drafts_linked:number;drafts_unlinked:number;operations_total:number;operations_by_status:StatusCount[];unknown_operations:number;smtp_envelopes:number;orphan_smtp_envelopes:number;sent_links:number;orphan_sent_links:number};moves:{move_jobs_by_phase:StatusCount[];ready_moves:number;orphan_move_jobs:number;pending_mail_moves:number;pending_moves_missing_message:number;pending_moves_missing_local_mail:number;legacy_moves:number;missing_mail_locations:number};processing_jobs:StatusCount[]};
 function formatBytes(n:number){return n>=1073741824?(n/1073741824).toFixed(2)+" ГБ":n>=1048576?(n/1048576).toFixed(2)+" МБ":(n/1024).toFixed(1)+" КБ";}
 type ProcessingFolder={account:string;folder:string;mode?:"store"|"process"};
 type FolderOption={account?:string;name:string;attributes:string[];delimiter?:string|null};
@@ -80,6 +87,10 @@ type Props={
   folders:FolderOption[];
   accounts:ImapConfig[];
   active:string[];
+  workspaceWidth:number;
+  workspacePinned:boolean;
+  onWorkspaceSettings:(next:{width:number;pinned:boolean})=>Promise<boolean>;
+  onWorkspaceReset:()=>Promise<boolean>;
   onClose:()=>void;
   onAdd:()=>void;
   onEdit:(a:ImapConfig)=>void;
@@ -96,26 +107,30 @@ type Props={
 };
 
 export default function SettingsModal({
-  theme,onThemeSaved,syncProgress,defaultView,onDefaultViewSaved,open,folders,accounts,active,onProcessingSaved,onClose,onAdd,onEdit,onRemove,
+  theme,onThemeSaved,syncProgress,defaultView,onDefaultViewSaved,open,folders,accounts,active,workspaceWidth,workspacePinned,onWorkspaceSettings,onWorkspaceReset,onProcessingSaved,onClose,onAdd,onEdit,onRemove,
   initialTab="general",labels=[],onCreateLabel,onUpdateLabel,onTemplatesChanged,onRulesChanged,selectedIds=[],mailStatus,onOpenJournal,
 }:Props){
  const dialogs=useDialogs();
  const [section,setSection]=useState<SettingsTab>(initialTab);
  const [token,setToken]=useState("");
+ const [keyConfigured,setKeyConfigured]=useState<boolean|null>(null);
+ const [keySaving,setKeySaving]=useState(false);
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
  useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
- useEffect(()=>{if(open)void invoke<string|null>("load_setting",{key:"dadata-token"}).then(v=>setToken(v??"")).catch(()=>{});},[open]);
+ const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
+ useEffect(()=>{if(!open)return;setToken("");setCrmNotice("");void refreshKeyStatus();},[open]);
  const [viewError,setViewError]=useState("");
  const [viewSaving,setViewSaving]=useState(false);
  const [usage,setUsage]=useState<StorageUsage|null>(null);
  const [usageError,setUsageError]=useState("");
  const [usageLoading,setUsageLoading]=useState(false);
  const [compacting,setCompacting]=useState(false);
- const [reclaiming,setReclaiming]=useState(false);
- const [reclaimNotice,setReclaimNotice]=useState("");
  const [compactNotice,setCompactNotice]=useState("");
+ const [diagnostics,setDiagnostics]=useState<StorageDiagnostics|null>(null);
+ const [diagnosticsError,setDiagnosticsError]=useState("");
+ const [diagnosticsLoading,setDiagnosticsLoading]=useState(false);
 
  const [selected,setSelected]=useState<ProcessingFolder[]>([]);
  const [savedProcessing,setSavedProcessing]=useState<ProcessingFolder[]>([]);
@@ -124,56 +139,74 @@ export default function SettingsModal({
  const [error,setError]=useState("");
  const processingDirty=JSON.stringify(selected)!==JSON.stringify(savedProcessing);
 
- const [contactWidth,setContactWidth]=useState(380);
- const [contactPinned,setContactPinned]=useState(false);
- const [workspaceSaved,setWorkspaceSaved]=useState({width:380,pinned:false});
  const [workspaceNotice,setWorkspaceNotice]=useState("");
- const workspaceDirty=contactWidth!==workspaceSaved.width||contactPinned!==workspaceSaved.pinned;
+ const [workspaceBusy,setWorkspaceBusy]=useState(false);
 
  const [newLabelName,setNewLabelName]=useState("");
  const [newLabelColor,setNewLabelColor]=useState("#5271ff");
  const [labelNotice,setLabelNotice]=useState("");
  const [templatesDirty,setTemplatesDirty]=useState(false);
  const [rulesDirty,setRulesDirty]=useState(false);
+ const [childDirty,setChildDirty]=useState<Record<string,boolean>>({});
+ const saveHandlers=useRef(new Map<string,()=>Promise<boolean>>());
+ const registerHandler=useCallback((id:string,handler:(()=>Promise<boolean>)|null)=>{if(handler)saveHandlers.current.set(id,handler);else saveHandlers.current.delete(id);},[]);
+ const setMemberDirty=useCallback((id:string,value:boolean)=>{setChildDirty(old=>{if(!!old[id]===value)return old;const next={...old};if(value)next[id]=true;else delete next[id];return next;});},[]);
  const [panelResetKey,setPanelResetKey]=useState(0);
 
  const refreshUsage=async()=>{setUsageLoading(true);setUsageError("");try{setUsage(await invoke<StorageUsage>("storage_usage"));}catch{setUsageError("Не удалось получить статистику хранилища");}finally{setUsageLoading(false);}};
+ const refreshDiagnostics=async()=>{setDiagnosticsLoading(true);setDiagnosticsError("");try{setDiagnostics(await invoke<StorageDiagnostics>("storage_diagnostics"));}catch(e){setDiagnosticsError("Не удалось выполнить диагностику: "+String(e));}finally{setDiagnosticsLoading(false);}};
  const compact=async()=>{setCompacting(true);setUsageError("");setCompactNotice("");try{await invoke("compact_storage");setCompactNotice("Сжатие базы завершено");await refreshUsage();}catch{setUsageError("Не удалось завершить сжатие. Проверьте свободное место и повторите позже.");}finally{setCompacting(false);}};
- const reclaim=async()=>{setReclaiming(true);setUsageError("");setReclaimNotice("");try{const count=await invoke<number>("reclaim_storage");setReclaimNotice("Удалено локальных копий: "+count+". Остальные данные сохранены.");}catch{setReclaimNotice("Очистка прервана. Часть проверенных копий могла быть удалена локально.");}finally{await refreshUsage();setReclaiming(false);}};
 
  useEffect(()=>{if(!open)return;let activeFlag=true;setReady(false);setError("");void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setSelected(rows);setSavedProcessing(rows);setReady(true);}}).catch(()=>{if(activeFlag)setError("Не удалось загрузить настройки обработки");});return()=>{activeFlag=false;};},[open]);
- useEffect(()=>{
-  if(!open)return;let activeFlag=true;
-  void Promise.all([invoke<string|null>("load_setting",{key:"contact-panel-width"}),invoke<string|null>("load_setting",{key:"contact-panel-pinned"})]).then(([w,p])=>{
-   if(!activeFlag)return;
-   const n=Number(w);const width=n>=220&&n<=440?n:380;const pinned=p==="true";
-   setContactWidth(width);setContactPinned(pinned);setWorkspaceSaved({width,pinned});setWorkspaceNotice("");
-  }).catch(()=>{});
-  return()=>{activeFlag=false;};
- },[open]);
- const saveProcessing=async()=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});onProcessingSaved(selected);setSavedProcessing(selected);}catch{setError("Не удалось сохранить настройки");}finally{setSaving(false);}};
- const saveWorkspace=async()=>{setSaving(true);setWorkspaceNotice("");try{await Promise.all([invoke("save_setting",{key:"contact-panel-width",payload:String(contactWidth)}),invoke("save_setting",{key:"contact-panel-pinned",payload:String(contactPinned)})]);setWorkspaceSaved({width:contactWidth,pinned:contactPinned});setWorkspaceNotice("Сохранено. Ширина карточки применится после перезапуска или изменения размера.");}catch{setWorkspaceNotice("Не удалось сохранить настройки");}finally{setSaving(false);}};
- const resetLayout=async()=>{setSaving(true);setWorkspaceNotice("");try{await invoke("save_setting",{key:"panel-layout",payload:JSON.stringify([13,29,58])});setWorkspaceNotice("Размеры панелей сброшены к значениям по умолчанию и применятся при следующем запуске.");}catch{setWorkspaceNotice("Не удалось сбросить размеры панелей");}finally{setSaving(false);}};
+ const saveProcessing=async():Promise<boolean>=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});onProcessingSaved(selected);setSavedProcessing(selected);return true;}catch{setError("Не удалось сохранить настройки");return false;}finally{setSaving(false);}};
+ const updateWorkspace=async(next:{width:number;pinned:boolean})=>{
+  setWorkspaceBusy(true);setWorkspaceNotice("");
+  const ok=await onWorkspaceSettings(next);
+  setWorkspaceNotice(ok?"Применено и сохранено":"Не удалось сохранить настройки. Изменения применены до перезапуска.");
+  setWorkspaceBusy(false);
+ };
+ const resetPanelLayout=async()=>{
+  setWorkspaceBusy(true);setWorkspaceNotice("");
+  const ok=await onWorkspaceReset();
+  setWorkspaceNotice(ok?"Размеры панелей сброшены и сохранены.":"Не удалось сохранить размеры панелей.");
+  setWorkspaceBusy(false);
+ };
 
  const ref=useRef<HTMLDialogElement>(null);
  const [confirmRemove,setConfirmRemove]=useState<string|null>(null);
- const [reclaimConfirm,setReclaimConfirm]=useState(false);
  const [compactConfirm,setCompactConfirm]=useState(false);
- const dirty=processingDirty||workspaceDirty||templatesDirty||rulesDirty;
+ const [keyClearConfirm,setKeyClearConfirm]=useState(false);
+ const dirty=processingDirty||templatesDirty||rulesDirty||Object.values(childDirty).some(Boolean);
  const discardChanges=()=>{
   setSelected(savedProcessing);
-  setContactWidth(workspaceSaved.width);setContactPinned(workspaceSaved.pinned);
-  setTemplatesDirty(false);setRulesDirty(false);setPanelResetKey(k=>k+1);
+  setTemplatesDirty(false);setRulesDirty(false);setChildDirty({});setPanelResetKey(k=>k+1);
+ };
+ const saveAllDirty=async():Promise<boolean>=>{
+  if(processingDirty&&!await saveProcessing())return false;
+  if(templatesDirty){const handler=saveHandlers.current.get("templates");if(handler&&!await handler())return false;setTemplatesDirty(false);}
+  if(rulesDirty){const handler=saveHandlers.current.get("rules");if(handler&&!await handler())return false;setRulesDirty(false);}
+  for(const [id,isDirty] of Object.entries(childDirty)){
+   if(!isDirty)continue;
+   const handler=saveHandlers.current.get(id);
+   if(handler&&!await handler())return false;
+  }
+  setChildDirty({});
+  return true;
+ };
+ const guardUnsaved=async(title:string,message:string):Promise<boolean>=>{
+  if(!dirty)return true;
+  const choice=await dialogs.confirmUnsaved({title,message,saveLabel:"Сохранить",discardLabel:"Не сохранять",cancelLabel:"Отмена"});
+  if(choice==="cancel")return false;
+  if(choice==="discard"){discardChanges();return true;}
+  return await saveAllDirty();
  };
  const requestClose=async()=>{
-  if(dirty&&!await dialogs.confirm({title:"Закрыть настройки?",message:"Есть несохранённые изменения. Закрыть без сохранения?",confirmLabel:"Закрыть без сохранения",danger:true}))return;
-  discardChanges();
+  if(!await guardUnsaved("Закрыть настройки?","Есть несохранённые изменения. Сохранить их перед закрытием?"))return;
   onClose();
  };
  const selectSection=async(next:SettingsTab)=>{
   if(next===section)return;
-  if(dirty&&!await dialogs.confirm({title:"Перейти в другой раздел?",message:"Несохранённые изменения будут потеряны.",confirmLabel:"Перейти без сохранения",danger:true}))return;
-  discardChanges();
+  if(!await guardUnsaved("Перейти в другой раздел?","Есть несохранённые изменения. Сохранить их перед переходом?"))return;
   setSection(next);
   if(next==="storage")void refreshUsage();
  };
@@ -236,14 +269,15 @@ export default function SettingsModal({
      {section==="workspace"&&<div className="max-w-md">
       <h3 className="text-base font-semibold">Рабочее пространство</h3>
       <p className="mt-1 text-xs text-[var(--muted)]">Размеры панелей сохраняются автоматически. Карточка клиента может быть закреплена или временно открыта поверх рабочей области.</p>
-      <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={contactPinned} onChange={e=>setContactPinned(e.target.checked)}/>Закреплять карточку клиента при открытии</label>
-      <label className="mt-4 block text-sm">Ширина карточки клиента: {contactWidth} px
-       <input type="range" min={220} max={440} step={10} value={contactWidth} onChange={e=>setContactWidth(Number(e.target.value))} className="mt-2 w-full accent-[var(--accent)]"/>
+      <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={workspacePinned} onChange={e=>void updateWorkspace({width:workspaceWidth,pinned:e.target.checked})}/>Закреплять карточку клиента при открытии</label>
+      <label className="mt-4 block text-sm">Ширина карточки клиента: {workspaceWidth} px
+       <input type="range" min={220} max={440} step={10} value={workspaceWidth} onChange={e=>void updateWorkspace({width:Number(e.target.value),pinned:workspacePinned})} className="mt-2 w-full accent-[var(--accent)]"/>
       </label>
       <div className="mt-4 flex flex-wrap gap-2">
-       <button type="button" disabled={saving||!workspaceDirty} onClick={()=>void saveWorkspace()} className={primary}>Сохранить</button>
-       <button type="button" disabled={saving} onClick={()=>void resetLayout()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Сбросить размеры панелей</button>
+       <button type="button" disabled={workspaceBusy} onClick={()=>void resetPanelLayout()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Сбросить размеры панелей</button>
+       {workspaceBusy&&<span className="self-center text-xs text-[var(--muted)]">Сохранение…</span>}
       </div>
+      <p className="mt-2 text-xs text-[var(--muted)]">Изменения ширины и закрепления применяются сразу и сохраняются в SQLite.</p>
       {workspaceNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{workspaceNotice}</p>}
      </div>}
 
@@ -255,7 +289,7 @@ export default function SettingsModal({
        <p className="mt-2 text-xs text-[var(--muted)]">{a.host}:{a.port} · IMAP</p>
        <p className="mt-2 text-xs text-[var(--muted)]">{active.includes(a.login)?"● Подключение проверено":"○ Не подключён"} · {a.password?"Пароль сохранён":"Пароль не сохранён"}</p>
        <div className="mt-3 flex flex-wrap gap-2 border-t border-[var(--border)] pt-2"><button className={action} onClick={()=>onEdit(a)}><Pencil size={14}/>Изменить / подключить</button><button className={action} onClick={()=>setConfirmRemove(a.login)}><Trash2 size={14}/>Удалить</button></div>
-       {open&&<SmtpSettings key={JSON.stringify([a.host,a.port,a.login])} account={a} folders={folders.filter(f=>f.account===a.login)} showSignatures={false}/>}
+       {open&&<SmtpSettings key={`${panelResetKey}:${JSON.stringify([a.host,a.port,a.login])}`} account={a} folders={folders.filter(f=>f.account===a.login)} showSignatures={false} onDirtyChange={dirty=>{const id="smtp:"+JSON.stringify([a.host,a.port,a.login]);setMemberDirty(id,dirty);}} onRegisterSave={handler=>registerHandler("smtp:"+JSON.stringify([a.host,a.port,a.login]),handler)}/>}
        {confirmRemove===a.login&&<div className="mt-2 rounded border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Удалить аккаунт из приложения? Письма на сервере останутся.<div className="mt-2 flex gap-3"><button className="text-[var(--error)]" onClick={()=>{onRemove(a.login);setConfirmRemove(null);}}>Удалить</button><button onClick={()=>setConfirmRemove(null)}>Отмена</button></div></div>}
       </article>)}
       <button onClick={onAdd} className="flex w-full items-center justify-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent)] p-3 text-sm text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"><Plus size={16}/>Добавить аккаунт</button>
@@ -266,14 +300,14 @@ export default function SettingsModal({
       <p className="mb-3 mt-1 text-xs text-[var(--muted)]">HTML и обычный текст, отдельные варианты для нового письма, ответа и пересылки.</p>
       {accounts.length===0?<p className="text-sm text-[var(--muted)]">Сначала добавьте почтовый аккаунт.</p>:<>
        <label className="mb-2 block max-w-sm text-xs text-[var(--muted)]">Аккаунт
-        <select value={signatureAccount} onChange={e=>setSignatureAccount(e.target.value)} className={input+" mt-1"}>{accounts.map(a=><option key={a.login} value={a.login}>{a.login}</option>)}</select>
+        <select value={signatureAccount} onChange={async e=>{const next=e.target.value;if(next===signatureAccount)return;if(!await guardUnsaved("Сменить аккаунт подписей?","Есть несохранённые изменения подписи. Сохранить их перед сменой аккаунта?"))return;setSignatureAccount(next);}} className={input+" mt-1"}>{accounts.map(a=><option key={a.login} value={a.login}>{a.login}</option>)}</select>
        </label>
-       {accounts.filter(a=>a.login===signatureAccount).map(a=>{const key="smtp:"+JSON.stringify([a.host,a.port,a.login]);return <SignatureSettings key={key} accountKey={key} login={a.login}/>;})}
+       {accounts.filter(a=>a.login===signatureAccount).map(a=>{const key="smtp:"+JSON.stringify([a.host,a.port,a.login]);return <SignatureSettings key={`${panelResetKey}:${key}`} accountKey={key} login={a.login} onDirtyChange={dirty=>setMemberDirty("signature:"+key,dirty)} onRegisterSave={handler=>registerHandler("signature:"+key,handler)}/>;})}
       </>}
      </div>}
 
-     {section==="templates"&&<TemplatesPanel key={`templates-${panelResetKey}`} onChanged={onTemplatesChanged} onDirtyChange={setTemplatesDirty}/>}
-     {section==="rules"&&<RulesPanel key={`rules-${panelResetKey}`} labels={labels} folders={Array.from(new Set(folders.filter(f=>!f.attributes.some(a=>/noselect|trash|archive/i.test(a))&&!/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name,f.attributes,f.delimiter))).map(f=>f.name)))} selectedIds={selectedIds} onChanged={onRulesChanged} onDirtyChange={setRulesDirty}/>}
+     {section==="templates"&&<TemplatesPanel key={`templates-${panelResetKey}`} onChanged={onTemplatesChanged} onDirtyChange={setTemplatesDirty} onRegisterSave={handler=>registerHandler("templates",handler)}/>}
+     {section==="rules"&&<RulesPanel key={`rules-${panelResetKey}`} labels={labels} folders={Array.from(new Set(folders.filter(f=>!f.attributes.some(a=>/noselect|trash|archive/i.test(a))&&!/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name,f.attributes,f.delimiter))).map(f=>f.name)))} selectedIds={selectedIds} onChanged={onRulesChanged} onDirtyChange={setRulesDirty} onRegisterSave={handler=>registerHandler("rules",handler)}/>}
 
      {section==="labels"&&<div className="max-w-lg">
       <h3 className="text-base font-semibold">Метки</h3>
@@ -304,7 +338,13 @@ export default function SettingsModal({
 
      {section==="processing"&&<div>
       <h3 className="text-base font-semibold">Обработка данных</h3>
-      <p className="mb-5 mt-1 text-xs text-[var(--muted)]">Выберите режим хранения для каждой папки. Только индекс — без автоматической загрузки файлов.</p>
+      <p className="mb-3 mt-1 text-xs text-[var(--muted)]">Выберите режим хранения для каждой папки. Папка вне списка работает в режиме «Только индекс».</p>
+      <div className="mb-5 space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-3 text-xs text-[var(--muted)]">
+       <p><strong className="text-[var(--text)]">Только индекс</strong> — локально хранятся заголовки и индекс; оригинал письма и вложения загружаются с сервера при открытии или скачивании.</p>
+       <p><strong className="text-[var(--text)]">Хранение файлов</strong> — оригинал письма (EML) и вложения сохраняются локально; автоматическая обработка MIME, документов и CRM не запускается.</p>
+       <p><strong className="text-[var(--text)]">Хранение и обработка</strong> — оригинал сохраняется локально, дополнительно выполняются фоновая обработка MIME, извлечение документов и анализ для CRM.</p>
+       <p>Режимы «Хранение файлов» и «Хранение и обработка» удерживают содержимое папки локально (folder keeps content); смена режима применяется после сохранения.</p>
+      </div>
       {accounts.map(a=>{const account=JSON.stringify([a.host,a.port,a.login]);const names=Array.from(new Set(["INBOX",...folders.filter(f=>f.account===a.login&&!f.attributes.some(x=>x.toLowerCase().includes("noselect"))).map(f=>f.name)]));return <article key={account} className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4"><h4 className="mb-3 text-sm font-medium">{a.login}</h4>{names.map(folder=><label key={folder} className="flex items-center gap-2 py-1 text-sm text-[var(--text)]"><span className="min-w-0 flex-1 break-all">{folderDisplayName(folder)}</span><select className="max-w-[210px] rounded-md border border-[var(--border)] bg-[var(--input)] p-2 text-xs" disabled={!ready||saving} value={selected.find(f=>f.account===account&&f.folder===folder)?.mode??(selected.some(f=>f.account===account&&f.folder===folder)?"process":"index")} onChange={e=>{const mode=e.target.value;setSelected(old=>{const rest=old.filter(f=>f.account!==account||f.folder!==folder);return mode==="store"||mode==="process"?[...rest,{account,folder,mode}]:rest;});}}><option value="index">Только индекс</option><option value="store">Хранение файлов</option><option value="process">Хранение и обработка</option></select></label>)}</article>})}
       {error&&<p role="alert" className="mb-3 text-xs text-[var(--error)]">{error}</p>}
       <button type="button" disabled={!ready||saving||!processingDirty} onClick={()=>void saveProcessing()} className={primary}>{saving?"Сохранение…":"Сохранить"}</button>
@@ -312,38 +352,81 @@ export default function SettingsModal({
 
      {section==="integrations"&&<div className="max-w-md">
       <h3 className="text-base font-semibold">Интеграции</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится локально.</p>
-      <label className="block text-sm">API-ключ DaData<input type="password" autoComplete="off" className={input+" mt-2"} value={token} onChange={e=>setToken(e.target.value)}/></label>
-      <button type="button" className={primary+" mt-3"} onClick={async()=>{try{await invoke("save_setting",{key:"dadata-token",payload:token.trim()});setCrmNotice("Сохранено");}catch(e){setCrmNotice(String(e));}}}>Сохранить</button>
+      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится только в macOS Keychain и не записывается в SQLite.</p>
+      <p className="mb-2 text-xs" role="status">{keyConfigured===null?"Состояние ключа недоступно":keyConfigured?"Ключ DaData сохранён в Keychain":"Ключ DaData не задан"}</p>
+      <label className="block text-sm">{keyConfigured?"Заменить API-ключ DaData":"API-ключ DaData"}
+       <input type="password" autoComplete="off" placeholder={keyConfigured?"Введите новый ключ":"Введите ключ"} className={input+" mt-2"} value={token} onChange={e=>setToken(e.target.value)} disabled={keySaving}/>
+      </label>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+       <button type="button" disabled={keySaving||!token.trim()} className={primary} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("save_dadata_key",{token:token.trim()});setToken("");await refreshKeyStatus();setCrmNotice("Ключ сохранён в Keychain");}catch(e){setCrmNotice("Не удалось сохранить ключ: "+String(e));}finally{setKeySaving(false);}}}>{keySaving?"Сохранение…":keyConfigured?"Заменить ключ":"Сохранить ключ"}</button>
+       {keyConfigured&&<button type="button" disabled={keySaving} onClick={()=>setKeyClearConfirm(true)} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Удалить ключ</button>}
+      </div>
+      {keyClearConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Удалить ключ DaData из Keychain? Определение организаций по ИНН перестанет работать до ввода нового ключа.<div className="mt-2 flex gap-3"><button type="button" disabled={keySaving} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("clear_dadata_key");setKeyClearConfirm(false);await refreshKeyStatus();setCrmNotice("Ключ удалён из Keychain");}catch(e){setCrmNotice("Не удалось удалить ключ: "+String(e));}finally{setKeySaving(false);}}} className="text-[var(--error)]">Удалить</button><button type="button" onClick={()=>setKeyClearConfirm(false)}>Отмена</button></div></div>}
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
      </div>}
 
      {section==="storage"&&<div>
       <h3 className="text-base font-semibold">Хранилище</h3>
       <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Локальная база SQLite. Статистика не изменяет письма на сервере.</p>
-      {usage&&<div className="rounded-[var(--radius-md)] border border-[var(--border)] p-4">{([["Файл базы данных",usage.database_bytes],["Журнал WAL",usage.wal_bytes],["Свободные страницы SQLite",usage.reusable_bytes],["Оригиналы писем",usage.raw_bytes],["Вложения",usage.attachment_bytes],["Потенциально доступно для очистки",usage.reclaimable_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}<p className="mt-3 text-xs text-[var(--muted)]">Кандидатов на очистку: {usage.reclaimable_messages}. Очистка выполняется партиями до 20 писем.</p></div>}
+      {usage&&<>
+       <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+        <h4 className="mb-2 text-sm font-medium">Физический объём</h4>
+        {([["Файл базы данных",usage.database_bytes],["Журнал WAL (отдельно)",usage.wal_bytes],["Страницы SQLite",usage.page_size*usage.page_count],["Свободные страницы SQLite",usage.reusable_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
+        <p className="mt-2 text-xs text-[var(--muted)]">Страниц: {usage.page_count}, свободных: {usage.free_pages}, размер страницы: {usage.page_size} Б. WAL учитывается отдельно и не входит в файл базы.</p>
+       </div>
+       <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+        <h4 className="mb-2 text-sm font-medium">Разбивка по таблицам и индексам (dbstat)</h4>
+        {usage.dbstat_available?<>
+         {usage.categories.map(category=><div key={category.id} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{category.label}</span><span className="shrink-0">{formatBytes(category.bytes)}</span></div>)}
+         <p className="mt-2 text-xs text-[var(--muted)]">Физический объём страниц по категориям: {formatBytes(usage.physical_total_bytes)}. Каждая страница отнесена к одной категории; WAL не входит.</p>
+        </>:<p role="status" className="text-xs text-[var(--warning)]">Разбивка по таблицам недоступна в этой сборке SQLite: {usage.dbstat_message??"модуль dbstat не отвечает"}. Нулевые значения не подставляются; физический объём и свободные страницы показаны выше.</p>}
+       </div>
+       <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+        <h4 className="mb-2 text-sm font-medium">Логический объём данных</h4>
+        {([["Заголовки и локальный индекс",usage.logical.headers_bytes],["Текст и HTML писем",usage.logical.bodies_bytes],["Оригиналы EML",usage.logical.eml_bytes],["Вложения",usage.logical.attachments_bytes],["Сегменты писем и цитаты",usage.logical.segments_bytes],["Черновики и исходящие",usage.logical.drafts_outbox_bytes],["Настройки, шаблоны, подписи, правила",usage.logical.settings_templates_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
+        <div className="flex justify-between gap-3 py-2 text-sm font-medium"><span>Итого логический объём</span><span className="shrink-0">{formatBytes(usage.logical.total_bytes)}</span></div>
+        <p className="mt-2 text-xs text-[var(--muted)]">Логический объём — суммарный размер содержимого полей без страниц SQLite, индексов и служебных накладных расходов.</p>
+       </div>
+       <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+        <h4 className="mb-2 text-sm font-medium">Очистка локальных копий</h4>
+        <p className="text-xs text-[var(--muted)]">{usage.reclaim_reason}</p>
+        <button type="button" disabled className="mt-3 cursor-not-allowed rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs opacity-50">Очистка отключена</button>
+       </div>
+      </>}
       {usageError&&<p role="alert" className="mt-3 text-xs text-[var(--error)]">{usageError}</p>}
       <div className="mt-4 flex flex-wrap gap-2">
-       <button type="button" disabled={usageLoading||compacting||reclaiming} onClick={()=>void refreshUsage()} className={primary}>{usageLoading?"Загрузка…":"Обновить статистику"}</button>
-       <button type="button" disabled={usageLoading||compacting||reclaiming||!usage} onClick={()=>{setReclaimConfirm(false);setCompactConfirm(true);}} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{compacting?"Сжатие…":"Сжать базу"}</button>
-       <button type="button" disabled={usageLoading||compacting||reclaiming||!usage?.reclaimable_messages} onClick={()=>{setCompactConfirm(false);setReclaimConfirm(true);}} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{reclaiming?"Проверка IMAP…":"Очистить локальные копии"}</button>
+       <button type="button" disabled={usageLoading||compacting} onClick={()=>void refreshUsage()} className={primary}>{usageLoading?"Загрузка…":"Обновить статистику"}</button>
+       <button type="button" disabled={usageLoading||compacting||!usage} onClick={()=>setCompactConfirm(true)} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{compacting?"Сжатие…":"Сжать базу"}</button>
       </div>
-      {compactConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Сжатие освобождает неиспользуемые страницы, не удаляя письма и файлы. Может потребоваться дополнительное свободное место на диске.<div className="mt-3 flex gap-3"><button type="button" disabled={compacting} onClick={()=>{setCompactConfirm(false);void compact();}} className="text-[var(--accent)]">Подтвердить</button><button type="button" onClick={()=>setCompactConfirm(false)}>Отмена</button></div></div>}
-      {reclaimConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Будут проверены до 20 оригиналов на IMAP-сервере. Только совпадающие локальные копии без зависимых данных могут быть удалены. Проверка повторно скачивает оригиналы. Письма на сервере не удаляются.<div className="mt-3 flex gap-3"><button type="button" disabled={compacting||reclaiming||usageLoading} onClick={()=>{setReclaimConfirm(false);void reclaim();}} className="text-[var(--accent)]">Подтвердить очистку</button><button type="button" onClick={()=>setReclaimConfirm(false)}>Отмена</button></div></div>}
-      {reclaimNotice&&<p role="status" className="mt-3 text-xs text-[var(--text)]">{reclaimNotice}</p>}
+      {compactConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Сжатие освобождает неиспользуемые страницы, не удаляя письма и файлы. Может потребоваться дополнительное свободное место на диске. Сжатие выполняется только по явному действию.<div className="mt-3 flex gap-3"><button type="button" disabled={compacting} onClick={()=>{setCompactConfirm(false);void compact();}} className="text-[var(--accent)]">Подтвердить</button><button type="button" onClick={()=>setCompactConfirm(false)}>Отмена</button></div></div>}
       {compactNotice&&<p role="status" className="mt-3 text-xs text-[var(--text)]">{compactNotice}</p>}
      </div>}
 
      {section==="diagnostics"&&<div>
       <h3 className="text-base font-semibold">Диагностика</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Состояние почты и журнал исходящих операций. Данные не отправляются на сервер.</p>
+      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Состояние почты, целостность базы и журнал исходящих операций. Данные не отправляются на сервер.</p>
       <div className="mb-4 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
        <div className="flex items-center gap-2 text-sm font-medium"><span className={`h-2.5 w-2.5 rounded-full ${mailStatus?.state==="attention"?"bg-[var(--error)]":mailStatus?.state==="synced"?"bg-[var(--success)]":mailStatus?.state==="local"||mailStatus?.state==="unknown"?"bg-[var(--muted)]":"bg-[var(--accent)]"}`}/>{mailStatus?.label??"Состояние неизвестно"}</div>
        {mailStatus?.detail&&<p className="mt-1 text-xs text-[var(--muted)]">{mailStatus.detail}</p>}
        <p className="mt-2 text-xs text-[var(--muted)]">Аккаунтов: {accounts.length} · подключено: {active.length} · папок в синхронизации: {syncProgress.filter(p=>p.status==="syncing").length}</p>
        {onOpenJournal&&<button type="button" onClick={()=>{onClose();onOpenJournal();}} className={primary+" mt-3"}>Открыть журнал отправки</button>}
       </div>
-      {syncProgress.filter(p=>p.status==="error").length>0&&<div className="rounded-[var(--radius-md)] border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Ошибки синхронизации: {syncProgress.filter(p=>p.status==="error").map(p=>`${p.account} / ${folderDisplayName(p.folder)}`).join("; ")}</div>}
+      {syncProgress.filter(p=>p.status==="error").length>0&&<div className="mb-4 rounded-[var(--radius-md)] border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Ошибки синхронизации: {syncProgress.filter(p=>p.status==="error").map(p=>`${p.account} / ${folderDisplayName(p.folder)}`).join("; ")}</div>}
+      <div className="mb-4 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+       <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-medium">Проверка базы данных</h4><button type="button" disabled={diagnosticsLoading} onClick={()=>void refreshDiagnostics()} className={primary}>{diagnosticsLoading?"Проверка…":"Проверить базу"}</button></div>
+       <p className="mt-2 text-xs text-[var(--muted)]">Выполняется только чтение: quick_check, foreign_key_check, подсчёт записей и проверка составных ключей. Проверка запускается по запросу.</p>
+       {diagnosticsError&&<p role="alert" className="mt-2 text-xs text-[var(--error)]">{diagnosticsError}</p>}
+       {diagnostics&&<div className="mt-3 space-y-3 text-xs">
+        <div><p className={`font-medium ${diagnostics.quick_check_ok?"text-[var(--success)]":"text-[var(--error)]"}`}>quick_check: {diagnostics.quick_check_ok?"OK":"обнаружены проблемы"}</p>{!diagnostics.quick_check_ok&&<ul className="mt-1 list-disc pl-5 text-[var(--muted)]">{diagnostics.quick_check.slice(0,10).map((line,i)=><li key={i} className="break-all">{line}</li>)}</ul>}</div>
+        <p>Нарушения внешних ключей: {diagnostics.foreign_key_violations}{diagnostics.foreign_key_samples.length>0&&<> · примеры: {diagnostics.foreign_key_samples.slice(0,5).map(v=>`${v.table}→${v.parent}`).join(", ")}</>}</p>
+        <div><p className="font-medium">Несопоставленные записи по составным ключам</p>{diagnostics.composite_key_issues.filter(i=>i.count>0).length===0?<p className="mt-1 text-[var(--muted)]">Не найдено.</p>:<ul className="mt-1 space-y-1">{diagnostics.composite_key_issues.filter(i=>i.count>0).map(i=><li key={i.id} className="flex justify-between gap-3"><span>{i.label}</span><span className="shrink-0">{i.count}</span></li>)}</ul>}</div>
+        <p>Дубли оригиналов (raw_messages, совпадающие с mail_messages): {diagnostics.duplicate_originals}</p>
+        <div className="grid gap-1 rounded border border-[var(--border)] p-2"><p className="font-medium">Оригиналы и вложения</p><p>mail_messages: {diagnostics.originals.mail_messages} ({formatBytes(diagnostics.originals.mail_messages_bytes)}) · raw_messages: {diagnostics.originals.raw_messages} ({formatBytes(diagnostics.originals.raw_messages_bytes)})</p><p>mail_locations: {diagnostics.originals.mail_locations} · без оригинала: {diagnostics.originals.missing_originals_by_location}</p><p>Вложения локально: {diagnostics.attachments.attachments} ({formatBytes(diagnostics.attachments.attachments_bytes)}) · без письма: {diagnostics.attachments.orphan_attachments}</p><p>MIME на сервере: {diagnostics.attachments.remote_parts} · вложений: {diagnostics.attachments.remote_attachments} · без заголовка: {diagnostics.attachments.remote_parts_missing_header}</p></div>
+        <div className="grid gap-1 rounded border border-[var(--border)] p-2"><p className="font-medium">Черновики, очередь отправки и MOVE</p><p>Черновики: {diagnostics.drafts_outbox.drafts_total} (с операцией: {diagnostics.drafts_outbox.drafts_linked}, без операции: {diagnostics.drafts_outbox.drafts_unlinked})</p><p>Операции: {diagnostics.drafts_outbox.operations_total}{diagnostics.drafts_outbox.operations_by_status.length>0&&<> · {diagnostics.drafts_outbox.operations_by_status.map(s=>`${s.status}: ${s.count}`).join(", ")}</>} · неизвестных статусов: {diagnostics.drafts_outbox.unknown_operations}</p><p>SMTP-конверты: {diagnostics.drafts_outbox.smtp_envelopes} · без операции: {diagnostics.drafts_outbox.orphan_smtp_envelopes} · sent_links: {diagnostics.drafts_outbox.sent_links} · несопоставленных: {diagnostics.drafts_outbox.orphan_sent_links}</p><p>move_jobs: {diagnostics.moves.move_jobs_by_phase.length>0?diagnostics.moves.move_jobs_by_phase.map(s=>`${s.status}: ${s.count}`).join(", "):"0"} · готовых: {diagnostics.moves.ready_moves} · без local_mail: {diagnostics.moves.orphan_move_jobs}</p><p>pending_mail_moves: {diagnostics.moves.pending_mail_moves} · без оригинала: {diagnostics.moves.pending_moves_missing_message} · без local_mail: {diagnostics.moves.pending_moves_missing_local_mail}</p><p>legacy_moves: {diagnostics.moves.legacy_moves} · missing_mail_locations: {diagnostics.moves.missing_mail_locations}</p></div>
+        {diagnostics.processing_jobs.length>0&&<div className="grid gap-1 rounded border border-[var(--border)] p-2"><p className="font-medium">Задачи обработки</p><p>{diagnostics.processing_jobs.map(s=>`${s.status}: ${s.count}`).join(", ")}</p></div>}
+        <details><summary className="cursor-pointer font-medium">Счётчики таблиц ({diagnostics.counts.length})</summary><div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">{diagnostics.counts.map(c=><div key={c.table} className="flex justify-between gap-2"><span className="truncate text-[var(--muted)]" title={c.table}>{c.table}</span><span>{c.rows}</span></div>)}</div></details>
+       </div>}
+      </div>
      </div>}
     </section>
    </div>

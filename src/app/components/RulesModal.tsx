@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Plus, X, Play, Eye, Trash2, ArrowUp, ArrowDown } from "lucide-react";
 import type { Label, MailRule, RuleAction, RuleCondition } from "./workspaceTypes";
@@ -52,7 +52,7 @@ function blankRule(): MailRule {
 
 const field = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)]";
 
-export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDirtyChange }: { labels: Label[]; folders: string[]; selectedIds?: number[]; onChanged?: () => void; onDirtyChange?: (dirty: boolean) => void }) {
+export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDirtyChange, onRegisterSave }: { labels: Label[]; folders: string[]; selectedIds?: number[]; onChanged?: () => void; onDirtyChange?: (dirty: boolean) => void; onRegisterSave?: (handler: (() => Promise<boolean>) | null) => void }) {
   const dialogs = useDialogs();
   const [rules, setRules] = useState<MailRule[]>([]);
   const [editing, setEditing] = useState<MailRule | null>(null);
@@ -87,17 +87,67 @@ export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDir
     patch({ actions: editing.actions.map((a, i) => i === index ? { ...a, ...next } : a) });
   };
 
-  async function save() {
-    if (!editing) return;
+  async function save(): Promise<MailRule | null> {
+    if (!editing) return null;
     setBusy(true); setError(""); setNotice("");
     try {
       const saved = await invoke<MailRule>("save_rule", { rule: editing });
       setEditing(saved); setBaseline(JSON.stringify(saved)); setNotice("Правило сохранено");
       await load(); onChanged?.();
-    } catch (e) { setError(String(e)); } finally { setBusy(false); }
+      return saved;
+    } catch (e) { setError(String(e)); return null; } finally { setBusy(false); }
+  }
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const registerRef = useRef(onRegisterSave);
+  registerRef.current = onRegisterSave;
+  useEffect(() => {
+    const handler = async () => (await saveRef.current()) !== null;
+    registerRef.current?.(handler);
+    return () => registerRef.current?.(null);
+  }, []);
+  async function guardLeave(title: string, message: string): Promise<boolean> {
+    if (!dirty) return true;
+    const choice = await dialogs.confirmUnsaved({ title, message, saveLabel: "Сохранить", discardLabel: "Не сохранять", cancelLabel: "Отмена" });
+    if (choice === "cancel") return false;
+    if (choice === "discard") return true;
+    return (await save()) !== null;
+  }
+  async function selectRule(next: MailRule) {
+    if (!await guardLeave("Переключить правило?", "Текущее правило изменено. Сохранить изменения перед переключением?")) return;
+    const copy = { ...next, conditions: [...next.conditions], actions: [...next.actions] };
+    setEditing(copy); setBaseline(JSON.stringify(next)); setPreview(null); setError(""); setNotice("");
+  }
+  async function createRule() {
+    if (!await guardLeave("Создать новое правило?", "Текущее правило изменено. Сохранить изменения перед созданием нового?")) return;
+    const next = blankRule(); setEditing(next); setBaseline(JSON.stringify(next)); setPreview(null); setNotice(""); setError("");
+  }
+  async function prepareRuleForAction(action: string): Promise<MailRule | null> {
+    if (!editing) return null;
+    if (!dirty) return editing;
+    const choice = await dialogs.confirmUnsaved({
+      title: "Правило изменено",
+      message: `Сохранить изменения правила перед ${action}?`,
+      saveLabel: "Сохранить",
+      discardLabel: "Отменить изменения",
+      cancelLabel: "Назад",
+    });
+    if (choice === "cancel") return null;
+    if (choice === "discard") {
+      const saved = editing.id !== undefined ? rules.find(r => r.id === editing.id) : undefined;
+      if (saved) {
+        const copy = { ...saved, conditions: [...saved.conditions], actions: [...saved.actions] };
+        setEditing(copy); setBaseline(JSON.stringify(saved)); setPreview(null); setNotice("Изменения правила отменены");
+      } else {
+        setEditing(null); setBaseline(""); setPreview(null); setNotice("Изменения нового правила отменены");
+      }
+      return null;
+    }
+    return await save();
   }
   async function remove(id?: number) {
     if (id === undefined) return;
+    if (dirty && !await guardLeave("Удалить правило?", "Несохранённые изменения правила будут потеряны.")) return;
     if (!await dialogs.confirm({ title: "Удалить правило?", message: "Письма не изменятся.", confirmLabel: "Удалить", danger: true })) return;
     try {
       await invoke("delete_rule", { id });
@@ -105,26 +155,35 @@ export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDir
     } catch (e) { setError(String(e)); }
   }
   async function shift(rule: MailRule, delta: number) {
-    if (rule.id === undefined) return;
+    if (rule.id === undefined || (dirty && editing?.id === rule.id) || busy) return;
     try {
       await invoke("save_rule", { rule: { ...rule, priority: rule.priority + delta } });
       await load();
     } catch (e) { setError(String(e)); }
   }
+  async function toggleRule(rule: MailRule) {
+    if (rule.id === undefined || (dirty && editing?.id === rule.id) || busy) return;
+    try {
+      await invoke("save_rule", { rule: { ...rule, enabled: !rule.enabled, conditions: rule.conditions, actions: rule.actions } });
+      await load();
+    } catch (e) { setError(String(e)); }
+  }
   async function runPreview() {
-    if (!editing) return;
-    setBusy(true); setError(""); setPreview(null);
-    try { setPreview(await invoke("preview_rule", { rule: editing, limit: 30 })); }
+    const rule = await prepareRuleForAction("предпросмотром");
+    if (!rule) return;
+    setBusy(true); setError(""); setNotice(""); setPreview(null);
+    try { setPreview(await invoke("preview_rule", { rule, limit: 30 })); }
     catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
   async function runApply() {
-    if (!editing?.id) return;
+    const rule = await prepareRuleForAction("применением");
+    if (!rule?.id) return;
     const mailIds = selectedIds.length > 0 ? selectedIds : undefined;
     const scope = mailIds ? `к выбранным письмам (${mailIds.length})` : "к последним письмам";
     if (!await dialogs.confirm({ title: "Применить правило?", message: `Применить выбранное правило ${scope}? Удаление и архивирование не выполняются.`, confirmLabel: "Применить" })) return;
     setBusy(true); setError(""); setNotice("");
     try {
-      const result = await invoke<{ applied: number; pending_body: number }>("apply_rules", { ruleIds: [editing.id], mailIds });
+      const result = await invoke<{ applied: number; pending_body: number }>("apply_rules", { ruleIds: [rule.id], mailIds });
       setNotice(`Совпадений обработано: ${result.applied}. Ожидают загрузки текста: ${result.pending_body}.`);
       onChanged?.();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
@@ -135,20 +194,21 @@ export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDir
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <h3 className="text-lg font-semibold">Правила автоматической сортировки</h3>
         <span className="text-[11px] text-[var(--muted)]">Локальный движок · удаление и архивирование запрещены · архив не обрабатывается массово</span>
+        {dirty && <span className="rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] text-[var(--warning)]">Не сохранено</span>}
       </div>
       <div className="grid min-h-[420px] grid-cols-1 gap-3 md:grid-cols-[240px_minmax(0,1fr)]">
         <div className="flex min-h-0 flex-col rounded-[var(--radius-md)] border border-[var(--border)] p-3">
-          <button type="button" onClick={() => { const next=blankRule(); setEditing(next); setBaseline(JSON.stringify(next)); setPreview(null); setNotice(""); setError(""); }} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Plus size={13} />Новое правило</button>
+          <button type="button" onClick={() => void createRule()} className="mb-2 flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Plus size={13} />Новое правило</button>
           <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
             {sorted.map(r => (
               <div key={r.id} className={`flex items-center gap-1 rounded px-1 ${editing?.id === r.id ? "bg-[var(--selected)]" : "hover:bg-[var(--hover)]"}`}>
-                <button type="button" onClick={() => { const next={ ...r, conditions: [...r.conditions], actions: [...r.actions] }; setEditing(next); setBaseline(JSON.stringify(r)); setPreview(null); setError(""); setNotice(""); }} className="min-w-0 flex-1 py-1.5 text-left text-xs">
+                <button type="button" onClick={() => void selectRule(r)} className="min-w-0 flex-1 py-1.5 text-left text-xs">
                   <span className="block truncate">{r.enabled ? "" : "○ "}{r.name}</span>
                   <span className="block text-[10px] text-[var(--muted)]">Приоритет {r.priority}{r.stop ? " · стоп" : ""}</span>
                 </button>
-                <button type="button" title="Выше приоритетом" aria-label="Выше приоритетом" onClick={() => void shift(r, -10)} className="p-1 text-[var(--muted)]"><ArrowUp size={12} /></button>
-                <button type="button" title="Ниже приоритетом" aria-label="Ниже приоритетом" onClick={() => void shift(r, 10)} className="p-1 text-[var(--muted)]"><ArrowDown size={12} /></button>
-                <button type="button" disabled={r.id === undefined} title={r.enabled ? "Отключить" : "Включить"} onClick={async () => { await invoke("save_rule", { rule: { ...r, enabled: !r.enabled, conditions: r.conditions, actions: r.actions } }); await load(); }} className="p-1 text-[10px] text-[var(--muted)]">{r.enabled ? "Вкл" : "Выкл"}</button>
+                <button type="button" disabled={dirty && editing?.id === r.id} title="Выше приоритетом" aria-label="Выше приоритетом" onClick={() => void shift(r, -10)} className="p-1 text-[var(--muted)] disabled:opacity-40"><ArrowUp size={12} /></button>
+                <button type="button" disabled={dirty && editing?.id === r.id} title="Ниже приоритетом" aria-label="Ниже приоритетом" onClick={() => void shift(r, 10)} className="p-1 text-[var(--muted)] disabled:opacity-40"><ArrowDown size={12} /></button>
+                <button type="button" disabled={r.id === undefined || (dirty && editing?.id === r.id)} title={r.enabled ? "Отключить" : "Включить"} onClick={() => void toggleRule(r)} className="p-1 text-[10px] text-[var(--muted)] disabled:opacity-40">{r.enabled ? "Вкл" : "Выкл"}</button>
               </div>
             ))}
             {sorted.length === 0 && <p className="p-2 text-xs text-[var(--muted)]">Правил пока нет</p>}
@@ -219,14 +279,33 @@ export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDir
 }
 
 export default function RulesModal({ open, onClose, labels, folders, selectedIds = [], onChanged }: { open: boolean; onClose: () => void; labels: Label[]; folders: string[]; selectedIds?: number[]; onChanged?: () => void }) {
+  const dialogs = useDialogs();
+  const ref = useRef<HTMLDialogElement>(null);
+  const [dirty, setDirty] = useState(false);
+  const saveRef = useRef<(() => Promise<boolean>) | null>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (open && !dialog.open) dialog.showModal();
+    else if (!open && dialog.open) dialog.close();
+  }, [open]);
+  useEffect(() => { saveRef.current = null; }, []);
   if (!open) return null;
+  const requestClose = async () => {
+    if (dirty) {
+      const choice = await dialogs.confirmUnsaved({ title: "Закрыть правила?", message: "Есть несохранённые изменения правила.", saveLabel: "Сохранить", discardLabel: "Не сохранять", cancelLabel: "Отмена" });
+      if (choice === "cancel") return;
+      if (choice === "save" && saveRef.current && !await saveRef.current()) return;
+    }
+    onClose();
+  };
   return (
-    <dialog open aria-modal="true" aria-label="Правила автоматической сортировки" onCancel={e => { e.preventDefault(); onClose(); }} className="fixed inset-0 z-[80] m-auto flex h-[min(740px,calc(100dvh-32px))] w-[min(980px,calc(100vw-32px))] flex-col rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
+    <dialog ref={ref} aria-label="Правила автоматической сортировки" onCancel={e => { e.preventDefault(); void requestClose(); }} className="m-auto flex h-[min(740px,calc(100dvh-32px))] w-[min(980px,calc(100vw-32px))] flex-col overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--input)] p-0 text-[var(--text)] shadow-2xl backdrop:bg-black/60">
       <header className="flex shrink-0 items-center gap-3 border-b border-[var(--border)] px-4 py-3">
         <span className="font-semibold">Правила автоматической сортировки</span>
-        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
+        <button type="button" className="ml-auto rounded p-1 hover:bg-[var(--hover)]" onClick={() => void requestClose()} aria-label="Закрыть"><X size={18} /></button>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4"><RulesPanel labels={labels} folders={folders} selectedIds={selectedIds} onChanged={onChanged} /></div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-4"><RulesPanel labels={labels} folders={folders} selectedIds={selectedIds} onChanged={onChanged} onDirtyChange={setDirty} onRegisterSave={handler => { saveRef.current = handler; }} /></div>
     </dialog>
   );
 }

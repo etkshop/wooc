@@ -90,17 +90,19 @@ export default function EmailView({
   useEffect(()=>setLabelsOpen(false),[email?.id]);
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
+  const [exportErrorKey,setExportErrorKey]=useState("");
   const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;attachmentId:number}|null>(null);
   useEffect(()=>()=>{if(localPreview)URL.revokeObjectURL(localPreview.url);},[localPreview]);
   useEffect(()=>setLocalPreview(null),[email?.id]);
   const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
-    setExporting(String(file.id ?? file.section));setExportError("");
+    const key=String(file.id ?? file.section);
+    setExporting(key);setExportError("");setExportErrorKey("");
     try { if(preview && email && file.id!==null && file.size<=16777216 && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())) {
       const bytes=await invoke<number[]>("preview_attachment_bytes",{id:file.id});
       const mime=file.mime_type.toLowerCase();
       setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,attachmentId:file.id});
     } else if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id,preview}); else if(email && file.section) await onExportRemote(email,file.section,preview); }
-    catch { setExportError(preview ? "Не удалось открыть предварительный просмотр." : "Не удалось сохранить файл. Проверьте права доступа и выберите новое имя файла."); }
+    catch { setExportErrorKey(key); setExportError(preview ? "Не удалось открыть предварительный просмотр." : "Не удалось сохранить или загрузить файл. Проверьте права доступа и повторите попытку."); }
     finally { setExporting(null); }
   };
   const [moveOpen,setMoveOpen]=useState(false);
@@ -146,7 +148,7 @@ export default function EmailView({
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] p-3"><button onClick={()=>setDocumentsOnly(false)} className="rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">← К письму</button><span className="text-sm font-semibold">Документы ({email.attachments.length})</span></header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4"><p className="mb-4 break-words text-sm text-[var(--muted)]">{email.subject}</p>
       {exportError&&<p role="alert" className="mb-3 text-sm text-[var(--error)]">{exportError}</p>}
-      <div className="divide-y divide-[var(--border)] rounded-md border border-[var(--border)]">{email.attachments.map((file,index)=>{const {Icon,cls}=attachmentGlyph(file);const key=String(file.id ?? file.section);const busy=exporting===key;return <article key={file.id??file.section??index} className="flex min-w-0 items-center gap-2 px-2 py-1.5 hover:bg-[var(--hover)]"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[var(--surface)]"><Icon size={17} className={cls}/></span><div className="min-w-0 flex-1"><h3 title={file.filename} className="truncate text-sm font-medium">{file.filename}</h3><p className="truncate text-[11px] text-[var(--muted)]">{formatSize(file.size)} · {file.stored?"Локальный файл":"На сервере"}</p></div><button title="Открыть" aria-label={"Открыть "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file,true)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50">{busy?<LoaderCircle size={16} className="animate-spin"/>:<Eye size={16}/>}</button><button title="Сохранить" aria-label={"Сохранить "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50"><Download size={16}/></button></article>;})}</div></div>
+      <div className="divide-y divide-[var(--border)] rounded-md border border-[var(--border)]">{email.attachments.map((file,index)=>{const {Icon,cls}=attachmentGlyph(file);const key=String(file.id ?? file.section);const busy=exporting===key;return <article key={file.id??file.section??index} className="flex min-w-0 items-center gap-2 px-2 py-1.5 hover:bg-[var(--hover)]"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[var(--surface)]"><Icon size={17} className={cls}/></span><div className="min-w-0 flex-1"><h3 title={file.filename} className="truncate text-sm font-medium">{file.filename}</h3><p className="truncate text-[11px] text-[var(--muted)]">{formatSize(file.size)} · {busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локальный файл":"На сервере"}</p></div><button title="Открыть" aria-label={"Открыть "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file,true)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50">{busy?<LoaderCircle size={16} className="animate-spin"/>:<Eye size={16}/>}</button><button title="Сохранить" aria-label={"Сохранить "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50"><Download size={16}/></button></article>;})}</div></div>
     </section>;
   }
   if(email && mode==="dialog"){
@@ -214,7 +216,7 @@ export default function EmailView({
     );
   }
 
-  const attachmentGlyph=(file:NonNullable<Email["attachments"]>[number])=>{
+  function attachmentGlyph(file:NonNullable<Email["attachments"]>[number]){
     const mime=file.mime_type.toLowerCase();
     const name=file.filename.toLowerCase();
     if(mime.startsWith("image/"))return {Icon:FileImage,cls:"text-[var(--accent)]"};
@@ -222,8 +224,8 @@ export default function EmailView({
     if(name.endsWith(".xls")||name.endsWith(".xlsx")||name.endsWith(".csv")||mime.includes("spreadsheet"))return {Icon:FileSpreadsheet,cls:"text-[var(--success)]"};
     if(name.endsWith(".zip")||name.endsWith(".rar")||name.endsWith(".7z")||name.endsWith(".gz"))return {Icon:FileArchive,cls:"text-[var(--warning)]"};
     return {Icon:File,cls:"text-[var(--muted)]"};
-  };
-  const formatSize=(size:number)=>size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";
+  }
+  function formatSize(size:number){return size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
 
   return (
     <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[var(--background)]`}>
@@ -312,7 +314,7 @@ export default function EmailView({
                 return <div key={key} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] px-2 py-1.5 hover:bg-[var(--hover)]">
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--surface)]"><Icon size={17} className={cls}/></span>
                 <div className="min-w-0 flex-1">
-                  <p className="break-all text-sm text-[var(--text)]"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button>{!file.stored && <span className="ml-2 text-xs text-[var(--muted)]">На сервере</span>}</p>
+                  <p className="break-all text-sm text-[var(--text)]"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button><span className={`ml-2 text-xs ${exportErrorKey===key?"text-[var(--error)]":"text-[var(--muted)]"}`}>{busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локально":"На сервере"}</span></p>
                   <p className="text-xs text-[var(--muted)]">{formatSize(file.size)} · {file.mime_type}</p>
                 </div>
                 <button title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}>{busy?<LoaderCircle size={17} className="animate-spin"/>:<Eye size={17}/>}</button>
