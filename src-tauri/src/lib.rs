@@ -447,6 +447,7 @@ pub fn run() {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
             let document_path = path.clone();
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
+            tauri::async_runtime::spawn(mail_move_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     let p = path.clone();
@@ -485,7 +486,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, local_sent_messages, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, mark_answered, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, stage_mail_move, mail_move_recovery_status, local_mail_moves, clear_local_mail_move, move_mail, list_attachments, preview_attachment_bytes, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
+        .invoke_handler(tauri::generate_handler![crm_link_contact, crm_invoice_mail, crm_enrich, crm_contact, outgoing_draft_submission, local_sent_messages, list_outgoing_operations, save_outgoing_draft, list_outgoing_drafts, discard_outgoing_draft, reconcile_sent_message, send_smtp_message, store_smtp_password, load_smtp_password, test_smtp_connection, test_imap_connection, start_listening, prioritize_mail_folder, clear_priority_mail_folder, stop_listening, list_folders, read_email, mark_read, mark_unread, mark_answered, load_layout, save_layout, load_setting, save_setting, cached_sync_progress, cached_mail, cached_mail_page, cached_mail_counts, cached_inbox_page, cached_mail_thread, cached_mail_segments, cached_folders, store_password, load_password, forget_password, cache_flags, backup_cache, search_cache, search_cache_page, contact_history_page, contact_history_attachments, mark_star, stage_mail_move, enqueue_mail_move, mail_move_recovery_status, local_mail_moves, clear_local_mail_move, move_mail, list_attachments, preview_attachment_bytes, export_attachment, export_remote_attachment, storage_usage, compact_storage, reclaim_storage])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -2006,6 +2007,49 @@ fn has_raw(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)-
 }
 
 // Durable UI projection: never assign a synthetic IMAP UID to a destination.
+#[derive(Deserialize)]
+struct QueuedMove { host:String, port:u16, login:String, folder:String, uid:u32, validity:u32, target:String }
+
+#[tauri::command(async)]
+fn enqueue_mail_move(key:String,payload:String,operation:QueuedMove,app_handle:tauri::AppHandle)->Result<(),String>{
+ let mut db=open_cache(&cache_path(&app_handle)?)?;
+ let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+ let job=serde_json::json!({"host":operation.host,"port":operation.port,"login":operation.login,"folder":operation.folder,"uid":operation.uid,"validity":operation.validity,"target":operation.target});
+ tx.execute("INSERT INTO settings(key,payload) VALUES(?1,?2)",params![format!("move-queue:{}",key),job.to_string()]).map_err(|e|e.to_string())?;
+ tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",params![format!("local-move:{}",key),payload]).map_err(|e|e.to_string())?;
+ tx.commit().map_err(|e|e.to_string())
+}
+
+async fn mail_move_worker(app:tauri::AppHandle){
+ loop {
+  let job=(||->Result<Option<(String,QueuedMove)>,String>{
+   use rusqlite::OptionalExtension;
+   let db=open_cache(&cache_path(&app)?)?;
+   let row:Option<(String,String)>=db.query_row("SELECT key,payload FROM settings WHERE key LIKE 'move-queue:%' ORDER BY key LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
+   row.map(|(key,payload)|serde_json::from_str(&payload).map(|op|(key,op)).map_err(|e|e.to_string())).transpose()
+  })();
+  if let Ok(Some((key,op)))=job {
+   if let Ok(Some(password))=load_password(op.login.clone()){
+    // Claim durably before any network call. Interrupted claims require reconciliation.
+    let claimed=(||->Result<bool,String>{
+     let db=open_cache(&cache_path(&app)?)?;
+     db.execute("UPDATE settings SET key=replace(key,'move-queue:','move-running:') WHERE key=?1",[&key]).map(|n|n==1).map_err(|e|e.to_string())
+    })();
+    if matches!(claimed,Ok(true)){
+     let result=move_mail(op.host,op.port,op.login,password,op.folder,op.uid,op.validity,op.target,app.clone()).await;
+     let running=key.replacen("move-queue:","move-running:",1);
+     if let Ok(db)=cache_path(&app).and_then(|p|open_cache(&p)){
+      if result.is_ok(){let _=db.execute("DELETE FROM settings WHERE key=?1",[&running]);}
+      else {let _=db.execute("UPDATE settings SET key=replace(key,'move-running:','move-review:') WHERE key=?1",[&running]);}
+     }
+     if let Err(e)=result{log::warn!("Queued MOVE requires review: {}",e);}
+    }
+   }
+  }
+  tokio::time::sleep(Duration::from_secs(1)).await;
+ }
+}
+
 #[tauri::command(async)]
 fn stage_mail_move(key:String,payload:String,app_handle:tauri::AppHandle)->Result<(),String>{
  let db=open_cache(&cache_path(&app_handle)?)?;
@@ -2016,7 +2060,7 @@ fn stage_mail_move(key:String,payload:String,app_handle:tauri::AppHandle)->Resul
 #[tauri::command(async)]
 fn mail_move_recovery_status(app_handle:tauri::AppHandle)->Result<Vec<serde_json::Value>,String>{
  let db=open_cache(&cache_path(&app_handle)?)?;
- let mut stmt=db.prepare("SELECT key,payload FROM settings WHERE key LIKE 'move-dispatch:%' OR key LIKE 'local-move:%' ORDER BY key").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT key,payload FROM settings WHERE key LIKE 'move-dispatch:%' OR key LIKE 'local-move:%' OR key LIKE 'move-queue:%' OR key LIKE 'move-running:%' OR key LIKE 'move-review:%' ORDER BY key").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
  rows.map(|r|{let (key,payload)=r.map_err(|e|e.to_string())?;let value:serde_json::Value=serde_json::from_str(&payload).map_err(|e|e.to_string())?;Ok(serde_json::json!({"key":key,"operation":value}))}).collect()
 }
