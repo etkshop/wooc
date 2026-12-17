@@ -170,6 +170,7 @@ export default function MailPage() {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filters, setFilters] = useState<SearchFilters>({ ...EMPTY_SEARCH_FILTERS, labels: [] });
   const [labels, setLabels] = useState<Label[]>([]);
+  const [recentLabels, setRecentLabels] = useState<number[]>([]);
   const [mailLabels, setMailLabels] = useState<Record<number, Label[]>>({});
   const [activeLabelId, setActiveLabelId] = useState<number | null>(null);
   const [templates, setTemplates] = useState<MailTemplate[]>([]);
@@ -188,6 +189,12 @@ export default function MailPage() {
   useEffect(() => {
     void loadLabels();
     void loadTemplates();
+    let recentActive = true;
+    void invoke<string|null>("load_setting", { key: "recent-labels" }).then(raw => {
+      if (!recentActive || !raw) return;
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) setRecentLabels(parsed.filter((v): v is number => typeof v === "number"));
+    }).catch(() => {});
     let disposed = false;
     const offs: (() => void)[] = [];
     const bind = (event: string, handler: () => void) => {
@@ -195,8 +202,12 @@ export default function MailPage() {
     };
     bind("labels-changed", () => { void loadLabels(); setLabelsVersion(v => v + 1); });
     bind("folders-changed", () => setFolderRefresh(v => v + 1));
-    return () => { disposed = true; offs.forEach(off => off()); };
+    return () => { disposed = true; recentActive = false; offs.forEach(off => off()); };
   }, [loadLabels, loadTemplates]);
+  const orderedLabels = useMemo(() => {
+    const rank = (id: number) => { const i = recentLabels.indexOf(id); return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+    return [...labels].sort((a, b) => rank(a.id) - rank(b.id));
+  }, [labels, recentLabels]);
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [initialDraft, setInitialDraft] =
@@ -695,6 +706,11 @@ export default function MailPage() {
     const mailIds=selectedIds.length>1&&selectedIds.includes(mailId)?selectedIds:[mailId];
     try{
       await invoke("set_mail_labels",{mailIds,add:add?[labelId]:[],remove:add?[]:[labelId]});
+      if(add){
+        const next=[labelId,...recentLabels.filter(id=>id!==labelId)].slice(0,5);
+        setRecentLabels(next);
+        void invoke("save_setting",{key:"recent-labels",payload:JSON.stringify(next)}).catch(()=>{});
+      }
       setLabelsVersion(v=>v+1);
     }catch(e){window.alert("Не удалось изменить метки: "+String(e));}
   }
@@ -1153,7 +1169,7 @@ export default function MailPage() {
                   collapsed={workspaceFocus||collapsed}
                   onExpandWorkspace={()=>{setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
                   onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
-                  labels={labels}
+                  labels={orderedLabels}
                   activeLabelId={activeLabelId}
                   onLabelSelect={selectLabel}
                   onCreateLabel={createLabel}
@@ -1195,7 +1211,7 @@ export default function MailPage() {
                   onStar={handleStar} onUnread={handleUnread}
                   filters={filters}
                   onFiltersChange={handleFiltersChange}
-                  labels={labels}
+                  labels={orderedLabels}
                   mailLabels={mailLabels}
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
@@ -1232,7 +1248,7 @@ export default function MailPage() {
                   onStar={handleStar} onUnread={handleUnread}
                   onMove={handleMove}
                   onReply={handleReply}
-                  labels={labels}
+                  labels={orderedLabels}
                   mailLabels={selectedEmail?mailLabels[selectedEmail.id]??[]:[]}
                   onToggleLabel={handleToggleLabel}
                 />
