@@ -25,6 +25,7 @@ import {
   FileSpreadsheet,
   File,
   LoaderCircle,
+  AlertCircle,
 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -32,6 +33,7 @@ import { useState, useEffect, useSyncExternalStore, useRef } from "react";
 import type { Email } from "./EmailList";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import { folderDisplayName } from "./folderNames";
+import { COMPACT_HTML_CSP, compactMailStyle } from "./compactMail";
 
 interface EmailViewProps {
   onContact?:()=>void;
@@ -48,12 +50,21 @@ interface EmailViewProps {
   onExportRemote: (email: Email, section: string, preview?: boolean) => Promise<boolean>;
   onStar: (id: number) => void;
   onUnread: (id: number) => void;
+  onRead?: (id: number) => void;
+  onUrgent?: (email: Email) => void;
   onMove: (id: number, folder: Folder) => void;
   onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
   labels?: Label[];
   mailLabels?: Label[];
+  allMailLabels?: Record<number, Label[]>;
   onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
   onOpenRules?: () => void;
+  // Controlled by the conversation card menu in compact mode.
+  showQuote?: boolean;
+  showSignature?: boolean;
+  onToggleQuote?: () => void;
+  onToggleSignature?: () => void;
+  showOriginal?: boolean;
 }
 
 function subscribeTheme(callback:()=>void){
@@ -67,6 +78,133 @@ const serverTheme=()=>false;
 const iconButton =
   "rounded-lg p-2 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]";
 
+const menuItemClass =
+  "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--hover)] disabled:opacity-40";
+
+function isUrgentLabel(label: Label) {
+  return label.name.trim().toLowerCase() === "срочно";
+}
+
+interface MessageMenuProps {
+  email: Email;
+  labels: Label[];
+  mailLabels: Label[];
+  folders: RemoteFolder[];
+  isSpam: boolean;
+  x: number;
+  y: number;
+  showOriginal: boolean;
+  showQuotes: boolean;
+  showSignature: boolean;
+  onClose: () => void;
+  onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
+  onMove: (id: number, folder: Folder) => void;
+  onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
+  onStar: (id: number) => void;
+  onUrgent?: (email: Email) => void;
+  onRead?: (id: number) => void;
+  onUnread: (id: number) => void;
+  onToggleOriginal: () => void;
+  onToggleQuotes: () => void;
+  onOpenRules?: () => void;
+}
+
+function MessageMenu({
+  email,
+  labels,
+  mailLabels,
+  folders,
+  isSpam,
+  x,
+  y,
+  showOriginal,
+  showQuotes,
+  showSignature,
+  onClose,
+  onReply,
+  onMove,
+  onToggleLabel,
+  onStar,
+  onUrgent,
+  onRead,
+  onUnread,
+  onToggleOriginal,
+  onToggleQuotes,
+  onOpenRules,
+}: MessageMenuProps) {
+  const [panel, setPanel] = useState<"root" | "move" | "labels">("root");
+  const urgent = mailLabels.some(isUrgentLabel);
+  const assignable = labels.filter(label => !isUrgentLabel(label));
+  const left = typeof window === "undefined" ? x : Math.max(8, Math.min(x, window.innerWidth - 280));
+  const top = typeof window === "undefined" ? y : Math.max(8, Math.min(y, window.innerHeight - 420));
+  const moveFolders = folders.filter(f =>
+    f.account === email.account &&
+    f.name !== email.remote?.folder &&
+    !f.attributes.some(a => /trash|archive|noselect/i.test(a)) &&
+    !/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name, f.attributes, f.delimiter))
+  );
+  return (
+    <div
+      role="menu"
+      data-mail-menu
+      aria-label="Действия с письмом"
+      className="fixed z-50 max-h-[min(70vh,480px)] w-[268px] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]"
+      style={{ left, top }}
+      onClick={event => event.stopPropagation()}
+    >
+      {panel === "root" && <>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onReply(email, "reply"); }}><Reply size={14} />Ответить</button>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onReply(email, "all"); }}><ReplyAll size={14} />Ответить всем</button>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onReply(email, "forward"); }}><Forward size={14} />Переслать</button>
+        <div className="my-1 border-t border-[var(--border)]" />
+        <button type="button" role="menuitem" disabled={!email.remote} className={menuItemClass} onClick={() => setPanel("move")}><FolderInput size={14} /><span className="flex-1">Переместить</span><span className="text-[var(--muted)]">›</span></button>
+        <button type="button" role="menuitem" disabled={!onToggleLabel} className={menuItemClass} onClick={() => setPanel("labels")}><Tag size={14} /><span className="flex-1">Назначить метку</span><span className="text-[var(--muted)]">›</span></button>
+        <button type="button" role="menuitemcheckbox" aria-checked={email.starred} className={menuItemClass} onClick={() => { onClose(); onStar(email.id); }}>
+          <Star size={14} fill={email.starred ? "currentColor" : "none"} />
+          <span className="flex-1">{email.starred ? "Убрать из важных" : "Важное"}</span>
+          {email.starred && <span className="text-[var(--accent)]">✓</span>}
+        </button>
+        {onUrgent && <button type="button" role="menuitemcheckbox" aria-checked={urgent} className={menuItemClass} onClick={() => { onClose(); onUrgent(email); }}>
+          <AlertCircle size={14} className="text-[var(--error)]" />
+          <span className="flex-1" style={{ color: urgent ? "var(--error)" : undefined }}>Срочно</span>
+          {urgent && <span className="text-[var(--error)]">✓</span>}
+        </button>}
+        <div className="my-1 border-t border-[var(--border)]" />
+        {email.unread && onRead
+          ? <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onRead(email.id); }}><MailOpen size={14} />Отметить прочитанным</button>
+          : <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onUnread(email.id); }}><Mail size={14} />Отметить непрочитанным</button>}
+        <div className="my-1 border-t border-[var(--border)]" />
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onToggleOriginal(); }}><MailOpen size={14} />{showOriginal ? "Скрыть полный оригинал" : "Показать полный оригинал"}</button>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onToggleQuotes(); }}><ChevronDown size={14} />{showQuotes || showSignature ? "Скрыть цитаты и подпись" : "Показать цитаты и подпись"}</button>
+        <div className="my-1 border-t border-[var(--border)]" />
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onMove(email.id, isSpam ? "inbox" : "spam"); }}>
+          {isSpam ? <ShieldCheck size={14} /> : <ShieldAlert size={14} />}
+          {isSpam ? "Не спам — вернуть во входящие" : "Отметить как спам"}
+        </button>
+        {onOpenRules && <button type="button" role="menuitem" className={menuItemClass} onClick={() => { onClose(); onOpenRules(); }}><Tag size={14} />Правила сортировки…</button>}
+      </>}
+      {panel === "move" && <>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => setPanel("root")}>← Назад</button>
+        <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-[var(--muted)]">Переместить в папку</div>
+        {moveFolders.length === 0 && <p className="px-2 py-2 text-[var(--muted)]">Нет доступных папок для перемещения.</p>}
+        {moveFolders.map(folder => <button type="button" role="menuitem" key={folder.name} className="block w-full truncate rounded px-2 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--hover)]" onClick={() => { onClose(); onMove(email.id, `mailbox:${JSON.stringify([folder.account, folder.name])}`); }}>{folderDisplayName(folder.name, folder.attributes, folder.delimiter)}</button>)}
+      </>}
+      {panel === "labels" && <>
+        <button type="button" role="menuitem" className={menuItemClass} onClick={() => setPanel("root")}>← Назад</button>
+        {assignable.length === 0 && <p className="px-2 py-2 text-[var(--muted)]">Меток пока нет. Создайте их в настройках.</p>}
+        {assignable.map(label => {
+          const assigned = mailLabels.some(item => item.id === label.id);
+          return <button type="button" role="menuitemcheckbox" aria-checked={assigned} key={label.id} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--hover)]" onClick={() => onToggleLabel?.(email.id, label.id, !assigned)}>
+            <span className="h-2.5 w-2.5 rounded-full" style={{ background: label.color }} />
+            <span className="min-w-0 flex-1 truncate">{label.name}</span>
+            {assigned && <span className="text-[var(--accent)]">✓</span>}
+          </button>;
+        })}
+      </>}
+    </div>
+  );
+}
+
 export default function EmailView({
   email,onContact,
   compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
@@ -76,12 +214,20 @@ export default function EmailView({
   onExportRemote,
   onStar,
   onUnread,
+  onRead,
+  onUrgent,
   onMove,
   onReply,
   labels = [],
   mailLabels = [],
+  allMailLabels = {},
   onToggleLabel,
   onOpenRules,
+  showQuote: controlledShowQuote,
+  showSignature: controlledShowSignature,
+  onToggleQuote,
+  onToggleSignature,
+  showOriginal = false,
 }: EmailViewProps) {
   const light=useSyncExternalStore(subscribeTheme,getTheme,serverTheme);
   const [documentsOnly,setDocumentsOnly]=useState(false);
@@ -115,6 +261,29 @@ export default function EmailView({
   const [textMode, setTextMode] = useState(compact);
   const htmlFrame=useRef<HTMLIFrameElement>(null);
   const [htmlHeight,setHtmlHeight]=useState(120);
+  const [localShowQuote,setLocalShowQuote]=useState(false);
+  const [localShowSignature,setLocalShowSignature]=useState(false);
+  useEffect(()=>setLocalShowQuote(false),[email?.id]);
+  useEffect(()=>setLocalShowSignature(false),[email?.id]);
+  const quoteVisible = controlledShowQuote ?? localShowQuote;
+  const signatureVisible = controlledShowSignature ?? localShowSignature;
+  const toggleQuote = onToggleQuote ?? (() => setLocalShowQuote(value => !value));
+  const toggleSignature = onToggleSignature ?? (() => setLocalShowSignature(value => !value));
+  const [menu,setMenu] = useState<{emailId:number;x:number;y:number}|null>(null);
+  const [threadMenu,setThreadMenu] = useState<{x:number;y:number}|null>(null);
+  const [showQuotes,setShowQuotes] = useState<Set<number>>(new Set());
+  const [showSignatures,setShowSignatures] = useState<Set<number>>(new Set());
+  const [showOriginals,setShowOriginals] = useState<Set<number>>(new Set());
+  useEffect(()=>{setMenu(null);setThreadMenu(null);},[email?.id,mode]);
+  useEffect(()=>{setShowQuotes(new Set());setShowSignatures(new Set());setShowOriginals(new Set());},[email?.id,mode]);
+  useEffect(()=>{
+    if(!menu&&!threadMenu)return;
+    const close=(event:MouseEvent)=>{const target=event.target as HTMLElement|null;if(target?.closest("[data-mail-menu]")||target?.closest("[data-thread-menu]"))return;setMenu(null);setThreadMenu(null);};
+    const key=(event:KeyboardEvent)=>{if(event.key==="Escape"){event.preventDefault();event.stopPropagation();setMenu(null);setThreadMenu(null);}};
+    window.addEventListener("mousedown",close);
+    window.addEventListener("keydown",key,true);
+    return()=>{window.removeEventListener("mousedown",close);window.removeEventListener("keydown",key,true);};
+  },[menu,threadMenu]);
   useEffect(()=>{
     const frame=htmlFrame.current;
     if(!frame)return;
@@ -123,12 +292,8 @@ export default function EmailView({
     const load=()=>{observer?.disconnect();const body=frame.contentDocument?.body;if(body){observer=new ResizeObserver(measure);observer.observe(body);observer.observe(frame);measure();}};
     frame.addEventListener("load",load);load();
     return()=>{frame.removeEventListener("load",load);observer?.disconnect();};
-  },[email?.id,email?.html,textMode,compact,mode]);
+  },[email?.id,email?.html,textMode,compact,mode,showOriginal,light]);
   useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
-  const [showQuote,setShowQuote]=useState(false);
-  const [showSignature,setShowSignature]=useState(false);
-  useEffect(()=>setShowSignature(false),[email?.id]);
-  useEffect(()=>setShowQuote(false),[email?.id]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
   useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id,mode]);
   useEffect(()=>{
@@ -136,6 +301,18 @@ export default function EmailView({
     const frame=requestAnimationFrame(()=>document.getElementById(`thread-message-${email.id}`)?.scrollIntoView({block:"nearest"}));
     return ()=>cancelAnimationFrame(frame);
   },[email?.id,mode]);
+
+  function attachmentGlyph(file:NonNullable<Email["attachments"]>[number]){
+    const mime=file.mime_type.toLowerCase();
+    const name=file.filename.toLowerCase();
+    if(mime.startsWith("image/"))return {Icon:FileImage,cls:"text-[var(--accent)]"};
+    if(mime==="application/pdf"||name.endsWith(".pdf")||name.endsWith(".doc")||name.endsWith(".docx")||name.endsWith(".txt")||name.endsWith(".rtf"))return {Icon:FileText,cls:"text-[var(--error)]"};
+    if(name.endsWith(".xls")||name.endsWith(".xlsx")||name.endsWith(".csv")||mime.includes("spreadsheet"))return {Icon:FileSpreadsheet,cls:"text-[var(--success)]"};
+    if(name.endsWith(".zip")||name.endsWith(".rar")||name.endsWith(".7z")||name.endsWith(".gz"))return {Icon:FileArchive,cls:"text-[var(--warning)]"};
+    return {Icon:File,cls:"text-[var(--muted)]"};
+  }
+  function formatSize(size:number){return size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
+
   if(email && localPreview?.emailId===email.id){
     return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]">
       <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-2"><button onClick={()=>setLocalPreview(null)} className={iconButton} title="Назад" aria-label="Назад"><X size={18}/></button><span className="min-w-0 flex-1 truncate text-sm font-medium" title={localPreview.name}>{localPreview.name}</span><button className={iconButton} title="Открыть системным просмотрщиком" onClick={()=>{void invoke("export_attachment",{id:localPreview.attachmentId,preview:true}).catch(()=>setExportError("Не удалось открыть файл"));}}><Eye size={16}/></button></header>
@@ -177,19 +354,92 @@ export default function EmailView({
     }
     const thread=[...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
     const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
-    return <section className="flex h-full min-w-0 flex-col bg-[var(--background)]">
-      <header className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] px-3 py-2 text-xs"><button className={iconButton} onClick={()=>onMode?.("mail")}>Письмо</button><button className="rounded bg-[var(--selected)] px-3 py-2 text-[var(--text)]">Диалог</button><span className="text-[var(--muted)]">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span><button className={iconButton} title="Предыдущее письмо" onClick={()=>{const e=thread[Math.max(0,thread.findIndex(e=>expanded.has(e.id))-1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↑</button><button className={iconButton} title="Следующее письмо" onClick={()=>{const e=thread[Math.min(thread.length-1,thread.findIndex(e=>expanded.has(e.id))+1)];setExpanded(new Set([e.id]));onLoad?.(e);document.getElementById(`thread-message-${e.id}`)?.scrollIntoView({block:"start"});}}>↓</button><button className={iconButton} onClick={()=>{setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button><button className={iconButton} onClick={()=>setExpanded(new Set())}>Свернуть все</button><button className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button></header>
+    const activeIndex = thread.findIndex(e => expanded.has(e.id));
+    const currentIndex = activeIndex >= 0 ? activeIndex : thread.findIndex(e => e.id === email.id);
+    const goTo = (index:number) => {
+      const target = thread[Math.max(0, Math.min(thread.length - 1, index))];
+      if (!target) return;
+      setExpanded(new Set([target.id]));
+      onLoad?.(target);
+      requestAnimationFrame(() => document.getElementById(`thread-message-${target.id}`)?.scrollIntoView({ block: "start" }));
+    };
+    const openMenu = (event:React.MouseEvent<HTMLButtonElement>, emailId:number) => {
+      event.stopPropagation();
+      const rect = event.currentTarget.getBoundingClientRect();
+      setThreadMenu(null);
+      setMenu({ emailId, x: rect.right - 268, y: rect.bottom + 4 });
+    };
+    const toggleReveal = (emailId:number) => {
+      const has = showQuotes.has(emailId) || showSignatures.has(emailId);
+      setShowQuotes(old => { const next = new Set(old); if (has) next.delete(emailId); else next.add(emailId); return next; });
+      setShowSignatures(old => { const next = new Set(old); if (has) next.delete(emailId); else next.add(emailId); return next; });
+    };
+    const toggleOriginal = (emailId:number) => {
+      setShowOriginals(old => { const next = new Set(old); if (next.has(emailId)) next.delete(emailId); else next.add(emailId); return next; });
+      setExpanded(old => new Set(old).add(emailId));
+    };
+    const openThreadMenu = (event:React.MouseEvent<HTMLButtonElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      setMenu(null);
+      setThreadMenu({ x: rect.right - 220, y: rect.bottom + 4 });
+    };
+    const menuEmail = menu ? thread.find(e => e.id === menu.emailId) ?? (email.id === menu.emailId ? email : null) : null;
+    const menuLabelsFor = menuEmail ? (menuEmail.id === email.id ? mailLabels : allMailLabels[menuEmail.id] ?? []) : [];
+    return <section className="relative flex h-full min-w-0 flex-col bg-[var(--background)]">
+      <header className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] px-3 py-2 text-xs">
+        {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
+          <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("mail")}>Письмо</button>
+          <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("dialog")}>Диалог</button>
+        </div>}
+        <span className="text-[var(--muted)]">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span>
+        <button type="button" className={iconButton} title="Предыдущее письмо" aria-label="Предыдущее письмо" onClick={()=>goTo(currentIndex-1)}>↑</button>
+        <button type="button" className={iconButton} title="Следующее письмо" aria-label="Следующее письмо" onClick={()=>goTo(currentIndex+1)}>↓</button>
+        <div className="relative" data-thread-menu>
+          <button type="button" className={iconButton} title="Действия разговора" aria-label="Действия разговора" aria-haspopup="menu" aria-expanded={!!threadMenu} onClick={openThreadMenu}><MoreHorizontal size={18}/></button>
+          {threadMenu&&<div role="menu" className="fixed z-50 w-52 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]" style={{left:Math.max(8,Math.min(threadMenu.x,window.innerWidth-220)),top:Math.max(8,Math.min(threadMenu.y,window.innerHeight-130))}}>
+            <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button>
+            <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set());}}>Свернуть все</button>
+          </div>}
+        </div>
+        <button type="button" aria-label="Закрыть письмо" title="Закрыть письмо" className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button>
+      </header>
       <h1 className="shrink-0 border-b border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--text)]" title={email.subject}>{email.subject}</h1>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>{
         const outgoing=folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)))||e.address.trim().toLowerCase()===e.account?.trim().toLowerCase();
         const count=e.attachments?.length;
+        const labelsFor = e.id === email.id ? mailLabels : allMailLabels[e.id] ?? [];
+        const isExpanded = expanded.has(e.id);
+        const urgent = labelsFor.some(isUrgentLabel);
         return <article id={`thread-message-${e.id}`} key={e.id} className={`mb-3 min-w-0 rounded-xl border ${outgoing?"ml-[clamp(12px,6%,56px)] rounded-tr-sm border-r-[3px] border-r-[var(--dialog-selected)] bg-[var(--dialog-outgoing)]":"mr-[clamp(12px,6%,56px)] rounded-tl-sm border-l-[3px] border-l-[var(--dialog-selected)] bg-[var(--dialog-incoming)]"} ${e.id===email.id?"border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40":"border-y-[var(--border)] "+(outgoing?"border-l-[var(--border)]":"border-r-[var(--border)]")}`}>
-          <button className="flex w-full flex-col gap-1 px-3 py-2 text-left" onClick={()=>toggle(e)} aria-expanded={expanded.has(e.id)}>
-            <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]"><span className="flex min-w-0 items-center gap-2"><span className={`shrink-0 text-xs ${outgoing?"text-[var(--muted)]":"text-[var(--text)]"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span><span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{backgroundColor:e.color}}>{e.avatar}</span><span className="truncate font-medium">{e.sender}</span></span><span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span></span>
-            <span className="flex w-full items-center gap-2 text-xs text-[var(--muted)]"><span>{folderDisplayName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>{(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}<span className="ml-auto">{expanded.has(e.id)?"Свернуть":"Раскрыть"}</span></span>
-            {!expanded.has(e.id)&&<span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview||"Нет текстового превью"}</span>}
-          </button>
-          {expanded.has(e.id)&&<div className="border-t border-[var(--border)]"><EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onMove={onMove} onReply={onReply} labels={labels} mailLabels={e.id===email.id?mailLabels:[]} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/></div>}</article>;})}</div>
+          <div className="flex items-start gap-2 px-3 py-2">
+            <button type="button" className="flex min-w-0 flex-1 flex-col gap-1 text-left" onClick={()=>toggle(e)} aria-expanded={isExpanded}>
+              <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className={`shrink-0 text-xs ${outgoing?"text-[var(--muted)]":"text-[var(--text)]"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span>
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{backgroundColor:e.color}}>{e.avatar}</span>
+                  <span className="truncate font-medium">{e.sender}</span>
+                  {urgent&&<span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{background:"var(--error)"}}>Срочно</span>}
+                </span>
+                <span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span>
+              </span>
+              <span className="flex w-full flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+                <span>{folderDisplayName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>
+                {(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}
+                {labelsFor.filter(l=>!isUrgentLabel(l)).map(label=><span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{background:label.color}}>{label.name}</span>)}
+                <span className="ml-auto">{isExpanded?"Свернуть":"Раскрыть"}</span>
+              </span>
+              {!isExpanded&&<span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview||"Нет текстового превью"}</span>}
+            </button>
+            <div className="relative shrink-0" data-mail-menu>
+              <button type="button" aria-label="Действия с письмом" title="Действия с письмом" aria-haspopup="menu" aria-expanded={menu?.emailId===e.id} className={iconButton+" !p-1.5"} onClick={event=>openMenu(event,e.id)}><MoreHorizontal size={18}/></button>
+            </div>
+          </div>
+          {isExpanded&&<div className="border-t border-[var(--border)]">
+            <EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} labels={labels} mailLabels={labelsFor} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} onToggleQuote={()=>setShowQuotes(old=>{const next=new Set(old);if(next.has(e.id))next.delete(e.id);else next.add(e.id);return next;})} onToggleSignature={()=>setShowSignatures(old=>{const next=new Set(old);if(next.has(e.id))next.delete(e.id);else next.add(e.id);return next;})} showOriginal={showOriginals.has(e.id)}/>
+          </div>}
+        </article>;
+      })}</div>
+      {menu&&menuEmail&&<MessageMenu key={menuEmail.id} email={menuEmail} labels={labels} mailLabels={menuLabelsFor} folders={folders} isSpam={folders.some(f=>f.account===menuEmail.account&&f.name===menuEmail.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} x={menu.x} y={menu.y} showOriginal={showOriginals.has(menuEmail.id)} showQuotes={showQuotes.has(menuEmail.id)} showSignature={showSignatures.has(menuEmail.id)} onClose={()=>setMenu(null)} onReply={onReply} onMove={onMove} onToggleLabel={onToggleLabel} onStar={onStar} onUrgent={onUrgent} onRead={onRead} onUnread={onUnread} onToggleOriginal={()=>toggleOriginal(menuEmail.id)} onToggleQuotes={()=>toggleReveal(menuEmail.id)} onOpenRules={onOpenRules}/>}
     </section>;
   }
   if (!email) {
@@ -216,16 +466,69 @@ export default function EmailView({
     );
   }
 
-  function attachmentGlyph(file:NonNullable<Email["attachments"]>[number]){
-    const mime=file.mime_type.toLowerCase();
-    const name=file.filename.toLowerCase();
-    if(mime.startsWith("image/"))return {Icon:FileImage,cls:"text-[var(--accent)]"};
-    if(mime==="application/pdf"||name.endsWith(".pdf")||name.endsWith(".doc")||name.endsWith(".docx")||name.endsWith(".txt")||name.endsWith(".rtf"))return {Icon:FileText,cls:"text-[var(--error)]"};
-    if(name.endsWith(".xls")||name.endsWith(".xlsx")||name.endsWith(".csv")||mime.includes("spreadsheet"))return {Icon:FileSpreadsheet,cls:"text-[var(--success)]"};
-    if(name.endsWith(".zip")||name.endsWith(".rar")||name.endsWith(".7z")||name.endsWith(".gz"))return {Icon:FileArchive,cls:"text-[var(--warning)]"};
-    return {Icon:File,cls:"text-[var(--muted)]"};
+  const isCompact = compact;
+  const bodyText = email.body || "";
+  const segments = email.segments ?? (bodyText ? [{kind:"body" as const,text:bodyText}] : []);
+  const mainSegments = segments.filter(segment => segment.kind === "body");
+  const quoteSegments = segments.filter(segment => segment.kind === "quote");
+  const signatureSegments = segments.filter(segment => segment.kind === "signature");
+  const hasMainText = mainSegments.some(segment => segment.text.trim().length > 0);
+  const hasAnyText = bodyText.trim().length > 0;
+  const compactBodyPresent = Boolean(email.html) || hasAnyText || (showOriginal && bodyText.trim().length > 0);
+  const htmlVisible = Boolean(email.html) && (showOriginal || !hasAnyText || !textMode);
+  const compactHideHtmlQuotes = isCompact && !showOriginal && !quoteVisible;
+  const compactHideHtmlSignatures = isCompact && !showOriginal && !signatureVisible;
+  const renderAttachments = () => {
+    if (!email.attachments?.length) return null;
+    return <section className={isCompact ? `${compactBodyPresent ? "mt-3" : "mt-0"} border-t border-[var(--border)] ${compactBodyPresent ? "pt-3" : "pt-0"}` : "mb-6 border-t border-[var(--border)] pt-4"}>
+      <div className={`${isCompact ? "mb-2" : "mb-3"} flex items-center justify-between gap-2`}><h2 className="text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2><button type="button" aria-pressed={documentsOnly} onClick={()=>setDocumentsOnly(v=>!v)} className="rounded border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]">{documentsOnly?"Вернуться к письму":"Документы"}</button></div>
+      {exportError && <p role="alert" className="mb-2 text-xs text-[var(--error)]">{exportError}</p>}
+      <div className={`grid ${isCompact ? "gap-1.5" : "gap-2"}`}>
+        {email.attachments.map(file => {
+          const key=String(file.id ?? file.section);
+          const busy=exporting===key;
+          const {Icon,cls}=attachmentGlyph(file);
+          return <div key={key} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] px-2 py-1.5 hover:bg-[var(--hover)]">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--surface)]"><Icon size={17} className={cls}/></span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm text-[var(--text)]"><button type="button" className="max-w-full truncate text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} title={file.filename} onClick={()=>void exportFile(file,true)}>{file.filename}</button><span className={`ml-2 text-xs ${exportErrorKey===key?"text-[var(--error)]":"text-[var(--muted)]"}`}>{busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локально":"На сервере"}</span></p>
+              <p className="truncate text-xs text-[var(--muted)]">{formatSize(file.size)} · {file.mime_type}</p>
+            </div>
+            <button type="button" title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}>{busy?<LoaderCircle size={17} className="animate-spin"/>:<Eye size={17}/>}</button>
+            <button type="button" title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={17}/></button>
+          </div>;
+        })}
+      </div>
+    </section>;
+  };
+
+  if (isCompact) {
+    const htmlSrcDoc = email.html ? COMPACT_HTML_CSP + email.html + compactMailStyle(light, compactHideHtmlQuotes, compactHideHtmlSignatures) : "";
+    const renderCompactText = () => {
+      if (showOriginal) return <div className="whitespace-pre-wrap">{bodyText || "Текстовая версия отсутствует"}</div>;
+      if (!hasMainText && !email.html && !bodyText) return null;
+      return <>{mainSegments.filter(segment => segment.text.trim().length > 0).map((segment,index)=><div key={index} className="whitespace-pre-wrap">{segment.text.trim()}</div>)}</>;
+    };
+    return (
+      <div className="min-w-0 px-4 py-3 text-[15px] leading-7 text-[var(--text)]">
+        {compactBodyPresent && <>
+          {email.html && hasAnyText && !showOriginal && <button type="button" className="mb-2 block text-xs text-[var(--accent)]" onClick={() => setTextMode(v => !v)}>{htmlVisible ? "Текст" : "HTML"}</button>}
+          {email.html && htmlVisible ? (
+            <iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={htmlSrcDoc} />
+          ) : (
+            <div className="max-w-[720px] [overflow-wrap:anywhere]">
+              {renderCompactText()}
+            </div>
+          )}
+        </>}
+        {renderAttachments()}
+        {!showOriginal && (quoteSegments.length > 0 || signatureSegments.length > 0) && <div className="mt-2 space-y-1">
+          {quoteSegments.length > 0 && <div><button type="button" className="text-xs text-[var(--accent)]" onClick={toggleQuote}>{quoteVisible ? "Скрыть цитату" : "Показать цитату"}</button>{quoteVisible && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{quoteSegments.map(segment => segment.text).join("\n")}</div>}</div>}
+          {signatureSegments.length > 0 && <div><button type="button" className="text-xs text-[var(--accent)]" onClick={toggleSignature}>{signatureVisible ? "Скрыть подпись" : "Показать подпись"}</button>{signatureVisible && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{signatureSegments.map(segment => segment.text).join("\n")}</div>}</div>}
+        </div>}
+      </div>
+    );
   }
-  function formatSize(size:number){return size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
 
   return (
     <section className={`flex ${compact?"":"h-full"} min-w-0 flex-col bg-[var(--background)]`}>
@@ -255,6 +558,7 @@ export default function EmailView({
           </div>}
         </div>}
         <button title="Важное (S)" aria-label={email.starred?"Убрать из важных":"Отметить важным"} aria-pressed={email.starred} className={`${iconButton} ${email.starred ? "!text-[var(--warning)]" : ""}`} onClick={() => onStar(email.id)}><Star size={17} fill={email.starred ? "currentColor" : "none"} /></button>
+        {onUrgent && <button title="Срочно" aria-label="Срочно" aria-pressed={mailLabels.some(isUrgentLabel)} className={`${iconButton} ${mailLabels.some(isUrgentLabel) ? "!text-[var(--error)]" : ""}`} onClick={() => onUrgent(email)}><AlertCircle size={17}/></button>}
         <div className="relative" data-mail-menu>
           <button title="Ещё действия" aria-label="Ещё действия" aria-expanded={moreOpen} className={iconButton} onClick={()=>{setMoreOpen(v=>!v);setMoveOpen(false);setLabelsOpen(false);}}><MoreHorizontal size={18}/></button>
           {moreOpen&&<div role="menu" className="absolute left-0 top-full z-30 mt-1 w-56 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]">
@@ -299,29 +603,11 @@ export default function EmailView({
           </>}
           <div className={`max-w-[720px] [overflow-wrap:anywhere] ${compact?"py-1 leading-6":"py-5 whitespace-pre-wrap"} text-[15px] leading-7 text-[var(--text)]`}>
             {email.html && <button className="mb-3 block text-xs text-[var(--accent)]" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
-            {email.html && (!textMode || !email.body.trim()) ? <><div className={compact?"mb-2":"hidden"}><button className="text-xs text-[var(--accent)]" onClick={()=>setShowQuote(v=>!v)}>{showQuote?"Скрыть цитаты":"Показать цитаты"}</button><button className="ml-4 text-xs text-[var(--accent)]" onClick={()=>setShowSignature(v=>!v)}>{showSignature?"Скрыть подпись":"Показать подпись"}</button></div><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'none\'; style-src \'unsafe-inline\'; img-src data:; form-action \'none\'; base-uri \'none\'">' + email.html + (compact&&!showQuote?`<style>blockquote[type="cite"],.gmail_quote,.yahoo_quoted,.moz-cite-prefix,blockquote[data-mce-style],.yandex_quote,.yandex-quote,.mailru-quote,.mailru_quote,.js-helper-quote,#divRplyFwdMsg,#divRplyFwdMsg ~ *,#appendonsend ~ *{display:none!important}</style>`:"") + (compact&&!showSignature?`<style>.moz-signature,.gmail_signature,[data-smartmail="gmail_signature"],#Signature,.yandex-signature,.mailru-signature{display:none!important}</style>`:"") + `<style>html,body{color-scheme:${light?"light":"dark"};background:${light?"#ffffff":"#111216"}!important;color:${light?"#282b39":"#d4d4d8"}!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;} body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;} a,a *{color:${light?"#485bc9":"#93b4ff"}!important;} img{max-width:100%;height:auto;} table{max-width:100%!important;overflow-wrap:anywhere;} body{overflow-wrap:anywhere;display:flow-root;} html,body{overflow:visible!important;height:auto!important;max-height:none!important;} html{overflow:hidden!important;} body *:not(img):not(svg):not(path){overflow-y:visible!important;max-height:none!important;} td,th{max-width:100%;overflow-wrap:anywhere;} td,th{border-color:${light?"#dce0e8":"#52525b"}!important;} pre{white-space:pre-wrap;overflow-wrap:anywhere;}</style>`} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";if(!compact)return body;const blocks=email.segments?.map(segment=>({kind:segment.kind,lines:[segment.text]}))??[{kind:"body" as const,lines:[body]}];return <>{blocks.map((block,i)=>block.kind==="body"?<div className="whitespace-pre-wrap" key={i}>{block.lines.join("\n").trim()}</div>:<div key={i} className="my-1"><button className="text-xs text-[var(--accent)]" onClick={()=>block.kind==="quote"?setShowQuote(v=>!v):setShowSignature(v=>!v)}>{block.kind==="quote"?(showQuote?"Скрыть цитату":"Показать цитату"):(showSignature?"Скрыть подпись":"Показать подпись")}</button>{(block.kind==="quote"?showQuote:showSignature)&&<div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{block.lines.join("\n")}</div>}</div>)}</>;})()}
+            {email.html && (!textMode || !email.body.trim()) ? <><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={COMPACT_HTML_CSP + email.html + compactMailStyle(light, false, false)} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";return <div className="whitespace-pre-wrap">{body}</div>;})()}
           </div>
 
           {email.attachmentError && <p className="mb-4 text-sm text-[var(--warning)]">Не удалось обработать вложения. Откройте письмо повторно.</p>}
-          {!!email.attachments?.length && <section className="mb-6 border-t border-[var(--border)] pt-4">
-            <div className="mb-3 flex items-center justify-between gap-2"><h2 className="text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2><button aria-pressed={documentsOnly} onClick={()=>setDocumentsOnly(v=>!v)} className="rounded border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]">{documentsOnly?"Вернуться к письму":"Документы"}</button></div>
-            {exportError && <p role="alert" className="mb-2 text-xs text-[var(--error)]">{exportError}</p>}
-            <div className="grid gap-2">
-              {email.attachments.map(file => {
-                const key=String(file.id ?? file.section);
-                const busy=exporting===key;
-                const {Icon,cls}=attachmentGlyph(file);
-                return <div key={key} className="flex items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] px-2 py-1.5 hover:bg-[var(--hover)]">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--surface)]"><Icon size={17} className={cls}/></span>
-                <div className="min-w-0 flex-1">
-                  <p className="break-all text-sm text-[var(--text)]"><button className="text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)}>{file.filename}</button><span className={`ml-2 text-xs ${exportErrorKey===key?"text-[var(--error)]":"text-[var(--muted)]"}`}>{busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локально":"На сервере"}</span></p>
-                  <p className="text-xs text-[var(--muted)]">{formatSize(file.size)} · {file.mime_type}</p>
-                </div>
-                <button title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}>{busy?<LoaderCircle size={17} className="animate-spin"/>:<Eye size={17}/>}</button>
-                <button title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={17}/></button>
-              </div>;})}
-            </div>
-          </section>}
+          {renderAttachments()}
           <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[var(--border)] pt-4`}>
             <button
               onClick={() => onReply(email, "reply")}

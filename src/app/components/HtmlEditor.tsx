@@ -16,6 +16,7 @@ interface HtmlEditorProps {
   ariaLabel?: string;
   disabled?: boolean;
   compact?: boolean;
+  toolbarOpen?: boolean;
 }
 
 const tool = "flex h-7 min-w-7 items-center justify-center gap-1 rounded px-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40";
@@ -29,6 +30,7 @@ export default function HtmlEditor({
   ariaLabel = "Текст письма",
   disabled = false,
   compact = false,
+  toolbarOpen,
 }: HtmlEditorProps) {
   const dialogs = useDialogs();
   const [mode, setMode] = useState<"rich" | "plain">("rich");
@@ -42,6 +44,7 @@ export default function HtmlEditor({
   const lastEmitted = useRef<string | null>(null);
   const plainValueRef = useRef<string>("");
   const fileRef = useRef<HTMLInputElement>(null);
+  const plainRef = useRef<HTMLTextAreaElement>(null);
   const savedRange = useRef<Range | null>(null);
   const lastSelection = useRef<Range | null>(null);
 
@@ -75,6 +78,24 @@ export default function HtmlEditor({
     plainValueRef.current = next;
     setPlain(next);
   }, [mode, html]);
+
+  useEffect(() => {
+    if (!compact || mode !== "plain") return;
+    const el = plainRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 72), 160)}px`;
+  }, [compact, mode, plain]);
+
+  useEffect(() => {
+    if (!compact || mode !== "rich") return;
+    const el = editorRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 72), 160)}px`;
+  }, [compact, mode, html]);
+
+  const showToolbar = compact ? toolbarOpen ?? false : true;
 
   const captureSelection = () => {
     const el = editorRef.current;
@@ -209,7 +230,7 @@ export default function HtmlEditor({
 
   return (
     <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--input)] focus-within:border-[var(--border-strong)]">
-      <div className="flex flex-wrap items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface)] px-1.5 py-1">
+      {showToolbar && <div className="flex flex-wrap items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface)] px-1.5 py-1">
         {mode === "rich" ? (
           <>
             <div className="flex items-center gap-0.5" role="group" aria-label="Начертание">
@@ -261,8 +282,8 @@ export default function HtmlEditor({
         <button type="button" disabled={disabled} className={tool + " ml-auto"} title={mode === "rich" ? "Переключить на обычный текст" : "Включить форматирование"} aria-label={mode === "rich" ? "Переключить на обычный текст" : "Включить форматирование"} onClick={switchMode}>
           {mode === "rich" ? <><Code2 size={14} /><span className="hidden sm:inline">Текст</span></> : <><Eye size={14} /><span className="hidden sm:inline">Формат</span></>}
         </button>
-      </div>
-      {linkOpen && (
+      </div>}
+      {showToolbar && linkOpen && (
         <form className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border)] bg-[var(--surface)] px-2 py-1.5" onSubmit={e => { e.preventDefault(); applyLink(); }}>
           <label htmlFor="html-editor-link" className="text-[11px] text-[var(--muted)]">Адрес</label>
           <input ref={linkInputRef} id="html-editor-link" value={linkUrl} onChange={e => { setLinkUrl(e.target.value); setLinkError(""); }} placeholder="https://…" aria-invalid={!!linkError} className="h-7 min-w-40 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 text-xs text-[var(--text)]" onKeyDown={e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setLinkOpen(false); setLinkError(""); } }} />
@@ -302,15 +323,17 @@ export default function HtmlEditor({
             }
           }}
           onPaste={onPaste}
-          className={`rich-editor w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass} ${compact ? "" : ""}`}
+          className={`rich-editor w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass} ${compact ? "max-h-40" : ""}`}
         />
       ) : (
         <textarea
+          ref={plainRef}
           aria-label={ariaLabel}
           value={plain}
+          rows={compact ? 3 : undefined}
           onChange={e => { setPlain(e.target.value); emitPlain(e.target.value); }}
           placeholder={placeholder}
-          className={`w-full resize-y bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass}`}
+          className={`w-full bg-transparent px-3 py-2.5 text-sm leading-6 text-[var(--text)] outline-none ${minHeightClass} ${compact ? "max-h-40 resize-none overflow-y-auto" : "resize-y"}`}
         />
       )}
       <input ref={fileRef} type="file" accept="image/*" hidden onChange={e => { insertImageFile(e.target.files); e.target.value = ""; }} />

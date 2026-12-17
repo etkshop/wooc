@@ -2222,36 +2222,200 @@ struct MailSegment {
     text: String,
 }
 
+const QUOTE_HEADER_LABELS: &[&str] = &[
+    "отправлено",
+    "скрытая копия",
+    "from",
+    "sent",
+    "subject",
+    "date",
+    "bcc",
+    "cc",
+    "to",
+    "кому",
+    "от",
+    "тема",
+    "дата",
+    "копия",
+];
+
+fn quote_header_label(trimmed: &str) -> Option<&'static str> {
+    let lower = trimmed.to_lowercase();
+    for label in QUOTE_HEADER_LABELS {
+        if let Some(rest) = lower.strip_prefix(label) {
+            if rest.trim_start().starts_with(':') {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+fn is_reply_header_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    let lower = lower.trim();
+    (lower.starts_with("on ") && (lower.ends_with("wrote:") || lower.ends_with("wrote")))
+        || [
+            "писал:",
+            "писала:",
+            "писали:",
+            "пишет:",
+            "написал:",
+            "написала:",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_quote_separator_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    if [
+        "исходное сообщение",
+        "исходное письмо",
+        "original message",
+        "forwarded message",
+        "пересылаемое сообщение",
+        "пересылаемое письмо",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    chars.len() >= 3
+        && chars
+            .iter()
+            .all(|c| matches!(c, '-' | '_' | '=' | '*' | '—' | '–'))
+}
+
+fn next_non_empty<'a>(lines: &[&'a str], start: usize) -> Option<&'a str> {
+    lines
+        .iter()
+        .skip(start)
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).trim())
+        .find(|line| !line.is_empty())
+}
+
+fn looks_like_header_block(lines: &[&str], start: usize) -> bool {
+    if quote_header_label(lines[start].trim()).is_none() {
+        return false;
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    for line in lines.iter().skip(start).take(10) {
+        let trimmed = line.strip_suffix('\r').unwrap_or(line).trim();
+        if let Some(label) = quote_header_label(trimmed) {
+            labels.insert(label);
+            continue;
+        }
+        if trimmed.is_empty() {
+            if labels.len() >= 2 {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    if labels.len() < 2 {
+        return false;
+    }
+    let previous = lines
+        .iter()
+        .take(start)
+        .rev()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).trim())
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let preceded = is_quote_separator_line(previous) || is_reply_header_line(previous);
+    let first = quote_header_label(lines[start].trim()).unwrap_or("");
+    let from_start = matches!(first, "from" | "от");
+    let has_date_like = labels
+        .iter()
+        .any(|label| matches!(*label, "date" | "sent" | "дата" | "отправлено"));
+    preceded || labels.len() >= 3 || (from_start && has_date_like)
+}
+
+fn separator_introduces_quote(lines: &[&str], index: usize) -> bool {
+    let Some(next_line) = next_non_empty(lines, index + 1) else {
+        return false;
+    };
+    if next_line.starts_with('>') || is_reply_header_line(next_line) {
+        return true;
+    }
+    if quote_header_label(next_line).is_some() {
+        return looks_like_header_block(lines, index + 1);
+    }
+    false
+}
+
+fn is_signature_delimiter(line: &str) -> bool {
+    line.trim_end() == "--"
+}
+
+fn is_mobile_signature(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    [
+        "sent from my iphone",
+        "sent from my ipad",
+        "sent from my android",
+        "sent from mail for windows",
+        "get outlook for ios",
+        "get outlook for android",
+        "отправлено с iphone",
+        "отправлено из mail.ru",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
 fn split_mail_text(text: &str) -> Vec<MailSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let last_non_empty = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.strip_suffix('\r').unwrap_or(line).trim().is_empty())
+        .map(|(index, _)| index)
+        .next_back();
     let mut result: Vec<MailSegment> = Vec::new();
     let mut quoted_tail = false;
     let mut signature = false;
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for (index, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
-        let marker = lower.trim_matches('-').trim();
-        if trimmed.starts_with("--")
-            && trimmed.ends_with("--")
-            && matches!(
-                marker,
-                "исходное письмо" | "исходное сообщение" | "original message" | "forwarded message"
-            )
-        {
+        let quoted_marker = trimmed.starts_with('>');
+        let reply_header = is_reply_header_line(trimmed);
+        let separator = is_quote_separator_line(trimmed);
+        let looks_like_separator = separator && separator_introduces_quote(&lines, index);
+        let header_start = quote_header_label(trimmed).is_some() && looks_like_header_block(&lines, index);
+        if quoted_marker {
+            signature = false;
+        } else if reply_header {
+            signature = false;
+            // Keep following > lines hideable but preserve inline answers between quotes as body.
+            // Plain text after a reply header without quote prefixes belongs to the old message.
+            if !quoted_tail {
+                if let Some(next) = next_non_empty(&lines, index + 1) {
+                    if !next.starts_with('>') && !is_signature_delimiter(next) {
+                        quoted_tail = true;
+                    }
+                }
+            }
+        } else if !quoted_tail && (looks_like_separator || header_start) {
             quoted_tail = true;
             signature = false;
-        }
-        if line.trim_end() == "--" {
+        } else if !quoted_tail && is_signature_delimiter(line) {
             signature = true;
-            quoted_tail = false;
+        } else if !quoted_tail
+            && !signature
+            && last_non_empty.is_some_and(|last| index >= last.saturating_sub(1))
+            && is_mobile_signature(trimmed)
+        {
+            signature = true;
         }
-        let reply_header = (trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
-            && lower.ends_with("пишет:"))
-            || (lower.starts_with("on ") && lower.ends_with(" wrote:"));
-        if reply_header {
-            signature = false;
-        }
-        let kind = if trimmed.starts_with('>') || quoted_tail || reply_header {
+        let kind = if quoted_marker || quoted_tail || reply_header {
             "quote"
         } else if signature {
             "signature"
@@ -2311,7 +2475,7 @@ fn save_body(
     .map_err(|e| e.to_string())?;
     let payload = serde_json::to_string(&split_mail_text(&body.text)).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,2,?5)",
+        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
         params![account, folder, validity, uid, payload],
     )
     .map_err(|e| e.to_string())?;
@@ -2334,7 +2498,7 @@ fn cached_mail_segments(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let cached:Option<String>=tx.query_row("SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=2",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    let cached:Option<String>=tx.query_row("SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=3",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
     if let Some(payload) = cached {
         return serde_json::from_str(&payload).map_err(|e| e.to_string());
     }
@@ -2349,7 +2513,7 @@ fn cached_mail_segments(
     let segments = split_mail_text(&body.text);
     let payload = serde_json::to_string(&segments).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,2,?5)",
+        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
         params![account, folder, validity, uid, payload],
     )
     .map_err(|e| e.to_string())?;
@@ -4548,6 +4712,93 @@ mod persistent_processing_tests {
         assert_eq!(
             blocks.iter().map(|b| b.kind.as_str()).collect::<Vec<_>>(),
             vec!["body", "signature", "quote"]
+        );
+    }
+
+    fn segment_kinds(text: &str) -> Vec<String> {
+        split_mail_text(text)
+            .into_iter()
+            .map(|segment| segment.kind)
+            .collect()
+    }
+
+    #[test]
+    fn compact_segments_hide_russian_forwarded_thread_and_keep_own_text() {
+        let text = "накладная во вложении !\n\n---------- Пересылаемое сообщение ----------\nКому: Иван\nТема: Счёт\nДата: 12.12.2026\nПредыдущий текст\n-- \nПодпись";
+        let blocks = split_mail_text(text);
+        assert_eq!(blocks[0].kind, "body");
+        assert_eq!(blocks[0].text, "накладная во вложении !\n");
+        assert!(blocks.iter().skip(1).all(|block| block.kind == "quote"));
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| block.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            text
+        );
+    }
+
+    #[test]
+    fn compact_segments_recognize_english_reply_headers_and_quotes() {
+        let text = "Please see the attached invoice.\n\nOn Mon, Jan 1, 2026 at 10:00 Alice <alice@example.test> wrote:\n> Previous question\n>> Nested quote\n> > Another nested quote";
+        assert_eq!(segment_kinds(text), vec!["body", "quote"]);
+        let blocks = split_mail_text(text);
+        assert_eq!(blocks[0].text, "Please see the attached invoice.\n");
+        assert!(blocks[1].text.contains("Previous question"));
+        assert!(blocks[1].text.contains("Nested quote"));
+    }
+
+    #[test]
+    fn compact_segments_recognize_header_blocks_without_a_separator() {
+        let text = "Смотрите ниже\n\nКому: Иван\nТема: Счёт\nДата: 12.12.2026\nСтарый текст";
+        assert_eq!(segment_kinds(text), vec!["body", "quote"]);
+        let english = "See below\n\nFrom: Alice\nSent: Monday\nTo: Bob\nSubject: Hello\nOld text";
+        assert_eq!(segment_kinds(english), vec!["body", "quote"]);
+    }
+
+    #[test]
+    fn compact_segments_preserve_inline_answers_between_quotes() {
+        let text = "Ответил по пунктам ниже.\nИван писал:\n> Вопрос 1\nОтвет 1\n> Вопрос 2\nОтвет 2";
+        assert_eq!(
+            segment_kinds(text),
+            vec!["body", "quote", "body", "quote", "body"]
+        );
+        let bodies = split_mail_text(text)
+            .into_iter()
+            .filter(|segment| segment.kind == "body")
+            .map(|segment| segment.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bodies.contains("Ответ 1"));
+        assert!(bodies.contains("Ответ 2"));
+    }
+
+    #[test]
+    fn compact_segments_keep_ordinary_separators_labels_and_company_names() {
+        let text = "Первый абзац\n---\nВторой абзац\n-\nТема\nООО Ромашка\nЕщё текст";
+        let blocks = split_mail_text(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, "body");
+        assert_eq!(blocks[0].text, text);
+    }
+
+    #[test]
+    fn compact_segments_handle_no_quote_attachment_only_and_signatures() {
+        assert_eq!(segment_kinds(""), Vec::<String>::new());
+        assert_eq!(segment_kinds("Только текст письма"), vec!["body"]);
+        let signature = "Текст письма\n-- \nИван\nООО Ромашка";
+        assert_eq!(segment_kinds(signature), vec!["body", "signature"]);
+        let mobile = "Текст письма\nSent from my iPhone";
+        assert_eq!(segment_kinds(mobile), vec!["body", "signature"]);
+    }
+
+    #[test]
+    fn compact_segments_recognize_russian_pishet_and_nested_quotes() {
+        let text = "Ответ\n12.12.2026, Иван пишет:\n> Вопрос\n>> Вложенный вопрос\n-- \nМоя подпись";
+        assert_eq!(
+            segment_kinds(text),
+            vec!["body", "quote", "signature"]
         );
     }
 

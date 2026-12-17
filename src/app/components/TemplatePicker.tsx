@@ -54,7 +54,7 @@ export default function TemplatePicker({ templates, onInsert, vars, disabled, co
     <div ref={rootRef} className="relative inline-block">
       <button type="button" disabled={disabled} onClick={() => setOpen(v => !v)} className={`flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${compact ? "h-7" : ""}`} title="Вставить шаблон или быстрый ответ">
         {compact ? <Zap size={13} /> : <FileText size={13} />}
-        {!compact && "Шаблоны"}
+        Шаблоны
       </button>
       {open && (
         <div className="absolute left-0 top-full z-50 mt-1 w-[360px] max-w-[80vw] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">

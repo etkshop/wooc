@@ -64,3 +64,31 @@ test("advanced search counts only active filters",()=>{
   assert.equal(activeFilterCount(filters),4);
   assert.equal(searchFiltersActive(EMPTY_SEARCH_FILTERS,"договор"),true);
 });
+
+test("compact mail HTML hides known quote and signature markup without touching CSP",async()=>{
+  const {COMPACT_HTML_CSP,compactMailStyle}=await import("../src/app/components/compactMail.ts");
+  const css=compactMailStyle(true,true,true);
+  assert.match(css,/blockquote/);
+  assert.match(css,/\.gmail_quote/);
+  assert.match(css,/\.moz-signature/);
+  assert.match(css,/\.yandex_quote/);
+  assert.match(css,/\.mailru-quote/);
+  assert.match(css,/\.OutlookMessageHeader/);
+  assert.match(css,/\[data-smartmail='gmail_signature'\]/);
+  assert.match(css,/display:none!important/);
+  assert.equal(compactMailStyle(false,false,false).includes("display:none!important"),false);
+  assert.equal(COMPACT_HTML_CSP.includes("script-src 'none'"),true);
+  assert.equal(COMPACT_HTML_CSP.includes("img-src data:"),true);
+});
+
+test("draft attachment helper enforces the shared 16 MB limit",async()=>{
+  const {addDraftAttachments,draftAttachmentsSize,MAX_DRAFT_ATTACHMENT_BYTES}=await import("../src/app/components/draftAttachments.ts");
+  const file=(name,size)=>({name,type:"text/plain",size,arrayBuffer:async()=>new Uint8Array([1,2,3]).buffer});
+  const ok=await addDraftAttachments([], [file("a.txt",3)]);
+  assert.equal(ok.error,undefined);
+  assert.equal(ok.attachments.length,1);
+  assert.equal(draftAttachmentsSize(ok.attachments),3);
+  const tooBig=await addDraftAttachments([], [file("big.bin",MAX_DRAFT_ATTACHMENT_BYTES+1)]);
+  assert.ok(tooBig.error);
+  assert.equal(tooBig.attachments.length,0);
+});

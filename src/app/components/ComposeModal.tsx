@@ -9,9 +9,10 @@ import TemplatePicker, { renderTemplate } from "./TemplatePicker";
 import type { MailTemplate, Signature } from "./workspaceTypes";
 import { sanitizeHtml, textToHtml } from "./sanitize";
 import { useDialogs } from "./Dialogs";
+import { addDraftAttachments, type DraftAttachment } from "./draftAttachments";
 
 export interface Draft {
-  attachments?: {name:string;mime:string;bytes:number[]}[];
+  attachments?: DraftAttachment[];
   id?: string;
   accountKey?: string;
   to: string;
@@ -223,13 +224,12 @@ export default function ComposeModal({
 
   const fileInput=useRef<HTMLInputElement>(null);
   async function addFiles(files:FileList|null){
-    if(!files||lock.current)return;
-    const selected=Array.from(files);
-    if(selected.reduce((n,f)=>n+f.size,0)+(draft.attachments??[]).reduce((n,f)=>n+f.bytes.length,0)>16*1024*1024){setNotice("Общий размер вложений не должен превышать 16 МБ.");return;}
+    if(!files||!files.length||lock.current)return;
     lock.current=true;setBusy(true);
     try{
-      const added=await Promise.all(selected.map(async f=>({name:f.name,mime:f.type||"application/octet-stream",bytes:Array.from(new Uint8Array(await f.arrayBuffer()))})));
-      revision.current++;setDirty(true);setDraft(old=>({...old,attachments:[...(old.attachments??[]),...added]}));setNotice("");
+      const result=await addDraftAttachments(draft.attachments??[],files);
+      if(result.error){setNotice(result.error);return;}
+      revision.current++;setDirty(true);setDraft(old=>({...old,attachments:result.attachments}));setNotice("");
     }catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const fieldClass =
