@@ -2022,14 +2022,23 @@ fn enqueue_mail_move(key:String,payload:String,operation:QueuedMove,app_handle:t
 
 async fn mail_move_worker(app:tauri::AppHandle){
  loop {
-  let job=(||->Result<Option<(String,QueuedMove)>,String>{
-   use rusqlite::OptionalExtension;
+  let jobs=(||->Result<Vec<(String,QueuedMove)>,String>{
    let db=open_cache(&cache_path(&app)?)?;
-   let row:Option<(String,String)>=db.query_row("SELECT key,payload FROM settings WHERE key LIKE 'move-queue:%' ORDER BY key LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
-   row.map(|(key,payload)|serde_json::from_str(&payload).map(|op|(key,op)).map_err(|e|e.to_string())).transpose()
+   let mut stmt=db.prepare("SELECT key,payload FROM settings WHERE key LIKE 'move-queue:%' ORDER BY key").map_err(|e|e.to_string())?;
+   let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())?;
+   let mut jobs=Vec::new();
+   for row in rows {
+    let (key,payload)=row.map_err(|e|e.to_string())?;
+    match serde_json::from_str(&payload){
+     Ok(op)=>jobs.push((key,op)),
+     Err(e)=>log::warn!("Invalid queued MOVE: {}",e),
+    }
+   }
+   Ok(jobs)
   })();
-  if let Ok(Some((key,op)))=job {
-   if let Ok(Some(password))=load_password(op.login.clone()){
+  if let Ok(jobs)=jobs {
+   for (key,op) in jobs {
+    let Ok(Some(password))=load_password(op.login.clone()) else {continue;};
     // Claim durably before any network call. Interrupted claims require reconciliation.
     let claimed=(||->Result<bool,String>{
      let db=open_cache(&cache_path(&app)?)?;
