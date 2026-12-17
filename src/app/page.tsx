@@ -429,6 +429,7 @@ export default function MailPage() {
     void listen<{account:string;folder:string}>("mail-locations-changed",event=>schedule(event,true)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
     return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
   },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
+  const [optimisticMoves,setOptimisticMoves]=useState<Record<number,{email:Email;target:string;confirmed:boolean}>>({});
   const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
@@ -456,8 +457,10 @@ export default function MailPage() {
       });
   }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
 
-  const visibleEmails=filteredEmails.filter(e=>{if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
+  const visibleEmails=filteredEmails.filter(e=>{if(optimisticMoves[e.id])return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key));});
 
+  const movePreviews=Object.values(optimisticMoves).filter(({email,target})=>!searchQuery && (pageTarget?.kind==="all"?target.toUpperCase()==="INBOX":pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target)&&!visibleEmails.some(e=>e.account===email.account&&e.remote?.folder===target&&e.messageId===email.messageId)).map(({email})=>({...email,remote:undefined,subject:email.subject+" · Перемещение"}));
+  useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(m.confirmed&&emails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId)){delete next[Number(id)];changed=true;}}return changed?next:old;});},[emails,optimisticMoves]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -648,13 +651,17 @@ export default function MailPage() {
     const target=scoped?.[1]??(targetFolder==="inbox"?"INBOX":remoteFolders.find(f=>f.account===owner.login&&f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")===special[targetFolder]))?.name);
     if(!target){window.alert("Папка назначения не найдена на сервере.");return;}
     if(target===email.remote.folder)return;
+    if(optimisticMoves[id])return;
+    if(email.messageId)setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
+    setSelectedId(old=>old===id?null:old);
     try{
       await invoke("move_mail",{...owner,...email.remote,target});
+      setOptimisticMoves(old=>old[id]?{...old,[id]:{...old[id],confirmed:true}}:old);
       setEmails(old=>old.filter(e=>e.id!==id));
       setSelectedId(old=>old===id?null:old);
       reloadPages();
-    }catch(e){window.alert("Не удалось переместить письмо: "+String(e));}
-  },[emails,accounts,remoteFolders,reloadPages]);
+    }catch(e){setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});reloadPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
+  },[emails,accounts,remoteFolders,reloadPages,optimisticMoves]);
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
@@ -1043,7 +1050,7 @@ export default function MailPage() {
               >
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
-                  emails={visibleEmails}
+                  emails={[...movePreviews,...visibleEmails]}
                   pagination={pageEnabled?{hasMore:pages.hasMore,loading:pages.loading,error:pages.error,loadMore:pages.loadMore}:undefined}
                   folders={remoteFolders}
                   onMove={handleMove}
@@ -1051,7 +1058,7 @@ export default function MailPage() {
                   selectedId={selectedId}
                   search={search}
                   onSearch={setSearch}
-                  onSelect={handleSelect}
+                  onSelect={email=>{if(!optimisticMoves[email.id])handleSelect(email);}}
                   onStar={handleStar} onUnread={handleUnread}
                 />
                 </div><button className="p-2 text-xs text-[var(--muted)] hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
