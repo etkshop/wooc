@@ -3,7 +3,7 @@ import {useEffect,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {X,RefreshCw} from "lucide-react";
 type Operation={operation_id:string;account_key:string;status:string;created_at:number;error:string|null;subject:string;recipient:string};
-const labels:Record<string,string>={sending:"Отправка зарегистрирована",accepted:"Принято SMTP",uncertain:"Не подтверждено",append_pending:"Сохранение копии",synced:"Синхронизировано"};
+const labels:Record<string,string>={queued:"В очереди",sending:"Отправляется",accepted:"Принято SMTP",uncertain:"Не подтверждено",append_pending:"Сохранение копии",synced:"Синхронизировано"};
 export default function OutgoingJournal({onClose}:{onClose:()=>void}){
  const [rows,setRows]=useState<Operation[]>([]);
  const [busy,setBusy]=useState(false);

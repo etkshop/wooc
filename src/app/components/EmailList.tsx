@@ -8,6 +8,11 @@ import type { Folder, RemoteFolder } from "./Sidebar";
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
 export interface Email {
+  revision?:number;
+  localFolder?:string;
+  syncStatus?:string;
+  traceId?:string;
+  outgoingId?:string;
   to?:string[]; cc?:string[]; replyTo?:string[];
   localDraft?: import('./ComposeModal').Draft;
   segments?: {kind:"body"|"quote"|"signature";text:string}[];
@@ -170,6 +175,10 @@ interface EmailListProps {
 }
 
 type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove">;
+const syncLabels:Record<string,string>={
+ queued:"В очереди",dispatch:"Синхронизация",verify:"Сверка",review:"Проверьте перемещение",
+ sending:"Отправляется",uncertain:"Отправка не подтверждена",accepted:"Отправлено",append_pending:"Отправлено",synced:"Отправлено",
+};
 const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onMove}=actions;
@@ -238,7 +247,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                               : "text-[var(--text)]"
                           }`}
                         >
-                          {email.subject}
+                          {email.syncStatus&&<span role="status" className="mr-2 text-xs text-[var(--muted)]">{email.outgoingId&&email.syncStatus==="queued"?"Отправляется":syncLabels[email.syncStatus]}</span>}{email.subject}
                         </span>
 
                                               </div>
@@ -353,7 +362,19 @@ export default function EmailList({
     if(!pagination?.hasMore||pagination.loading||pagination.error)return;
     if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
   },[pagination,searching,rows.height,scrollTop,viewportHeight]);
-  const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
+  let start=0,end=rows.items.length;
+  while(start<end){
+    const mid=(start+end)>>>1;
+    const r=rows.items[mid];
+    if(r.top+r.height<scrollTop-600)start=mid+1;else end=mid;
+  }
+  const visible=rows.items.slice(start,start+Math.ceil((viewportHeight+1200)/rowHeight)+6);
+  useEffect(()=>{
+    if(localStorage.getItem("barabachka.trace")!=="1")return;
+    for(const row of visible)if(row.kind==="email"&&row.email.traceId){
+      console.debug(JSON.stringify({op:row.email.traceId,stage:"react_visible",ms:Date.now()}));
+    }
+  },[rows]);
 
   return (
     <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
@@ -401,7 +422,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu}/>;
           })}
         </div>
       </div>
@@ -409,7 +430,7 @@ export default function EmailList({
       {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
       {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
         <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button><div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
-        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
+        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.localFolder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">
         <span>{emails.length} {pagination?"загружено":"писем"}</span>

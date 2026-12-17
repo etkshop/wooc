@@ -53,7 +53,7 @@ export default function ComposeModal({
       const split=(v:string)=>v.split(/[;,]/).map(x=>x.trim()).filter(Boolean);
       const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
-      if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
+      if(["queued","sending","accepted","synced"].includes(status)){if(status==="accepted"||status==="synced")onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else setNotice("Отправка не подтверждена. Не отправляйте повторно.");
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});

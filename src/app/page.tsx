@@ -1,4 +1,5 @@
 "use client";
+import {patchRow} from "./pageState";
 import OutgoingJournal from "./components/OutgoingJournal";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
@@ -6,6 +7,7 @@ import { useMailPages } from "./useMailPages";
 import { useWorkspace } from "./useWorkspace";
 
 import {
+  useLayoutEffect,
   useState,
   useEffect,
   useMemo,
@@ -54,10 +56,15 @@ const EMPTY_DRAFT: Draft = {
   body: "",
 };
 
-type IncomingHeader={to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
+type IncomingHeader={local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
+ const location=h.local_folder??h.folder;
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
- return {id,to:h.to,cc:h.cc,replyTo:h.reply_to,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,answered:h.answered,folder:h.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,h.folder])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"Откройте письмо для загрузки."};
+ return {id:h.local_id||id,localFolder:location,revision:h.revision,syncStatus:h.sync_status,traceId:h.trace_id,outgoingId:h.outgoing_id,to:h.to,cc:h.cc,replyTo:h.reply_to,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,answered:h.answered,folder:location.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,location])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"Откройте письмо для загрузки."};
+}
+function mergeHeader(old:Email,h:IncomingHeader,login:string):Email{
+ const updated=fromHeader(h,login,h.local_id);
+ return {...old,...updated,body:old.body,preview:updated.preview||old.preview};
 }
 export default function MailPage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -124,18 +131,26 @@ export default function MailPage() {
   }, [accounts]);
   const [emails, setEmails] = useState<Email[]>([]);
   const localSentIds=useRef(new Map<string,number>());
-  const refreshLocalSent=useCallback(async()=>{
+  const sentRequest=useRef(0);
+  const latestSent=useRef(new Map<string,number>());
+  const refreshLocalSent=useCallback(async(operationId?:string)=>{
     try{
-      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string}[]>("local_sent_messages");
+      const request=++sentRequest.current;
+      latestSent.current.set(operationId??"*",request);
+      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string}[]>("local_sent_messages",{operationId:operationId??null});
+      if(latestSent.current.get(operationId??"*")!==request)return;
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
-        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.status==="sending"?"[Отправляется] "+row.subject:row.status==="uncertain"?"[Отправка не подтверждена] "+row.subject:row.subject,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
+        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
       });
-      setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"),...copies.filter(c=>!old.some(e=>e.remote&&e.account===c.account&&e.messageId===c.messageId))]);
+      const latest=new Map(latestSent.current);
+      const replace=(id:string)=>operationId?id===operationId:(latest.get(id)??0)<=request;
+      setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"||!replace(e.outgoingId!)),
+        ...copies.filter(c=>replace(c.outgoingId!)&&!old.some(e=>e.remote&&e.outgoingId===c.outgoingId))]);
     }catch(error){console.error("Local sent copies",error);}
   },[]);
-  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;void listen("outgoing-operation-changed",()=>{if(!disposed)void refreshLocalSent();}).then(unlisten=>{if(disposed)unlisten();else{stop=unlisten;void refreshLocalSent();}}).catch(console.error);void refreshLocalSent();const timer=window.setInterval(()=>void refreshLocalSent(),5000);return ()=>{disposed=true;stop?.();window.clearInterval(timer);};},[refreshLocalSent]);
+  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;void listen<string>("outgoing-operation-changed",({payload})=>{if(!disposed)void refreshLocalSent(payload);}).then(unlisten=>{if(disposed)unlisten();else{stop=unlisten;void refreshLocalSent();}}).catch(console.error);void refreshLocalSent();return ()=>{disposed=true;stop?.();};},[refreshLocalSent]);
 
 
   const [selectedId, setSelectedId] =
@@ -196,12 +211,8 @@ export default function MailPage() {
         const drafts=await invoke<{id:string;updated_at:number;account_key:string|null;draft:{to:string[];cc:string[];bcc:string[];subject:string;body:string;in_reply_to?:string;references?:string;attachments?:Draft['attachments']};operation_id:string|null}[]>("list_outgoing_drafts");
         if(!cancelled)setEmails(old=>[...old.filter(e=>!e.localDraft),...drafts.filter(d=>!d.operation_id).map((d):Email=>({id:--nextId.current,localDraft:{id:d.id,accountKey:d.account_key??undefined,to:d.draft.to.join(", "),cc:d.draft.cc.join(", "),bcc:d.draft.bcc.join(", "),subject:d.draft.subject,body:d.draft.body,inReplyTo:d.draft.in_reply_to,references:d.draft.references,attachments:d.draft.attachments},timestamp:d.updated_at*1000,sender:d.draft.to.join(", ")||"Без получателя",address:d.draft.to.join(", "),subject:d.draft.subject||"Без темы",preview:d.draft.body.slice(0,160),body:d.draft.body,date:new Date(d.updated_at*1000).toLocaleString("ru-RU"),group:"Ранее",avatar:"Ч",color:"#57677e",unread:false,starred:false,folder:"drafts"}))]);
         setInitializing(false);
-        const results=await Promise.all(saved.filter(a=>a.password).map(async a=>{
-          try{const r=await invoke<unknown>("test_imap_connection",{...a});return r===false||(typeof r==="object"&&r!==null&&"success" in r&&r.success===false)?null:a;}catch{return null;}
-        }));
-        if(cancelled)return;
-        const live=results.filter((a):a is ImapConfig=>a!==null);
-        setAccounts(live);setSession(live[0]??saved[0]??null);setConnected(saved.length>0);setFolder("all-inbox");
+        // Start retrying listeners even if the network is down at launch.
+        setAccounts(saved.filter(a=>a.password));
         if(!saved.length)setSettingsOpen(true);
       }catch{if(!cancelled)setSettingsOpen(true);}
       finally{if(!cancelled)setInitializing(false);}
@@ -230,57 +241,15 @@ export default function MailPage() {
 
   const syncJobs=useRef(new Map<string,{token:string;config:ImapConfig;folder:Folder}>());
   const [syncListenerReady,setSyncListenerReady]=useState(false);
-  const [liveLocations,setLiveLocations]=useState<Set<string>>(()=>new Set());
+  const revisions=useRef(new Map<number,number>());
+  const receive=useRef<(header:IncomingHeader & {account:string})=>void>(()=>{});
   useEffect(()=>{
     let cancelled=false;
-    let unsubscribe:(()=>void)|undefined;
-    const pending=new Map<string,{email:Email;token:string}>();
-    let timer:number|undefined;
-    const locationKey=(e:Email)=>JSON.stringify([e.account,e.remote?.folder,e.remote?.validity,e.remote?.uid]);
-    function flush(){
-      timer=undefined;
-      if(cancelled)return;
-      const active=new Set(Array.from(syncJobs.current.values(),j=>j.token));
-      const batch=new Map(Array.from(pending).filter(([,v])=>active.has(v.token)));
-      pending.clear();
-      if(!batch.size)return;
-      setLiveLocations(old=>{const next=new Set(old);for(const key of batch.keys())next.add(key);while(next.size>200){const first=next.values().next().value;if(first===undefined)break;next.delete(first);}return next;});
-      setEmails(old=>{
-        const remaining=new Map(batch);
-        const updated=old.map(e=>{
-          if(!e.remote)return e;
-          const key=locationKey(e), entry=remaining.get(key);
-          if(!entry)return e;
-          remaining.delete(key);
-          const email=entry.email;
-          return {...e,folder:email.folder,unread:email.unread,starred:email.starred,answered:email.answered,preview:email.preview||e.preview,to:email.to??e.to,cc:email.cc??e.cc,replyTo:email.replyTo??e.replyTo,references:email.references||e.references,messageId:email.messageId||e.messageId,inReplyTo:email.inReplyTo||e.inReplyTo};
-        });
-        // Events are emitted after SQLite commits; display the committed header immediately.
-        return [...updated,...Array.from(remaining.values(),entry=>entry.email)];
-      });
-    }
-    async function subscribe(){
-      const off=await listen<{to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;account:string;key:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number}>("new-email",({payload})=>{
-        const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
-        if(cancelled||!job)return;
-        const id=--nextId.current;
-        const date=new Date(payload.date), valid=!Number.isNaN(date.getTime()), today=new Date(), yesterday=new Date();yesterday.setDate(today.getDate()-1);
-        const group=valid&&date.toDateString()===today.toDateString()?"Сегодня":valid&&date.toDateString()===yesterday.toDateString()?"Вчера":"Ранее";
-        const email:Email={id,to:payload.to,cc:payload.cc,replyTo:payload.reply_to,references:payload.references,messageId:payload.message_id,inReplyTo:payload.in_reply_to,sender:payload.sender,address:payload.address,subject:payload.subject||"Без темы",date:valid?date.toLocaleString("ru-RU"):payload.date,group,timestamp:valid?date.getTime():0,avatar:payload.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:payload.unread,starred:payload.starred,answered:payload.answered,folder:payload.folder.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([job.config.login,payload.folder])}`,account:job.config.login,remote:{folder:payload.folder,uid:payload.uid,validity:payload.validity},preview:payload.preview??"",body:"Откройте письмо для загрузки."};
-        pending.set(locationKey(email),{email,token:payload.account});
-        if(timer===undefined)timer=window.setTimeout(flush,0);
-      });
-
-      if(cancelled){off();return;}
-      unsubscribe=off;
-      setSyncListenerReady(true);
-    }
-    void subscribe().catch(console.error);
+    const unlisten=listen<IncomingHeader & {account:string}>("new-email",({payload})=>{if(!cancelled)receive.current(payload);});
+    void unlisten.then(()=>{if(!cancelled)setSyncListenerReady(true);}).catch(console.error);
     return ()=>{
       cancelled=true;
-      unsubscribe?.();
-      if(timer!==undefined)window.clearTimeout(timer);
-      pending.clear();
+      void unlisten.then(off=>off()).catch(console.error);
       for(const job of syncJobs.current.values())void invoke("stop_listening",{token:job.token}).catch(console.error);
       syncJobs.current.clear();
     };
@@ -349,126 +318,102 @@ export default function MailPage() {
     const job=priorityKey&&connected&&syncListenerReady?syncJobs.current.get(priorityKey):undefined;
     if(!job){void invoke("clear_priority_mail_folder").catch(console.error);return;}
     const name=(JSON.parse(priorityKey) as [string,number,string,string])[3];
-    const timer=window.setTimeout(()=>{
-      void invoke("prioritize_mail_folder",{...job.config,folder:name,token:job.token}).catch(console.error);
-    },350);
-    return ()=>{window.clearTimeout(timer);void invoke("clear_priority_mail_folder").catch(console.error);};
+    void invoke("prioritize_mail_folder",{...job.config,folder:name,token:job.token}).catch(console.error);
+    return ()=>{void invoke("clear_priority_mail_folder").catch(console.error);};
   },[priorityKey,connected,syncListenerReady,accounts,remoteFolders]);
   const searchQuery=debouncedSearch.trim();
   const pageEnabled=!!searchQuery||!!pageTarget&&!search.trim();
   const pageKey=JSON.stringify([pageEnabled,searchQuery,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
   const pages=useMailPages<PageEntry,PageCursor>(pageKey,async cursor=>{
     if(searchQuery)return invoke<import("./mailPages").Page<PageEntry,InboxCursor>>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,cursor,limit:100});
-    if(!pageEnabled||!pageTarget)return {items:[],next_cursor:null};
+    if(!pageEnabled||!pageTarget||!savedAccounts.length)return {items:[],next_cursor:null};
     if(pageTarget.kind==="all")return fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
     const result=await fetchFolderPage<IncomingHeader>(pageTarget.owner,pageTarget.name,cursor as FolderCursor|null);
     return {items:result.items.map(header=>({login:pageTarget.owner.login,header})),next_cursor:result.next_cursor};
-  },item=>JSON.stringify([item.login,item.header.folder,item.header.validity,item.header.uid]));
-  useEffect(()=>{
-    if(!pageEnabled||!pages.items.length)return;
-    const candidates=pages.items.map(({login,header})=>fromHeader(header,login,--nextId.current));
-    setEmails(old=>{
-      const keys=new Set(old.filter(e=>e.remote).map(e=>JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid])));
-      const additions=candidates.filter(e=>{const key=JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(keys.has(key))return false;keys.add(key);return true;});
-      return additions.length?[...old,...additions]:old;
-    });
-  },[pageEnabled,pages.items]);
-  useEffect(()=>{
-    let disposed=false;
-    let unsubscribe:(()=>void)|undefined;
-    void listen<{account:string;folder:string;validity:number;uid:number;starred:boolean;answered?:boolean;unread:boolean}>("mail-flags",({payload})=>{
-      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
-      if(disposed||!job)return;
-      setEmails(old=>{
-        let changed=false;
-        const next=old.map(e=>{
-          if(e.account!==job.config.login||e.remote?.folder!==payload.folder||e.remote.validity!==payload.validity||e.remote.uid!==payload.uid)return e;
-          if(e.starred===payload.starred&&e.unread===payload.unread&&Boolean(e.answered)===Boolean(payload.answered))return e;
-          changed=true;
-          return {...e,starred:payload.starred,answered:payload.answered,unread:payload.unread};
-        });
-        return changed?next:old;
-      });
-    }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
-    return ()=>{disposed=true;unsubscribe?.();};
-  },[]);
-  // Hide disappeared locations immediately, even while a page refresh is pending.
-  const [missingLocations,setMissingLocations]=useState<Set<string>>(()=>new Set());
-  useEffect(()=>{
-    let disposed=false;let unsubscribe:(()=>void)|undefined;
-    void listen<{account:string;folder:string;validity:number;changes:{uid:number;present:boolean}[]}>("mail-locations-changed",({payload})=>{
-      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
-      if(disposed||!job)return;
-      setMissingLocations(old=>{
-        const next=new Set(old);
-        for(const change of payload.changes){
-          const key=JSON.stringify([job.config.login,payload.folder,payload.validity,change.uid]);
-          if(change.present)next.delete(key);else next.add(key);
-        }
+  },item=>String(item.header.local_id));
+  const patch=pages.patch;
+  useLayoutEffect(()=>{
+    receive.current=payload=>{
+      const owner=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===payload.account);
+      if(!owner)return;
+      if((revisions.current.get(payload.local_id)??0)>=payload.revision)return;
+      if(revisions.current.size>=20000){
+        const oldest=revisions.current.keys().next().value;
+        if(oldest!==undefined)revisions.current.delete(oldest);
+      }
+      revisions.current.set(payload.local_id,payload.revision);
+      const name=payload.local_folder;
+      const include=searchQuery?null:pageTarget?.kind==="all"?name.toUpperCase()==="INBOX":
+        pageTarget?.owner.login===owner.login&&pageTarget?.name===name;
+      const row={login:owner.login,header:payload};
+      if(payload.outgoing_id){
+        const previous=localSentIds.current.get(payload.outgoing_id);
+        if(previous!==undefined)setSelectedId(id=>id===previous?payload.local_id:id);
+      }
+      patch(rows=>patchRow(rows,row,x=>String(x.header.local_id),x=>x.header.revision,include));
+      // Selected and thread rows can outlive their membership in this page.
+      if(!include)setEmails(old=>{
+        const i=old.findIndex(e=>e.id===payload.local_id);
+        if(i<0||(old[i].revision??0)>=payload.revision)return old;
+        const next=old.slice();
+        next[i]=mergeHeader(old[i],payload,owner.login);
         return next;
       });
-    }).then(off=>{if(disposed)off();else unsubscribe=off;}).catch(console.error);
-    return()=>{disposed=true;unsubscribe?.();};
-  },[]);
-  const refreshPages=pages.refresh;
-  useEffect(()=>{
-    if(!pageEnabled)return;
-    let timer:number|undefined;
-    let disposed=false;
-    const unlisteners:(()=>void)[]=[];
-    const schedule=({payload}:{payload:{account:string;folder:string}},urgent=false)=>{
-      const job=Array.from(syncJobs.current.values()).find(j=>j.token===payload.account);
-      if(!job||(!pageTarget&&!searchQuery))return;
-      if(searchQuery&&!urgent)return;
-      if(!searchQuery&&pageTarget&&(pageTarget.kind==="all" ? payload.folder.toUpperCase()!=="INBOX" : job.config.login!==pageTarget.owner.login||payload.folder!==pageTarget.name))return;
-      if(disposed)return;
-      if(timer!==undefined){if(!urgent)return;window.clearTimeout(timer);}
-      // Coalesce bursts without holding newly indexed mail for ten seconds.
-      timer=window.setTimeout(()=>{timer=undefined;void refreshPages();},0);
     };
-    void listen<{account:string;folder:string}>("new-email",event=>schedule(event)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
-    void listen<{account:string;folder:string}>("mail-locations-changed",event=>schedule(event,true)).then(off=>{if(disposed)off();else unlisteners.push(off);}).catch(console.error);
-    return()=>{disposed=true;if(timer!==undefined)window.clearTimeout(timer);unlisteners.forEach(off=>off());};
-  },[pageEnabled,pageKey,refreshPages,pageTarget,searchQuery]);
-  const [optimisticMoves,setOptimisticMoves]=useState<Record<number,{email:Email;target:string;confirmed:boolean}>>({});
-  const moveKey=(email:Email)=>JSON.stringify([email.account,email.remote?.folder,email.remote?.validity,email.remote?.uid]);
-  useEffect(()=>{
-    let disposed=false, revision=0;
-    let off:(()=>void)|undefined;
-    const refresh=async()=>{
-      const current=++revision;
-      try{
-        const rows=await invoke<{email:Email;target:string;confirmed:boolean}[]>("local_mail_moves");
-        if(disposed||current!==revision)return;
-        setOptimisticMoves(old=>{
-          const next:typeof old={};
-          const previous=new Map(Object.values(old).map(m=>[moveKey(m.email),m]));
-          for(const row of rows){
-            const existing=previous.get(moveKey(row.email));
-            const id=existing?.email.id??--nextId.current;
-            next[id]={...row,email:{...row.email,id}};
-          }
-          return next;
-        });
-      }catch(error){console.error("Local move projection refresh failed",error);}
-    };
-    void listen("local-mail-moves-changed",()=>{void refresh();}).then(unlisten=>{
-      if(disposed){unlisten();return;}
-      off=unlisten;void refresh();
-    }).catch(console.error);
-    return()=>{disposed=true;off?.();};
-  },[]);
+  },[patch,pageTarget,searchQuery,savedAccounts]);
 
-  const pageLocations=useMemo(()=>new Set(pages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid]))),[pages.items]);
-  useEffect(()=>{setLiveLocations(old=>{const next=new Set(old);for(const key of pageLocations)next.delete(key);return next.size===old.size?old:next;});},[pageLocations]);
+  useEffect(()=>{
+    const subscriptions=[
+      listen<number>("mail-retired",({payload})=>{
+        revisions.current.set(payload,Infinity);
+        patch(rows=>rows.filter(r=>r.header.local_id!==payload));
+        setEmails(old=>old.filter(e=>e.id!==payload));
+      }),
+      listen<{account:string;folder:string;validity:number}>("imap-cache-reset",({payload})=>{
+        const login=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===payload.account)?.login;
+        patch(rows=>rows.filter(({login:l,header:h})=>l!==login||h.folder!==payload.folder||h.validity===payload.validity||!!h.sync_status));
+      }),
+      listen<{account:string;folder:string;validity:number;changes:{uid:number;present:boolean}[]}>("mail-locations-changed",({payload})=>{
+        const login=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===payload.account)?.login;
+        const removed=new Set(payload.changes.filter(x=>!x.present).map(x=>x.uid));
+        patch(rows=>rows.filter(({login:l,header:h})=>l!==login||h.folder!==payload.folder||h.validity!==payload.validity||h.sync_status||!removed.has(h.uid)));
+      })
+    ];
+    return()=>subscriptions.forEach(p=>void p.then(off=>off()).catch(console.error));
+  },[savedAccounts,patch]);
+
+  useLayoutEffect(()=>{
+    if(!pages.items.length)return;
+    for(const {header:h} of pages.items){
+      if((revisions.current.get(h.local_id)??0)<h.revision)revisions.current.set(h.local_id,h.revision);
+    }
+    setEmails(old=>{
+      const pending=new Map(pages.items.map(r=>[r.header.local_id,r]));
+      const linked=new Set(pages.items.map(r=>r.header.outgoing_id).filter(Boolean));
+      let changed=false;
+      const next:Email[]=[];
+      for(const e of old){
+        if(!e.remote&&e.outgoingId&&linked.has(e.outgoingId)){changed=true;continue;}
+        const row=pending.get(e.id);
+        pending.delete(e.id);
+        if(row&&row.header.revision>(e.revision??0)){
+          changed=true;
+          next.push(mergeHeader(e,row.header,row.login));
+        }else next.push(e);
+      }
+      for(const {header,login} of pending.values())next.push(fromHeader(header,login,header.local_id));
+      return changed||pending.size?next:old;
+    });
+  },[pages.items]);
+  const pageLocations=useMemo(()=>new Set(pages.items.map(r=>r.header.local_id)),[pages.items]);
   const filteredEmails = useMemo(() => {
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
-      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.remote?.folder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
+      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.localFolder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : email.folder === folder && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
-        if(email.remote)return pageLocations.has(JSON.stringify([email.account,email.remote.folder,email.remote.validity,email.remote.uid]));
+        if(email.remote)return pageLocations.has(email.id);
 
         return [
           email.sender,
@@ -487,17 +432,7 @@ export default function MailPage() {
       });
   }, [emails, folder, debouncedSearch, session, pageLocations,remoteFolders]);
 
-  const visibleEmails=filteredEmails.filter(e=>{if(e.remote&&Object.values(optimisticMoves).some(m=>moveKey(m.email)===moveKey(e)))return false;if(!e.remote)return true;const key=JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]);return !missingLocations.has(key)&&(!pageEnabled||!!pages.error||pageLocations.has(key)||(!searchQuery&&liveLocations.has(key)));});
-
-  // Match only a destination actually visible in the current SQLite page.
-  const destinationVisible=(m:{email:Email;target:string})=>!!m.email.messageId&&visibleEmails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId);
-  const movePreviews=Object.values(optimisticMoves).filter(m=>{
-    const {email,target}=m;
-    const destination=`mailbox:${JSON.stringify([email.account,target])}`;
-    const inbox=target.toUpperCase()==="INBOX";
-    const matches=folder===destination||(inbox&&(folder==="all-inbox"||folder===`account:${email.account}`||(folder==="inbox"&&session?.login===email.account)))||(pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target);
-    return !searchQuery&&matches&&!destinationVisible(m);
-  }).map(({email,target})=>({...email,folder:target.toUpperCase()==="INBOX"?"inbox" as const:`mailbox:${JSON.stringify([email.account,target])}` as Folder,remote:undefined,subject:email.subject+" · Перемещение"}));
+  const visibleEmails=useMemo(()=>filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -518,7 +453,8 @@ export default function MailPage() {
       const candidates=headers.map(h=>fromHeader(h,owner.login,--nextId.current));
       setEmails(previous=>{
         const locations=new Set(previous.filter(e=>e.account===owner.login&&e.remote).map(e=>JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid])));
-        const missing=candidates.filter(e=>{const key=JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key))return false;locations.add(key);return true;});
+        const knownIds=new Set(previous.map(e=>e.id));
+        const missing=candidates.filter(e=>{if(knownIds.has(e.id))return false;const key=JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key))return false;locations.add(key);return true;});
         const previews=new Map(headers.map(h=>[JSON.stringify([h.folder,h.validity,h.uid]),h.preview??""]));
         return [...previous.map(e=>{
           if(e.account!==owner.login||!e.remote)return e;
@@ -540,7 +476,7 @@ export default function MailPage() {
     setEmails(old=>{
       const protectedIds=new Set<number>([...(selectedId==null?[]:[selectedId])]);
       const retained=old.filter(e=>!e.remote||protectedIds.has(e.id)||
-        pageLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||liveLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||
+        pageLocations.has(e.id)||
         (mailView==="dialog"&&threadResult?.seed===selectedId&&e.account===threadAccount&&
           threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))));
       const ids=new Set(retained.map(e=>e.id));
@@ -548,10 +484,11 @@ export default function MailPage() {
       const keep=new Set([...ids,...recent.map(e=>e.id)]);
       return keep.size===old.length?old:old.filter(e=>keep.has(e.id));
     });
-  },[pageEnabled,pages.loading,pages.error,pageLocations,liveLocations,selectedId,mailView,threadResult,threadAccount]);
+  },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount]);
 
+  const [folderCounts,setFolderCounts]=useState<Record<string,number>>({});
   const [cachedUnread,setCachedUnread]=useState<number|null>(null);
-  const unreadSignature=useMemo(()=>JSON.stringify(emails.filter(e=>e.remote&&e.remote.folder.toUpperCase()==="INBOX").map(e=>[e.id,e.unread])),[emails]);
+  const unreadSignature=useMemo(()=>JSON.stringify(emails.filter(e=>e.remote&&e.folder==="inbox").map(e=>[e.id,e.unread])),[emails]);
   const scheduleCounts=useRef<()=>void>(()=>{});
   useEffect(()=>{
     let active=true;
@@ -566,6 +503,7 @@ export default function MailPage() {
       running=true;
       try{
         const counts=await fetchFolderCounts(savedAccounts);
+        if(active)setFolderCounts(Object.fromEntries(counts.flatMap(a=>a.folders.map(f=>[JSON.stringify([a.login,f.folder]),f.unread]))));
         if(active)setCachedUnread(counts.reduce((sum,account)=>sum+account.folders.reduce((n,f)=>n+(f.folder.toUpperCase()==="INBOX"?f.unread:0),0),0));
       }catch(error){
         if(active)console.error("Folder counts unavailable",error);
@@ -576,7 +514,7 @@ export default function MailPage() {
     };
     const schedule=()=>{
       if(!active||pending!==undefined)return;
-      pending=window.setTimeout(()=>{pending=undefined;void refresh();},5000);
+      pending=window.requestAnimationFrame(()=>{pending=undefined;void refresh();});
     };
     scheduleCounts.current=schedule;
     void refresh();
@@ -584,7 +522,7 @@ export default function MailPage() {
       void listen(event,schedule).then(off=>{if(active)unlisteners.push(off);else off();}).catch(console.error);
     }
     const timer=window.setInterval(()=>void refresh(),60000);
-    return()=>{active=false;scheduleCounts.current=()=>{};window.clearInterval(timer);if(pending!==undefined)window.clearTimeout(pending);unlisteners.forEach(off=>off());};
+    return()=>{active=false;scheduleCounts.current=()=>{};window.clearInterval(timer);if(pending!==undefined)window.cancelAnimationFrame(pending);unlisteners.forEach(off=>off());};
   },[savedAccounts]);
   useEffect(()=>{scheduleCounts.current();},[unreadSignature]);
   const unreadCount = cachedUnread ?? emails.filter(
@@ -639,10 +577,10 @@ export default function MailPage() {
     if(remote&&!owner)return;
     const timer = window.setTimeout(() => {
       if(manualUnread.current===id)return;
-      setEmails(previous=>previous.map(e=>e.id===id?{...e,unread:false}:e));
+      if(!remote)setEmails(previous=>previous.map(e=>e.id===id?{...e,unread:false}:e));
       const mark = remote ? invoke("mark_read", {...owner, ...remote}) : Promise.resolve();
       readInFlight.current.set(id,mark);
-      void mark.then(() => {if(manualUnread.current!==id)setEmails(previous => previous.map(e => e.id === id ? {...e, unread:false} : e));}).catch(console.error).finally(()=>{if(readInFlight.current.get(id)===mark)readInFlight.current.delete(id);});
+      void mark.catch(console.error).finally(()=>{if(readInFlight.current.get(id)===mark)readInFlight.current.delete(id);});
     }, 0);
     return () => window.clearTimeout(timer);
   }, [selectedId, selectedEmail?.unread, session, accounts]);
@@ -653,12 +591,12 @@ export default function MailPage() {
     const owner=accounts.find(a=>a.login===email.account);
     if(email.remote&&!owner){window.alert("Подключите почтовый аккаунт");return;}
     if(selectedId===id)manualUnread.current=id;
-    setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
+    if(!email.remote)setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
     try{
       await readInFlight.current.get(id)?.catch(()=>{});
       if(email.remote&&owner)await invoke("mark_unread",{...owner,...email.remote});
-      setEmails(old=>old.map(e=>e.id===id?{...e,unread:true}:e));
-    }catch(error){setEmails(old=>old.map(e=>e.id===id?{...e,unread:email.unread}:e));if(manualUnread.current===id)manualUnread.current=null;window.alert("Не удалось отметить письмо непрочитанным: "+String(error));}
+
+    }catch(error){if(manualUnread.current===id)manualUnread.current=null;window.alert("Не удалось отметить письмо непрочитанным: "+String(error));}
   };
 
   const handleStar = useCallback(async (id: number) => {
@@ -667,14 +605,14 @@ export default function MailPage() {
     const starred=!email.starred;
     const owner=accounts.find(a=>a.login===email.account);
     if(email?.remote&&!owner){window.alert("Для изменения флага требуется подключение аккаунта");return;}
-    setEmails((previous) =>
+    if(!email.remote)setEmails((previous) =>
       previous.map((email) =>
         email.id === id
           ? { ...email, starred }
           : email
       )
     );
-    if(email.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred});}catch(e){setEmails(old=>old.map(item=>item.id===id&&item.starred===starred?{...item,starred:!starred}:item));console.error(e);}}
+    if(email.remote&&owner){try{await invoke("mark_star",{...owner,...email.remote,starred});}catch(e){console.error(e);}}
   }, [emails,accounts]);
 
   const handleMove = useCallback(async (id:number,targetFolder:Folder)=>{
@@ -682,23 +620,19 @@ export default function MailPage() {
     if(!email)return;
     if(targetFolder==="trash"){window.alert("Удаление временно отключено для защиты писем на сервере.");return;}
     if(!email.remote){window.alert("Перемещение локальных черновиков пока недоступно.");return;}
-    const owner=accounts.find(a=>a.login===email.account);
+    const owner=savedAccounts.find(a=>a.login===email.account);
     if(!owner){window.alert("Для перемещения подключите аккаунт.");return;}
     const scoped=targetFolder.startsWith("mailbox:")?JSON.parse(targetFolder.slice(8)) as [string,string]:null;
     if(scoped&&scoped[0]!==owner.login){window.alert("Перемещение между аккаунтами пока недоступно.");return;}
     const special:Record<string,string>={archive:"archive",sent:"sent",drafts:"drafts",spam:"junk"};
     const target=scoped?.[1]??(targetFolder==="inbox"?"INBOX":remoteFolders.find(f=>f.account===owner.login&&f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")===special[targetFolder]))?.name);
     if(!target){window.alert("Папка назначения не найдена на сервере.");return;}
-    if(target===email.remote.folder)return;
-    if(optimisticMoves[id])return;
-    setOptimisticMoves(old=>({...old,[id]:{email,target,confirmed:false}}));
-    setSelectedId(old=>old===id?null:old);
+    if(target===email.localFolder)return;
     try{
-      await invoke("enqueue_mail_move",{key:moveKey(email),payload:JSON.stringify({email,target,confirmed:false}),operation:{host:owner.host,port:owner.port,login:owner.login,...email.remote,target}});
-      setSelectedId(old=>old===id?null:old);
-      refreshPages();
-    }catch(e){setOptimisticMoves(old=>{const next={...old};delete next[id];return next;});refreshPages();window.alert("Не удалось подтвердить перемещение письма: "+String(e));}
-  },[emails,accounts,remoteFolders,refreshPages,optimisticMoves]);
+      const item=await invoke<IncomingHeader & {account:string}>("enqueue_mail_move",{localId:email.id,target});
+      receive.current(item);
+    }catch(error){window.alert("Перемещение не сохранено: "+String(error));}
+  },[emails,savedAccounts,remoteFolders]);
 
   function handleFolderChange(nextFolder: Folder) {
     setHistoryDays(7);
@@ -743,12 +677,21 @@ export default function MailPage() {
     if(!owner||!email.remote)return;
     try{
       await invoke("mark_answered",{...owner,...email.remote});
-      setEmails(old=>old.map(e=>e.id===email.id?{...e,answered:true}:e));
+
     }catch(e){console.error("Ответ отправлен, но IMAP-флаг не установлен",e);}
   }
+  useEffect(()=>{
+    const subscription=listen<string>("smtp-accepted",({payload})=>{
+      const copy=emails.find(e=>e.outgoingId===payload);
+      if(!copy?.inReplyTo)return;
+      const originals=emails.filter(e=>e.account===copy.account&&e.messageId===copy.inReplyTo&&e.remote);
+      if(originals.length===1)void markReplyAccepted(originals[0]);
+    });
+    return()=>{void subscription.then(off=>off()).catch(console.error);};
+  },[emails,accounts]);
   async function sendInline(email:Email,draft:Draft){
     if(inlineSendLock.current||inlineOperations[email.id])return;
-    const account=accounts.find(a=>JSON.stringify([a.host,a.port,a.login])===inlineAccount);
+    const account=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===inlineAccount);
     if(!account){setInlineError("Выберите аккаунт отправителя");return;}
     if(!window.confirm("Отправить письмо получателю "+draft.to+"?"))return;
     inlineSendLock.current=true;setInlineSaving(true);setInlineError("");
@@ -762,7 +705,7 @@ export default function MailPage() {
       const status=submission.status;
       setInlineOperations(old=>({...old,[email.id]:submission.operation_id}));
       setInlineStatuses(old=>({...old,[email.id]:status}));
-      if(status==="accepted"||status==="synced"){void refreshLocalSent();void markReplyAccepted(email);setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
+      if(["queued","sending","accepted","synced"].includes(status)){void refreshLocalSent(submission.operation_id);if(status==="accepted"||status==="synced")void markReplyAccepted(email);setEmails(old=>old.filter(e=>e.localDraft?.id!==draft.id));closeInline(email.id);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}
     }catch(e){
       try{
         const saved=await invoke<{operation_id:string;status:string}|null>("outgoing_draft_submission",{draftId:draft.id});
@@ -1060,7 +1003,7 @@ export default function MailPage() {
                   onCompose={handleCompose}
                   account={session?.login ?? config.login}
                   connected={connected}
-                  unreadCount={unreadCount}
+                  unreadCount={unreadCount} folderCounts={folderCounts}
                   remoteFolders={remoteFolders}
                   accounts={savedAccounts.map(a=>a.login)}
                   collapsed={workspaceFocus||collapsed}
@@ -1087,7 +1030,7 @@ export default function MailPage() {
               >
                 <div className="flex h-full flex-col"><div className="min-h-0 flex-1">
                 <EmailList
-                  emails={[...movePreviews,...visibleEmails]}
+                  emails={visibleEmails}
                   pagination={pageEnabled?{hasMore:pages.hasMore,loading:pages.loading,error:pages.error,loadMore:pages.loadMore}:undefined}
                   folders={remoteFolders}
                   onMove={handleMove}
@@ -1095,7 +1038,7 @@ export default function MailPage() {
                   selectedId={selectedId}
                   search={search}
                   onSearch={setSearch}
-                  onSelect={email=>{if(!optimisticMoves[email.id])handleSelect(email);}}
+                  onSelect={handleSelect}
                   onStar={handleStar} onUnread={handleUnread}
                 />
                 </div><button className="p-2 text-xs text-[var(--muted)] hover:text-white" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
@@ -1119,7 +1062,7 @@ export default function MailPage() {
                   mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   email={selectedEmail}
                   folders={remoteFolders}
-                  isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.remote?.folder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
+                  isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.localFolder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
                   onExportRemote={async (email,section,preview)=>{const owner=savedAccounts.find(a=>a.login===email.account);if(!owner||!email.remote)throw new Error("Account unavailable");return invoke<boolean>("export_remote_attachment",{...owner,...email.remote,section,preview:preview??false});}}
                   onClose={() => setSelectedId(null)}
                   onStar={handleStar} onUnread={handleUnread}
@@ -1128,9 +1071,9 @@ export default function MailPage() {
                 />
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
-                  {inlineStatuses[selectedEmail.id]&&<div className="mb-2 text-xs" role="status">{["accepted","synced"].includes(inlineStatuses[selectedEmail.id])?"Письмо принято сервером":"Результат отправки не подтверждён. Не отправляйте повторно."}<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button></div>}{!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
+                  {inlineStatuses[selectedEmail.id]&&<div className="mb-2 text-xs" role="status">{["accepted","synced"].includes(inlineStatuses[selectedEmail.id])?"Письмо принято сервером":["queued","sending"].includes(inlineStatuses[selectedEmail.id])?"Отправляется":"Результат отправки не подтверждён. Не отправляйте повторно."}<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button></div>}{!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2"><label className="text-xs text-[var(--muted)]" htmlFor="inline-to">Кому</label><input id="inline-to" className="min-w-0 flex-1 rounded bg-[var(--input)] px-2 py-1 text-sm" value={inlineDraft.to} onChange={e=>updateInline("to",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--accent)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,true)}>Развернуть</button></div>
-                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>updateInline("accountKey",e.target.value?"smtp:"+e.target.value:"")}><option value="">Выберите аккаунт</option>{accounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
+                    <label className="flex items-center gap-2 text-xs">От<select className="min-w-0 flex-1 rounded bg-[var(--input)] p-1" value={inlineAccount} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} onChange={e=>updateInline("accountKey",e.target.value?"smtp:"+e.target.value:"")}><option value="">Выберите аккаунт</option>{savedAccounts.map(a=>{const key=JSON.stringify([a.host,a.port,a.login]);return <option key={key} value={key}>{a.login}</option>;})}</select></label>
                     <textarea aria-label="Текст ответа" placeholder="Напишите ответ…" className="min-h-24 max-h-[30vh] w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] p-2 text-sm" value={inlineDraft.body} onChange={e=>updateInline("body",e.target.value)} disabled={inlineSaving||!!inlineOperations[selectedEmail.id]}/>
                     <div className="flex flex-wrap items-center gap-2"><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]||!inlineAccount||!inlineDraft.to.trim()||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void sendInline(selectedEmail,inlineDraft)}>Отправить</button><button disabled={inlineSaving||!inlineDraft.body.trim()} className="rounded bg-[var(--accent)] px-3 py-2 text-sm text-white disabled:opacity-50" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>{inlineSaving?"Сохранение…":"Сохранить черновик"}</button><button disabled={inlineSaving||!!inlineOperations[selectedEmail.id]} className="text-xs text-[var(--muted)]" onClick={()=>void transferInline(selectedEmail,inlineDraft,false)}>Закрыть</button><span className="text-xs text-[var(--muted)]">{inlineSaveStatus||"Локальный черновик"}</span></div>
                     {inlineError&&<p role="alert" className="text-xs text-red-500">{inlineError}</p>}
@@ -1159,13 +1102,13 @@ export default function MailPage() {
       />
 
       <ComposeModal
-        accounts={accounts}
+        accounts={savedAccounts}
         open={composeOpen}
         initialDraft={initialDraft}
         onClose={() => setComposeOpen(false)}
         onSave={handleSaveDraft}
         onAccepted={draft=>{void refreshLocalSent();if(!draft.inReplyTo)return;const original=emails.find(e=>e.messageId===draft.inReplyTo&&e.remote);if(original)void markReplyAccepted(original);}}
-        onSubmitted={id=>setEmails(old=>old.filter(e=>e.localDraft?.id!==id))}
+        onSubmitted={id=>{setEmails(old=>old.filter(e=>e.localDraft?.id!==id));}}
       />
     </main>
   );

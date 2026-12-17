@@ -39,6 +39,7 @@ interface SidebarProps {
   account: string;
   connected: boolean;
   unreadCount: number;
+  folderCounts:Record<string,number>;
   remoteFolders?: RemoteFolder[];
   accounts?: string[];
   collapsed?: boolean;
@@ -55,7 +56,7 @@ export default function Sidebar({
   onCompose,
   account,
   connected,
-  unreadCount,
+  unreadCount,folderCounts,
   remoteFolders = [],
   accounts = [], collapsed = false, onAddAccount, onExpandWorkspace,
 }: SidebarProps) {
@@ -139,7 +140,7 @@ export default function Sidebar({
     const key=keyOf(f);
     return <div key={key} data-mail-drop-target={!f.attributes.some(a=>/trash|noselect/i.test(a)) ? `mailbox:${key}` : undefined} className="relative min-w-0" draggable onDragStart={e=>{e.stopPropagation();setDrag(key);e.dataTransfer.setData("text/plain",key);}} onDragEnd={()=>setDrag(null)} onDragOver={e=>{if((e.dataTransfer.types.includes("application/x-barabachka-email")||(!drag&&!groupDrag&&e.dataTransfer.types.includes("text/plain")))){if(f.attributes.some(a=>/trash|noselect/i.test(a)))return;e.preventDefault();e.dataTransfer.dropEffect="move";}else e.preventDefault();}} onDrop={e=>{e.preventDefault();e.stopPropagation();const plain=e.dataTransfer.getData("text/plain");const mail=e.dataTransfer.getData("application/x-barabachka-email")||(plain.startsWith("barabachka-email:")?plain.slice("barabachka-email:".length):"");if(mail){if(!f.attributes.some(a=>/trash|noselect/i.test(a)) && /^\d+$/.test(mail))onDropEmail(Number(mail),`mailbox:${key}`);return;}if(drag){if(group==="__favorites"){const next=favorites.filter(n=>n!==drag);next.splice(Math.max(0,next.indexOf(key)),0,drag);setFavorites(next);persist("imap-favorites:"+scope,next);}else move(drag,key,group);}setDrag(null);}}>
       <div className="group relative flex items-center gap-1">
-        <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}><FolderIcon size={14} className="shrink-0 opacity-70"/><span className="truncate">{title}</span></button>
+        <button disabled={f.attributes.some(a=>/noselect/i.test(a))} title={(f.account||account)+" · "+folderName(f.name)} onClick={()=>onFolderChange(`mailbox:${key}`)} onContextMenu={e=>{e.preventDefault();setMenu(menu===key?null:key);}} className={`flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded px-2 text-left text-[13px] ${activeFolder===`mailbox:${key}`?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}><FolderIcon size={14} className="shrink-0 opacity-70"/><span className="truncate">{title}</span>{folderCounts[key]>0&&<span className="ml-auto text-xs tabular-nums">{folderCounts[key]}</span>}</button>
         <button title="Избранное" onClick={()=>toggle(key)} className="hidden p-1 text-[var(--muted)] group-hover:block group-focus-within:block"><Star size={13} fill={favorites.includes(key)?"currentColor":"none"}/></button>
         <button title="Действия" onClick={()=>setMenu(menu===key?null:key)} className="hidden px-1 text-[var(--muted)] group-hover:block group-focus-within:block">⋯</button>
       </div>
