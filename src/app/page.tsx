@@ -463,8 +463,10 @@ export default function MailPage() {
   const destinationVisible=(m:{email:Email;target:string})=>!!m.email.messageId&&visibleEmails.some(e=>e.account===m.email.account&&e.remote?.folder===m.target&&e.messageId===m.email.messageId);
   const movePreviews=Object.values(optimisticMoves).filter(m=>{
     const {email,target}=m;
-    const destination=target.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([email.account,target])}`;
-    return !searchQuery&&(folder===destination||(target.toUpperCase()==="INBOX"&&(folder==="all-inbox"||folder===`account:${email.account}`)))&&!destinationVisible(m);
+    const destination=`mailbox:${JSON.stringify([email.account,target])}`;
+    const inbox=target.toUpperCase()==="INBOX";
+    const matches=folder===destination||(inbox&&(folder==="all-inbox"||folder===`account:${email.account}`||(folder==="inbox"&&session?.login===email.account)))||(pageTarget?.kind==="folder"&&pageTarget.owner.login===email.account&&pageTarget.name===target);
+    return !searchQuery&&matches&&!destinationVisible(m);
   }).map(({email,target})=>({...email,folder:target.toUpperCase()==="INBOX"?"inbox" as const:`mailbox:${JSON.stringify([email.account,target])}` as Folder,remote:undefined,subject:email.subject+" · Перемещение"}));
   useEffect(()=>{setOptimisticMoves(old=>{const next={...old};let changed=false;for(const [id,m] of Object.entries(old)){if(m.confirmed&&destinationVisible(m)){delete next[Number(id)];changed=true;}}return changed?next:old;});});
   const selectedEmail =
