@@ -351,3 +351,93 @@ fn perf_bench_stage310() {
     let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
     let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
 }
+
+
+#[test]
+#[ignore]
+fn perf_bench_crm_20k() {
+    let path = std::env::temp_dir().join(format!(
+        "barabachka-perfcrm-{}-{}.sqlite3",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let setup = Instant::now();
+    seed_db(&path, 20_000);
+    let setup_ms = setup.elapsed().as_secs_f64() * 1000.0;
+    let mut db = open_cache(&path).unwrap();
+    let org = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
+        inn: "7707083893".into(), name: Some("ООО Тестовый Отправитель".into()),
+        phones: Some(vec!["+7 (495) 111-22-33".into()]),
+        domains: Some(vec!["example.test".into()]), ..Default::default()
+    }).unwrap();
+    crate::crm::entities::save_contact(&mut db, None, crate::crm::entities::ContactInput {
+        emails: Some(vec!["sender@example.test".into()]), first_name: Some("Иван".into()),
+        last_name: Some("Отправитель".into()), organization_ids: Some(vec![org.id]), ..Default::default()
+    }).unwrap();
+    println!("BENCH crm_setup_20k_ms={setup_ms:.1}");
+
+    let start = Instant::now();
+    let mut total_headers = 0usize;
+    let mut total_messages = 0usize;
+    let mut batches = 0usize;
+    loop {
+        let stats = crate::crm::process_batch(&mut db, 200, 200, 200).unwrap();
+        total_headers += stats.headers;
+        total_messages += stats.messages;
+        batches += 1;
+        if batches % 10 == 0 {
+            eprintln!("PROGRESS batch={batches} headers={total_headers} assignments={} elapsed_ms={:.0}", stats.assignments, start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if stats.headers == 0 && stats.messages == 0 && stats.assignments == 0 {
+            break;
+        }
+        if batches > 500 { break; }
+    }
+    let extraction_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("BENCH crm_extract_20k_ms={extraction_ms:.1} headers={total_headers} messages={total_messages} batches={batches} per_header_us={:.1}", extraction_ms * 1000.0 / total_headers.max(1) as f64);
+    let linked: i64 = db.query_row("SELECT count(*) FROM crm_local_organizations", [], |r| r.get(0)).unwrap();
+    let proposals: i64 = db.query_row("SELECT count(*) FROM crm_extract_proposals", [], |r| r.get(0)).unwrap();
+    println!("BENCH crm_links={linked} proposals={proposals}");
+
+    eprintln!("PROGRESS extraction_done");
+    for (label, query) in [("name", "Тестовый"), ("inn", "7707083893"), ("email", "sender@example.test"), ("phone", "+7 (495) 111-22-33")] {
+        let start = Instant::now();
+        let (orgs, contacts) = crate::search::crm_search_hits(&db, query, 8).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH crm_search_{label}_ms={ms:.2} orgs={} contacts={}", orgs.len(), contacts.len());
+    }
+    eprintln!("PROGRESS search_done");
+    let start = Instant::now();
+    let suggestions = crate::search::recipient_suggestions(&db, "тестов", 12).unwrap();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("BENCH crm_autocomplete_ms={ms:.2} suggestions={}", suggestions.len());
+    // Seed a bounded duplicate cluster to exercise duplicate detection.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    for i in 0..50i64 {
+        let base = format!("770708{:03}", i);
+        let w = [2, 4, 10, 3, 5, 9, 4, 6, 8];
+        let sum: i64 = base.chars().zip(w).map(|(c, x)| c.to_digit(10).unwrap() as i64 * x).sum();
+        let inn = format!("{}{}", base, (sum % 11) % 10);
+        tx.execute("INSERT INTO organizations(inn,name,source,created_at,updated_at) VALUES(?1,'ООО Дубль','manual',unixepoch(),unixepoch())", [&inn]).unwrap();
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO crm_organization_phones(organization_id,phone,normalized) VALUES(?1,'+7 (495) 111-22-33','74951112233')", [id]).unwrap();
+    }
+    tx.commit().unwrap();
+    let start = Instant::now();
+    let org_dups = crate::crm::merge::org_duplicates(&db).unwrap();
+    let contact_dups = crate::crm::merge::contact_duplicates(&db).unwrap();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("BENCH crm_duplicates_ms={ms:.2} org_pairs={} contact_pairs={}", org_dups.len(), contact_dups.len());
+
+    let start = Instant::now();
+    let status = crate::crm::extraction_status(&db).unwrap();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!("BENCH crm_status_ms={ms:.2} done_local={} pending_local={} pending_proposals={}", status.done_local, status.pending_local, status.pending_proposals_contacts + status.pending_proposals_organizations);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+    let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+}
