@@ -24,3 +24,13 @@ jobs:
       - name: Compile macOS desktop executable
         working-directory: src-tauri
         run: cargo build --release --locked
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked
+        working-directory: src-tauri
+      - run: cargo test --lib --locked
+        working-directory: src-tauri

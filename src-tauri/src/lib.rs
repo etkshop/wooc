@@ -5755,7 +5755,8 @@ fn enrich_clients(db: &Connection, store: &dyn secrets::SecretStore) -> Result<u
         if !token.trim().chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err("Некорректный ключ DaData".into());
         }
-        let mut child = std::process::Command::new("/usr/bin/curl")
+        let curl = if cfg!(target_os = "macos") { "/usr/bin/curl" } else if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+        let mut child = std::process::Command::new(curl)
             .args([
                 "--silent",
                 "--show-error",

@@ -159,9 +159,24 @@ fn write_cache(db: &Connection, key: &str, endpoint: &str, body: &serde_json::Va
     Ok(())
 }
 
+fn curl_program() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "/usr/bin/curl"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "curl.exe"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "curl"
+    }
+}
+
 fn curl_dadata(token: &str, url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let token = secrets::validate_dadata_token(token)?;
-    let mut child = std::process::Command::new("/usr/bin/curl")
+    let mut child = std::process::Command::new(curl_program())
         .args([
             "--silent",
             "--show-error",
