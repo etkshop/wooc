@@ -477,7 +477,7 @@ export default function EmailView({
   const compactHideHtmlSignatures = isCompact && !showOriginal && !signatureVisible;
   const renderAttachments = () => {
     if (!email.attachments?.length) return null;
-    return <section className={isCompact ? `${compactBodyPresent ? "mt-3" : "mt-0"} border-t border-[var(--border)] ${compactBodyPresent ? "pt-3" : "pt-0"}` : "mb-6 border-t border-[var(--border)] pt-4"}>
+    return <section className={isCompact ? `${compactBodyPresent ? "mt-3" : "mt-0"} border-t border-[var(--border)] ${compactBodyPresent ? "pt-3" : "pt-0"}` : "mt-3 mb-2"}>
       <div className={`${isCompact ? "mb-2" : "mb-3"} flex items-center justify-between gap-2`}><h2 className="text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2><button type="button" aria-pressed={documentsOnly} onClick={()=>setDocumentsOnly(v=>!v)} className="rounded border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]">{documentsOnly?"Вернуться к письму":"Документы"}</button></div>
       {exportError && <p role="alert" className="mb-2 text-xs text-[var(--error)]">{exportError}</p>}
       <div className={`grid ${isCompact ? "gap-1.5" : "gap-2"}`}>
@@ -598,13 +598,13 @@ export default function EmailView({
             </dl>}
           </div>
           </>}
+          {email.attachmentError && <p className="mb-4 text-sm text-[var(--warning)]">Не удалось обработать вложения. Откройте письмо повторно.</p>}
+          {renderAttachments()}
           <div className={`max-w-[720px] [overflow-wrap:anywhere] ${compact?"py-1 leading-6":"py-5 whitespace-pre-wrap"} text-[15px] leading-7 text-[var(--text)]`}>
             {email.html && <button className="mb-3 block text-xs text-[var(--accent)]" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
             {email.html && (!textMode || !email.body.trim()) ? <><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={COMPACT_HTML_CSP + email.html + compactMailStyle(light, false, false)} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";return <div className="whitespace-pre-wrap">{body}</div>;})()}
           </div>
 
-          {email.attachmentError && <p className="mb-4 text-sm text-[var(--warning)]">Не удалось обработать вложения. Откройте письмо повторно.</p>}
-          {renderAttachments()}
           <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[var(--border)] pt-4`}>
             <button
               onClick={() => onReply(email, "reply")}
