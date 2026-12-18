@@ -285,10 +285,43 @@ export default function EmailView({
     const frame=htmlFrame.current;
     if(!frame)return;
     let observer:ResizeObserver|undefined;
-    const measure=()=>{const doc=frame.contentDocument;if(!doc?.body)return;const body=doc.body;const height=Math.max(80,Math.ceil(body.getBoundingClientRect().height),body.scrollHeight);setHtmlHeight(old=>old===height?old:height);};
-    const load=()=>{observer?.disconnect();const body=frame.contentDocument?.body;if(body){observer=new ResizeObserver(measure);observer.observe(body);observer.observe(frame);measure();}};
+    let pending:number|null=null;
+    let width=-1;
+    const measure=()=>{
+      if(pending!==null)return;
+      pending=requestAnimationFrame(()=>{
+        pending=null;
+        const body=frame.contentDocument?.body;
+        if(!body)return;
+        const height=Math.max(80,Math.ceil(body.getBoundingClientRect().height),body.scrollHeight);
+        setHtmlHeight(old=>old===height?old:height);
+      });
+    };
+    const load=()=>{
+      observer?.disconnect();
+      const body=frame.contentDocument?.body;
+      if(!body)return;
+      width=-1;
+      observer=new ResizeObserver(entries=>{
+        let changed=false;
+        for(const entry of entries){
+          if(entry.target===frame){
+            const next=entry.contentRect.width;
+            if(next!==width){width=next;changed=true;}
+          }else{changed=true;}
+        }
+        if(changed)measure();
+      });
+      observer.observe(body);
+      observer.observe(frame);
+      measure();
+    };
     frame.addEventListener("load",load);load();
-    return()=>{frame.removeEventListener("load",load);observer?.disconnect();};
+    return()=>{
+      frame.removeEventListener("load",load);
+      observer?.disconnect();
+      if(pending!==null)cancelAnimationFrame(pending);
+    };
   },[email?.id,email?.html,textMode,compact,mode,showOriginal,light]);
   useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
