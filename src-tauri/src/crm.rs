@@ -1146,6 +1146,17 @@ fn extract_requisites_line(line: &str, out: &mut Extraction) {
     }
 }
 
+fn credible_company_name(value: &str) -> bool {
+    let value = value.trim();
+    let lower = value.to_lowercase();
+    ["ооо", "ао", "пао", "зао", "оао", "ип", "ано", "фгуп", "муп", "гуп", "общество с ограниченной ответственностью", "акционерное общество", "индивидуальный предприниматель"]
+        .iter().any(|prefix| lower.strip_prefix(*prefix).is_some_and(|rest| {
+            rest.starts_with([' ', '"', '«', '\u{201c}']) && rest.chars().any(|c| c.is_alphabetic())
+        }))
+        && !value.contains(['@', '%', ':', ';'])
+        && !lower.contains("http")
+}
+
 fn extract_text_details(text: &str, out: &mut Extraction, own: &BTreeSet<String>, own_lines: &BTreeSet<String>, own_sigs: &[String]) {
     for line in text.lines() {
         let trimmed = line.trim().trim_matches(|c| c == ',' || c == ';' || c == '|');
@@ -1172,13 +1183,7 @@ fn extract_text_details(text: &str, out: &mut Extraction, own: &BTreeSet<String>
         let cleaned = trimmed.trim_start_matches(['-', '–', '—', '*', '•']).trim();
         let cleaned_lower = cleaned.to_lowercase();
         let words_count = cleaned.split_whitespace().count();
-        let looks_company = ["ооо", "общество с ограниченной", "акционерное общество", "пао", "зао", "оао", "ао ", "ип ", "индивидуальный предприниматель", "нпо", "нпф", "ано", "фгуп", "мup", "гуп"]
-            .iter()
-            .any(|prefix| {
-                cleaned_lower == prefix.trim()
-                    || cleaned_lower.starts_with(&format!("{} ", prefix.trim()))
-                    || cleaned_lower.contains(&format!(" {}", prefix.trim()))
-            });
+        let looks_company = credible_company_name(cleaned);
         if words_count <= 10 && cleaned.chars().count() <= 160 {
             if looks_company
                 && !cleaned_lower.contains("должност")
@@ -1232,8 +1237,8 @@ fn extract_text_details(text: &str, out: &mut Extraction, own: &BTreeSet<String>
             if region.chars().count() >= 2 && region.chars().count() <= 80 {
                 push_unique(&mut out.regions, region);
             }
-        } else if let Some(pos) = lower.find("обл.") {
-            let rest = &cleaned[pos..];
+        } else if let Some(pos) = cleaned.find("обл.") {
+            let rest = &cleaned[..pos + "обл.".len()];
             let region: String = rest.chars().take_while(|c| !matches!(c, ',' | ';' | '\n')).take(80).collect();
             if region.chars().count() >= 4 {
                 push_unique(&mut out.regions, region.trim());
@@ -1965,7 +1970,7 @@ fn process_extraction_in_tx(
                     let c = c.trim();
                     c.chars().count() >= 2 && c.chars().any(|ch| ch.is_alphabetic())
                 };
-                let credible_company = company.map(credible).unwrap_or(false);
+                let credible_company = company.map(credible_company_name).unwrap_or(false);
                 let cached = cached_dadata_suggestion(db, inn);
                 let cached_name = cached
                     .as_ref()
@@ -2043,10 +2048,8 @@ fn process_extraction_in_tx(
                         )?;
                     }
                 } else if credible_company || cached_name.is_some() {
-                    let company_name = company
-                        .filter(|c| credible(c))
-                        .map(str::to_string)
-                        .or_else(|| cached_name.clone())
+                    let company_name = cached_name.clone()
+                        .or_else(|| company.filter(|c| credible_company_name(c)).map(str::to_string))
                         .unwrap_or_default();
                     let kpp_value = if !kpp.is_empty() {
                         Some(kpp.to_string())
@@ -2059,11 +2062,11 @@ fn process_extraction_in_tx(
                     let cached_region = cached.as_ref().and_then(|s| s.region.as_deref()).and_then(normalize_region);
                     let cached_address = cached.as_ref().and_then(|s| s.address.clone());
                     let selected_region = cached_region.or_else(|| region_hint.clone());
-                    let selected_address = address_hint.map(str::to_string).or(cached_address);
+                    let selected_address = cached_address.or_else(|| address_hint.map(str::to_string));
                     let input = entities::OrganizationInput {
                         inn: inn.clone(),
                         name: Some(company_name.clone()),
-                        short_name: Some(company_name),
+                        short_name: cached.as_ref().and_then(|s| s.short_name.clone()).or(Some(company_name)),
                         kpp: kpp_value,
                         ogrn: ogrn_value,
                         legal_address: selected_address,
