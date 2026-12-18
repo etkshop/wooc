@@ -820,6 +820,11 @@ fn save_organization_tx(
         None => existing.as_ref().and_then(|o| o.ogrn.clone()),
     };
     validate_org_fields(&inn, &kpp, &ogrn)?;
+    let region_present = input.region.is_some();
+    let region_value: Option<String> = match clean_any(input.region.clone()) {
+        Some(v) if !v.is_empty() => Some(crate::crm::normalize_region(&v).unwrap_or(v)),
+        other => other,
+    };
     // One card per INN; other KPPs are branches and are never silently merged.
     let same_inn: Option<(i64, Option<i64>, Option<i64>, Option<String>)> = tx
         .query_row(
@@ -850,7 +855,7 @@ fn save_organization_tx(
                     kpp,
                     clean_opt(input.name.clone()),
                     clean_opt(input.actual_address.clone().or(input.legal_address.clone())),
-                    clean_opt(input.region.clone()),
+                    clean_opt(region_value.clone()),
                     clean_opt(input.city.clone())
                 ],
             )
@@ -910,7 +915,7 @@ fn save_organization_tx(
                 ogrn,
                 clean_any(input.legal_address.clone()),
                 clean_any(input.actual_address.clone()),
-                clean_any(input.region.clone()),
+                region_value.clone(),
                 clean_any(input.city.clone()),
                 clean_any(input.federal_district.clone()),
                 website_present,
@@ -922,16 +927,6 @@ fn save_organization_tx(
             ],
         )
         .map_err(err)?;
-        record_sources(
-            tx,
-            "organization",
-            org_id,
-            "manual",
-            &[
-                "inn", "name", "short_name", "kpp", "ogrn", "legal_address", "actual_address",
-                "region", "city", "federal_district", "website", "service_region", "notes",
-            ],
-        )?;
         org_id
     } else {
         let manager_value = manager_id.flatten();
@@ -946,7 +941,7 @@ fn save_organization_tx(
                 ogrn,
                 clean_opt(input.legal_address.clone()),
                 clean_opt(input.actual_address.clone()),
-                clean_opt(input.region.clone()),
+                clean_opt(region_value.clone()),
                 clean_opt(input.city.clone()),
                 clean_opt(input.federal_district.clone()),
                 website,
@@ -958,6 +953,31 @@ fn save_organization_tx(
         .map_err(err)?;
         tx.last_insert_rowid()
     };
+    let mut fields: Vec<&str> = vec!["inn"];
+    if input.name.is_some() { fields.push("name"); }
+    if input.short_name.is_some() { fields.push("short_name"); }
+    if input.kpp.is_some() { fields.push("kpp"); }
+    if input.ogrn.is_some() { fields.push("ogrn"); }
+    if input.legal_address.is_some() { fields.push("legal_address"); }
+    if input.actual_address.is_some() { fields.push("actual_address"); }
+    if region_present && region_value.is_some() { fields.push("region"); }
+    if input.city.is_some() { fields.push("city"); }
+    if input.federal_district.is_some() { fields.push("federal_district"); }
+    if input.website.is_some() { fields.push("website"); }
+    if input.service_region.is_some() { fields.push("service_region"); }
+    if input.notes.is_some() { fields.push("notes"); }
+    record_sources(tx, "organization", org_id, "manual", &fields)?;
+    if region_present && region_value.is_none() {
+        tx.execute("DELETE FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='region'", [org_id]).map_err(err)?;
+    }
+    if input.manager_id.is_some() {
+        let value = manager_id.flatten();
+        let old_manager = existing.as_ref().and_then(|o| o.manager.as_ref().map(|m| m.id));
+        if value != old_manager {
+            crate::crm::assignment::set_manager_source(tx, org_id, if value.is_some() { Some("manual") } else { None })?;
+        }
+    }
+    crate::crm::refresh_org_region_and_manager_hints(tx, org_id, None, None, false)?;
     if let Some(phones) = &input.phones {
         replace_org_phones(tx, org_id, phones)?;
     }

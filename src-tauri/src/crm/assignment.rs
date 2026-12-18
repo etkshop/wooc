@@ -59,6 +59,14 @@ pub(super) fn save_manager(db: &Connection, input: ManagerInput) -> Result<crate
             params![name, email, phone, note, active]).map_err(err)?;
         db.last_insert_rowid()
     };
+    if active == 0 {
+        let auto_orgs: Vec<i64> = {
+            let mut stmt = db.prepare("SELECT o.id FROM organizations o JOIN crm_field_sources s ON s.entity_type='organization' AND s.entity_id=o.id AND s.field='manager_id' AND s.source='auto' WHERE o.manager_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL").map_err(err)?;
+            let rows = stmt.query_map([id], |r| r.get(0)).map_err(err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(err)?
+        };
+        for oid in auto_orgs { assign_manager_for_region_auto(db, oid)?; }
+    }
     db.query_row("SELECT id,name,email,phone,note,active FROM crm_managers WHERE id=?1", [id], |r| Ok(crate::crm::ManagerDto {
         id: r.get(0)?, name: r.get(1)?, email: r.get(2)?, phone: r.get(3)?, note: r.get(4)?, active: r.get::<_, i64>(5)? != 0,
     })).map_err(err)
@@ -132,6 +140,27 @@ fn queue_org_messages(db: &Connection, org_id: i64) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn set_manager_source(db: &Connection, org_id: i64, source: Option<&str>) -> Result<(), String> {
+    match source {
+        Some(source) => {
+            db.execute(
+                "INSERT INTO crm_field_sources(entity_type,entity_id,field,source,confidence,updated_at) VALUES('organization',?1,'manager_id',?2,1.0,unixepoch())
+                 ON CONFLICT(entity_type,entity_id,field) DO UPDATE SET source=excluded.source,confidence=excluded.confidence,updated_at=unixepoch()",
+                params![org_id, source],
+            )
+            .map_err(err)?;
+        }
+        None => {
+            db.execute(
+                "DELETE FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='manager_id'",
+                [org_id],
+            )
+            .map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub(crate) fn crm_save_assignment_rule(input: RuleInput, app_handle: tauri::AppHandle) -> Result<RuleDto, String> {
     let mut db = open_cache(&cache_path(&app_handle)?)?;
@@ -153,7 +182,7 @@ pub(super) fn save_rule(db: &mut Connection, input: RuleInput) -> Result<RuleDto
     } else if input.organization_id.is_some() {
         return Err("Территориальное правило не привязывается к организации".into());
     }
-    let region = clean_field(&input.region);
+    let region = clean_field(&input.region).map(|v| crate::crm::normalize_region(&v).unwrap_or(v));
     let district = clean_field(&input.federal_district);
     let city = clean_field(&input.city);
     if input.kind == "territory" && region.is_none() && district.is_none() && city.is_none() {
@@ -172,6 +201,23 @@ pub(super) fn save_rule(db: &mut Connection, input: RuleInput) -> Result<RuleDto
     let enabled = if input.enabled.unwrap_or(true) { 1 } else { 0 };
     let priority = input.priority.unwrap_or(100).clamp(-100000, 100000);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+    if input.kind == "territory" {
+        if let Some(rv) = region.as_deref() {
+            let key = crate::crm::normalize_region(rv).unwrap_or_else(|| rv.trim().to_lowercase());
+            let current_id = input.id.unwrap_or(0);
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT id,region FROM crm_assignment_rules WHERE kind='territory' AND region IS NOT NULL AND id<>?1").map_err(err)?;
+                let mapped = stmt.query_map([current_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?;
+                mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+            };
+            for (_, raw) in rows {
+                let other = crate::crm::normalize_region(&raw).unwrap_or_else(|| raw.trim().to_lowercase());
+                if other.eq_ignore_ascii_case(&key) {
+                    return Err("Регион уже закреплён за другой группой".into());
+                }
+            }
+        }
+    }
     let existing_auto: Option<(i64, Option<String>, i64)> = if let Some(id) = input.id {
         tx.query_row("SELECT auto_move,target_folder,auto_move_baseline_id FROM crm_assignment_rules WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(err)?
             .ok_or_else(|| "Правило не найдено".to_string()).map(Some)?
@@ -206,11 +252,18 @@ pub(super) fn save_rule(db: &mut Connection, input: RuleInput) -> Result<RuleDto
         tx.last_insert_rowid()
     };
     // Re-evaluate affected organizations; never executes MOVE here.
-    if let Some(org_id) = org_id { queue_org_messages(&tx, org_id)?; }
+    if let Some(org_id) = org_id {
+        assign_manager_for_region_auto(&tx, org_id)?;
+        queue_org_messages(&tx, org_id)?;
+    }
     if input.kind == "territory" {
-        let mut stmt = tx.prepare("SELECT id FROM organizations WHERE archived_at IS NULL AND merged_into_id IS NULL").map_err(err)?;
-        let ids = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT id FROM organizations WHERE archived_at IS NULL AND merged_into_id IS NULL").map_err(err)?;
+            let mapped = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+        };
         for oid in ids {
+            assign_manager_for_region_auto(&tx, oid)?;
             queue_org_messages(&tx, oid)?;
         }
     }
@@ -250,6 +303,7 @@ fn delete_rule(db: &mut Connection, id: i64) -> Result<(), String> {
         }
     }
     for oid in affected {
+        assign_manager_for_region_auto(&tx, oid)?;
         queue_org_messages(&tx, oid)?;
     }
     tx.commit().map_err(err)?;
@@ -269,6 +323,12 @@ pub(crate) fn crm_set_organization_manager(organization_id: i64, manager_id: Opt
     let value = manager_id.filter(|v| *v > 0);
     let changed = tx.execute("UPDATE organizations SET manager_id=?2,updated_at=unixepoch() WHERE id=?1", params![organization_id, value]).map_err(err)?;
     if changed == 0 { return Err("Организация не найдена".into()); }
+    if value.is_some() {
+        set_manager_source(&tx, organization_id, Some("manual"))?;
+    } else {
+        set_manager_source(&tx, organization_id, None)?;
+        assign_manager_for_region_auto(&tx, organization_id)?;
+    }
     // The pending worker re-resolves every linked message from organizations.manager_id,
     // removes the previous automatic manager label and applies the manual assignment.
     queue_org_messages(&tx, organization_id)?;
@@ -326,9 +386,16 @@ fn resolve_assignment(db: &Connection, org_id: i64) -> Result<Option<(i64, Optio
     let (manager_id, region, district, city): (Option<i64>, Option<String>, Option<String>, Option<String>) = db.query_row(
         "SELECT manager_id,region,federal_district,city FROM organizations WHERE id=?1", [org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
     ).map_err(err)?;
+    let manager_source: Option<String> = db.query_row(
+        "SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='manager_id'",
+        [org_id], |r| r.get(0),
+    ).optional().map_err(err)?;
     // 1. Manual assignment and exclusions have the highest priority.
+    // Legacy manager_id rows without an auto marker are treated as manually assigned.
     if let Some(mid) = manager_id {
-        return Ok(Some((mid, None, "manual")));
+        if manager_source.as_deref() != Some("auto") {
+            return Ok(Some((mid, None, "manual")));
+        }
     }
     let excluded: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM crm_assignment_exclusions WHERE organization_id=?1)", [org_id], |r| r.get(0)).map_err(err)?;
     if excluded {
@@ -343,7 +410,8 @@ fn resolve_assignment(db: &Connection, org_id: i64) -> Result<Option<(i64, Optio
         if active { return Ok(Some((mid, Some(rid), "organization"))); }
     }
     // 3. Territorial rule only when fields are unambiguous and all populated conditions match.
-    let region_n = region.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let region_n = region.as_deref().and_then(crate::crm::normalize_region).map(|s| s.to_lowercase())
+        .or_else(|| region.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()));
     let city_n = city.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let district_n = district.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     if region_n.is_none() && city_n.is_none() && district_n.is_none() {
@@ -355,17 +423,45 @@ fn resolve_assignment(db: &Connection, org_id: i64) -> Result<Option<(i64, Optio
         let (rid, mid, rr, dd, cc) = row.map_err(err)?;
         let active: bool = db.query_row("SELECT active=1 FROM crm_managers WHERE id=?1", [mid], |r| r.get(0)).unwrap_or(false);
         if !active { continue; }
-        let matches = |cond: &Option<String>, value: &Option<String>| -> bool {
+        let region_ok = match rr.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(c) => {
+                let rule_region = crate::crm::normalize_region(c).unwrap_or_else(|| c.to_lowercase()).to_lowercase();
+                region_n.as_deref() == Some(rule_region.as_str())
+            }
+        };
+        let plain = |cond: &Option<String>, value: &Option<String>| -> bool {
             match cond.as_deref().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
                 None => true,
                 Some(c) => value.as_deref() == Some(c.as_str()),
             }
         };
-        if matches(&rr, &region_n) && matches(&dd, &district_n) && matches(&cc, &city_n) {
+        if region_ok && plain(&dd, &district_n) && plain(&cc, &city_n) {
             return Ok(Some((mid, Some(rid), "territory")));
         }
     }
     Ok(None)
+}
+
+/// Recomputes the organization's manager from current rules unless it was assigned manually.
+/// Unknown regions and organizations without a matching rule stay unassigned.
+pub(super) fn assign_manager_for_region_auto(db: &Connection, org_id: i64) -> Result<(), String> {
+    let row: Option<(Option<i64>, Option<String>, Option<i64>)> = db.query_row(
+        "SELECT manager_id,(SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=organizations.id AND field='manager_id'),archived_at FROM organizations WHERE id=?1",
+        [org_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(err)?;
+    let Some((manager_id, source, archived_at)) = row else { return Ok(()); };
+    if archived_at.is_some() { return Ok(()); }
+    if source.as_deref() == Some("manual") { return Ok(()); }
+    if manager_id.is_some() && source.as_deref() != Some("auto") { return Ok(()); }
+    let resolved = resolve_assignment(db, org_id)?;
+    let new_manager = resolved.map(|(mid, _, _)| mid);
+    let new_source = if new_manager.is_some() { Some("auto") } else { None };
+    if manager_id == new_manager && source.as_deref() == new_source { return Ok(()); }
+    db.execute("UPDATE organizations SET manager_id=?2,updated_at=unixepoch() WHERE id=?1", params![org_id, new_manager]).map_err(err)?;
+    set_manager_source(db, org_id, new_source)?;
+    queue_org_messages(db, org_id)?;
+    Ok(())
 }
 
 fn ensure_manager_label(db: &Connection, _manager_id: i64, manager_name: &str) -> Result<i64, String> {
@@ -544,6 +640,12 @@ pub(super) fn set_org_manager_for_tests(db: &Connection, organization_id: i64, m
     let value = manager_id.filter(|v| *v > 0);
     let changed = db.execute("UPDATE organizations SET manager_id=?2,updated_at=unixepoch() WHERE id=?1", params![organization_id, value]).map_err(err)?;
     if changed == 0 { return Err("Организация не найдена".into()); }
+    if value.is_some() {
+        set_manager_source(db, organization_id, Some("manual"))?;
+    } else {
+        set_manager_source(db, organization_id, None)?;
+        assign_manager_for_region_auto(db, organization_id)?;
+    }
     queue_org_messages(db, organization_id)?;
     Ok(())
 }
@@ -830,7 +932,7 @@ mod tests {
         assert!(label_ids(&db, m).contains(&label_id(&db, "Ответственный: Анна")));
 
         delete_rule(&mut db, r.id).unwrap();
-        assert!(list_rules(&db).unwrap().is_empty());
+        assert!(list_rules(&db).unwrap().iter().all(|rule| rule.id != r.id));
         assert_eq!(process_assignment_pending(&mut db, 10).unwrap(), 0);
         assert!(state(&db, m).is_none());
         assert_eq!(label_ids(&db, m), vec![user_label]);
@@ -860,7 +962,16 @@ mod tests {
         assert!(save_rule(&mut db, RuleInput { id: Some(999), ..base.clone() }).is_err());
         let saved = save_rule(&mut db, base.clone()).unwrap();
         assert!(!saved.auto_move, "auto-move must be off by default");
-        assert_eq!(list_managers(&db).unwrap().len(), 2);
-        assert_eq!(list_rules(&db).unwrap().len(), 1);
+        let managers = list_managers(&db).unwrap();
+        assert!(managers.iter().any(|m| m.id == a.id));
+        assert!(managers.iter().any(|m| m.id == inactive.id));
+        for group in ["Шевченко", "Лиля и Света", "Олеся", "Общие"] {
+            assert!(managers.iter().any(|m| m.name == group && m.active), "seed group {group}");
+        }
+        let rules = list_rules(&db).unwrap();
+        assert!(rules.iter().any(|r| r.id == saved.id));
+        // Seeded regional rules must not borrow the region from an explicitly invalid duplicate test input.
+        assert_eq!(rules.iter().filter(|r| r.region.as_deref() == Some("Москва")).count(), 1);
+        assert_eq!(rules.len(), 1 + 22 + 23 + 13 + 25);
     }
 }

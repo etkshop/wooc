@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const EXTRACTION_VERSION: i64 = 1;
+pub(super) const EXTRACTION_VERSION: i64 = 2;
 const MAX_EXTRACT_TEXT: usize = 2 * 1024 * 1024;
 
 fn err(e: impl ToString) -> String {
@@ -62,7 +62,32 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
             db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(20)", [])
                 .map_err(err)?;
         }
+        seed_region_groups(&db)?;
+        backfill_missing_regions(&db)?;
         db.execute_batch("PRAGMA user_version=20;").map_err(err)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            db.execute_batch("COMMIT;").map_err(err)?;
+            Ok(db)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// One-time idempotent post-migration setup for existing v20 databases.
+pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
+    if setting_exists(&db, "crm-region-groups-seeded-v1") && setting_exists(&db, "crm-regions-backfilled-v1") {
+        return Ok(db);
+    }
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
+    let result = (|| -> Result<(), String> {
+        seed_region_groups(&db)?;
+        backfill_missing_regions(&db)?;
         Ok(())
     })();
     match result {
@@ -166,6 +191,395 @@ fn clean_person_name(value: &str) -> Option<String> {
         return None;
     }
     Some(cleaned)
+}
+
+
+const REGION_GROUPS: &[(&str, &[&str])] = &[
+    ("Шевченко", &[
+        "Свердловская область", "ХМАО — Югра", "Крым", "Санкт-Петербург", "Ленинградская область",
+        "Саха (Якутия)", "Удмуртия", "Красноярский край", "Приморский край", "Волгоградская область",
+        "Воронежская область", "Кировская область", "Курганская область", "Мурманская область",
+        "Омская область", "Оренбургская область", "Саратовская область", "Томская область",
+        "Забайкальский край", "Псковская область", "Тамбовская область", "Курская область",
+    ]),
+    ("Лиля и Света", &[
+        "Башкортостан", "Новосибирская область", "Татарстан", "Московская область", "Республика Алтай",
+        "Коми", "Мордовия", "Чувашия", "Алтайский край", "Краснодарский край", "Хабаровский край",
+        "Амурская область", "Иркутская область", "Тверская область", "Брянская область",
+        "Новгородская область", "Ростовская область", "Рязанская область", "Самарская область",
+        "Северная Осетия — Алания", "Еврейская АО", "ЯНАО", "Тульская область",
+    ]),
+    ("Олеся", &[
+        "Пермский край", "Челябинская область", "Кемеровская область", "Липецкая область",
+        "Магаданская область", "Нижегородская область", "Тюменская область", "Ульяновская область",
+        "Ярославская область", "Калужская область", "Пензенская область", "Владимирская область",
+        "Белгородская область",
+    ]),
+    ("Общие", &[
+        "Адыгея", "Бурятия", "Дагестан", "Ингушетия", "Кабардино-Балкария", "Калмыкия",
+        "Карачаево-Черкесия", "Карелия", "Марий Эл", "Тыва", "Хакасия", "Чечня", "Камчатский край",
+        "Ставропольский край", "Архангельская область", "Астраханская область", "Вологодская область",
+        "Ивановская область", "Калининградская область", "Костромская область", "Орловская область",
+        "Сахалинская область", "Смоленская область", "Ненецкий АО", "Чукотский АО",
+    ]),
+];
+
+pub(super) fn normalize_region(value: &str) -> Option<String> {
+    let mut key = region_key(value);
+    if key.is_empty() { return None; }
+    for prefix in ["г ", "гор ", "город "] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            if !rest.trim().is_empty() { key = rest.trim().to_string(); break; }
+        }
+    }
+    region_aliases().get(&key).map(|s| (*s).to_string())
+}
+
+fn region_key(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.trim().to_lowercase().replace('ё', "е").chars() {
+        match ch {
+            '.' | ',' | '"' | '\'' | '«' | '»' => {}
+            '–' | '—' | '−' | '‑' => out.push('-'),
+            c if c.is_whitespace() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    let mut parts = Vec::new();
+    for part in out.split_whitespace() {
+        let pieces: Vec<&str> = part.split('-').filter(|p| !p.is_empty()).collect();
+        if !pieces.is_empty() { parts.push(pieces.join(" - ")); }
+    }
+    parts.join(" ")
+}
+
+fn region_add_alias(map: &mut std::collections::HashMap<String, &'static str>, alias: &str, canonical: &'static str) {
+    let key = region_key(alias);
+    if !key.is_empty() { map.entry(key).or_insert(canonical); }
+}
+
+fn region_aliases() -> &'static std::collections::HashMap<String, &'static str> {
+    static ALIASES: std::sync::OnceLock<std::collections::HashMap<String, &'static str>> = std::sync::OnceLock::new();
+    ALIASES.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let mut all: Vec<&'static str> = Vec::new();
+        for (_, list) in REGION_GROUPS { for r in *list { all.push(r); } }
+        all.push("Москва");
+        all.push("Севастополь");
+        for canonical in all {
+            let c = canonical;
+            region_add_alias(&mut map, c, c);
+            let spaced = c.replace('-', " ");
+            region_add_alias(&mut map, &spaced, c);
+            let hyphen = c.replace(' ', "-");
+            region_add_alias(&mut map, &hyphen, c);
+            if let Some(rest) = c.strip_prefix("Республика ") {
+                region_add_alias(&mut map, rest, c);
+            } else if matches!(c,
+                "Башкортостан" | "Татарстан" | "Коми" | "Мордовия" | "Чувашия" | "Удмуртия"
+                | "Северная Осетия — Алания" | "Адыгея" | "Бурятия" | "Дагестан" | "Ингушетия"
+                | "Кабардино-Балкария" | "Калмыкия" | "Карачаево-Черкесия" | "Карелия"
+                | "Марий Эл" | "Тыва" | "Хакасия" | "Чечня" | "Крым" | "Саха (Якутия)"
+            ) {
+                region_add_alias(&mut map, &format!("Республика {c}"), c);
+            }
+            if let Some(base) = c.strip_suffix(" область") {
+                region_add_alias(&mut map, &format!("{base} обл"), c);
+            }
+            if let Some(base) = c.strip_suffix(" АО") {
+                let full = match c {
+                    "ХМАО — Югра" => None,
+                    _ => Some(format!("{base} автономный округ")),
+                };
+                if let Some(full) = full { region_add_alias(&mut map, &full, c); }
+            }
+        }
+        for (alias, canonical) in [
+            ("СПб", "Санкт-Петербург"), ("Питер", "Санкт-Петербург"),
+            ("ХМАО", "ХМАО — Югра"), ("ХМАО — Югра", "ХМАО — Югра"),
+            ("Ханты-Мансийский АО — Югра", "ХМАО — Югра"),
+            ("Ханты-Мансийский автономный округ — Югра", "ХМАО — Югра"),
+            ("Ханты-Мансийский автономный округ - Югра", "ХМАО — Югра"),
+            ("Ямало-Ненецкий АО", "ЯНАО"), ("Ямало-Ненецкий автономный округ", "ЯНАО"),
+            ("Еврейская автономная область", "Еврейская АО"),
+            ("Читинская область", "Забайкальский край"), ("Читинская обл", "Забайкальский край"),
+            ("Забайкалье", "Забайкальский край"),
+            ("Республика Северная Осетия — Алания", "Северная Осетия — Алания"),
+            ("Северная Осетия", "Северная Осетия — Алания"), ("Алания", "Северная Осетия — Алания"),
+            ("Чувашская Республика", "Чувашия"), ("Удмуртская Республика", "Удмуртия"),
+            ("Якутия", "Саха (Якутия)"), ("Республика Саха", "Саха (Якутия)"),
+            ("Алтай", "Республика Алтай"),
+            ("Ненецкий автономный округ", "Ненецкий АО"),
+            ("Чукотский автономный округ", "Чукотский АО"),
+        ] {
+            region_add_alias(&mut map, alias, canonical);
+        }
+        map
+    })
+}
+
+fn region_alias_list() -> &'static Vec<(String, &'static str)> {
+    static LIST: std::sync::OnceLock<Vec<(String, &'static str)>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut list: Vec<(String, &'static str)> = region_aliases().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        list
+    })
+}
+
+fn contains_region_alias(text: &str, alias: &str) -> bool {
+    if alias.is_empty() { return false; }
+    let mut start = 0usize;
+    while let Some(pos) = text[start..].find(alias) {
+        let abs = start + pos;
+        let before = text[..abs].chars().next_back();
+        let after = text[abs + alias.len()..].chars().next();
+        let boundary = |c: Option<char>| c.map(|c| !c.is_alphanumeric()).unwrap_or(true);
+        if boundary(before) && boundary(after) { return true; }
+        start = abs + pos + 1;
+        if start >= text.len() { break; }
+    }
+    false
+}
+
+pub(super) fn region_from_address(address: &str) -> Option<String> {
+    if address.trim().is_empty() { return None; }
+    let text = region_key(address);
+    let mut found: BTreeSet<&'static str> = BTreeSet::new();
+    for (alias, canonical) in region_alias_list() {
+        if contains_region_alias(&text, alias) { found.insert(*canonical); }
+    }
+    if found.len() == 1 { found.into_iter().next().map(str::to_string) } else { None }
+}
+
+pub(super) fn region_from_inn(inn: &str) -> Option<String> {
+    let code = normalize_req(inn).get(..2)?.to_string();
+    let region = match code.as_str() {
+        "01" => "Адыгея", "02" => "Башкортостан", "03" => "Бурятия", "04" => "Республика Алтай",
+        "05" => "Дагестан", "06" => "Ингушетия", "07" => "Кабардино-Балкария", "08" => "Калмыкия",
+        "09" => "Карачаево-Черкесия", "10" => "Карелия", "11" => "Коми", "12" => "Марий Эл",
+        "13" => "Мордовия", "14" => "Саха (Якутия)", "15" => "Северная Осетия — Алания",
+        "16" => "Татарстан", "17" => "Тыва", "18" => "Удмуртия", "19" => "Хакасия",
+        "20" => "Чечня", "21" => "Чувашия", "22" => "Алтайский край", "23" => "Краснодарский край",
+        "24" => "Красноярский край", "25" => "Приморский край", "26" => "Ставропольский край",
+        "27" => "Хабаровский край", "28" => "Амурская область", "29" => "Архангельская область",
+        "30" => "Астраханская область", "31" => "Белгородская область", "32" => "Брянская область",
+        "33" => "Владимирская область", "34" => "Волгоградская область", "35" => "Вологодская область",
+        "36" => "Воронежская область", "37" => "Ивановская область", "38" => "Иркутская область",
+        "39" => "Калининградская область", "40" => "Калужская область", "41" => "Камчатский край",
+        "42" => "Кемеровская область", "43" => "Кировская область", "44" => "Костромская область",
+        "45" => "Курганская область", "46" => "Курская область", "47" => "Ленинградская область",
+        "48" => "Липецкая область", "49" => "Магаданская область", "50" => "Московская область",
+        "51" => "Мурманская область", "52" => "Нижегородская область", "53" => "Новгородская область",
+        "54" => "Новосибирская область", "55" => "Омская область", "56" => "Оренбургская область",
+        "57" => "Орловская область", "58" => "Пензенская область", "59" => "Пермский край",
+        "60" => "Псковская область", "61" => "Ростовская область", "62" => "Рязанская область",
+        "63" => "Самарская область", "64" => "Саратовская область", "65" => "Сахалинская область",
+        "66" => "Свердловская область", "67" => "Смоленская область", "68" => "Тамбовская область",
+        "69" => "Тверская область", "70" => "Томская область", "71" => "Тульская область",
+        "72" => "Тюменская область", "73" => "Ульяновская область", "74" => "Челябинская область",
+        "75" => "Забайкальский край", "76" => "Ярославская область", "77" => "Москва",
+        "78" => "Санкт-Петербург", "79" => "Еврейская АО", "83" => "Ненецкий АО",
+        "86" => "ХМАО — Югра", "87" => "Чукотский АО", "89" => "ЯНАО", "91" => "Крым",
+        "92" => "Севастополь",
+        _ => return None,
+    };
+    normalize_region(region)
+}
+
+fn setting_exists(db: &Connection, key: &str) -> bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)", [key], |r| r.get::<_, bool>(0)).unwrap_or(false)
+}
+
+fn seed_region_groups(db: &Connection) -> Result<bool, String> {
+    if setting_exists(db, "crm-region-groups-seeded-v1") { return Ok(false); }
+    let mut group_managers: Vec<i64> = Vec::new();
+    for (group, _) in REGION_GROUPS {
+        let manager_id: Option<i64> = db.query_row(
+            "SELECT id FROM crm_managers WHERE lower(trim(name))=lower(trim(?1)) ORDER BY active DESC,id LIMIT 1",
+            [group], |r| r.get(0)
+        ).optional().map_err(err)?;
+        let manager_id = match manager_id {
+            Some(id) => id,
+            None => {
+                db.execute("INSERT INTO crm_managers(name,active) VALUES(?1,1)", [group]).map_err(err)?;
+                db.last_insert_rowid()
+            }
+        };
+        group_managers.push(manager_id);
+    }
+    let existing_rows: Vec<(String, i64)> = {
+        let mut stmt = db.prepare("SELECT region,manager_id FROM crm_assignment_rules WHERE kind='territory' AND region IS NOT NULL").map_err(err)?;
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(err)?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+    };
+    let mut existing: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    for (raw, manager_id) in existing_rows {
+        let canonical = normalize_region(&raw).unwrap_or_else(|| raw.trim().to_string());
+        existing.entry(canonical.to_lowercase()).or_insert((manager_id, raw));
+    }
+    let mut conflicts = Vec::new();
+    for (idx, (group, regions)) in REGION_GROUPS.iter().enumerate() {
+        let manager_id = group_managers[idx];
+        for region in *regions {
+            let canonical = normalize_region(region).unwrap_or_else(|| (*region).to_string());
+            let key = canonical.to_lowercase();
+            if let Some((existing_manager, raw)) = existing.get(&key) {
+                if *existing_manager != manager_id {
+                    conflicts.push(serde_json::json!({
+                        "region": canonical,
+                        "existingRegion": raw,
+                        "existingManagerId": existing_manager,
+                        "expectedManagerId": manager_id,
+                        "group": group
+                    }));
+                }
+                continue;
+            }
+            let name = format!("{}: {}", group, canonical);
+            db.execute(
+                "INSERT INTO crm_assignment_rules(name,enabled,priority,kind,region,manager_id,auto_move) VALUES(?1,1,100,'territory',?2,?3,0)",
+                params![name, canonical, manager_id],
+            ).map_err(err)?;
+            existing.insert(key, (manager_id, canonical));
+        }
+    }
+    if !conflicts.is_empty() {
+        set_setting(db, "crm-region-seed-conflicts-v1", &serde_json::Value::Array(conflicts).to_string())?;
+    }
+    db.execute("INSERT OR IGNORE INTO settings(key,payload) VALUES('crm-region-groups-seeded-v1','1')", []).map_err(err)?;
+    Ok(true)
+}
+
+fn cached_dadata_suggestion(db: &Connection, inn: &str) -> Option<dadata::DadataSuggestion> {
+    let normalized = normalize_req(inn);
+    if normalized.len() < 10 { return None; }
+    let payloads: Vec<String> = {
+        let mut stmt = db.prepare("SELECT payload_json FROM crm_dadata_cache WHERE payload_json LIKE '%'||?1||'%' ORDER BY fetched_at DESC LIMIT 20").ok()?;
+        let rows = stmt.query_map([&normalized], |r| r.get::<_, String>(0)).ok()?;
+        rows.filter_map(Result::ok).collect()
+    };
+    for payload in payloads {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+            for suggestion in dadata::parse_dadata_response(&value) {
+                if suggestion.inn.as_deref().map(normalize_req).as_deref() == Some(normalized.as_str()) {
+                    return Some(suggestion);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Recomputes region from saved data (never overriding manual values) and applies regional manager.
+pub(super) fn refresh_org_region_and_manager_hints(
+    db: &Connection,
+    org_id: i64,
+    region_hint: Option<&str>,
+    address_hint: Option<&str>,
+    hint_is_dadata: bool,
+) -> Result<bool, String> {
+    let row: Option<(Option<String>, Option<String>, Option<String>, String)> = db.query_row(
+        "SELECT region,legal_address,actual_address,inn FROM organizations WHERE id=?1",
+        [org_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().map_err(err)?;
+    let Some((region, legal, actual, inn)) = row else { return Ok(false); };
+    let source: Option<String> = db.query_row(
+        "SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='region'",
+        [org_id], |r| r.get(0)
+    ).optional().map_err(err)?;
+    let mut changed = false;
+    if source.as_deref() != Some("manual") {
+        let existing = region.as_deref().map(str::trim).unwrap_or("");
+        let mut chosen: Option<(String, String, f64)> = None;
+        if !existing.is_empty() {
+            if let Some(norm) = normalize_region(existing) {
+                if norm != existing {
+                    let keep = if source.as_deref() == Some("dadata") || hint_is_dadata { "dadata" } else { "normalize" };
+                    chosen = Some((norm, keep.to_string(), 0.9));
+                }
+            }
+        } else {
+            if hint_is_dadata {
+                if let Some(norm) = region_hint.and_then(normalize_region) {
+                    chosen = Some((norm, "dadata".into(), 1.0));
+                } else if let Some(norm) = address_hint.and_then(region_from_address) {
+                    chosen = Some((norm, "dadata".into(), 0.9));
+                }
+            }
+            if chosen.is_none() {
+                if let Some(norm) = region_hint.and_then(normalize_region) {
+                    chosen = Some((norm, if hint_is_dadata { "dadata".into() } else { "extraction".into() }, 0.8));
+                } else if let Some(norm) = address_hint.and_then(region_from_address) {
+                    chosen = Some((norm, "address".into(), 0.8));
+                }
+            }
+            if chosen.is_none() {
+                if let Some(norm) = legal.as_deref().and_then(region_from_address) {
+                    chosen = Some((norm, "address".into(), 0.9));
+                } else if let Some(norm) = actual.as_deref().and_then(region_from_address) {
+                    chosen = Some((norm, "address".into(), 0.8));
+                }
+            }
+            if chosen.is_none() {
+                if let Some(norm) = region_from_inn(&inn) {
+                    chosen = Some((norm, "inn".into(), 0.5));
+                }
+            }
+        }
+        if let Some((value, src, confidence)) = chosen {
+            db.execute(
+                "UPDATE organizations SET region=?2,data_updated_at=unixepoch(),updated_at=unixepoch() WHERE id=?1",
+                params![org_id, value],
+            ).map_err(err)?;
+            db.execute(
+                "INSERT INTO crm_field_sources(entity_type,entity_id,field,source,confidence,updated_at) VALUES('organization',?1,'region',?2,?3,unixepoch())
+                 ON CONFLICT(entity_type,entity_id,field) DO UPDATE SET source=excluded.source,confidence=excluded.confidence,updated_at=excluded.updated_at",
+                params![org_id, src, confidence],
+            ).map_err(err)?;
+            changed = true;
+        }
+    }
+    assignment::assign_manager_for_region_auto(db, org_id)?;
+    Ok(changed)
+}
+
+fn backfill_missing_regions(db: &Connection) -> Result<(), String> {
+    if setting_exists(db, "crm-regions-backfilled-v1") { return Ok(()); }
+    let orgs: Vec<(i64, String)> = {
+        let mut stmt = db.prepare("SELECT id,inn FROM organizations ORDER BY id").map_err(err)?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+    };
+    for (id, inn) in orgs {
+        let manual_region: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='region' AND source='manual')",
+            [id], |r| r.get(0)
+        ).unwrap_or(false);
+        if manual_region {
+            assignment::assign_manager_for_region_auto(db, id)?;
+            continue;
+        }
+        let cached = cached_dadata_suggestion(db, &inn);
+        let (region_hint, address_hint, is_dadata) = match cached {
+            Some(s) => {
+                let has_hint = s.region.as_deref().map_or(false, |v| !v.trim().is_empty())
+                    || s.address.as_deref().map_or(false, |v| !v.trim().is_empty());
+                (s.region, s.address, has_hint)
+            }
+            None => (None, None, false),
+        };
+        refresh_org_region_and_manager_hints(
+            db,
+            id,
+            region_hint.as_deref(),
+            address_hint.as_deref(),
+            is_dadata,
+        )?;
+    }
+    db.execute("INSERT OR IGNORE INTO settings(key,payload) VALUES('crm-regions-backfilled-v1','1')", []).map_err(err)?;
+    Ok(())
 }
 
 pub(super) fn normalize_req(value: &str) -> String {
@@ -1115,7 +1529,7 @@ fn upsert_contact_proposal(
     let position = position.map(str::trim).filter(|s| !s.is_empty());
     let company = company.map(str::trim).filter(|s| !s.is_empty());
     if let Some((id, status)) = existing {
-        if status == "pending" {
+        if status == "pending" || status == "auto" {
             db.execute(
                 "UPDATE crm_extract_proposals SET
                    email=coalesce(nullif(email,''),?2),
@@ -1210,7 +1624,7 @@ fn upsert_org_proposal(
     let company = company.map(str::trim).filter(|s| !s.is_empty());
     let phone = phone.map(|p| p.split("доб").next().unwrap_or(p).trim().to_string()).filter(|s| !s.is_empty());
     if let Some((id, status)) = existing {
-        if status == "pending" {
+        if status == "pending" || status == "auto" {
             db.execute(
                 "UPDATE crm_extract_proposals SET
                    ogrn=coalesce(nullif(ogrn,''),?2),
@@ -1299,16 +1713,15 @@ fn process_extraction_in_tx(
         .iter()
         .filter(|p| !p.is_own && !p.is_system)
         .collect();
-    if external.is_empty() {
-        return Ok(());
-    }
-
     let primary = external
         .iter()
         .find(|p| p.role == "sender")
         .copied()
         .or_else(|| external.first().copied());
+    let primary_email = primary.map(|p| p.normalized_email.as_str());
+    let first_local = ctx.local_ids.first().copied();
 
+    // Match existing contacts and organizations by reliable identifiers first.
     let mut matched_orgs: BTreeSet<i64> = BTreeSet::new();
     let mut matched_contacts: BTreeMap<String, i64> = BTreeMap::new();
     for p in &external {
@@ -1337,7 +1750,6 @@ fn process_extraction_in_tx(
     let mut domain_ambiguous = false;
     if domain_orgs.len() == 1 {
         let org_id = *domain_orgs.iter().next().unwrap();
-        // Matched contact organization must not contradict a unique corporate domain owner.
         let contradiction = !matched_orgs.is_empty() && !matched_orgs.contains(&org_id);
         if !contradiction {
             reliable_org = Some(org_id);
@@ -1346,7 +1758,7 @@ fn process_extraction_in_tx(
         }
     } else if domain_orgs.len() > 1 {
         domain_ambiguous = true;
-        if let Some(email) = primary.map(|p| p.normalized_email.as_str()) {
+        if let Some(email) = primary_email {
             let payload = serde_json::json!({
                 "domain": primary_domain,
                 "message_id": ctx.message_id,
@@ -1362,7 +1774,7 @@ fn process_extraction_in_tx(
                     Some(*org_id),
                     matched_contacts.get(email).copied(),
                     ctx.message_id,
-                    ctx.local_ids.first().copied(),
+                    first_local,
                     ctx.source,
                     0.4,
                     &payload,
@@ -1375,27 +1787,214 @@ fn process_extraction_in_tx(
         matched_orgs.clear();
     }
 
-    // Signature/body requisites can contradict a sender-domain match; ambiguous results are queued.
-    if let Some(org_id) = reliable_org {
-        let org_inn: Option<String> = db
-            .query_row("SELECT inn FROM organizations WHERE id=?1", [org_id], |r| r.get(0))
-            .optional()
-            .map_err(err)?;
-        if !extraction.inns.is_empty() {
-            let foreign_inn = extraction
-                .inns
-                .iter()
-                .any(|inn| Some(inn.as_str()) != org_inn.as_deref());
-            if foreign_inn {
-                reliable_org = None;
+    // 1. INN/KPP/name have the highest extraction priority.
+    let company = extraction.companies.first().map(String::as_str);
+    let position = extraction.positions.first().map(String::as_str);
+    let first_phone = extraction.phones.first();
+    let address_hint = extraction.addresses.first().map(String::as_str);
+    let region_hint: Option<String> = extraction
+        .regions
+        .first()
+        .map(|v| normalize_region(v).unwrap_or_else(|| v.clone()))
+        .or_else(|| address_hint.and_then(region_from_address));
+    let city_hint = extraction.cities.first().map(String::as_str);
+    let website_hint = extraction.websites.first().map(String::as_str);
+    let domain_hint = extraction.domains.first().map(String::as_str);
+    let phone_hint = first_phone.map(|p| p.raw.as_str());
+
+    let mut unresolved_org_review = false;
+    let mut review_inn = "";
+    let mut review_kpp = "";
+    let mut review_ogrn: Option<&str> = None;
+    if extraction.inns.len() == 1 {
+        let inn = &extraction.inns[0];
+        if inn::is_valid_inn(inn) {
+            let own_org: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM own_organizations x JOIN organizations o ON o.id=x.organization_id WHERE o.inn=?1)",
+                    [inn],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if !own_org {
+                review_inn = inn.as_str();
+                let kpp = extraction
+                    .kpps
+                    .iter()
+                    .map(String::as_str)
+                    .find(|k| is_valid_kpp(k))
+                    .unwrap_or("");
+                review_kpp = kpp;
+                let ogrn = extraction.ogrns.first().map(String::as_str).filter(|v| is_valid_ogrn(v));
+                review_ogrn = ogrn;
+                let credible = |c: &str| {
+                    let c = c.trim();
+                    c.chars().count() >= 2 && c.chars().any(|ch| ch.is_alphabetic())
+                };
+                let credible_company = company.map(credible).unwrap_or(false);
+                let cached = cached_dadata_suggestion(db, inn);
+                let cached_name = cached
+                    .as_ref()
+                    .and_then(|s| s.name.clone().or_else(|| s.short_name.clone()))
+                    .filter(|n| credible(n));
+                if let Some((org_id, current_kpp)) = organizations_by_inn(db, inn)? {
+                    let current_kpp = current_kpp.unwrap_or_default();
+                    if !kpp.is_empty() && !current_kpp.is_empty() && current_kpp != kpp {
+                        add_review(
+                            db,
+                            "branch_candidate",
+                            primary_email,
+                            Some(inn),
+                            Some(kpp),
+                            Some(org_id),
+                            None,
+                            ctx.message_id,
+                            first_local,
+                            ctx.source,
+                            0.6,
+                            &serde_json::json!({
+                                "inn": inn, "kpp": kpp, "ogrn": ogrn, "company": company,
+                                "address": address_hint, "region": region_hint, "city": city_hint,
+                                "website": website_hint, "domain": domain_hint,
+                                "phones": extraction.phones, "email": primary_email,
+                                "message_id": ctx.message_id, "local_id": first_local, "source": ctx.source
+                            }),
+                        )?;
+                        if reliable_org.is_none() { reliable_org = Some(org_id); }
+                    } else {
+                        if let Some(previous) = reliable_org {
+                            if previous != org_id {
+                                add_review(
+                                    db,
+                                    "ambiguous_organization",
+                                    primary_email,
+                                    Some(inn),
+                                    if kpp.is_empty() { None } else { Some(kpp) },
+                                    Some(org_id),
+                                    primary_email.and_then(|e| matched_contacts.get(e).copied()),
+                                    ctx.message_id,
+                                    first_local,
+                                    ctx.source,
+                                    0.6,
+                                    &serde_json::json!({"inn": inn, "kpp": kpp, "message_id": ctx.message_id, "source": ctx.source}),
+                                )?;
+                            }
+                        }
+                        reliable_org = Some(org_id);
+                    }
+                } else if credible_company || cached_name.is_some() {
+                    let company_name = company
+                        .filter(|c| credible(c))
+                        .map(str::to_string)
+                        .or_else(|| cached_name.clone())
+                        .unwrap_or_default();
+                    let kpp_value = if !kpp.is_empty() {
+                        Some(kpp.to_string())
+                    } else {
+                        cached.as_ref().and_then(|s| s.kpp.as_deref()).map(normalize_req).filter(|v| is_valid_kpp(v))
+                    };
+                    let ogrn_value = ogrn.map(str::to_string).or_else(|| {
+                        cached.as_ref().and_then(|s| s.ogrn.as_deref()).map(normalize_req).filter(|v| is_valid_ogrn(v))
+                    });
+                    let cached_region = cached.as_ref().and_then(|s| s.region.as_deref()).and_then(normalize_region);
+                    let cached_address = cached.as_ref().and_then(|s| s.address.clone());
+                    let selected_region = cached_region.or_else(|| region_hint.clone());
+                    let selected_address = address_hint.map(str::to_string).or(cached_address);
+                    let input = entities::OrganizationInput {
+                        inn: inn.clone(),
+                        name: Some(company_name.clone()),
+                        short_name: Some(company_name),
+                        kpp: kpp_value,
+                        ogrn: ogrn_value,
+                        legal_address: selected_address.clone(),
+                        actual_address: selected_address,
+                        region: selected_region,
+                        city: city_hint.map(str::to_string).or_else(|| cached.as_ref().and_then(|s| s.city.clone())),
+                        federal_district: cached.as_ref().and_then(|s| s.federal_district.clone()),
+                        website: website_hint.map(str::to_string).or_else(|| cached.as_ref().and_then(|s| s.website.clone())),
+                        service_region: None,
+                        notes: None,
+                        manager_id: None,
+                        phones: phone_hint.map(|p| vec![p.to_string()]),
+                        emails: primary_email.map(|e| vec![e.to_string()]),
+                        domains: domain_hint.map(|d| vec![d.to_string()]),
+                    };
+                    // Respect an explicit earlier rejection of this organization proposal.
+                    let proposal_status: Option<String> = db
+                        .query_row(
+                            "SELECT status FROM crm_extract_proposals WHERE kind='organization' AND inn=?1 AND kpp=?2 LIMIT 1",
+                            params![normalize_req(inn), normalize_req(kpp)],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(err)?;
+                    if proposal_status.as_deref() != Some("rejected") {
+                        let detail = create_organization_in_tx(db, &input)?;
+                        let org_id = detail.id;
+                        let payload = serde_json::json!({
+                            "inn": inn, "kpp": kpp, "ogrn": ogrn, "company": company,
+                            "address": input.legal_address, "region": input.region, "city": input.city,
+                            "website": input.website, "domain": domain_hint,
+                            "phones": extraction.phones, "email": primary_email,
+                            "message_id": ctx.message_id, "local_id": first_local, "source": ctx.source
+                        });
+                        let pid = upsert_org_proposal(
+                            db,
+                            inn,
+                            kpp,
+                            input.ogrn.as_deref(),
+                            company,
+                            input.legal_address.as_deref(),
+                            input.region.as_deref(),
+                            input.city.as_deref(),
+                            input.website.as_deref(),
+                            domain_hint,
+                            phone_hint,
+                            ctx.source,
+                            0.8,
+                            ctx.message_id,
+                            first_local,
+                            &payload,
+                        )?;
+                        db.execute(
+                            "UPDATE crm_extract_proposals SET status='auto',updated_at=unixepoch() WHERE id=?1 AND status='pending'",
+                            [pid],
+                        )
+                        .map_err(err)?;
+                        db.execute(
+                            "UPDATE crm_review_items SET status='confirmed',resolved_at=unixepoch(),organization_id=?2 WHERE status='pending' AND kind='new_organization' AND inn=?1 AND coalesce(kpp,'')=?3",
+                            params![normalize_req(inn), org_id, normalize_req(kpp)],
+                        )
+                        .map_err(err)?;
+                        if let Some(previous) = reliable_org {
+                            if previous != org_id {
+                                add_review(
+                                    db,
+                                    "ambiguous_organization",
+                                    primary_email,
+                                    Some(inn),
+                                    if kpp.is_empty() { None } else { Some(kpp) },
+                                    Some(org_id),
+                                    primary_email.and_then(|e| matched_contacts.get(e).copied()),
+                                    ctx.message_id,
+                                    first_local,
+                                    ctx.source,
+                                    0.5,
+                                    &serde_json::json!({"inn": inn, "kpp": kpp, "message_id": ctx.message_id, "source": ctx.source}),
+                                )?;
+                            }
+                        }
+                        reliable_org = Some(org_id);
+                    } else {
+                        unresolved_org_review = true;
+                    }
+                } else {
+                    unresolved_org_review = true;
+                }
             }
         }
-    }
-
-    if let Some(org_id) = reliable_org {
-        link_message_to_organization(db, ctx.message_id, ctx.local_ids, org_id, ctx.source)?;
     } else if !extraction.inns.is_empty() && domain_ambiguous {
-        if let Some(email) = primary.map(|p| p.normalized_email.as_str()) {
+        if let Some(email) = primary_email {
             let payload = serde_json::json!({"inns": extraction.inns, "kpps": extraction.kpps});
             add_review(
                 db,
@@ -1406,7 +2005,7 @@ fn process_extraction_in_tx(
                 None,
                 matched_contacts.get(email).copied(),
                 ctx.message_id,
-                ctx.local_ids.first().copied(),
+                first_local,
                 ctx.source,
                 0.4,
                 &payload,
@@ -1414,69 +2013,81 @@ fn process_extraction_in_tx(
         }
     }
 
-    let company = extraction.companies.first().map(String::as_str);
-    let position = extraction.positions.first().map(String::as_str);
-    let first_phone = extraction.phones.first();
+    if unresolved_org_review {
+        let inn = review_inn;
+        let kpp = review_kpp;
+        let payload = serde_json::json!({
+            "inn": inn,
+            "kpp": kpp,
+            "ogrn": review_ogrn,
+            "company": company,
+            "address": address_hint,
+            "region": region_hint,
+            "city": city_hint,
+            "website": website_hint,
+            "domain": domain_hint,
+            "phones": extraction.phones,
+            "email": primary_email,
+            "message_id": ctx.message_id,
+            "local_id": first_local,
+            "source": ctx.source
+        });
+        upsert_org_proposal(
+            db,
+            inn,
+            kpp,
+            review_ogrn,
+            company,
+            address_hint,
+            region_hint.as_deref(),
+            city_hint,
+            website_hint,
+            domain_hint,
+            phone_hint,
+            ctx.source,
+            0.7,
+            ctx.message_id,
+            first_local,
+            &payload,
+        )?;
+        add_review(
+            db,
+            "new_organization",
+            primary_email,
+            Some(inn),
+            if kpp.is_empty() { None } else { Some(kpp) },
+            None,
+            None,
+            ctx.message_id,
+            first_local,
+            ctx.source,
+            0.7,
+            &payload,
+        )?;
+    }
+
+    if let Some(org_id) = reliable_org {
+        refresh_org_region_and_manager_hints(
+            db,
+            org_id,
+            region_hint.as_deref(),
+            address_hint,
+            false,
+        )?;
+    }
+
+    // 2. Contacts: unambiguous addresses are saved automatically (without review),
+    // role addresses and conflicting links remain in the review queue.
     let shared_emails: Vec<String> = extraction
         .emails
         .iter()
         .filter(|e| {
-            Some(e.as_str()) != primary.map(|p| p.normalized_email.as_str())
-                && !matched_contacts.contains_key(*e)
+            Some(e.as_str()) != primary_email && !matched_contacts.contains_key(*e)
         })
         .cloned()
         .collect();
     for p in &external {
         let existing_contact = matched_contacts.get(&p.normalized_email).copied();
-        if let Some(contact_id) = existing_contact {
-            update_contact_interaction(db, contact_id, ctx.date_utc)?;
-            if let Some(org_id) = reliable_org {
-                if !matched_orgs.contains(&org_id) || !organization_contacts_for_contact(db, contact_id)?.contains(&org_id) {
-                    add_review(
-                        db,
-                        "contact_organization",
-                        Some(&p.normalized_email),
-                        None,
-                        None,
-                        Some(org_id),
-                        Some(contact_id),
-                        ctx.message_id,
-                        ctx.local_ids.first().copied(),
-                        ctx.source,
-                        0.6,
-                        &serde_json::json!({"name": p.name, "domain": primary_domain}),
-                    )?;
-                }
-            }
-            continue;
-        }
-        if p.is_role {
-            let payload = serde_json::json!({
-                "name": p.name,
-                "company": company,
-                "position": position,
-                "domain": email_domain(&p.normalized_email),
-                "is_public": p.is_public
-            });
-            add_review(
-                db,
-                "role_address",
-                Some(&p.normalized_email),
-                None,
-                None,
-                reliable_org,
-                None,
-                ctx.message_id,
-                ctx.local_ids.first().copied(),
-                ctx.source,
-                0.5,
-                &payload,
-            )?;
-            continue;
-        }
-        if p.is_system {
-            continue;
-        }
         let confidence = if reliable_org.is_some() && !p.is_public {
             0.75
         } else if !p.is_public {
@@ -1489,8 +2100,9 @@ fn process_extraction_in_tx(
         let domain = email_domain(&p.normalized_email).filter(|_| !p.is_public);
         let payload = serde_json::json!({
             "role": p.role,
+            "name": p.name,
             "message_id": ctx.message_id,
-            "local_id": ctx.local_ids.first().copied(),
+            "local_id": first_local,
             "organization_id": reliable_org,
             "company": company,
             "inn": extraction.inns.first(),
@@ -1506,146 +2118,167 @@ fn process_extraction_in_tx(
             "is_role": p.is_role,
             "source": ctx.source
         });
-        upsert_contact_proposal(
+
+        if let Some(contact_id) = existing_contact {
+            update_contact_interaction(db, contact_id, ctx.date_utc)?;
+            if let Some(org_id) = reliable_org {
+                let linked = organization_contacts_for_contact(db, contact_id)?;
+                if linked.is_empty() {
+                    db.execute(
+                        "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
+                        params![org_id, contact_id],
+                    )
+                    .map_err(err)?;
+                } else if !linked.contains(&org_id) {
+                    add_review(
+                        db,
+                        "contact_organization",
+                        Some(&p.normalized_email),
+                        None,
+                        None,
+                        Some(org_id),
+                        Some(contact_id),
+                        ctx.message_id,
+                        first_local,
+                        ctx.source,
+                        0.6,
+                        &payload,
+                    )?;
+                }
+            }
+            if !p.is_role {
+                upsert_contact_proposal(
+                    db,
+                    &p.normalized_email,
+                    p.name.as_deref(),
+                    position,
+                    phone_hint,
+                    company,
+                    domain.as_deref(),
+                    ctx.source,
+                    confidence,
+                    ctx.message_id,
+                    first_local,
+                    &payload,
+                )?;
+            }
+            continue;
+        }
+
+        if p.is_role {
+            upsert_contact_proposal(
+                db,
+                &p.normalized_email,
+                p.name.as_deref(),
+                position,
+                phone_hint,
+                company,
+                domain.as_deref(),
+                ctx.source,
+                confidence,
+                ctx.message_id,
+                first_local,
+                &payload,
+            )?;
+            add_review(
+                db,
+                "role_address",
+                Some(&p.normalized_email),
+                None,
+                None,
+                reliable_org,
+                None,
+                ctx.message_id,
+                first_local,
+                ctx.source,
+                confidence,
+                &payload,
+            )?;
+            continue;
+        }
+
+        let pid = upsert_contact_proposal(
             db,
             &p.normalized_email,
             p.name.as_deref(),
             position,
-            first_phone.map(|p| p.raw.as_str()),
+            phone_hint,
             company,
             domain.as_deref(),
             ctx.source,
             confidence,
             ctx.message_id,
-            ctx.local_ids.first().copied(),
+            first_local,
             &payload,
         )?;
-        add_review(
-            db,
-            "new_contact",
-            Some(&p.normalized_email),
-            None,
-            None,
-            reliable_org,
-            None,
-            ctx.message_id,
-            ctx.local_ids.first().copied(),
-            ctx.source,
-            confidence,
-            &payload,
-        )?;
-    }
-
-    // Organization requisites from body/signature (never from quoted text).
-    if extraction.inns.len() == 1 {
-        let inn = &extraction.inns[0];
-        if inn::is_valid_inn(inn) {
-            let own_org: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM own_organizations x JOIN organizations o ON o.id=x.organization_id WHERE o.inn=?1)",
-                    [inn],
-                    |r| r.get(0),
+        let status: Option<String> = db
+            .query_row("SELECT status FROM crm_extract_proposals WHERE id=?1", [pid], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        if status.as_deref() == Some("rejected") {
+            continue;
+        }
+        let contact_id = match find_contact_by_email(db, &p.normalized_email)? {
+            Some(id) => id,
+            None => {
+                let (first, last, middle) = split_fio(p.name.as_deref());
+                let input = entities::ContactInput {
+                    emails: Some(vec![p.normalized_email.clone()]),
+                    phones: phone_hint.map(|ph| vec![ph.to_string()]),
+                    first_name: first,
+                    last_name: last,
+                    middle_name: middle,
+                    name: p.name.clone(),
+                    position: position.map(str::to_string),
+                    department: None,
+                    notes: None,
+                    organization_ids: None,
+                };
+                create_contact_in_tx(db, &input)?
+            }
+        };
+        matched_contacts.insert(p.normalized_email.clone(), contact_id);
+        update_contact_interaction(db, contact_id, ctx.date_utc)?;
+        if let Some(org_id) = reliable_org {
+            let linked = organization_contacts_for_contact(db, contact_id)?;
+            if linked.is_empty() {
+                db.execute(
+                    "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
+                    params![org_id, contact_id],
                 )
                 .map_err(err)?;
-            if !own_org {
-                let kpp = extraction
-                    .kpps
-                    .first()
-                    .map(String::as_str)
-                    .filter(|k| is_valid_kpp(k))
-                    .unwrap_or("");
-                let ogrn = extraction.ogrns.first().map(String::as_str);
-                let address = extraction.addresses.first().map(String::as_str);
-                let region = extraction.regions.first().map(String::as_str);
-                let city = extraction.cities.first().map(String::as_str);
-                let website = extraction.websites.first().map(String::as_str);
-                let domain = extraction.domains.first().map(String::as_str);
-                let phone = first_phone.map(|p| p.raw.as_str());
-                let payload = serde_json::json!({
-                    "inn": inn,
-                    "kpp": kpp,
-                    "ogrn": ogrn,
-                    "company": company,
-                    "address": address,
-                    "region": region,
-                    "city": city,
-                    "website": website,
-                    "domain": domain,
-                    "phones": extraction.phones,
-                    "email": primary.map(|p| p.normalized_email.clone()),
-                    "message_id": ctx.message_id,
-                    "local_id": ctx.local_ids.first().copied(),
-                    "source": ctx.source
-                });
-                if let Some((org_id, current_kpp)) = organizations_by_inn(db, inn)? {
-                    let current_kpp = current_kpp.unwrap_or_default();
-                    if !kpp.is_empty() && !current_kpp.is_empty() && current_kpp != kpp {
-                        add_review(
-                            db,
-                            "branch_candidate",
-                            primary.map(|p| p.normalized_email.as_str()),
-                            Some(inn),
-                            Some(kpp),
-                            Some(org_id),
-                            None,
-                            ctx.message_id,
-                            ctx.local_ids.first().copied(),
-                            ctx.source,
-                            0.6,
-                            &payload,
-                        )?;
-                    } else if reliable_org != Some(org_id) {
-                        add_review(
-                            db,
-                            "existing_organization",
-                            primary.map(|p| p.normalized_email.as_str()),
-                            Some(inn),
-                            if kpp.is_empty() { None } else { Some(kpp) },
-                            Some(org_id),
-                            None,
-                            ctx.message_id,
-                            ctx.local_ids.first().copied(),
-                            ctx.source,
-                            0.7,
-                            &payload,
-                        )?;
-                    }
-                } else {
-                    upsert_org_proposal(
-                        db,
-                        inn,
-                        kpp,
-                        ogrn,
-                        company,
-                        address,
-                        region,
-                        city,
-                        website,
-                        domain,
-                        phone,
-                        ctx.source,
-                        0.7,
-                        ctx.message_id,
-                        ctx.local_ids.first().copied(),
-                        &payload,
-                    )?;
-                    add_review(
-                        db,
-                        "new_organization",
-                        primary.map(|p| p.normalized_email.as_str()),
-                        Some(inn),
-                        if kpp.is_empty() { None } else { Some(kpp) },
-                        None,
-                        None,
-                        ctx.message_id,
-                        ctx.local_ids.first().copied(),
-                        ctx.source,
-                        0.7,
-                        &payload,
-                    )?;
-                }
+            } else if !linked.contains(&org_id) {
+                add_review(
+                    db,
+                    "contact_organization",
+                    Some(&p.normalized_email),
+                    None,
+                    None,
+                    Some(org_id),
+                    Some(contact_id),
+                    ctx.message_id,
+                    first_local,
+                    ctx.source,
+                    0.6,
+                    &payload,
+                )?;
             }
         }
+        db.execute(
+            "UPDATE crm_extract_proposals SET status='auto',updated_at=unixepoch() WHERE id=?1 AND status='pending'",
+            [pid],
+        )
+        .map_err(err)?;
+        db.execute(
+            "UPDATE crm_review_items SET status='confirmed',resolved_at=unixepoch(),contact_id=?2 WHERE status='pending' AND kind='new_contact' AND email=?1",
+            params![p.normalized_email, contact_id],
+        )
+        .map_err(err)?;
+    }
+
+    // 3. Link correspondence to the reliably identified organization.
+    if let Some(org_id) = reliable_org {
+        link_message_to_organization(db, ctx.message_id, ctx.local_ids, org_id, ctx.source)?;
     }
     Ok(())
 }
@@ -1681,10 +2314,10 @@ fn process_header_local(
     let row: Option<(String, String, i64, Option<String>)> = tx
         .query_row(
             "SELECT h.payload,l.local_folder,coalesce(l.date_utc,0),m.id
-             FROM local_headers h JOIN local_mail l ON l.id=h.id
+             FROM local_mail l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
              LEFT JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid
              LEFT JOIN mail_messages m ON m.id=ml.message_id
-             WHERE h.id=?1 LIMIT 1",
+             WHERE l.id=?1 LIMIT 1",
             [local_id],
             |r| {
                 Ok((
@@ -1859,7 +2492,11 @@ pub(super) fn process_batch(
         };
         for (local_id, old_fp, old_version, _status, _attempts) in header_rows {
             let payload: Option<String> = db
-                .query_row("SELECT payload FROM local_headers WHERE id=?1", [local_id], |r| r.get(0))
+                .query_row(
+                    "SELECT h.payload FROM local_mail l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE l.id=?1",
+                    [local_id],
+                    |r| r.get(0),
+                )
                 .optional()
                 .map_err(err)?;
             let fp = fnv64(payload.as_deref().unwrap_or("").as_bytes());
@@ -2351,6 +2988,7 @@ fn create_contact_in_tx(tx: &Connection, input: &entities::ContactInput) -> Resu
     let email = emails.iter().find_map(|e| normalize_email(e)).ok_or_else(|| "Некорректный email контакта".to_string())?;
     let existing: Option<i64> = tx.query_row("SELECT contact_id FROM crm_contact_emails WHERE normalized=?1 LIMIT 1", [&email], |r| r.get(0)).optional().map_err(err)?;
     if let Some(id) = existing { return Ok(id); }
+    if let Some(id) = find_contact_by_email(tx, &email)? { return Ok(id); }
     tx.execute("INSERT INTO contacts(email,name,first_name,last_name,middle_name,position,notes,source,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'extraction',unixepoch(),unixepoch())",
         params![email, input.name, input.first_name, input.last_name, input.middle_name, input.position, input.notes]).map_err(err)?;
     let id = tx.last_insert_rowid();
@@ -2379,9 +3017,24 @@ fn create_organization_in_tx(tx: &Connection, input: &entities::OrganizationInpu
         let (part, ext) = parse_ext(phone); let norm = normalize_phone(&part);
         if !norm.is_empty() { tx.execute("INSERT OR IGNORE INTO crm_organization_phones(organization_id,phone,normalized,ext,source) VALUES(?1,?2,?3,?4,'extraction')", params![id, phone, norm, ext]).map_err(err)?; }
     }
+    if let Some(emails) = &input.emails {
+        for e in emails {
+            if let Some(norm) = normalize_email(e) {
+                tx.execute("INSERT OR IGNORE INTO crm_organization_emails(organization_id,email,normalized,source) VALUES(?1,?2,?3,'extraction')", params![id, norm, norm]).map_err(err)?;
+            }
+        }
+    }
+    if let Some(domains) = &input.domains {
+        for d in domains {
+            if let Some(domain) = normalize_org_domain(d) {
+                tx.execute("INSERT OR IGNORE INTO crm_organization_domains(organization_id,domain,source) VALUES(?1,?2,'extraction')", params![id, domain]).map_err(err)?;
+            }
+        }
+    }
     if let Some(domain) = input.website.as_deref().and_then(normalize_org_domain) {
         tx.execute("INSERT OR IGNORE INTO crm_organization_domains(organization_id,domain,source) VALUES(?1,?2,'extraction')", params![id, domain]).map_err(err)?;
     }
+    crate::crm::refresh_org_region_and_manager_hints(tx, id, input.region.as_deref(), input.legal_address.as_deref().or(input.actual_address.as_deref()), false)?;
     entities::organization_detail(tx, id)
 }
 
@@ -2638,50 +3291,51 @@ mod tests {
         db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,1,'m2')", [account]).unwrap();
         process_batch(&mut db, 10, 10, 10).unwrap();
 
-        let contacts = list_proposals(&db, Some("contact"), Some("pending")).unwrap();
-        assert_eq!(contacts.len(), 1);
-        assert_eq!(contacts[0].email.as_deref(), Some("petr@newclient.ru"));
-        assert_eq!(contacts[0].samples, 2);
-        let orgs = list_proposals(&db, Some("organization"), Some("pending")).unwrap();
-        assert_eq!(orgs.len(), 1);
-        assert_eq!(orgs[0].inn, new_inn);
-        assert_eq!(orgs[0].kpp, "773601001");
+        // An ordinary unambiguous contact and a credible INN+name organization are saved automatically.
+        let contact_id: i64 = db.query_row("SELECT id FROM contacts WHERE email='petr@newclient.ru' AND archived_at IS NULL", [], |r| r.get(0)).unwrap();
+        let (contact_org_inn,): (String,) = db.query_row("SELECT o.inn FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=?1", [contact_id], |r| Ok((r.get(0)?,))).unwrap();
+        assert_eq!(contact_org_inn, new_inn, "contact links only to the reliably identified organization");
+        let contact_status: String = db.query_row("SELECT status FROM crm_extract_proposals WHERE kind='contact' AND normalized_email='petr@newclient.ru'", [], |r| r.get(0)).unwrap();
+        assert_eq!(contact_status, "auto");
+        let contact_samples: i64 = db.query_row("SELECT samples FROM crm_extract_proposals WHERE kind='contact' AND normalized_email='petr@newclient.ru'", [], |r| r.get(0)).unwrap();
+        assert_eq!(contact_samples, 2, "header and signature aggregate into one auto proposal");
+        assert_eq!(list_proposals(&db, Some("contact"), Some("pending")).unwrap().len(), 0);
+        assert!(list_review_items(&db, Some("new_contact".into()), Some("pending".into()), None).unwrap().is_empty());
 
-        let reviews = list_review_items(&db, None, Some("pending".into()), None).unwrap();
-        assert!(reviews.iter().any(|r| r.kind == "new_contact" && r.email.as_deref() == Some("petr@newclient.ru")));
-        assert!(reviews.iter().any(|r| r.kind == "new_organization" && r.inn.as_deref() == Some(new_inn.as_str())));
-
-        // Rejecting a proposal updates its matching review item and creates nothing.
-        let rejected = confirm_proposal(&mut db, contacts[0].id, false).unwrap();
-        assert_eq!(rejected["status"], "rejected");
-        assert_eq!(list_proposals(&db, Some("contact"), Some("rejected")).unwrap().len(), 1);
-        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM contacts WHERE lower(trim(email))='petr@newclient.ru')", [], |r| r.get::<_, bool>(0)).unwrap() == false);
-
-        // Confirming the organization proposal creates the card once and marks the review confirmed.
-        let created_org = confirm_proposal(&mut db, orgs[0].id, true).unwrap();
-        let org_id = created_org["id"].as_i64().unwrap();
+        let (org_id, org_status): (i64, String) = db.query_row("SELECT o.id,pr.status FROM organizations o JOIN crm_extract_proposals pr ON pr.kind='organization' AND pr.inn=o.inn WHERE o.inn=?1", [&new_inn], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(org_status, "auto");
         let detail = entities::organization_detail(&db, org_id).unwrap();
         assert_eq!(detail.inn, new_inn);
         assert_eq!(detail.kpp.as_deref(), Some("773601001"));
-        assert!(confirm_proposal(&mut db, orgs[0].id, true).is_err(), "processed proposal cannot be confirmed twice");
-        let org_review = list_review_items(&db, Some("new_organization".into()), Some("confirmed".into()), None).unwrap();
-        assert_eq!(org_review.len(), 1);
-        assert_eq!(org_review[0].organization_id, Some(org_id));
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_local_organizations WHERE local_id=?1 AND organization_id=?2", params![local, org_id], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_review_items WHERE kind='new_organization' AND status='pending'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
-        // Resolving a new-contact review creates the contact and links the message to the chosen organization.
+        // Insufficient data (valid INN but no credible name) is still queued for an explicit decision.
+        let second_inn = test_inn("770708382");
+        let raw2 = format!("From: no-name@otherclient.ru\r\nTo: me@mycompany.ru\r\nSubject: Req\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nИНН {second_inn}\r\n").into_bytes();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m3',?1,?2)", params![account, raw2]).unwrap();
+        process_batch(&mut db, 10, 10, 10).unwrap();
+        let pending_org = list_proposals(&db, Some("organization"), Some("pending")).unwrap();
+        assert_eq!(pending_org.len(), 1);
+        assert_eq!(pending_org[0].inn, second_inn);
+        assert!(list_review_items(&db, Some("new_organization".into()), Some("pending".into()), None).unwrap().iter().any(|r| r.inn.as_deref() == Some(second_inn.as_str())));
+        assert!(confirm_proposal(&mut db, pending_org[0].id, false).is_ok());
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM organizations WHERE inn=?1)", [&second_inn], |r| r.get::<_, bool>(0)).unwrap() == false);
+        assert_eq!(list_proposals(&db, Some("organization"), Some("rejected")).unwrap().len(), 1);
+
+        // Resolving an explicit new-contact review creates the contact and links the message to the chosen organization.
         db.execute(
             "INSERT INTO crm_review_items(kind,email,organization_id,local_id,message_id,payload_json,source,confidence,status) VALUES('new_contact','resolve@newclient.ru',?1,?2,'m2','{\"name\":\"Иван Петров\",\"position\":\"Директор\"}','header',0.5,'pending')",
             params![org_id, local],
         ).unwrap();
         let review_id = db.last_insert_rowid();
         let resolved = resolve_review_item(&mut db, review_id, "confirm", Some(org_id), None).unwrap();
-        let contact_id = resolved["contactId"].as_i64().unwrap();
-        let contact = entities::contact_detail(&db, contact_id).unwrap();
+        let linked_contact = resolved["contactId"].as_i64().unwrap();
+        let contact = entities::contact_detail(&db, linked_contact).unwrap();
         assert_eq!(contact.email, "resolve@newclient.ru");
         assert_eq!(contact.position.as_deref(), Some("Директор"));
         assert_eq!(contact.organizations.len(), 1);
         assert_eq!(contact.organizations[0].id, org_id);
-        assert_eq!(list_review_items(&db, None, Some("pending".into()), None).unwrap().len(), 0);
         assert!(resolve_review_item(&mut db, review_id, "confirm", Some(org_id), None).is_err());
 
         // Rejecting a review item is explicit and idempotent-safe.
@@ -2692,6 +3346,99 @@ mod tests {
         let reject_id = db.last_insert_rowid();
         assert_eq!(resolve_review_item(&mut db, reject_id, "reject", None, None).unwrap()["status"], "rejected");
         assert!(resolve_review_item(&mut db, reject_id, "confirm", None, None).is_err());
+    }
+
+    #[test]
+    fn stage41_region_normalization_backfill_and_manager_assignment() {
+        let mut db = memory();
+        assert_eq!(normalize_region("г. Санкт-Петербург").as_deref(), Some("Санкт-Петербург"));
+        assert_eq!(normalize_region("Свердловская обл.").as_deref(), Some("Свердловская область"));
+        assert_eq!(normalize_region("Республика Татарстан").as_deref(), Some("Татарстан"));
+        assert_eq!(normalize_region("Ханты-Мансийский АО — Югра").as_deref(), Some("ХМАО — Югра"));
+        assert_eq!(region_from_address("620000, Свердловская обл., Екатеринбург").as_deref(), Some("Свердловская область"));
+
+        let org = entities::save_organization(&mut db, None, org_input("7707083893", None, None)).unwrap();
+        let from_address = entities::save_organization(&mut db, None, entities::OrganizationInput {
+            inn: test_inn("770708383"), name: Some("Адресная".into()),
+            legal_address: Some("620000, Свердловская обл., Екатеринбург".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(from_address.region.as_deref(), Some("Свердловская область"));
+        assert_eq!(from_address.manager.as_ref().map(|m| m.name.as_str()), Some("Шевченко"));
+        let unknown = entities::save_organization(&mut db, None, entities::OrganizationInput {
+            inn: test_inn("770708384").into(), name: Some("Москва без правила".into()),
+            region: Some("г. Москва".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(unknown.region.as_deref(), Some("Москва"));
+        assert!(unknown.manager.is_none(), "Москва / unknown region must not be auto-assigned");
+
+        // Manual region wins over address and manual manager survives later edits.
+        let manual = entities::save_organization(&mut db, None, entities::OrganizationInput {
+            inn: test_inn("770708385").into(), name: Some("Ручная".into()),
+            region: Some("Татарстан".into()),
+            legal_address: Some("620000, Свердловская обл.".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(manual.region.as_deref(), Some("Татарстан"));
+        let extra = save_manager(&db, ManagerInput { name: "Ручной менеджер".into(), ..Default::default() }).unwrap();
+        set_org_manager_for_tests(&db, manual.id, Some(extra.id)).unwrap();
+        let updated = entities::save_organization(&mut db, Some(manual.id), entities::OrganizationInput {
+            inn: test_inn("770708385").into(), name: Some("Ручная изменённая".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(updated.region.as_deref(), Some("Татарстан"));
+        assert_eq!(updated.manager.as_ref().map(|m| m.id), Some(extra.id));
+        let _ = org.id;
+    }
+
+    #[test]
+    fn stage41_duplicate_contacts_queue_continuation_and_data_preservation() {
+        let mut db = memory();
+        set_setting(&db, "accounts", r#"[{"login":"me@mycompany.ru"}]"#).unwrap();
+        let a = seed_header(&db, 1, "Dup@Client.ru", "Дубль", "One");
+        let b = seed_header(&db, 2, "dup@client.ru", "Дубль", "Two");
+        let c = seed_header(&db, 3, "third@client.ru", "Третий", "Three");
+        let account = r#"["imap.example.test",993,"alex"]"#;
+        // This row is hidden by the legacy local_headers view but still has cached headers and must be processed.
+        db.execute("INSERT INTO missing_mail_locations(account,folder,validity,uid) VALUES(?1,'INBOX',1,3)", [account]).unwrap();
+
+        let first = process_batch(&mut db, 1, 0, 1).unwrap();
+        assert_eq!(first.headers, 1);
+        assert!(extraction_status(&db).unwrap().pending_local > 0, "queue must continue after the first batch");
+        process_batch(&mut db, 10, 10, 10).unwrap();
+        let status = extraction_status(&db).unwrap();
+        assert_eq!(status.pending_local, 0);
+        assert!(status.done_local >= 3);
+        let dup_contacts: i64 = db.query_row("SELECT count(*) FROM contacts WHERE lower(trim(email))='dup@client.ru'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dup_contacts, 1, "same email must reuse one contact");
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_contact_emails WHERE normalized='dup@client.ru'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_extract_proposals WHERE normalized_email='dup@client.ru'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM organization_contacts oc JOIN contacts ct ON ct.id=oc.contact_id WHERE ct.email='dup@client.ru'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let _ = (a, b, c);
+
+        // Existing CRM data and manual decisions survive re-running stage 4.1 setup.
+        let kept = entities::save_organization(&mut db, None, entities::OrganizationInput {
+            inn: "7707083893".into(), name: Some("Сохранённая".into()), region: Some("Свердловская область".into()), ..Default::default()
+        }).unwrap();
+        let note = entities::add_note(&db, "organization", kept.id, "Не удалять").unwrap();
+        let extra = save_manager(&db, ManagerInput { name: "Пользовательский менеджер".into(), ..Default::default() }).unwrap();
+        set_org_manager_for_tests(&db, kept.id, Some(extra.id)).unwrap();
+        db.execute("DELETE FROM crm_assignment_rules WHERE kind='territory' AND region='Свердловская область'", []).unwrap();
+        save_rule(&mut db, RuleInput { name: "Пользовательская Свердловская".into(), kind: "territory".into(), region: Some("Свердловская обл.".into()), manager_id: extra.id, ..Default::default() }).unwrap();
+        db.execute("DELETE FROM settings WHERE key IN ('crm-region-groups-seeded-v1','crm-region-seed-conflicts-v1')", []).unwrap();
+        db.execute("UPDATE settings SET payload='false' WHERE key='crm-regions-backfilled-v1'", []).unwrap();
+        let db = ensure_stage41(db).unwrap();
+        // User rule and manual manager are preserved; the conflict is recorded, not silently overwritten.
+        let user_rule: i64 = db.query_row("SELECT count(*) FROM crm_assignment_rules WHERE name='Пользовательская Свердловская' AND manager_id=?1 AND region='Свердловская область'", [extra.id], |r| r.get(0)).unwrap();
+        assert_eq!(user_rule, 1);
+        let conflicts: String = db.query_row("SELECT payload FROM settings WHERE key='crm-region-seed-conflicts-v1'", [], |r| r.get(0)).unwrap();
+        assert!(conflicts.contains("Свердловская область"));
+        let kept_detail = entities::organization_detail(&db, kept.id).unwrap();
+        assert_eq!(kept_detail.name.as_deref(), Some("Сохранённая"));
+        assert_eq!(kept_detail.manager.as_ref().map(|m| m.id), Some(extra.id));
+        assert!(kept_detail.note_items.iter().any(|n| n.id == note.id && n.body == "Не удалять"));
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_contact_emails WHERE normalized='dup@client.ru'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
 
     #[test]

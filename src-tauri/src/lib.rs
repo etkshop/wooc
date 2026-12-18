@@ -2042,7 +2042,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if version == 20 {
-        return Ok(db);
+        return crm::ensure_stage41(db);
     }
     if version > 20 {
         return Err("Unsupported newer cache schema".into());
@@ -2053,7 +2053,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if version == 20 {
-        return Ok(db);
+        return crm::ensure_stage41(db);
     }
     if version > 20 {
         return Err("Unsupported newer cache schema".into());

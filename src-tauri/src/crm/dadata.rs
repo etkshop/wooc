@@ -344,7 +344,8 @@ fn apply_suggestion(
                 map.insert("legal_address", suggestion.address.clone());
             }
             "region" => {
-                map.insert("region", suggestion.region.clone());
+                let value = suggestion.region.clone().map(|v| crate::crm::normalize_region(&v).unwrap_or(v));
+                map.insert("region", value);
             }
             "city" => {
                 map.insert("city", suggestion.city.clone());
@@ -388,10 +389,14 @@ fn apply_suggestion(
             .map_err(err)?;
         }
     }
-    if let Some(region) = suggestion.region.as_deref() {
-        tx.execute("UPDATE organizations SET data_updated_at=unixepoch() WHERE id=?1", [organization_id])
-            .map_err(|e| err(e))?;
-        let _ = region;
+    if fields.iter().any(|f| matches!(f.as_str(), "region" | "legalAddress" | "legal_address")) {
+        crate::crm::refresh_org_region_and_manager_hints(
+            &tx,
+            organization_id,
+            suggestion.region.as_deref(),
+            suggestion.address.as_deref(),
+            true,
+        )?;
     }
     let detail = crate::crm::organization_detail(&tx, organization_id)?;
     tx.commit().map_err(err)?;
@@ -429,7 +434,7 @@ mod tests {
         let org = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
             inn: "7707083893".into(), name: Some("Ручное имя".into()), kpp: Some("773601001".into()), ..Default::default()
         }).unwrap();
-        db.execute("INSERT INTO crm_field_sources(entity_type,entity_id,field,source) VALUES('organization',?1,'name','manual')", [org.id]).unwrap();
+        db.execute("INSERT INTO crm_field_sources(entity_type,entity_id,field,source) VALUES('organization',?1,'name','manual') ON CONFLICT(entity_type,entity_id,field) DO UPDATE SET source='manual'", [org.id]).unwrap();
         let suggestion = DadataSuggestion {
             name: Some("Из DaData".into()), short_name: Some("Кратко".into()), full_name: None, inn: Some("7707083893".into()),
             kpp: Some("773601001".into()), ogrn: Some("1027700132195".into()), address: Some("Москва, ул. Тестовая, 1".into()),
