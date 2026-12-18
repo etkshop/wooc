@@ -287,6 +287,7 @@ export default function Sidebar({
     <aside className="mail-navigation flex h-full min-w-0 bg-[var(--sidebar)]">
       <div className="flex w-11 shrink-0 flex-col items-center gap-2 border-r border-[var(--border)] py-3">
         <button title="Почта" aria-label="Почта" aria-current="page" onClick={()=>onFolderChange("all-inbox")} className="rounded-lg bg-[var(--selected)] p-2"><Mail size={19}/></button>
+        {onOpenCrm&&<button title="Организации и контакты" aria-label="Организации и контакты" onClick={()=>onOpenCrm({tab:"orgs"})} className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Users size={19}/></button>}
         <button title="Написать письмо" aria-label="Написать письмо" onClick={onCompose} disabled={!connected} className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40"><SquarePen size={19}/></button>
         <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Settings size={19}/></button>
       </div>
