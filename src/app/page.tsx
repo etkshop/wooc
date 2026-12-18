@@ -631,7 +631,11 @@ export default function MailPage() {
     const owner=savedAccounts.find(a=>a.login===threadAccount);
     if(!owner)return;
     let cancelled=false;
-    const refresh=()=>void invoke<IncomingHeader[]>("cached_mail_thread",{host:owner.host,port:owner.port,login:owner.login,folder:threadFolder,uid:threadUid,validity:threadValidity}).then(headers=>{
+    let refreshing=false;
+    const refresh=()=>{
+      if(cancelled||refreshing)return;
+      refreshing=true;
+      void invoke<IncomingHeader[]>("cached_mail_thread",{host:owner.host,port:owner.port,login:owner.login,folder:threadFolder,uid:threadUid,validity:threadValidity}).then(headers=>{
       if(cancelled)return;
       const keys=new Set(headers.map(h=>JSON.stringify([h.folder,h.validity,h.uid])));
       const candidates=headers.map(h=>fromHeader(h,owner.login,--nextId.current));
@@ -640,14 +644,19 @@ export default function MailPage() {
         const knownIds=new Set(previous.map(e=>e.id));
         const missing=candidates.filter(e=>{if(knownIds.has(e.id))return false;const key=JSON.stringify([e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key))return false;locations.add(key);return true;});
         const previews=new Map(headers.map(h=>[JSON.stringify([h.folder,h.validity,h.uid]),h.preview??""]));
-        return [...previous.map(e=>{
+        let changed=missing.length>0;
+        const updated=previous.map(e=>{
           if(e.account!==owner.login||!e.remote)return e;
           const preview=previews.get(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]));
-          return preview===undefined||preview===e.preview?e:{...e,preview};
-        }),...missing];
+          if(preview===undefined||preview===e.preview)return e;
+          changed=true;
+          return {...e,preview};
+        });
+        return changed?[...updated,...missing]:previous;
       });
-      setThreadResult({seed:selectedId,keys});
-    }).catch(()=>{if(!cancelled)setThreadResult(null);});
+      setThreadResult(old=>old?.seed===selectedId&&old.keys.size===keys.size&&[...keys].every(key=>old.keys.has(key))?old:{seed:selectedId,keys});
+    }).catch(()=>{}).finally(()=>{refreshing=false;});
+    };
     refresh();
     const timer=window.setInterval(refresh,5000);
     return ()=>{cancelled=true;window.clearInterval(timer);};
