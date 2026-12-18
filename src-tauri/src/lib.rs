@@ -1,3 +1,4 @@
+mod crm;
 mod document_extraction;
 mod docx_extraction;
 mod identification;
@@ -859,6 +860,7 @@ pub fn run() {
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(mail_move_worker(app.handle().clone()));
             tauri::async_runtime::spawn(stage3::rules_worker(app.handle().clone()));
+            tauri::async_runtime::spawn(crm::extraction_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
                 loop {
                     let p = path.clone();
@@ -911,6 +913,47 @@ pub fn run() {
             crm_invoice_mail,
             crm_enrich,
             crm_contact,
+            crm::entities::crm_add_note,
+            crm::assignment::crm_apply_assignment_rule,
+            crm::entities::crm_archive_contact,
+            crm::entities::crm_archive_organization,
+            crm::crm_confirm_proposal,
+            crm::entities::crm_contact_card,
+            crm::entities::crm_contact_detail,
+            crm::entities::crm_contact_history_page,
+            crm::entities::crm_create_contact,
+            crm::entities::crm_create_organization,
+            crm::dadata::crm_dadata_apply,
+            crm::dadata::crm_dadata_suggest,
+            crm::assignment::crm_delete_assignment_rule,
+            crm::entities::crm_delete_branch,
+            crm::entities::crm_delete_note,
+            crm::merge::crm_duplicate_pairs,
+            crm::crm_extraction_status,
+            crm::entities::crm_link_contact_organization,
+            crm::assignment::crm_list_assignment_rules,
+            crm::entities::crm_list_contacts,
+            crm::assignment::crm_list_managers,
+            crm::entities::crm_list_organizations,
+            crm::crm_list_proposals,
+            crm::crm_list_review_items,
+            crm::crm_resolve_review_item,
+            crm::merge::crm_merge_entities,
+            crm::merge::crm_merge_preview,
+            crm::entities::crm_organization_detail,
+            crm::entities::crm_organization_history_page,
+            crm::assignment::crm_preview_assignment_rule,
+            crm::crm_process_batch,
+            crm::assignment::crm_save_assignment_rule,
+            crm::entities::crm_save_branch,
+            crm::assignment::crm_save_manager,
+            crm::assignment::crm_set_assignment_exclusion,
+            crm::crm_set_extraction_paused,
+            crm::assignment::crm_set_organization_manager,
+            crm::entities::crm_unlink_contact_organization,
+            crm::entities::crm_update_contact,
+            crm::entities::crm_update_note,
+            crm::entities::crm_update_organization,
             outgoing_draft_submission,
             local_sent_messages,
             list_outgoing_operations,
@@ -1998,10 +2041,10 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 19 {
+    if version == 20 {
         return Ok(db);
     }
-    if version > 19 {
+    if version > 20 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2009,23 +2052,29 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 19 {
+    if version == 20 {
         return Ok(db);
     }
-    if version > 19 {
+    if version > 20 {
         return Err("Unsupported newer cache schema".into());
     }
+    if version == 19 {
+        return crm::migrate(db);
+    }
     if version == 18 {
-        return migrate_search_rowids(db);
+        let db = migrate_search_rowids(db)?;
+        return crm::migrate(db);
     }
     if version == 17 {
         let db = stage3::migrate(db)?;
-        return migrate_search_rowids(db);
+        let db = migrate_search_rowids(db)?;
+        return crm::migrate(db);
     }
     if version == 16 {
         let db = local::migrate(db)?;
         let db = stage3::migrate(db)?;
-        return migrate_search_rowids(db);
+        let db = migrate_search_rowids(db)?;
+        return crm::migrate(db);
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -2173,7 +2222,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); CREATE TABLE IF NOT EXISTS missing_mail_locations(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(16); PRAGMA user_version=16; COMMIT;").map_err(|e| e.to_string())?;
     let db = local::migrate(db)?;
     let db = stage3::migrate(db)?;
-    migrate_search_rowids(db)
+    let db = migrate_search_rowids(db)?;
+    crm::migrate(db)
 }
 
 /// FTS rowid lookup keeps trigger maintenance O(log N) instead of scanning
@@ -5362,7 +5412,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 19),
+                ("storage_migrations", 20),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -5378,7 +5428,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                19
+                20
             );
             assert_eq!(
                 db.query_row(
@@ -5618,7 +5668,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 19);
+        assert_eq!(count("storage_migrations"), 20);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -6112,6 +6162,95 @@ mod search_index_tests {
     }
 
     #[test]
+    fn migration_19_to_20_preserves_populated_legacy_crm_data() {
+        let path = temp_path("crm-migrate");
+        {
+            let db = open_cache(&path).unwrap();
+            db.execute("INSERT INTO organizations(id,inn,name,ogrn,address) VALUES(1,'7707083893','ООО Ромашка','1027700132195','Москва, ул. Тестовая, 1')", []).unwrap();
+            db.execute("INSERT INTO contacts(id,email,name,phone) VALUES(1,'Client@Example.ru','Иван','+7 (495) 111-22-33')", []).unwrap();
+            db.execute("INSERT INTO organization_contacts(organization_id,contact_id) VALUES(1,1)", []).unwrap();
+            db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m1','a',x'01')", []).unwrap();
+            db.execute("INSERT INTO organization_messages(organization_id,message_id) VALUES(1,'m1')", []).unwrap();
+            let payload = serde_json::json!({"account":"a","folder":"INBOX","validity":1,"uid":1,"key":"1:1","sender":"Иван","address":"client@example.ru","subject":"Test","date":"","message_id":"<m1@example.test>","unread":false,"starred":false,"folder":"INBOX","uid":1,"validity":1}).to_string();
+            db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,?1,100)", [payload]).unwrap();
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 PRAGMA legacy_alter_table=ON;
+                 DROP TRIGGER IF EXISTS crm_organizations_defaults;
+                 DROP TRIGGER IF EXISTS crm_contacts_defaults;
+                 DROP TRIGGER IF EXISTS crm_contact_email_insert;
+                 DROP TRIGGER IF EXISTS crm_contact_email_update;
+                 DROP TRIGGER IF EXISTS crm_mail_message_insert;
+                 DROP TRIGGER IF EXISTS crm_mail_message_raw_update;
+                 DROP TRIGGER IF EXISTS crm_local_mail_insert;
+                 DROP TRIGGER IF EXISTS crm_headers_crm_update;
+                 DROP TABLE IF EXISTS crm_managers;
+                 DROP TABLE IF EXISTS crm_organization_branches;
+                 DROP TABLE IF EXISTS crm_organization_phones;
+                 DROP TABLE IF EXISTS crm_organization_emails;
+                 DROP TABLE IF EXISTS crm_organization_domains;
+                 DROP TABLE IF EXISTS crm_contact_emails;
+                 DROP TABLE IF EXISTS crm_contact_phones;
+                 DROP TABLE IF EXISTS crm_notes;
+                 DROP TABLE IF EXISTS crm_review_items;
+                 DROP TABLE IF EXISTS crm_merge_log;
+                 DROP TABLE IF EXISTS crm_extract_proposals;
+                 DROP TABLE IF EXISTS crm_extraction_queue;
+                 DROP TABLE IF EXISTS crm_header_queue;
+                 DROP TABLE IF EXISTS crm_local_organizations;
+                 DROP TABLE IF EXISTS crm_dadata_cache;
+                 DROP TABLE IF EXISTS crm_field_sources;
+                 DROP TABLE IF EXISTS crm_assignment_rules;
+                 DROP TABLE IF EXISTS crm_assignment_exclusions;
+                 DROP TABLE IF EXISTS crm_assignment_state;
+                 DROP TABLE IF EXISTS crm_assignment_pending;
+                 DROP INDEX IF EXISTS organizations_archived_idx;
+                 DROP INDEX IF EXISTS organizations_region_idx;
+                 DROP INDEX IF EXISTS organizations_city_idx;
+                 DROP INDEX IF EXISTS organizations_manager_idx;
+                 DROP INDEX IF EXISTS organizations_name_idx;
+                 DROP INDEX IF EXISTS contacts_email_norm_idx;
+                 DROP INDEX IF EXISTS contacts_phone_norm_idx;
+                 DROP INDEX IF EXISTS contacts_name_idx;
+                 DROP INDEX IF EXISTS contacts_archived_idx;
+                 DROP INDEX IF EXISTS organization_identification_inn;
+                 ALTER TABLE organizations RENAME TO organizations_crm_old;
+                 CREATE TABLE organizations (id INTEGER PRIMARY KEY, inn TEXT NOT NULL UNIQUE CHECK(length(inn) IN (10,12) AND inn NOT GLOB '*[^0-9]*'), name TEXT, ogrn TEXT, address TEXT);
+                 INSERT INTO organizations(id,inn,name,ogrn,address) SELECT id,inn,name,ogrn,address FROM organizations_crm_old;
+                 DROP TABLE organizations_crm_old;
+                 ALTER TABLE contacts RENAME TO contacts_crm_old;
+                 CREATE TABLE contacts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT, phone TEXT);
+                 INSERT INTO contacts(id,email,name,phone) SELECT id,email,name,phone FROM contacts_crm_old;
+                 DROP TABLE contacts_crm_old;
+                 DELETE FROM storage_migrations WHERE version=20;
+                 PRAGMA user_version=19;
+                 PRAGMA legacy_alter_table=OFF;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+        }
+        let db = open_cache(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+        assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let (name, legal, source, created): (Option<String>, Option<String>, String, i64) = db.query_row("SELECT name,legal_address,source,created_at FROM organizations WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        assert_eq!(name.as_deref(), Some("ООО Ромашка"));
+        assert_eq!(legal.as_deref(), Some("Москва, ул. Тестовая, 1"));
+        assert_eq!(source, "legacy");
+        assert!(created > 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM organization_contacts WHERE organization_id=1 AND contact_id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM organization_messages WHERE organization_id=1 AND message_id='m1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let (email_norm, phone_norm): (String, Option<String>) = db.query_row("SELECT (SELECT normalized FROM crm_contact_emails WHERE contact_id=1), (SELECT normalized FROM crm_contact_phones WHERE contact_id=1)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(email_norm, "client@example.ru");
+        assert_eq!(phone_norm.as_deref(), Some("74951112233"));
+        assert_eq!(db.query_row("SELECT phone_normalized FROM contacts WHERE id=1", [], |r| r.get::<_, Option<String>>(0)).unwrap().as_deref(), Some("74951112233"));
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_extraction_queue WHERE message_id='m1' AND status='pending'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM crm_header_queue q JOIN local_mail l ON l.id=q.local_id WHERE l.account='a' AND l.uid=1 AND q.status='pending'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn migration_18_to_19_rebuilds_search_rowid_tracking() {
         let path = temp_path("search-migrate");
         {
@@ -6138,7 +6277,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            19
+            20
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r

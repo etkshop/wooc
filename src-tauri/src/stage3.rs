@@ -973,7 +973,7 @@ const RULE_OPERATORS: [&str; 6] = [
     "ends_with",
 ];
 
-fn forbidden_rule_target(target: &str) -> bool {
+pub(super) fn forbidden_rule_target(target: &str) -> bool {
     let t = target.trim().to_lowercase();
     t.is_empty()
         || target.contains(['\0', '\r', '\n'])
@@ -2431,7 +2431,7 @@ mod tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                19
+                20
             );
             let account = r#"smtp:["smtp.example.test",465,"alex"]"#;
             let rows = list_signatures_in_db(&db, Some(account.into())).unwrap();

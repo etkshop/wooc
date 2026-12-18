@@ -869,4 +869,30 @@ mod tests {
             "ok"
         );
     }
+    #[test]
+    fn crm_links_and_history_survive_move_bind() {
+        let mut db = memory();
+        let mail = fixture(&db, 4);
+        let org = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
+            inn: "7707083893".into(), name: Some("ООО Ромашка".into()), ..Default::default()
+        }).unwrap();
+        db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'extraction')", params![mail, org.id]).unwrap();
+        enqueue(&mut db, mail, "Orders").unwrap();
+        db.execute("UPDATE move_jobs SET phase='dispatch',dest_validity=9,first_uid=55 WHERE mail_id=?1", [mail]).unwrap();
+        let job = next(&db).unwrap().unwrap();
+        bind(&mut db, &job, 9, 55).unwrap();
+        let (folder, validity, uid): (String, i64, i64) = db.query_row("SELECT folder,validity,uid FROM local_mail WHERE id=?1", [mail], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((folder.as_str(), validity, uid), ("Orders", 9, 55));
+        assert_eq!(db.query_row("SELECT organization_id FROM crm_local_organizations WHERE local_id=?1", [mail], |r| r.get::<_, i64>(0)).unwrap(), org.id);
+        let accounts = [MailPageAccount { host: "imap.example.test".into(), port: 993, login: "alex".into() }];
+        let page = crate::crm::entities::organization_history_page(&db, &accounts, org.id, None, 20).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].header.local_id, mail);
+        assert_eq!(page.items[0].header.folder, "Orders");
+        assert_eq!(page.items[0].header.validity, 9);
+        assert_eq!(page.items[0].header.uid, 55);
+        assert_eq!(page.items[0].header.account, ACCOUNT);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
 }
