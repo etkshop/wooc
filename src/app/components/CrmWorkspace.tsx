@@ -6,6 +6,7 @@ import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
 import type { Email } from "./EmailList";
+import type { HydratedMail } from "../mailHydration";
 
 type Tab = "orgs" | "contacts" | "review" | "dupes" | "rules";
 type Acc = { host: string; port: number; login: string };
@@ -619,9 +620,38 @@ function RulesTab({ onError }: { onError: (s: string) => void }) {
   </div>;
 }
 
+function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accounts: Acc[]; onClose: () => void; onOpen: () => void }) {
+  const [data, setData] = useState<HydratedMail | null>(null);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let active = true;
+    const owner = accounts.find(a => a.login === email.account);
+    if (!owner || !email.remote) { setLoading(false); return; }
+    void invoke<HydratedMail>("hydrate_mail", { ...owner, ...email.remote })
+      .then(result => { if (active) setData(result); })
+      .catch(() => {})
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [email, accounts]);
+  const body = data?.text || email.body || "";
+  return <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/20 p-4" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <section role="dialog" aria-modal="true" aria-label="Предпросмотр письма" onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }} className="flex max-h-[72vh] w-full max-w-[640px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--elevation)]">
+      <header className="flex shrink-0 items-start gap-3 border-b border-[var(--border)] p-3">
+        <div className="min-w-0 flex-1"><h3 className="break-words text-sm font-semibold">{email.subject || "(без темы)"}</h3><p className="mt-1 break-words text-xs text-[var(--muted)]">{email.sender} · {email.date}</p></div>
+        <button type="button" autoFocus aria-label="Закрыть предпросмотр" className={btn} onClick={onClose}><X size={16}/></button>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm" onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } }}>
+        {loading ? <p className="text-[var(--muted)]">Загрузка…</p> : <><div className="whitespace-pre-wrap break-words">{body || email.preview || "Текст недоступен локально. Откройте переписку для полного просмотра."}</div>{!body && email.preview && <p className="mt-2 text-xs text-[var(--muted)]">Показан только фрагмент письма.</p>}{!!(data?.attachments ?? email.attachments)?.length && <div className="mt-3 space-y-1 border-t border-[var(--border)] pt-2">{(data?.attachments ?? email.attachments).map((a,i) => <p key={i} className="break-words text-xs"><Paperclip size={12} className="mr-1 inline"/>{a.filename}</p>)}</div>}</>}
+      </div>
+      <footer className="flex shrink-0 justify-end gap-2 border-t border-[var(--border)] p-3"><button type="button" className={btn} onClick={onClose}>Закрыть</button><button type="button" className={primary} onClick={onOpen}><ExternalLink size={13}/>Перейти к переписке</button></footer>
+    </section>
+  </div>;
+}
+
 export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, accounts = [], convert, onSelectEmail, onClose }: { initialTab?: Tab; initialSelectionId?: number | null; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onClose: () => void }) {
   const dialogs = useDialogs();
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [previewMail, setPreviewMail] = useState<Email | null>(null);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [sort, setSort] = useState("name");
@@ -680,10 +710,10 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       setNewEmail(""); setNewContactName(""); await loadList(false); setSelectedContactId(created.id);
     } catch (e) { await dialogs.alert({ title: "Не удалось создать контакт", message: String(e), tone: "error" }); }
   }
-  const onSelectMail = useCallback((e: Email) => { onClose(); onSelectEmail?.(e); }, [onClose, onSelectEmail]);
+  const onSelectMail = useCallback((e: Email) => setPreviewMail(e), []);
 
   return <div role="dialog" aria-label="CRM" className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
-    <section className="flex h-[86vh] w-[min(1120px,96vw)] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--elevation)]">
+    <section className="relative flex h-[86vh] w-[min(1120px,96vw)] flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] shadow-[var(--elevation)]">
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border)] px-3">
         <Building2 size={16} className="text-[var(--accent)]" />
         <h2 className="text-sm font-semibold">CRM</h2>
@@ -703,18 +733,19 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "orgs" && (selectedOrgId ? <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} /> : <div className="min-h-0 flex-1 overflow-y-auto text-xs">
           <div className="flex items-center justify-between px-3 py-1.5 text-[10px] text-[var(--muted)]"><span>Всего: {orgTotal}</span>{loading && <span>Загрузка…</span>}</div>
-          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Организация</th><th>ИНН</th><th>Регион</th><th>Менеджер</th><th>Контакты</th><th>Письма</th></tr></thead><tbody>{orgs.map(o => <tr key={o.id} onClick={() => setSelectedOrgId(o.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{o.name || o.shortName || "Без названия"}{o.archivedAt ? " · архив" : ""}</td><td className="font-mono">{o.inn}</td><td>{[o.city, o.region].filter(Boolean).join(", ") || "—"}</td><td>{o.managerName || "—"}</td><td>{o.contactsCount ?? 0}</td><td>{o.messagesCount ?? 0}</td></tr>)}{!orgs.length && !loading && <tr><td colSpan={6} className="p-6 text-center text-[var(--muted)]">Организаций пока нет</td></tr>}</tbody></table>
+          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Организация</th><th className="px-2 py-1.5 whitespace-nowrap">ИНН</th><th className="px-2 py-1.5 whitespace-nowrap">Регион</th><th className="px-2 py-1.5 whitespace-nowrap">Менеджер</th><th className="px-2 py-1.5 whitespace-nowrap">Контакты</th><th className="px-2 py-1.5 whitespace-nowrap">Письма</th></tr></thead><tbody>{orgs.map(o => <tr key={o.id} onClick={() => setSelectedOrgId(o.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{o.shortName || o.name || "Без названия"}{o.archivedAt ? " · архив" : ""}</td><td className="px-2 py-2 font-mono whitespace-nowrap">{o.inn}</td><td className="px-2 py-2">{[...new Set([o.city, o.region].filter(Boolean))].join(", ") || "—"}</td><td className="px-2 py-2">{o.managerName || "—"}</td><td className="px-2 py-2">{o.contactsCount ?? 0}</td><td className="px-2 py-2">{o.messagesCount ?? 0}</td></tr>)}{!orgs.length && !loading && <tr><td colSpan={6} className="p-6 text-center text-[var(--muted)]">Организаций пока нет</td></tr>}</tbody></table>
           {orgNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
         </div>)}
         {tab === "contacts" && (selectedContactId ? <ContactDetailPanel id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); setSelectedOrgId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} /> : <div className="min-h-0 flex-1 overflow-y-auto text-xs">
           <div className="flex items-center justify-between px-3 py-1.5 text-[10px] text-[var(--muted)]"><span>Всего: {contactTotal}</span>{loading && <span>Загрузка…</span>}</div>
-          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Контакт</th><th>Email</th><th>Должность</th><th>Организация</th><th>Телефон</th></tr></thead><tbody>{contacts.map(c => <tr key={c.id} onClick={() => setSelectedContactId(c.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{c.name || [c.lastName, c.firstName].filter(Boolean).join(" ") || "—"}{c.archivedAt ? " · архив" : ""}</td><td>{c.email}</td><td>{c.position || "—"}</td><td>{c.organizationName || "—"}</td><td>{c.phone || "—"}</td></tr>)}{!contacts.length && !loading && <tr><td colSpan={5} className="p-6 text-center text-[var(--muted)]">Контактов пока нет</td></tr>}</tbody></table>
+          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Контакт</th><th className="px-2 py-1.5 whitespace-nowrap">Email</th><th className="px-2 py-1.5 whitespace-nowrap">Должность</th><th className="px-2 py-1.5 whitespace-nowrap">Организация</th><th className="px-2 py-1.5 whitespace-nowrap">Телефон</th></tr></thead><tbody>{contacts.map(c => <tr key={c.id} onClick={() => setSelectedContactId(c.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{c.name || [c.lastName, c.firstName].filter(Boolean).join(" ") || "—"}{c.archivedAt ? " · архив" : ""}</td><td className="px-2 py-2">{c.email}</td><td className="px-2 py-2">{c.position || "—"}</td><td className="px-2 py-2">{c.organizationName || "—"}</td><td className="px-2 py-2">{c.phone || "—"}</td></tr>)}{!contacts.length && !loading && <tr><td colSpan={5} className="p-6 text-center text-[var(--muted)]">Контактов пока нет</td></tr>}</tbody></table>
           {contactNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
         </div>)}
         {tab === "review" && <ReviewTab onError={setError} />}
         {tab === "dupes" && <DupesTab onError={setError} />}
         {tab === "rules" && <RulesTab onError={setError} />}
       </div>
+      {previewMail && <MailPreview email={previewMail} accounts={accounts} onClose={() => setPreviewMail(null)} onOpen={() => { onClose(); onSelectEmail?.(previewMail); }} />}
     </section>
   </div>;
 }
