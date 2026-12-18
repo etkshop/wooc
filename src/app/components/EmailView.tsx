@@ -317,7 +317,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
           <span>{folderDisplayName(e.remote?.folder ?? e.folder).split(/[/.]/).filter(Boolean).pop()}</span>
           {(count ? count > 0 : e.attachment) && <span className="flex items-center gap-1" title="Вложения"><Paperclip size={13} />{count || ""}</span>}
           {labelsFor.filter(l => !isUrgentLabel(l)).map(label => <span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: label.color }}>{label.name}</span>)}
-          <span className="ml-auto">{isExpanded ? "Свернуть" : "Раскрыть"}</span>
+          <span className="ml-auto" title={isExpanded ? "Свернуть" : "Раскрыть"}>{isExpanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</span>
         </span>
         {!isExpanded && <span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview || "Нет текстового превью"}</span>}
       </button>
@@ -605,7 +605,7 @@ function EmailViewImpl({
   const renderAttachments = () => {
     if (!email.attachments?.length) return null;
     return <section className={isCompact ? `${compactBodyPresent ? "mt-3" : "mt-0"} border-t border-[var(--border)] ${compactBodyPresent ? "pt-3" : "pt-0"}` : "mt-3 mb-2"}>
-      <div className={`${isCompact ? "mb-2" : "mb-3"} flex items-center justify-between gap-2`}><h2 className="text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2><button type="button" aria-pressed={documentsOnly} onClick={()=>setDocumentsOnly(v=>!v)} className="rounded border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]">{documentsOnly?"Вернуться к письму":"Документы"}</button></div>
+      {!isCompact && <div className="mb-3 flex items-center justify-between gap-2"><h2 className="text-sm font-medium text-[var(--text)]">Вложения ({email.attachments.length})</h2><button type="button" aria-pressed={documentsOnly} onClick={()=>setDocumentsOnly(v=>!v)} className="rounded border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]">{documentsOnly?"Вернуться к письму":"Документы"}</button></div>}
       {exportError && <p role="alert" className="mb-2 text-xs text-[var(--error)]">{exportError}</p>}
       <div className={`grid ${isCompact ? "gap-1.5" : "gap-2"}`}>
         {email.attachments.map(file => {
@@ -616,7 +616,7 @@ function EmailViewImpl({
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-[var(--surface)]"><Icon size={17} className={cls}/></span>
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm text-[var(--text)]"><button type="button" className="max-w-full truncate text-left hover:underline disabled:opacity-50" disabled={exporting!==null || (file.id===null && !file.section)} title={file.filename} onClick={()=>void exportFile(file,true)}>{file.filename}</button><span className={`ml-2 text-xs ${exportErrorKey===key?"text-[var(--error)]":"text-[var(--muted)]"}`}>{busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локально":"На сервере"}</span></p>
-              <p className="truncate text-xs text-[var(--muted)]">{formatSize(file.size)} · {file.mime_type}</p>
+              <p className="truncate text-xs text-[var(--muted)]">{formatSize(file.size)}{!isCompact && ` · ${file.mime_type}`}</p>
             </div>
             <button type="button" title="Предварительный просмотр" aria-label="Предварительный просмотр" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file,true)} className={iconButton+" disabled:opacity-50"}>{busy?<LoaderCircle size={17} className="animate-spin"/>:<Eye size={17}/>}</button>
             <button type="button" title={file.stored?"Сохранить вложение":"Скачать с сервера"} aria-label="Сохранить вложение" disabled={exporting!==null || (file.id===null && !file.section)} onClick={()=>void exportFile(file)} className={iconButton+" disabled:opacity-50"}><Download size={17}/></button>
@@ -635,9 +635,8 @@ function EmailViewImpl({
       return <>{mainSegments.filter(segment => segment.text.trim().length > 0).map((segment,index)=><div key={index} className="whitespace-pre-wrap">{segment.text.trim()}</div>)}</>;
     };
     return (
-      <div className="min-w-0 px-4 py-3 text-[15px] leading-7 text-[var(--text)]">
+      <div className="min-w-0 px-3 py-2 text-[15px] leading-6 text-[var(--text)]">
         {compactBodyPresent && <>
-          {email.html && hasAnyText && !showOriginal && <button type="button" className="mb-2 block text-xs text-[var(--accent)]" onClick={() => setTextMode(v => !v)}>{htmlVisible ? "Текст" : "HTML"}</button>}
           {email.html && htmlVisible ? (
             <iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={htmlSrcDoc} />
           ) : (
@@ -647,9 +646,20 @@ function EmailViewImpl({
           )}
         </>}
         {renderAttachments()}
-        {!showOriginal && (quoteSegments.length > 0 || signatureSegments.length > 0) && <div className="mt-2 space-y-1">
-          {quoteSegments.length > 0 && <div><button type="button" className="text-xs text-[var(--accent)]" onClick={toggleQuote}>{quoteVisible ? "Скрыть цитату" : "Показать цитату"}</button>{quoteVisible && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{quoteSegments.map(segment => segment.text).join("\n")}</div>}</div>}
-          {signatureSegments.length > 0 && <div><button type="button" className="text-xs text-[var(--accent)]" onClick={toggleSignature}>{signatureVisible ? "Скрыть подпись" : "Показать подпись"}</button>{signatureVisible && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{signatureSegments.map(segment => segment.text).join("\n")}</div>}</div>}
+        {!showOriginal && (quoteSegments.length > 0 || signatureSegments.length > 0 || (email.html && hasAnyText) || !!email.attachments?.length) && <div className="mt-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
+            {quoteSegments.length > 0 && <button type="button" aria-expanded={quoteVisible} className="inline-flex items-center gap-1 hover:text-[var(--text)]" onClick={toggleQuote}>{quoteVisible?<ChevronUp size={12}/>:<ChevronDown size={12}/>}Цитата</button>}
+            {signatureSegments.length > 0 && <button type="button" aria-expanded={signatureVisible} className="inline-flex items-center gap-1 hover:text-[var(--text)]" onClick={toggleSignature}>{signatureVisible?<ChevronUp size={12}/>:<ChevronDown size={12}/>}Подпись</button>}
+            {(email.html && hasAnyText || !!email.attachments?.length) && <details className="relative ml-auto">
+              <summary className="cursor-pointer list-none rounded px-2 py-0.5 hover:bg-[var(--hover)]" aria-label="Дополнительные параметры отображения"><MoreHorizontal size={16}/></summary>
+              <div className="absolute right-0 bottom-full z-20 mb-1 w-40 rounded-md border border-[var(--border)] bg-[var(--list)] p-1 shadow-[var(--elevation)]">
+                {email.html && hasAnyText && <button type="button" className={menuItemClass} onClick={event=>{event.currentTarget.closest("details")?.removeAttribute("open");setTextMode(v=>!v);}}>{htmlVisible?"Текстовая версия":"HTML-версия"}</button>}
+                {!!email.attachments?.length && <button type="button" className={menuItemClass} onClick={event=>{event.currentTarget.closest("details")?.removeAttribute("open");setDocumentsOnly(true);}}>Документы</button>}
+              </div>
+            </details>}
+          </div>
+          {quoteVisible && quoteSegments.length > 0 && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{quoteSegments.map(segment=>segment.text).join("\n")}</div>}
+          {signatureVisible && signatureSegments.length > 0 && <div className="mt-1 whitespace-pre-wrap border-l border-[var(--border)] pl-3 text-[var(--muted)]">{signatureSegments.map(segment=>segment.text).join("\n")}</div>}
         </div>}
       </div>
     );
