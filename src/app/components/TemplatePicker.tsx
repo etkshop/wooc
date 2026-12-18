@@ -11,6 +11,7 @@ interface Props {
   vars: Record<string, string | undefined>;
   disabled?: boolean;
   compact?: boolean;
+  iconOnly?: boolean;
   onManage?: () => void;
 }
 
@@ -21,7 +22,7 @@ export function renderTemplate(template: MailTemplate, vars: Record<string, stri
   return { html, text, subject };
 }
 
-export default function TemplatePicker({ templates, onInsert, vars, disabled, compact, onManage }: Props) {
+export default function TemplatePicker({ templates, onInsert, vars, disabled, compact, iconOnly, onManage }: Props) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -52,9 +53,9 @@ export default function TemplatePicker({ templates, onInsert, vars, disabled, co
   }
   return (
     <div ref={rootRef} className="relative inline-block">
-      <button type="button" disabled={disabled} onClick={() => setOpen(v => !v)} className={`flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${compact ? "h-7" : ""}`} title="Вставить шаблон или быстрый ответ">
-        {compact ? <Zap size={13} /> : <FileText size={13} />}
-        Шаблоны
+      <button type="button" disabled={disabled} onClick={() => setOpen(v => !v)} aria-label="Вставить шаблон или быстрый ответ" aria-expanded={open} className={`flex items-center justify-center rounded text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40 ${iconOnly ? "h-8 w-8" : `gap-1 border border-[var(--border)] px-2 py-1 ${compact ? "h-7" : ""}`}`} title="Вставить шаблон или быстрый ответ">
+        {compact ? <Zap size={iconOnly ? 17 : 13} /> : <FileText size={13} />}
+        {!iconOnly && "Шаблоны"}
       </button>
       {open && (
         <div className="absolute left-0 top-full z-50 mt-1 w-[360px] max-w-[80vw] rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 shadow-2xl">
