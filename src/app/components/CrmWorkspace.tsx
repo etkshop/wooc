@@ -111,7 +111,7 @@ function DaDataBox({ org, onApplied, onError }: { org: OrgDetail; onApplied: (d:
   const [fields, setFields] = useState<string[]>(["name", "kpp", "legalAddress", "region"]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
-  const fieldLabels: [string, keyof DadataSuggestion][] = [["Наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "address"], ["Регион", "region"]];
+  const fieldLabels: [string, keyof DadataSuggestion][] = [["Краткое название", "shortName"], ["Полное наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "address"], ["Регион", "region"]];
   const fieldKey: Record<string, keyof DadataSuggestion> = { name: "name", kpp: "kpp", legalAddress: "address", region: "region" };
   async function search() {
     if (query.trim().length < 2) return;
@@ -241,13 +241,13 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     try { await invoke("crm_archive_organization", { id: detail!.id, archived }); await load(); onChanged(); }
     catch (e) { onError(String(e)); }
   }
-  const display = detail.name || detail.shortName || `ИНН ${detail.inn}`;
+  const display = detail.shortName || detail.name?.replace(/^общество с ограниченной ответственностью\s+/i, "ООО ") || `ИНН ${detail.inn}`;
   const tabs: [typeof sub, string][] = [["card", "Карточка"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"]];
-  const editFields: [string, "inn" | "name" | "kpp" | "legalAddress" | "actualAddress" | "region"][] = [["ИНН", "inn"], ["Наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"]];
+  const editFields: [string, "inn" | "name" | "shortName" | "kpp" | "legalAddress" | "actualAddress" | "region"][] = [["ИНН", "inn"], ["Наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"]];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
       <button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />К списку</button>
-      <div className="min-w-0 flex-1"><div className="truncate text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">ИНН {detail.inn}{detail.kpp ? ` · КПП ${detail.kpp}` : ""}{detail.archivedAt ? " · в архиве" : ""}</div></div>
+      <div className="min-w-0 flex-1"><div className="truncate text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.manager?.name, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
       <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
     </div>
@@ -270,13 +270,11 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
         <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
       </div> : <div className="space-y-3">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div><div className="text-[11px] text-[var(--muted)]">Наименование</div><div className="mt-1 font-medium break-words">{detail.name || detail.shortName || "—"}</div></div>
-          <div><div className="text-[11px] text-[var(--muted)]">Ответственный менеджер</div><select aria-label="Ответственный менеджер" className={`${fld} mt-1 w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Ответственный менеджер</div><select aria-label="Ответственный менеджер" className={`${fld} mt-1 max-w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
           <div><div className="text-[11px] text-[var(--muted)]">ИНН</div><div className="mt-1 flex items-center gap-1 font-mono">{detail.inn}<CopyBtn value={detail.inn} label="ИНН" /></div></div>
           <div><div className="text-[11px] text-[var(--muted)]">КПП</div><div className="mt-1 font-mono">{detail.kpp || "—"}</div></div>
           <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress || "—"}</div></div>
-          <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress || "—"}</div></div>
-          <div><div className="text-[11px] text-[var(--muted)]">Регион</div><div className="mt-1">{detail.region || "—"}</div></div>
+          {detail.actualAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
         </div>
       </div>)}
     </div>
@@ -651,6 +649,7 @@ function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accou
 export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, accounts = [], convert, onSelectEmail, onClose }: { initialTab?: Tab; initialSelectionId?: number | null; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onClose: () => void }) {
   const dialogs = useDialogs();
   const [tab, setTab] = useState<Tab>(initialTab);
+  const [creating, setCreating] = useState(false);
   const [previewMail, setPreviewMail] = useState<Email | null>(null);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -700,14 +699,14 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
     if (!newInn.trim()) return;
     try {
       const created = await invoke<{ id: number }>("crm_create_organization", { input: { inn: newInn.trim(), name: newOrgName.trim() || null } });
-      setNewInn(""); setNewOrgName(""); await loadList(false); setSelectedOrgId(created.id);
+      setNewInn(""); setNewOrgName(""); setCreating(false); await loadList(false); setSelectedOrgId(created.id);
     } catch (e) { await dialogs.alert({ title: "Не удалось создать организацию", message: String(e), tone: "error" }); }
   }
   async function createContact() {
     if (!newEmail.trim()) return;
     try {
       const created = await invoke<{ id: number }>("crm_create_contact", { input: { emails: [newEmail.trim()], name: newContactName.trim() || null } });
-      setNewEmail(""); setNewContactName(""); await loadList(false); setSelectedContactId(created.id);
+      setNewEmail(""); setNewContactName(""); setCreating(false); await loadList(false); setSelectedContactId(created.id);
     } catch (e) { await dialogs.alert({ title: "Не удалось создать контакт", message: String(e), tone: "error" }); }
   }
   const onSelectMail = useCallback((e: Email) => setPreviewMail(e), []);
@@ -721,19 +720,20 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         <button title="Закрыть" aria-label="Закрыть" onClick={onClose} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><X size={16} /></button>
       </header>
       <nav role="tablist" aria-label="Разделы CRM" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
-        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact], ["review", "Проверка", ListChecks], ["dupes", "Дубли", GitMerge], ["rules", "Правила", Settings2]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setQuery(""); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact], ["review", "Проверка", ListChecks], ["dupes", "Дубли", GitMerge], ["rules", "Правила", Settings2]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); setQuery(""); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </nav>
       {(tab === "orgs" || tab === "contacts") && <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] p-2">
         <input aria-label="Поиск" placeholder="Название, ИНН, email, телефон, город…" value={query} onChange={e => setQuery(e.target.value)} className={`${fld} min-w-44 flex-1`} />
         <select aria-label="Сортировка" className={fld} value={sort} onChange={e => setSort(e.target.value)}>{[["name", "По названию"], ["updated", "По изменению"], ["interaction", "По активности"], ["messages", "По письмам"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
         <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />Архив</label>
-        {tab === "orgs" ? <><input aria-label="ИНН" inputMode="numeric" placeholder="ИНН" value={newInn} onChange={e => setNewInn(e.target.value.replace(/\D/g, "").slice(0, 12))} className={`${fld} w-28`} /><input aria-label="Название организации" placeholder="Название" value={newOrgName} onChange={e => setNewOrgName(e.target.value)} className={`${fld} w-36`} /><button title="Создать организацию" aria-label="Создать организацию" className={btn} onClick={() => void createOrg()} disabled={![10, 12].includes(newInn.length)}><Plus size={13} /></button></> : <><input aria-label="Email контакта" placeholder="Email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className={`${fld} w-44`} /><input aria-label="Имя контакта" placeholder="Имя" value={newContactName} onChange={e => setNewContactName(e.target.value)} className={`${fld} w-32`} /><button title="Создать контакт" aria-label="Создать контакт" className={btn} onClick={() => void createContact()} disabled={!newEmail.includes("@")}><Plus size={13} /></button></>}
+        <button type="button" className={btn} onClick={() => setCreating(v => !v)}><Plus size={13}/>{creating ? "Отмена" : "Добавить"}</button>
+        {creating && (tab === "orgs" ? <><input aria-label="ИНН" inputMode="numeric" placeholder="ИНН" value={newInn} onChange={e => setNewInn(e.target.value.replace(/\D/g, "").slice(0, 12))} className={`${fld} w-28`} /><input aria-label="Название организации" placeholder="Название" value={newOrgName} onChange={e => setNewOrgName(e.target.value)} className={`${fld} w-36`} /><button title="Создать организацию" aria-label="Создать организацию" className={btn} onClick={() => void createOrg()} disabled={![10, 12].includes(newInn.length)}><Plus size={13} /></button></> : <><input aria-label="Email контакта" placeholder="Email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className={`${fld} w-44`} /><input aria-label="Имя контакта" placeholder="Имя" value={newContactName} onChange={e => setNewContactName(e.target.value)} className={`${fld} w-32`} /><button title="Создать контакт" aria-label="Создать контакт" className={btn} onClick={() => void createContact()} disabled={!newEmail.includes("@")}><Plus size={13} /></button></>)}
       </div>}
       {error && <ErrorLine error={error} />}
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "orgs" && (selectedOrgId ? <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} /> : <div className="min-h-0 flex-1 overflow-y-auto text-xs">
           <div className="flex items-center justify-between px-3 py-1.5 text-[10px] text-[var(--muted)]"><span>Всего: {orgTotal}</span>{loading && <span>Загрузка…</span>}</div>
-          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Организация</th><th className="px-2 py-1.5 whitespace-nowrap">ИНН</th><th className="px-2 py-1.5 whitespace-nowrap">Регион</th><th className="px-2 py-1.5 whitespace-nowrap">Менеджер</th><th className="px-2 py-1.5 whitespace-nowrap">Контакты</th><th className="px-2 py-1.5 whitespace-nowrap">Письма</th></tr></thead><tbody>{orgs.map(o => <tr key={o.id} onClick={() => setSelectedOrgId(o.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{o.shortName || o.name || "Без названия"}{o.archivedAt ? " · архив" : ""}</td><td className="px-2 py-2 font-mono whitespace-nowrap">{o.inn}</td><td className="px-2 py-2">{[...new Set([o.city, o.region].filter(Boolean))].join(", ") || "—"}</td><td className="px-2 py-2">{o.managerName || "—"}</td><td className="px-2 py-2">{o.contactsCount ?? 0}</td><td className="px-2 py-2">{o.messagesCount ?? 0}</td></tr>)}{!orgs.length && !loading && <tr><td colSpan={6} className="p-6 text-center text-[var(--muted)]">Организаций пока нет</td></tr>}</tbody></table>
+          <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Организация</th><th className="px-2 py-1.5 whitespace-nowrap">ИНН</th><th className="px-2 py-1.5 whitespace-nowrap">Регион</th><th className="px-2 py-1.5 whitespace-nowrap">Менеджер</th><th className="px-2 py-1.5 whitespace-nowrap">Контакты</th><th className="px-2 py-1.5 whitespace-nowrap">Письма</th></tr></thead><tbody>{orgs.map(o => <tr key={o.id} onClick={() => setSelectedOrgId(o.id)} className="cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)]"><td className="px-3 py-2 font-medium">{o.shortName || o.name?.replace(/^общество с ограниченной ответственностью\s+/i, "ООО ") || "Без названия"}{o.archivedAt ? " · архив" : ""}</td><td className="px-2 py-2 font-mono whitespace-nowrap">{o.inn}</td><td className="px-2 py-2">{[...new Set([o.city, o.region].filter(Boolean))].join(", ") || "—"}</td><td className="px-2 py-2">{o.managerName || "—"}</td><td className="px-2 py-2">{o.contactsCount ?? 0}</td><td className="px-2 py-2">{o.messagesCount ?? 0}</td></tr>)}{!orgs.length && !loading && <tr><td colSpan={6} className="p-6 text-center text-[var(--muted)]">Организаций пока нет</td></tr>}</tbody></table>
           {orgNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
         </div>)}
         {tab === "contacts" && (selectedContactId ? <ContactDetailPanel id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); setSelectedOrgId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} /> : <div className="min-h-0 flex-1 overflow-y-auto text-xs">
