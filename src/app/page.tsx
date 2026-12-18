@@ -1455,9 +1455,10 @@ export default function MailPage() {
     setComposeOpen(true);
   },[selectedEmail]);
   const handleContactSelect=useCallback((email:Email)=>{
-    if(email.id!==0){handleSelect(email);return;}
-    const entry={...email,id:--nextId.current};
-    setEmails(old=>[...old,entry]);
+    const existing=emailsRef.current.find(e=> (email.id!==0&&e.id===email.id) || (email.remote&&e.account===email.account&&e.remote?.folder===email.remote.folder&&e.remote.validity===email.remote.validity&&e.remote.uid===email.remote.uid));
+    if(existing){handleSelect(existing);return;}
+    const entry=email.id!==0?email:{...email,id:--nextId.current};
+    setEmails(old=>old.some(e=>e.id===entry.id)?old:[...old,entry]);
     handleSelect(entry);
   },[handleSelect]);
   const openRulesSettings=useCallback(()=>openSettings("rules"),[openSettings]);
