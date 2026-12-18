@@ -30,11 +30,47 @@ import {
 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
-import { useState, useEffect, useSyncExternalStore, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Email } from "./EmailList";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import { folderDisplayName } from "./folderNames";
-import { COMPACT_HTML_CSP, compactMailStyle } from "./compactMail";
+import { compactMailDocument } from "./compactMail";
+
+const EMPTY_LABELS: Label[] = [];
+
+function threadIds(e: Email): string[] {
+  return [e.messageId, e.inReplyTo, e.references].flatMap(value => {
+    const raw = (value ?? "").trim();
+    const bracketed = Array.from(raw.matchAll(/<([^<>\s]+)>/g), m => m[1]);
+    return bracketed.length ? bracketed : raw.split(/\s+/).filter(v => /^[^<>\s@]+@[^<>\s@]+$/.test(v));
+  });
+}
+
+function buildThread(email: Email | null, resolvedThread: Email[] | undefined, allEmails: Email[]): Email[] {
+  if (!email) return [];
+  const candidates = (resolvedThread ?? allEmails).filter(e => e.account === email.account && e.id !== email.id);
+  candidates.push(email);
+  const byKey = new Map<string, Email[]>();
+  for (const e of candidates) for (const key of new Set(threadIds(e))) {
+    const bucket = byKey.get(key) ?? [];
+    bucket.push(e);
+    byKey.set(key, bucket);
+  }
+  const members = new Map<number, Email>([[email.id, email]]);
+  const queue = [email];
+  const visited = new Set<string>();
+  for (let i = 0; i < queue.length; i++) for (const key of threadIds(queue[i])) {
+    if (visited.has(key)) continue;
+    visited.add(key);
+    for (const e of byKey.get(key) ?? []) if (!members.has(e.id)) { members.set(e.id, e); queue.push(e); }
+  }
+  const unique = new Map<string, Email>();
+  for (const e of members.values()) {
+    const key = e.messageId?.trim().replace(/^<|>$/g, "") || `local:${e.id}`;
+    if (!unique.has(key) || e.id === email.id) unique.set(key, e);
+  }
+  return [...unique.values()].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0) || a.id - b.id);
+}
 
 interface EmailViewProps {
   onContact?:()=>void;
@@ -202,7 +238,100 @@ function MessageMenu({
   );
 }
 
-export default function EmailView({
+const EmailView = memo(EmailViewImpl);
+
+interface ThreadMessageCardProps {
+  email: Email;
+  isCurrent: boolean;
+  expanded: boolean;
+  menuOpen: boolean;
+  labels: Label[];
+  mailLabels: Label[];
+  folders: RemoteFolder[];
+  showQuote: boolean;
+  showSignature: boolean;
+  showOriginal: boolean;
+  onToggle: (email: Email) => void;
+  onOpenMenu: (event: React.MouseEvent<HTMLButtonElement>, emailId: number) => void;
+  onToggleQuote: (emailId: number) => void;
+  onToggleSignature: (emailId: number) => void;
+  onLoad?: (email: Email) => void;
+  onExportRemote: (email: Email, section: string, preview?: boolean) => Promise<boolean>;
+  onStar: (id: number) => void;
+  onUnread: (id: number) => void;
+  onRead?: (id: number) => void;
+  onUrgent?: (email: Email) => void;
+  onMove: (id: number, folder: Folder) => void;
+  onReply: (email: Email, mode: "reply" | "all" | "forward") => void;
+  onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
+  onOpenRules?: () => void;
+}
+
+const ThreadMessageCard = memo(function ThreadMessageCard({
+  email: e,
+  isCurrent,
+  expanded: isExpanded,
+  menuOpen,
+  labels,
+  mailLabels: labelsFor,
+  folders,
+  showQuote,
+  showSignature,
+  showOriginal,
+  onToggle,
+  onOpenMenu,
+  onToggleQuote,
+  onToggleSignature,
+  onLoad,
+  onExportRemote,
+  onStar,
+  onUnread,
+  onRead,
+  onUrgent,
+  onMove,
+  onReply,
+  onToggleLabel,
+  onOpenRules,
+}: ThreadMessageCardProps) {
+  const outgoing = folders.some(f => f.account === e.account && f.name === e.remote?.folder && f.attributes.some(a => /sent/i.test(a))) || e.address.trim().toLowerCase() === e.account?.trim().toLowerCase();
+  const isSpam = folders.some(f => f.account === e.account && f.name === e.remote?.folder && f.attributes.some(a => /junk/i.test(a)));
+  const count = e.attachments?.length;
+  const urgent = labelsFor.some(isUrgentLabel);
+  const toggleThis = useCallback(() => onToggle(e), [onToggle, e]);
+  const toggleThisQuote = useCallback(() => onToggleQuote(e.id), [onToggleQuote, e.id]);
+  const toggleThisSignature = useCallback(() => onToggleSignature(e.id), [onToggleSignature, e.id]);
+  const iconButton = "rounded-lg p-2 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]";
+  return <article id={`thread-message-${e.id}`} className={`mb-3 min-w-0 rounded-xl border ${outgoing ? "ml-[clamp(12px,6%,56px)] rounded-tr-sm border-r-[3px] border-r-[var(--dialog-selected)] bg-[var(--dialog-outgoing)]" : "mr-[clamp(12px,6%,56px)] rounded-tl-sm border-l-[3px] border-l-[var(--dialog-selected)] bg-[var(--dialog-incoming)]"} ${isCurrent ? "border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40" : "border-y-[var(--border)] " + (outgoing ? "border-l-[var(--border)]" : "border-r-[var(--border)]")}`}>
+    <div className="flex items-start gap-2 px-3 py-2">
+      <button type="button" className="flex min-w-0 flex-1 flex-col gap-1 text-left" onClick={toggleThis} aria-expanded={isExpanded}>
+        <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className={`shrink-0 text-xs ${outgoing ? "text-[var(--muted)]" : "text-[var(--text)]"}`}>{outgoing ? "↗ Исходящее" : "↙ Входящее"}</span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{ backgroundColor: e.color }}>{e.avatar}</span>
+            <span className="truncate font-medium">{e.sender}</span>
+            {urgent && <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: "var(--error)" }}>Срочно</span>}
+          </span>
+          <span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span>
+        </span>
+        <span className="flex w-full flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+          <span>{folderDisplayName(e.remote?.folder ?? e.folder).split(/[/.]/).filter(Boolean).pop()}</span>
+          {(count ? count > 0 : e.attachment) && <span className="flex items-center gap-1" title="Вложения"><Paperclip size={13} />{count || ""}</span>}
+          {labelsFor.filter(l => !isUrgentLabel(l)).map(label => <span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: label.color }}>{label.name}</span>)}
+          <span className="ml-auto">{isExpanded ? "Свернуть" : "Раскрыть"}</span>
+        </span>
+        {!isExpanded && <span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview || "Нет текстового превью"}</span>}
+      </button>
+      <div className="relative shrink-0" data-mail-menu>
+        <button type="button" aria-label="Действия с письмом" title="Действия с письмом" aria-haspopup="menu" aria-expanded={menuOpen} className={iconButton + " !p-1.5"} onClick={event => onOpenMenu(event, e.id)}><MoreHorizontal size={18} /></button>
+      </div>
+    </div>
+    {isExpanded && <div className="border-t border-[var(--border)]">
+      <EmailView compact email={e} onClose={toggleThis} isSpam={isSpam} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} labels={labels} mailLabels={labelsFor} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules} showQuote={showQuote} showSignature={showSignature} onToggleQuote={toggleThisQuote} onToggleSignature={toggleThisSignature} showOriginal={showOriginal} />
+    </div>}
+  </article>;
+});
+
+function EmailViewImpl({
   email,onContact,
   compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
   onClose,
@@ -264,8 +393,10 @@ export default function EmailView({
   useEffect(()=>setLocalShowSignature(false),[email?.id]);
   const quoteVisible = controlledShowQuote ?? localShowQuote;
   const signatureVisible = controlledShowSignature ?? localShowSignature;
-  const toggleQuote = onToggleQuote ?? (() => setLocalShowQuote(value => !value));
-  const toggleSignature = onToggleSignature ?? (() => setLocalShowSignature(value => !value));
+  const toggleLocalQuote = useCallback(() => setLocalShowQuote(value => !value), []);
+  const toggleLocalSignature = useCallback(() => setLocalShowSignature(value => !value), []);
+  const toggleQuote = onToggleQuote ?? toggleLocalQuote;
+  const toggleSignature = onToggleSignature ?? toggleLocalSignature;
   const [menu,setMenu] = useState<{emailId:number;x:number;y:number}|null>(null);
   const [threadMenu,setThreadMenu] = useState<{x:number;y:number}|null>(null);
   const [showQuotes,setShowQuotes] = useState<Set<number>>(new Set());
@@ -326,6 +457,43 @@ export default function EmailView({
   useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
   useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id,mode]);
+  const expandedRef=useRef(expanded);
+  expandedRef.current=expanded;
+  const thread=useMemo(()=>buildThread(email,resolvedThread,allEmails),[email,resolvedThread,allEmails]);
+  const hideCompactQuotes=compact&&!showOriginal&&!quoteVisible;
+  const hideCompactSignatures=compact&&!showOriginal&&!signatureVisible;
+  const htmlDocument=useMemo(()=>email?.html?compactMailDocument(email.html,light,hideCompactQuotes,hideCompactSignatures):"",[email?.html,light,hideCompactQuotes,hideCompactSignatures]);
+  const mailHtmlDocument=useMemo(()=>email?.html?compactMailDocument(email.html,light,false,false):"",[email?.html,light]);
+  const toggleMessage=useCallback((target:Email)=>{
+    const opening=!expandedRef.current.has(target.id);
+    setExpanded(old=>{
+      const next=new Set(old);
+      if(opening)next.add(target.id);else next.delete(target.id);
+      return next;
+    });
+    if(opening)onLoad?.(target);
+  },[onLoad]);
+  const openMenu=useCallback((event:React.MouseEvent<HTMLButtonElement>,emailId:number)=>{
+    event.stopPropagation();
+    const rect=event.currentTarget.getBoundingClientRect();
+    setThreadMenu(null);
+    setMenu({emailId,x:rect.right-268,y:rect.bottom+4});
+  },[]);
+  const toggleQuoteFor=useCallback((emailId:number)=>{
+    setShowQuotes(old=>{const next=new Set(old);if(next.has(emailId))next.delete(emailId);else next.add(emailId);return next;});
+  },[]);
+  const toggleSignatureFor=useCallback((emailId:number)=>{
+    setShowSignatures(old=>{const next=new Set(old);if(next.has(emailId))next.delete(emailId);else next.add(emailId);return next;});
+  },[]);
+  const toggleOriginal=useCallback((emailId:number)=>{
+    setShowOriginals(old=>{const next=new Set(old);if(next.has(emailId))next.delete(emailId);else next.add(emailId);return next;});
+    setExpanded(old=>new Set(old).add(emailId));
+  },[]);
+  const openThreadMenu=useCallback((event:React.MouseEvent<HTMLButtonElement>)=>{
+    const rect=event.currentTarget.getBoundingClientRect();
+    setMenu(null);
+    setThreadMenu({x:rect.right-220,y:rect.bottom+4});
+  },[]);
   useEffect(()=>{
     if(mode!=="dialog"||!email)return;
     const frame=requestAnimationFrame(()=>document.getElementById(`thread-message-${email.id}`)?.scrollIntoView({block:"nearest"}));
@@ -359,31 +527,6 @@ export default function EmailView({
     </section>;
   }
   if(email && mode==="dialog"){
-    const ids=(e:Email)=>[e.messageId,e.inReplyTo,e.references].flatMap(value=>{
-      const raw=(value??"").trim();
-      const bracketed=Array.from(raw.matchAll(/<([^<>\s]+)>/g),m=>m[1]);
-      return bracketed.length?bracketed:raw.split(/\s+/).filter(v=>/^[^<>\s@]+@[^<>\s@]+$/.test(v));
-    });
-    const candidates=(resolvedThread??allEmails).filter(e=>e.account===email.account&&e.id!==email.id);
-    candidates.push(email);
-    const byKey=new Map<string,Email[]>();
-    for(const e of candidates)for(const key of new Set(ids(e))){
-      const bucket=byKey.get(key)??[];bucket.push(e);byKey.set(key,bucket);
-    }
-    const members=new Map<number,Email>([[email.id,email]]);
-    const queue=[email], visited=new Set<string>();
-    for(let i=0;i<queue.length;i++)for(const key of ids(queue[i])){
-      if(visited.has(key))continue;
-      visited.add(key);
-      for(const e of byKey.get(key)??[])if(!members.has(e.id)){members.set(e.id,e);queue.push(e);}
-    }
-    const unique=new Map<string,Email>();
-    for(const e of members.values()){
-      const key=e.messageId?.trim().replace(/^<|>$/g,"")||`local:${e.id}`;
-      if(!unique.has(key)||e.id===email.id)unique.set(key,e);
-    }
-    const thread=[...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
-    const toggle=(e:Email)=>{const next=new Set(expanded);if(next.has(e.id))next.delete(e.id);else{next.add(e.id);onLoad?.(e);}setExpanded(next);};
     const activeIndex = thread.findIndex(e => expanded.has(e.id));
     const currentIndex = activeIndex >= 0 ? activeIndex : thread.findIndex(e => e.id === email.id);
     const goTo = (index:number) => {
@@ -393,28 +536,13 @@ export default function EmailView({
       onLoad?.(target);
       requestAnimationFrame(() => document.getElementById(`thread-message-${target.id}`)?.scrollIntoView({ block: "start" }));
     };
-    const openMenu = (event:React.MouseEvent<HTMLButtonElement>, emailId:number) => {
-      event.stopPropagation();
-      const rect = event.currentTarget.getBoundingClientRect();
-      setThreadMenu(null);
-      setMenu({ emailId, x: rect.right - 268, y: rect.bottom + 4 });
-    };
     const toggleReveal = (emailId:number) => {
       const has = showQuotes.has(emailId) || showSignatures.has(emailId);
       setShowQuotes(old => { const next = new Set(old); if (has) next.delete(emailId); else next.add(emailId); return next; });
       setShowSignatures(old => { const next = new Set(old); if (has) next.delete(emailId); else next.add(emailId); return next; });
     };
-    const toggleOriginal = (emailId:number) => {
-      setShowOriginals(old => { const next = new Set(old); if (next.has(emailId)) next.delete(emailId); else next.add(emailId); return next; });
-      setExpanded(old => new Set(old).add(emailId));
-    };
-    const openThreadMenu = (event:React.MouseEvent<HTMLButtonElement>) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      setMenu(null);
-      setThreadMenu({ x: rect.right - 220, y: rect.bottom + 4 });
-    };
     const menuEmail = menu ? thread.find(e => e.id === menu.emailId) ?? (email.id === menu.emailId ? email : null) : null;
-    const menuLabelsFor = menuEmail ? (menuEmail.id === email.id ? mailLabels : allMailLabels[menuEmail.id] ?? []) : [];
+    const menuLabelsFor = menuEmail ? (menuEmail.id === email.id ? mailLabels : allMailLabels[menuEmail.id] ?? EMPTY_LABELS) : EMPTY_LABELS;
     return <section className="relative flex h-full min-w-0 flex-col bg-[var(--background)]">
       <header className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] px-3 py-2 text-xs">
         {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
@@ -427,48 +555,16 @@ export default function EmailView({
         <div className="relative" data-thread-menu>
           <button type="button" className={iconButton} title="Действия разговора" aria-label="Действия разговора" aria-haspopup="menu" aria-expanded={!!threadMenu} onClick={openThreadMenu}><MoreHorizontal size={18}/></button>
           {threadMenu&&<div role="menu" className="fixed z-50 w-52 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]" style={{left:Math.max(8,Math.min(threadMenu.x,window.innerWidth-220)),top:Math.max(8,Math.min(threadMenu.y,window.innerHeight-130))}}>
-            <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!expanded.has(e.id))onLoad?.(e);});}}>Раскрыть все</button>
+            <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);const was=expandedRef.current;setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!was.has(e.id))onLoad?.(e);});}}>Раскрыть все</button>
             <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set());}}>Свернуть все</button>
           </div>}
         </div>
         <button type="button" aria-label="Закрыть письмо" title="Закрыть письмо" className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button>
       </header>
       <h1 className="shrink-0 border-b border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--text)]" title={email.subject}>{email.subject}</h1>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>{
-        const outgoing=folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)))||e.address.trim().toLowerCase()===e.account?.trim().toLowerCase();
-        const count=e.attachments?.length;
-        const labelsFor = e.id === email.id ? mailLabels : allMailLabels[e.id] ?? [];
-        const isExpanded = expanded.has(e.id);
-        const urgent = labelsFor.some(isUrgentLabel);
-        return <article id={`thread-message-${e.id}`} key={e.id} className={`mb-3 min-w-0 rounded-xl border ${outgoing?"ml-[clamp(12px,6%,56px)] rounded-tr-sm border-r-[3px] border-r-[var(--dialog-selected)] bg-[var(--dialog-outgoing)]":"mr-[clamp(12px,6%,56px)] rounded-tl-sm border-l-[3px] border-l-[var(--dialog-selected)] bg-[var(--dialog-incoming)]"} ${e.id===email.id?"border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40":"border-y-[var(--border)] "+(outgoing?"border-l-[var(--border)]":"border-r-[var(--border)]")}`}>
-          <div className="flex items-start gap-2 px-3 py-2">
-            <button type="button" className="flex min-w-0 flex-1 flex-col gap-1 text-left" onClick={()=>toggle(e)} aria-expanded={isExpanded}>
-              <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className={`shrink-0 text-xs ${outgoing?"text-[var(--muted)]":"text-[var(--text)]"}`}>{outgoing?"↗ Исходящее":"↙ Входящее"}</span>
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{backgroundColor:e.color}}>{e.avatar}</span>
-                  <span className="truncate font-medium">{e.sender}</span>
-                  {urgent&&<span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{background:"var(--error)"}}>Срочно</span>}
-                </span>
-                <span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span>
-              </span>
-              <span className="flex w-full flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
-                <span>{folderDisplayName(e.remote?.folder??e.folder).split(/[/.]/).filter(Boolean).pop()}</span>
-                {(count?count>0:e.attachment)&&<span className="flex items-center gap-1" title="Вложения"><Paperclip size={13}/>{count||""}</span>}
-                {labelsFor.filter(l=>!isUrgentLabel(l)).map(label=><span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{background:label.color}}>{label.name}</span>)}
-                <span className="ml-auto">{isExpanded?"Свернуть":"Раскрыть"}</span>
-              </span>
-              {!isExpanded&&<span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview||"Нет текстового превью"}</span>}
-            </button>
-            <div className="relative shrink-0" data-mail-menu>
-              <button type="button" aria-label="Действия с письмом" title="Действия с письмом" aria-haspopup="menu" aria-expanded={menu?.emailId===e.id} className={iconButton+" !p-1.5"} onClick={event=>openMenu(event,e.id)}><MoreHorizontal size={18}/></button>
-            </div>
-          </div>
-          {isExpanded&&<div className="border-t border-[var(--border)]">
-            <EmailView compact email={e} onClose={()=>toggle(e)} isSpam={folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} labels={labels} mailLabels={labelsFor} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} onToggleQuote={()=>setShowQuotes(old=>{const next=new Set(old);if(next.has(e.id))next.delete(e.id);else next.add(e.id);return next;})} onToggleSignature={()=>setShowSignatures(old=>{const next=new Set(old);if(next.has(e.id))next.delete(e.id);else next.add(e.id);return next;})} showOriginal={showOriginals.has(e.id)}/>
-          </div>}
-        </article>;
-      })}</div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>
+        <ThreadMessageCard key={e.id} email={e} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
+      )}</div>
       {menu&&menuEmail&&<MessageMenu key={menuEmail.id} email={menuEmail} labels={labels} mailLabels={menuLabelsFor} folders={folders} isSpam={folders.some(f=>f.account===menuEmail.account&&f.name===menuEmail.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} x={menu.x} y={menu.y} showOriginal={showOriginals.has(menuEmail.id)} showQuotes={showQuotes.has(menuEmail.id)} showSignature={showSignatures.has(menuEmail.id)} onClose={()=>setMenu(null)} onReply={onReply} onMove={onMove} onToggleLabel={onToggleLabel} onStar={onStar} onUrgent={onUrgent} onRead={onRead} onUnread={onUnread} onToggleOriginal={()=>toggleOriginal(menuEmail.id)} onToggleQuotes={()=>toggleReveal(menuEmail.id)} onOpenRules={onOpenRules}/>}
     </section>;
   }
@@ -504,10 +600,8 @@ export default function EmailView({
   const signatureSegments = segments.filter(segment => segment.kind === "signature");
   const hasMainText = mainSegments.some(segment => segment.text.trim().length > 0);
   const hasAnyText = bodyText.trim().length > 0;
-  const compactBodyPresent = Boolean(email.html) || hasAnyText || (showOriginal && bodyText.trim().length > 0);
+  const compactBodyPresent = Boolean(email.html) || hasAnyText || Boolean(email.bodyPending) || (showOriginal && bodyText.trim().length > 0);
   const htmlVisible = Boolean(email.html) && (showOriginal || !hasAnyText || !textMode);
-  const compactHideHtmlQuotes = isCompact && !showOriginal && !quoteVisible;
-  const compactHideHtmlSignatures = isCompact && !showOriginal && !signatureVisible;
   const renderAttachments = () => {
     if (!email.attachments?.length) return null;
     return <section className={isCompact ? `${compactBodyPresent ? "mt-3" : "mt-0"} border-t border-[var(--border)] ${compactBodyPresent ? "pt-3" : "pt-0"}` : "mt-3 mb-2"}>
@@ -533,9 +627,10 @@ export default function EmailView({
   };
 
   if (isCompact) {
-    const htmlSrcDoc = email.html ? COMPACT_HTML_CSP + email.html + compactMailStyle(light, compactHideHtmlQuotes, compactHideHtmlSignatures) : "";
+    const htmlSrcDoc = email.html ? htmlDocument : "";
     const renderCompactText = () => {
-      if (showOriginal) return <div className="whitespace-pre-wrap">{bodyText || "Текстовая версия отсутствует"}</div>;
+      if (showOriginal) return <div className="whitespace-pre-wrap">{bodyText || (email.bodyPending ? "Загрузка письма…" : "Текстовая версия отсутствует")}</div>;
+      if (email.bodyPending && !hasMainText && !email.html) return <div className="text-sm text-[var(--muted)]">Загрузка письма…</div>;
       if (!hasMainText && !email.html && !bodyText) return null;
       return <>{mainSegments.filter(segment => segment.text.trim().length > 0).map((segment,index)=><div key={index} className="whitespace-pre-wrap">{segment.text.trim()}</div>)}</>;
     };
@@ -635,7 +730,7 @@ export default function EmailView({
           {renderAttachments()}
           <div className={`max-w-[720px] [overflow-wrap:anywhere] ${compact?"py-1 leading-6":"py-5 whitespace-pre-wrap"} text-[15px] leading-7 text-[var(--text)]`}>
             {email.html && <button className="mb-3 block text-xs text-[var(--accent)]" onClick={() => setTextMode(v => !v)}>{textMode ? "HTML" : "Текст"}</button>}
-            {email.html && (!textMode || !email.body.trim()) ? <><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={COMPACT_HTML_CSP + email.html + compactMailStyle(light, false, false)} /></> : (()=>{const body=email.body||"Текстовая версия отсутствует";return <div className="whitespace-pre-wrap">{body}</div>;})()}
+            {email.html && (!textMode || !email.body.trim()) ? <><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={mailHtmlDocument} /></> : (()=>{const body=email.body||(email.bodyPending?"Загрузка письма…":"Текстовая версия отсутствует");return <div className="whitespace-pre-wrap">{body}</div>;})()}
           </div>
 
           <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[var(--border)] pt-4`}>
@@ -669,3 +764,5 @@ export default function EmailView({
     </section>
   );
 }
+
+export default EmailView;

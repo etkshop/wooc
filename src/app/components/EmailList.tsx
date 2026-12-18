@@ -10,6 +10,9 @@ import { isUrgentLabel } from "./workspaceTypes";
 
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
+const EMPTY_LABELS: Label[] = [];
+const noopCheck = () => {};
+
 export interface Email {
   revision?:number;
   localFolder?:string;
@@ -33,6 +36,7 @@ export interface Email {
   subject: string;
   preview: string;
   body: string;
+  bodyPending?: boolean;
   date: string;
   timestamp?: number;
   group: string;
@@ -407,6 +411,16 @@ export default function EmailList({
   const viewport=useRef<HTMLDivElement>(null);
   const [scrollTop,setScrollTop]=useState(0);
   const [viewportHeight,setViewportHeight]=useState(600);
+  const scrollFrame=useRef<number|null>(null);
+  const handleViewportScroll=useCallback((e:React.UIEvent<HTMLDivElement>)=>{
+    if(scrollFrame.current!==null)return;
+    scrollFrame.current=requestAnimationFrame(()=>{
+      scrollFrame.current=null;
+      const el=viewport.current;
+      if(el)setScrollTop(old=>old===el.scrollTop?old:el.scrollTop);
+    });
+  },[]);
+  useEffect(()=>()=>{if(scrollFrame.current!==null)cancelAnimationFrame(scrollFrame.current);},[]);
   const rowHeight=searching?88:68;
   const rows=useMemo(()=>{
     const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
@@ -564,7 +578,7 @@ export default function EmailList({
       </div>
 
       {/* Письма */}
-      <div ref={viewport} onScroll={e=>setScrollTop(e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={viewport} onScroll={handleViewportScroll} className="min-h-0 flex-1 overflow-y-auto">
         {emails.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
             <Inbox size={30} strokeWidth={1.3} />
@@ -578,7 +592,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? []} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? (()=>{})} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>

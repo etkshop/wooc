@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useRef } from "react";
 import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useMailPages } from "../useMailPages";
@@ -65,7 +65,7 @@ export function ContactDetailsEditor({address}:{address:string}){
   </div>;
 }
 
-export default function ContactPanel({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard}:{pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void}){
+function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard}:{pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void}){
   const [invoiceError,setInvoiceError]=useState("");
   const [tab,setTab]=useState<"contact"|"org"|"history"|"files"|"notes">("contact");
   const [expanded,setExpanded]=useState(false);
@@ -76,7 +76,23 @@ export default function ContactPanel({pinned,onTogglePin,email,emails,ownAddress
   const [chosen,setChosen]=useState("");
   const address=candidates.includes(chosen)?chosen:candidates[0];
   const [organizations,setOrganizations]=useState<{inn:string;name:string|null;ogrn:string|null;address:string|null;contacts:string[];invoices:{number:string;date:string;total:number}[]}[]>([]);
-  useEffect(()=>{let active=true;setOrganizations([]);if(!address)return;const load=()=>void invoke<{inn:string;name:string|null;ogrn:string|null;address:string|null;contacts:string[];invoices:{number:string;date:string;total:number}[]}[]>("crm_contact",{address}).then(v=>{if(active)setOrganizations(v);}).catch(()=>{});load();const timer=setInterval(load,10000);return()=>{active=false;clearInterval(timer);};},[address]);
+  const [contactRefresh,setContactRefresh]=useState(0);
+  const needsOrganizations=Boolean(address)&&(tab==="org"||tab==="notes");
+  useEffect(()=>{setOrganizations([]);},[address]);
+  useEffect(()=>{
+    if(!needsOrganizations)return;
+    let active=true;
+    const load=()=>void invoke<{inn:string;name:string|null;ogrn:string|null;address:string|null;contacts:string[];invoices:{number:string;date:string;total:number}[]}[]>("crm_contact",{address}).then(v=>{
+      if(!active)return;
+      setOrganizations(old=>JSON.stringify(old)===JSON.stringify(v)?old:v);
+    }).catch(()=>{});
+    load();
+    const timer=setInterval(()=>{if(document.visibilityState==="visible")load();},60000);
+    const onFocus=()=>{if(document.visibilityState==="visible")load();};
+    window.addEventListener("focus",onFocus);
+    document.addEventListener("visibilitychange",onFocus);
+    return()=>{active=false;clearInterval(timer);window.removeEventListener("focus",onFocus);document.removeEventListener("visibilitychange",onFocus);};
+  },[address,needsOrganizations,contactRefresh]);
   type Entry={login:string;header:{folder:string;validity:number;uid:number}};
   const pages=useMailPages<Entry,InboxCursor>(JSON.stringify([expanded,address,accounts]),cursor=>expanded&&address?invoke<Page<Entry,InboxCursor>>("contact_history_page",{accounts,address,cursor,limit:100}):Promise.resolve({items:[],next_cursor:null}),e=>JSON.stringify([e.login,e.header.folder,e.header.validity,e.header.uid]));
   const history=address?pages.items.map(({login,header})=>emails.find(e=>e.account===login&&e.remote?.folder===header.folder&&e.remote.validity===header.validity&&e.remote.uid===header.uid)??convert(header,login)):[];
@@ -161,7 +177,7 @@ export default function ContactPanel({pinned,onTogglePin,email,emails,ownAddress
           {address&&!organizations.length&&<>
             <p className="text-[var(--muted)]">Организация пока не определена.</p>
             <button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>onRequestCard(address)}>Запросить карточку организации</button>
-            <ManualLink key={`link:${address}`} address={address}/>
+            <ManualLink key={`link:${address}`} address={address} onChanged={()=>setContactRefresh(v=>v+1)}/>
           </>}
         </div>}
 
@@ -200,8 +216,10 @@ function OrganizationNotes({inn}:{inn:string}){
  return <div className="space-y-2"><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Мои заметки об организации</h4><textarea disabled={!ready} rows={5} value={notes} onChange={e=>{setNotes(e.target.value);setStatus("");}} className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2"/><button type="button" disabled={!ready} onClick={async()=>{try{await invoke("save_setting",{key,payload:notes});setStatus("Сохранено");}catch(e){setStatus(String(e));}}} className="rounded bg-[var(--accent)] px-3 py-1.5 text-[var(--on-accent)] disabled:opacity-40">Сохранить заметки</button><span role="status" className="ml-2 text-[var(--muted)]">{status}</span></div>;
 }
 
-function ManualLink({address}:{address:string}){
+function ManualLink({address,onChanged}:{address:string;onChanged?:()=>void}){
  const [inn,setInn]=useState("");
  const [status,setStatus]=useState("");
- return <div className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs"><label className="block">Привязать организацию по ИНН<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" inputMode="numeric" value={inn} onChange={e=>setInn(e.target.value.replace(/\D/g,"").slice(0,12))}/></label><button type="button" disabled={![10,12].includes(inn.length)} onClick={async()=>{try{await invoke("crm_link_contact",{address,inn});setStatus("Привязано. Карточка обновится автоматически.");}catch(e){setStatus(String(e));}}} className="rounded bg-[var(--accent)] px-3 py-1.5 text-[var(--on-accent)] disabled:opacity-40">Привязать</button><p role="status">{status}</p></div>;
+ return <div className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs"><label className="block">Привязать организацию по ИНН<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" inputMode="numeric" value={inn} onChange={e=>setInn(e.target.value.replace(/\D/g,"").slice(0,12))}/></label><button type="button" disabled={![10,12].includes(inn.length)} onClick={async()=>{try{await invoke("crm_link_contact",{address,inn});setStatus("Привязано. Карточка обновится автоматически.");onChanged?.();}catch(e){setStatus(String(e));}}} className="rounded bg-[var(--accent)] px-3 py-1.5 text-[var(--on-accent)] disabled:opacity-40">Привязать</button><p role="status">{status}</p></div>;
 }
+
+export default memo(ContactPanelImpl);

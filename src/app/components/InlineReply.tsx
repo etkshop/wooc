@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { useEffect } from "react";
 import { Paperclip, Send, X, Save, Maximize2, ChevronDown, ChevronUp, Type, Settings2, LoaderCircle } from "lucide-react";
 import HtmlEditor from "./HtmlEditor";
 import RecipientInput from "./RecipientInput";
@@ -73,52 +74,58 @@ export default function InlineReply({
     dragCounter.current = 0;
   }, [draft.id]);
 
-  const htmlText = sanitizeHtml(draft.html ?? "").replace(/<[^>]*>/g, "").trim();
+  const htmlText = useMemo(
+    () => sanitizeHtml(draft.html ?? "").replace(/<[^>]*>/g, "").trim(),
+    [draft.html],
+  );
   const hasBody = Boolean(draft.body.trim() || htmlText || draft.attachments?.length);
   const canSend = Boolean(account && draft.to.trim() && hasBody);
   const busy = disabled || saving;
-  const templateVars = {
-    recipient_name: (() => {
-      const first = draft.to.split(/[;,]/)[0]?.trim() ?? "";
-      const match = first.match(/^([^<]+)<[^>]+>$/);
-      return match ? match[1].trim() : undefined;
-    })(),
-    recipient_email: draft.to.split(/[;,]/)[0]?.trim() || undefined,
-    sender_name: undefined,
-    organization: undefined,
-    current_date: new Date().toLocaleDateString("ru-RU"),
-  };
+  const templateVars = useMemo(() => {
+    const first = draft.to.split(/[;,]/)[0]?.trim() ?? "";
+    const match = first.match(/^([^<]+)<[^>]+>$/);
+    return {
+      recipient_name: match ? match[1].trim() : undefined,
+      recipient_email: first || undefined,
+      sender_name: undefined,
+      organization: undefined,
+      current_date: new Date().toLocaleDateString("ru-RU"),
+    };
+  }, [draft.to]);
 
-  const hasFiles = (event: React.DragEvent) => Array.from(event.dataTransfer.types ?? []).includes("Files");
-  const selectedSignature = signatures.find(signature => signature.id === draft.signatureId);
-  const onDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+  const hasFiles = useCallback((event: React.DragEvent) => Array.from(event.dataTransfer.types ?? []).includes("Files"), []);
+  const selectedSignature = useMemo(
+    () => signatures.find(signature => signature.id === draft.signatureId),
+    [signatures, draft.signatureId],
+  );
+  const onDragEnter = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     if (busy || !hasFiles(event)) return;
     event.preventDefault();
     event.stopPropagation();
     dragCounter.current += 1;
     setDragOver(true);
-  };
-  const onDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+  }, [busy, hasFiles]);
+  const onDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     if (busy || !hasFiles(event)) return;
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
-  };
-  const onDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+  }, [busy, hasFiles]);
+  const onDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     if (busy || !hasFiles(event)) return;
     event.preventDefault();
     event.stopPropagation();
     dragCounter.current = Math.max(0, dragCounter.current - 1);
     if (dragCounter.current === 0) setDragOver(false);
-  };
-  const onDrop = (event: React.DragEvent<HTMLDivElement>) => {
+  }, [busy, hasFiles]);
+  const onDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
     if (busy || !hasFiles(event)) return;
     event.preventDefault();
     event.stopPropagation();
     dragCounter.current = 0;
     setDragOver(false);
     if (event.dataTransfer.files?.length) onAddFiles(event.dataTransfer.files);
-  };
+  }, [busy, hasFiles, onAddFiles]);
 
   return (
     <div
