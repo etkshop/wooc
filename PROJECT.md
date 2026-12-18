@@ -29,7 +29,7 @@ Local-first почтовый B2B-клиент, CRM и обработчик до�
 
 - Tauri 2 + Rust (`src-tauri/src/lib.rs`), async IMAP, SMTP/lettre, rusqlite SQLite WAL, Keychain.
 - Next.js 16 / React 19 / TypeScript (`src/app/page.tsx`, `src/app/components`); UI взаимодействует с backend через Tauri commands.
-- SQLite: начальная схема и обновления до `PRAGMA user_version=18` находятся в `open_cache` в `lib.rs`, дополнительные миграции: `src-tauri/migrations/0002_mail_identity.sql`, `0003_document_analysis.sql`, `0004_organizations_invoices.sql`, `0018_stage3.sql`. Некоторые guards/очереди создаются при работе document worker, а не отдельной миграцией.
+- SQLite: начальная схема и обновления до `PRAGMA user_version=19` находятся в `open_cache` в `lib.rs` (миграция 19 добавляет `mail_search_ids` и rowid-триггеры FTS), дополнительные миграции: `src-tauri/migrations/0002_mail_identity.sql`, `0003_document_analysis.sql`, `0004_organizations_invoices.sql`, `0018_stage3.sql`. Некоторые guards/очереди создаются при работе document worker, а не отдельной миграцией.
 - Фоновые процессы: IMAP listener, MIME identification, document extraction, outgoing Sent reconciliation, client enrichment. Состояния UI и настройки сохраняются в SQLite, имеются миграции с legacy localStorage.
 - CI: `.github/workflows/imap-check.yml`, macOS runner, Node 22, Rust, TS typecheck, cargo check/test, Next build, Rust release build.
 
@@ -140,6 +140,18 @@ UX-переработка поверх существующего ядра бе�
 - **Ограничения:** содержимое незагруженных PDF/Excel/Word не индексируется (этап 5); фоновая догрузка без live-признака намеренно не подсвечивается как новое поступление; визуальная/ручная приёмка и реальные IMAP/SMTP/Keychain-сценарии не выполнялись.
 
 **Проверки 3.9 FINAL (локально на macOS):** `npx tsc --noEmit` — успешно; `node --test tests/*.test.mjs` — 12/12; `npm run build` — успешно; `cargo check --locked` — успешно; `cargo test --lib --locked` — 82/82; `cargo build --release --locked` — успешно. Визуальная/ручная приёмка без реальных аккаунтов остаётся за пользователем.
+
+## Этап 3.10 — производительность (2026-12-18)
+
+Реализовано поверх существующего почтового ядра без изменения local-first, MOVE, IMAP IDLE, SMTP outbox, черновиков, защиты от повторной отправки и без ослабления HTML/iframe/CSP/санитизации:
+
+- **Гидратация и кеш:** команда `hydrate_mail` возвращает локальные тело, HTML, сегменты и метаданные вложений одним IPC-вызовом; при отсутствии тела в кеше фронтенд применяет частичные данные и запускает существующий `read_email` в фоне. `MailHydrationCache` ограничен по элементам и символам, дедуплицирует одновременные запросы, ограничивает параллелизм двумя загрузками, отбрасывает устаревшие ответы через generation, защищает видимые письма от вытеснения и инвалидируется по ревизии/MOVE/событиям почтового ядра.
+- **События:** постоянный 5-секундный опрос разговора заменён коалесцирующим планировщиком по `new-email`, `mail-retired`, `mail-locations-changed`, `imap-cache-reset`, `smtp-accepted`, `outgoing-operation-changed`; добавлены сверка при `visibilitychange`/`online`/`focus` и редкий fallback 300 с. Listener `smtp-accepted` больше не пересоздаётся на каждом изменении списка писем.
+- **UI:** мемоизированы `EmailView`, карточки разговора, `ContactPanel` и строки списка, стабилизированы callbacks; HTML-документы и стили compact-режима кешируются с сохранением CSP/sandbox; iframe не пересоздаётся при нерелевантных обновлениях; прокрутка списка обновляется через `requestAnimationFrame`; `ContactPanel` опрашивает CRM только при видимой вкладке и не грузит закрытые вкладки; `InlineReply` не санитизирует HTML заново без изменения черновика.
+- **SQLite/FTS:** добавлена миграция 19 (`mail_search_ids` и rowid-триггеры FTS вместо полного сканирования виртуальной таблицы при обновлениях); чтение сегментов и проверка `process_mime` сначала идут без Immediate-транзакции; цепочка разговора читается без N+1 тел и с планом от индекса `mail_thread_keys`; удалён план, сканировавший `local_mail` по аккаунту на каждый запрос.
+- **Измерения (release-стенд, 20 000 синтетических писем):** `setup_20k` 533 603 мс → 8 796 мс; обновление разговора 10/30/100 сообщений 470.7/471.3/483.8 мс → 39.1/39.3/39.2 мс; список 100 писем 1.20 → 0.49 мс; FTS после исправления данных стенда 0.98 мс на 20 000 совпадений и 0.24 мс на `LIMIT 100`. Одиночная гидратация ~0.68–0.71 мс включая сериализацию; сравнение с baseline legacy 0.92–0.93 мс не является строго эквивалентным из-за разного состава сериализации.
+- **Ограничения:** UI-метрики кадров/React commits/iframe/CPU/RSS WebView в headless-среде не измерялись; реальные IMAP/SMTP/Keychain не использовались; миграция 18→19 на копии реального профиля и ручная приёмка прокрутки/раскрытия/поступления новых писем остаются за пользователем. Пользовательская SQLite не изменялась.
+- **Проверки:** `npx tsc --noEmit`; `node --test tests/*.test.mjs` (24/24); `npm run build`; `cargo check --locked`; `cargo test --lib --locked` (86/86, 1 ignored bench); `cargo build --release --locked` — успешно локально на macOS 2026-12-18.
 
 ## Этап 4 — только документация (не реализовано)
 
