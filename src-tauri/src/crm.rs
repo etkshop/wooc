@@ -79,15 +79,104 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     }
 }
 
-/// One-time idempotent post-migration setup for existing v20 databases.
+const STAGE42_QUEUE_TRIGGERS: &str = r#"
+CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_insert AFTER INSERT ON bodies
+BEGIN
+ UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
+ WHERE local_id IN (SELECT id FROM local_mail WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+END;
+CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_update AFTER UPDATE OF payload ON bodies
+WHEN NEW.payload IS NOT OLD.payload
+BEGIN
+ UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
+ WHERE local_id IN (SELECT id FROM local_mail WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+END;
+"#;
+
+/// Pending role-address reviews from earlier builds are resolved without requiring
+/// individual confirmation. Historical proposals/decisions are preserved.
+fn promote_pending_role_addresses(db: &Connection) -> Result<(), String> {
+    let rows: Vec<(i64, String, Option<i64>)> = {
+        let mut stmt = db.prepare(
+            "SELECT id,email,organization_id FROM crm_review_items WHERE status='pending' AND kind='role_address' AND coalesce(email,'')<>'' ORDER BY id LIMIT 500"
+        ).map_err(err)?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(err)?;
+        mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+    };
+    for (review_id, email, org_id) in rows {
+        let Some(normalized) = normalize_email(&email) else { continue };
+        if is_system_email(&normalized) { continue; }
+        let proposal_status: Option<String> = db
+            .query_row(
+                "SELECT status FROM crm_extract_proposals WHERE kind='contact' AND normalized_email=?1 LIMIT 1",
+                [&normalized],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if proposal_status.as_deref() == Some("rejected") {
+            db.execute(
+                "UPDATE crm_review_items SET status='rejected',resolved_at=unixepoch() WHERE id=?1 AND status='pending'",
+                [review_id],
+            )
+            .map_err(err)?;
+            continue;
+        }
+        let contact_id = match find_contact_by_email(db, &normalized)? {
+            Some(id) => id,
+            None => create_contact_in_tx(db, &entities::ContactInput {
+                emails: Some(vec![normalized.clone()]),
+                name: None,
+                ..Default::default()
+            })?,
+        };
+        if let Some(org_id) = org_id {
+            let org_ok: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM organizations WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL)",
+                    [org_id],
+                    |r| r.get(0),
+                )
+                .map_err(err)?;
+            if org_ok {
+                db.execute(
+                    "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
+                    params![org_id, contact_id],
+                )
+                .map_err(err)?;
+            }
+        }
+        db.execute(
+            "UPDATE crm_review_items SET status='confirmed',resolved_at=unixepoch(),contact_id=?2 WHERE id=?1 AND status='pending'",
+            params![review_id, contact_id],
+        )
+        .map_err(err)?;
+        db.execute(
+            "UPDATE crm_extract_proposals SET status='auto',updated_at=unixepoch() WHERE kind='contact' AND normalized_email=?1 AND status='pending'",
+            [&normalized],
+        )
+        .map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Idempotent post-migration setup for existing v20 databases.
 pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
-    if setting_exists(&db, "crm-region-groups-seeded-v1") && setting_exists(&db, "crm-regions-backfilled-v1") {
+    db.execute_batch(STAGE42_QUEUE_TRIGGERS).map_err(err)?;
+    let base_done = setting_exists(&db, "crm-region-groups-seeded-v1")
+        && setting_exists(&db, "crm-regions-backfilled-v1")
+        && setting_exists(&db, "crm-role-addresses-auto-v1");
+    if base_done {
         return Ok(db);
     }
     db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
     let result = (|| -> Result<(), String> {
         seed_region_groups(&db)?;
         backfill_missing_regions(&db)?;
+        if !setting_exists(&db, "crm-role-addresses-auto-v1") {
+            promote_pending_role_addresses(&db)?;
+            set_setting(&db, "crm-role-addresses-auto-v1", "true")?;
+        }
         Ok(())
     })();
     match result {
@@ -191,6 +280,35 @@ fn clean_person_name(value: &str) -> Option<String> {
         return None;
     }
     Some(cleaned)
+}
+
+/// Separates an unambiguous phone number from a sender display name.
+fn strip_phones_from_name(name: &str) -> (Option<String>, Vec<ExtractedPhone>) {
+    let phones = extract_phone_candidates(name);
+    if phones.is_empty() {
+        return (Some(name.to_string()), phones);
+    }
+    let mut rest = name.to_string();
+    for phone in &phones {
+        if let Some(pos) = rest.find(&phone.raw) {
+            rest.replace_range(pos..pos + phone.raw.len(), " ");
+        }
+    }
+    let cleaned = rest
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, '+' | '-' | ',' | ';' | '.' | '(' | ')' | ':'))
+        .trim()
+        .to_string();
+    let cleaned = if cleaned.is_empty() { None } else { Some(cleaned) };
+    (cleaned, phones)
+}
+
+fn push_phone(out: &mut Extraction, phone: ExtractedPhone) {
+    if !out.phones.iter().any(|p| p.normalized == phone.normalized && p.ext == phone.ext) {
+        out.phones.push(phone);
+    }
 }
 
 
@@ -836,7 +954,8 @@ fn participant(
     let is_role = is_role_email(&norm);
     let is_public = is_public_email_domain(&domain);
     let is_system = is_system_email(&norm);
-    let name = name.and_then(|n| clean_person_name(&n));
+    // Shared/role mailboxes never become a fictional employee name.
+    let name = if is_role || is_system { None } else { name.and_then(|n| clean_person_name(&n)) };
     Some(ExtractedParticipant {
         role: role.to_string(),
         name,
@@ -1178,6 +1297,11 @@ pub(super) fn extract_from_raw(
     for (header, role) in [("From", "sender"), ("To", "to"), ("Cc", "cc"), ("Reply-To", "reply_to")] {
         for raw_value in mail.headers.get_all_values(header) {
             for (name, addr) in parse_header_addrs(&raw_value) {
+                let name = name.map(|n| {
+                    let (clean, phones) = strip_phones_from_name(&n);
+                    for phone in phones { push_phone(&mut out, phone); }
+                    clean
+                }).flatten();
                 let participant = participant(role, name, &addr, &own);
                 if let Some(p) = participant {
                     if p.is_own && role != "sender" {
@@ -1245,7 +1369,8 @@ pub(super) fn extract_from_incoming(payload: &Incoming, own_addresses: &[String]
     let mut out = Extraction::default();
     let sender_addr = payload.address.trim();
     if !sender_addr.is_empty() {
-        let name = Some(payload.sender.clone());
+        let (name, phones) = strip_phones_from_name(&payload.sender);
+        for phone in phones { push_phone(&mut out, phone); }
         if let Some(p) = participant("sender", name, sender_addr, &own) {
             if !p.is_own {
                 if !p.is_system && !p.is_role {
@@ -1263,6 +1388,11 @@ pub(super) fn extract_from_incoming(payload: &Incoming, own_addresses: &[String]
     for (role, values) in [("to", &payload.to), ("cc", &payload.cc), ("reply_to", &payload.reply_to)] {
         for value in values {
             for (name, addr) in parse_header_addrs(value) {
+                let name = name.map(|n| {
+                    let (clean, phones) = strip_phones_from_name(&n);
+                    for phone in phones { push_phone(&mut out, phone); }
+                    clean
+                }).flatten();
                 if let Some(p) = participant(role, name, &addr, &own) {
                     if p.is_own {
                         continue;
@@ -1843,6 +1973,29 @@ fn process_extraction_in_tx(
                     .filter(|n| credible(n));
                 if let Some((org_id, current_kpp)) = organizations_by_inn(db, inn)? {
                     let current_kpp = current_kpp.unwrap_or_default();
+                    // An INN mentioned in text alone must not link the sender to an existing organization.
+                    let corroborated = matched_orgs.contains(&org_id) || domain_orgs.contains(&org_id);
+                    let mut conflict = false;
+                    if let Some(previous) = reliable_org {
+                        if previous != org_id {
+                            add_review(
+                                db,
+                                "ambiguous_organization",
+                                primary_email,
+                                Some(inn),
+                                if kpp.is_empty() { None } else { Some(kpp) },
+                                Some(org_id),
+                                primary_email.and_then(|e| matched_contacts.get(e).copied()),
+                                ctx.message_id,
+                                first_local,
+                                ctx.source,
+                                0.6,
+                                &serde_json::json!({"inn": inn, "kpp": kpp, "message_id": ctx.message_id, "source": ctx.source}),
+                            )?;
+                            reliable_org = None;
+                            conflict = true;
+                        }
+                    }
                     if !kpp.is_empty() && !current_kpp.is_empty() && current_kpp != kpp {
                         add_review(
                             db,
@@ -1864,27 +2017,30 @@ fn process_extraction_in_tx(
                                 "message_id": ctx.message_id, "local_id": first_local, "source": ctx.source
                             }),
                         )?;
-                        if reliable_org.is_none() { reliable_org = Some(org_id); }
-                    } else {
-                        if let Some(previous) = reliable_org {
-                            if previous != org_id {
-                                add_review(
-                                    db,
-                                    "ambiguous_organization",
-                                    primary_email,
-                                    Some(inn),
-                                    if kpp.is_empty() { None } else { Some(kpp) },
-                                    Some(org_id),
-                                    primary_email.and_then(|e| matched_contacts.get(e).copied()),
-                                    ctx.message_id,
-                                    first_local,
-                                    ctx.source,
-                                    0.6,
-                                    &serde_json::json!({"inn": inn, "kpp": kpp, "message_id": ctx.message_id, "source": ctx.source}),
-                                )?;
-                            }
-                        }
-                        reliable_org = Some(org_id);
+                        if reliable_org.is_none() && corroborated && !conflict { reliable_org = Some(org_id); }
+                    } else if corroborated {
+                        if reliable_org.is_none() && !conflict { reliable_org = Some(org_id); }
+                    } else if reliable_org.is_none() && !conflict {
+                        add_review(
+                            db,
+                            "existing_organization",
+                            primary_email,
+                            Some(inn),
+                            if kpp.is_empty() { None } else { Some(kpp) },
+                            Some(org_id),
+                            primary_email.and_then(|e| matched_contacts.get(e).copied()),
+                            ctx.message_id,
+                            first_local,
+                            ctx.source,
+                            0.5,
+                            &serde_json::json!({
+                                "inn": inn, "kpp": kpp, "ogrn": ogrn, "company": company,
+                                "address": address_hint, "region": region_hint, "city": city_hint,
+                                "website": website_hint, "domain": domain_hint,
+                                "phones": extraction.phones, "email": primary_email,
+                                "message_id": ctx.message_id, "local_id": first_local, "source": ctx.source
+                            }),
+                        )?;
                     }
                 } else if credible_company || cached_name.is_some() {
                     let company_name = company
@@ -1910,8 +2066,8 @@ fn process_extraction_in_tx(
                         short_name: Some(company_name),
                         kpp: kpp_value,
                         ogrn: ogrn_value,
-                        legal_address: selected_address.clone(),
-                        actual_address: selected_address,
+                        legal_address: selected_address,
+                        actual_address: None,
                         region: selected_region,
                         city: city_hint.map(str::to_string).or_else(|| cached.as_ref().and_then(|s| s.city.clone())),
                         federal_district: cached.as_ref().and_then(|s| s.federal_district.clone()),
@@ -1986,9 +2142,11 @@ fn process_extraction_in_tx(
                                     0.5,
                                     &serde_json::json!({"inn": inn, "kpp": kpp, "message_id": ctx.message_id, "source": ctx.source}),
                                 )?;
+                                reliable_org = None;
                             }
+                        } else {
+                            reliable_org = Some(org_id);
                         }
-                        reliable_org = Some(org_id);
                     } else {
                         unresolved_org_review = true;
                     }
@@ -2170,11 +2328,24 @@ fn process_extraction_in_tx(
         }
 
         if p.is_role {
+            // Shared corporate mailboxes are ordinary contacts without a fictional employee name.
+            // Respect an explicit earlier rejection, and keep historical proposals/review rows.
+            let previous_status: Option<String> = db
+                .query_row(
+                    "SELECT status FROM crm_extract_proposals WHERE kind='contact' AND normalized_email=?1 LIMIT 1",
+                    [&p.normalized_email],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            if previous_status.as_deref() == Some("rejected") {
+                continue;
+            }
             upsert_contact_proposal(
                 db,
                 &p.normalized_email,
-                p.name.as_deref(),
-                position,
+                None,
+                None,
                 phone_hint,
                 company,
                 domain.as_deref(),
@@ -2184,20 +2355,61 @@ fn process_extraction_in_tx(
                 first_local,
                 &payload,
             )?;
-            add_review(
-                db,
-                "role_address",
-                Some(&p.normalized_email),
-                None,
-                None,
-                reliable_org,
-                None,
-                ctx.message_id,
-                first_local,
-                ctx.source,
-                confidence,
-                &payload,
-            )?;
+            db.execute(
+                "UPDATE crm_extract_proposals SET status='auto',updated_at=unixepoch() WHERE kind='contact' AND normalized_email=?1 AND status='pending'",
+                [&p.normalized_email],
+            )
+            .map_err(err)?;
+            let contact_id = match find_contact_by_email(db, &p.normalized_email)? {
+                Some(id) => id,
+                None => {
+                    let input = entities::ContactInput {
+                        emails: Some(vec![p.normalized_email.clone()]),
+                        phones: phone_hint.map(|ph| vec![ph.to_string()]),
+                        first_name: None,
+                        last_name: None,
+                        middle_name: None,
+                        name: None,
+                        position: None,
+                        department: None,
+                        notes: None,
+                        organization_ids: None,
+                    };
+                    create_contact_in_tx(db, &input)?
+                }
+            };
+            matched_contacts.insert(p.normalized_email.clone(), contact_id);
+            update_contact_interaction(db, contact_id, ctx.date_utc)?;
+            db.execute(
+                "UPDATE crm_review_items SET status='confirmed',resolved_at=unixepoch(),contact_id=?2 WHERE status='pending' AND kind='role_address' AND email=?1",
+                params![p.normalized_email, contact_id],
+            )
+            .map_err(err)?;
+            if let Some(org_id) = reliable_org {
+                let linked = organization_contacts_for_contact(db, contact_id)?;
+                if linked.is_empty() {
+                    db.execute(
+                        "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
+                        params![org_id, contact_id],
+                    )
+                    .map_err(err)?;
+                } else if !linked.contains(&org_id) {
+                    add_review(
+                        db,
+                        "contact_organization",
+                        Some(&p.normalized_email),
+                        None,
+                        None,
+                        Some(org_id),
+                        Some(contact_id),
+                        ctx.message_id,
+                        first_local,
+                        ctx.source,
+                        0.6,
+                        &payload,
+                    )?;
+                }
+            }
             continue;
         }
 
@@ -2356,7 +2568,14 @@ fn process_header_local(
         if let Some(body) = body {
             let signatures = own_signatures(&tx);
             let lines = own_signature_lines(&signatures);
+            let before = extraction.phones.len();
             extract_cached_text(&body, &mut extraction, &own, &lines, &signatures);
+            if extraction.phones.len() > before {
+                // Body requisites are more authoritative than a phone in the display name.
+                let mut body_phones: Vec<_> = extraction.phones.drain(before..).collect();
+                body_phones.extend(extraction.phones.drain(..));
+                extraction.phones = body_phones;
+            }
         }
     }
     let ctx = ExtractionContext {
@@ -2440,6 +2659,8 @@ fn process_raw_message(
 pub(super) struct ExtractionStatus {
     pub total_messages: i64,
     pub total_local: i64,
+    pub available_messages: i64,
+    pub available_local: i64,
     pub pending_messages: i64,
     pub pending_local: i64,
     pub done_messages: i64,
@@ -2455,13 +2676,16 @@ pub(super) struct ExtractionStatus {
 
 pub(super) fn extraction_status(db: &Connection) -> Result<ExtractionStatus, String> {
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+    let count_version = |sql: &str| -> i64 { db.query_row(sql, [EXTRACTION_VERSION], |r| r.get(0)).unwrap_or(0) };
     Ok(ExtractionStatus {
         total_messages: count("SELECT count(*) FROM mail_messages"),
         total_local: count("SELECT count(*) FROM local_mail"),
-        pending_messages: count("SELECT count(*) FROM crm_extraction_queue WHERE status IN ('pending','failed')"),
-        pending_local: count("SELECT count(*) FROM crm_header_queue WHERE status IN ('pending','failed')"),
-        done_messages: count("SELECT count(*) FROM crm_extraction_queue WHERE status='done'"),
-        done_local: count("SELECT count(*) FROM crm_header_queue WHERE status='done'"),
+        available_messages: count("SELECT count(*) FROM mail_messages WHERE raw IS NOT NULL"),
+        available_local: count("SELECT count(*) FROM local_mail l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid"),
+        pending_messages: count_version("SELECT count(*) FROM crm_extraction_queue WHERE status='pending' OR (status='failed' AND attempts<3) OR (status='done' AND algorithm_version<?1)"),
+        pending_local: count_version("SELECT count(*) FROM crm_header_queue WHERE status='pending' OR (status='failed' AND attempts<3) OR (status='done' AND algorithm_version<?1)"),
+        done_messages: count_version("SELECT count(*) FROM crm_extraction_queue WHERE status='done' AND algorithm_version=?1"),
+        done_local: count_version("SELECT count(*) FROM crm_header_queue WHERE status='done' AND algorithm_version=?1"),
         failed_messages: count("SELECT count(*) FROM crm_extraction_queue WHERE status='failed'"),
         failed_local: count("SELECT count(*) FROM crm_header_queue WHERE status='failed'"),
         pending_proposals_contacts: count("SELECT count(*) FROM crm_extract_proposals WHERE kind='contact' AND status='pending'"),
@@ -3023,6 +3247,9 @@ fn create_contact_in_tx(tx: &Connection, input: &entities::ContactInput) -> Resu
 fn create_organization_in_tx(tx: &Connection, input: &entities::OrganizationInput) -> Result<entities::OrganizationDetail, String> {
     let inn = normalize_req(&input.inn);
     if !inn::is_valid_inn(&inn) { return Err("Некорректный ИНН".into()); }
+    if let Some((existing, _)) = organizations_by_inn(tx, &inn)? {
+        return entities::organization_detail(tx, existing);
+    }
     let kpp = input.kpp.as_deref().map(normalize_req).filter(|v| !v.is_empty());
     tx.execute("INSERT INTO organizations(inn,name,short_name,kpp,ogrn,legal_address,actual_address,address,region,city,website,source,data_updated_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10,'extraction',unixepoch(),unixepoch(),unixepoch())",
         params![inn, input.name, input.short_name, kpp, input.ogrn.as_deref().map(normalize_req).filter(|v| !v.is_empty() && is_valid_ogrn(v)), input.legal_address, input.actual_address, input.region, input.city, input.website]).map_err(err)?;
@@ -3453,6 +3680,106 @@ mod tests {
         assert_eq!(kept_detail.manager.as_ref().map(|m| m.id), Some(extra.id));
         assert!(kept_detail.note_items.iter().any(|n| n.id == note.id && n.body == "Не удалять"));
         assert_eq!(db.query_row("SELECT count(*) FROM crm_contact_emails WHERE normalized='dup@client.ru'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn local_body_extraction_role_contact_and_single_organization() {
+        let mut db = memory();
+        set_setting(&db, "accounts", r#"[{"login":"me@mycompany.ru"}]"#).unwrap();
+        db.execute(
+            "INSERT INTO signatures(id,account,name,body_text) VALUES('s1','me@mycompany.ru','Основная','Моя подпись')",
+            [],
+        ).unwrap();
+        let account = r#"["imap.example.test",993,"alex"]"#;
+        seed_header(&db, 1, "sales@client.ru", "Рустам Абишев +79080730707", "Реквизиты");
+        let body = serde_json::json!({"text": "Добрый день!\nООО Ромашка\nИНН 7707083893\nКПП 773601001\nЮридический адрес: 620000, Свердловская обл., Екатеринбург, ул. Ленина 1\nТелефон: +7 (495) 123-45-67\n\n> ИНН 7736050003\n-- \nМоя подпись\nСайт https://not-requisite.example\n"}).to_string();
+        db.execute(
+            "INSERT INTO bodies(account,folder,validity,uid,payload) VALUES(?1,'INBOX',1,1,?2)",
+            params![account, body],
+        ).unwrap();
+        process_batch(&mut db, 10, 10, 10).unwrap();
+
+        let (name, first, last, phone): (Option<String>, Option<String>, Option<String>, Option<String>) = db.query_row(
+            "SELECT name,first_name,last_name,phone FROM contacts WHERE email='sales@client.ru'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!((name, first, last), (None, None, None), "role mailbox must not get a fictional employee name");
+        assert!(phone.is_some());
+        let proposal_status: String = db.query_row(
+            "SELECT status FROM crm_extract_proposals WHERE kind='contact' AND normalized_email='sales@client.ru'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(proposal_status, "auto");
+        let role_reviews: i64 = db.query_row("SELECT count(*) FROM crm_review_items WHERE kind='role_address' AND status='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(role_reviews, 0);
+        let org_count: i64 = db.query_row("SELECT count(*) FROM organizations WHERE inn='7707083893'", [], |r| r.get(0)).unwrap();
+        assert_eq!(org_count, 1);
+        let (org_id, org_name, org_kpp): (i64, String, String) = db.query_row(
+            "SELECT id,name,kpp FROM organizations WHERE inn='7707083893'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert!(org_name.contains("Ромашка"));
+        assert_eq!(org_kpp, "773601001");
+        assert_eq!(db.query_row("SELECT count(*) FROM organizations WHERE inn='7736050003'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "quoted INN must be ignored");
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM crm_organization_phones WHERE organization_id=?1 AND normalized='74951234567')", [org_id], |r| r.get::<_, bool>(0)).unwrap());
+
+        // User-edited data survives later extraction of the same organization.
+        entities::save_organization(&mut db, Some(org_id), entities::OrganizationInput {
+            inn: "7707083893".into(), name: Some("ООО Ручное Название".into()), ..Default::default()
+        }).unwrap();
+        seed_header(&db, 2, "other@client.ru", "Другой Сотрудник", "Повтор");
+        let body2 = serde_json::json!({"text": "ООО Другое Название\nИНН 7707083893\nКПП 773601001\n"}).to_string();
+        db.execute("INSERT INTO bodies(account,folder,validity,uid,payload) VALUES(?1,'INBOX',1,2,?2)", params![account, body2]).unwrap();
+        process_batch(&mut db, 10, 10, 10).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM organizations WHERE inn='7707083893'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "same INN must not create a duplicate organization");
+        assert_eq!(db.query_row("SELECT name FROM organizations WHERE id=?1", [org_id], |r| r.get::<_, String>(0)).unwrap(), "ООО Ручное Название");
+        let manual_sources: i64 = db.query_row("SELECT count(*) FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='name' AND source='manual'", [org_id], |r| r.get(0)).unwrap();
+        assert_eq!(manual_sources, 1);
+
+        // A phone in an ordinary sender display name is stored separately and never inside the name.
+        seed_header(&db, 3, "rustam@client.ru", "Рустам Абишев +79080730707", "Звонок");
+        process_batch(&mut db, 10, 10, 10).unwrap();
+        let (r_name, r_phone): (Option<String>, Option<String>) = db.query_row(
+            "SELECT name,phone FROM contacts WHERE email='rustam@client.ru'", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(r_name.as_deref(), Some("Рустам Абишев"));
+        assert!(r_phone.as_deref().unwrap_or("").contains("79080730707"));
+    }
+
+    #[test]
+    fn local_queue_requeues_when_body_arrives_and_reports_counts() {
+        let mut db = memory();
+        set_setting(&db, "accounts", r#"[{"login":"me@mycompany.ru"}]"#).unwrap();
+        let account = r#"["imap.example.test",993,"alex"]"#;
+        seed_header(&db, 1, "ivan@late.ru", "Иван", "Без тела");
+        let first = process_batch(&mut db, 10, 10, 10).unwrap();
+        assert_eq!(first.headers, 1);
+        let status = extraction_status(&db).unwrap();
+        assert_eq!(status.total_local, 1);
+        assert_eq!(status.available_local, 1);
+        assert_eq!(status.done_local, 1);
+        assert_eq!(status.pending_local, 0);
+        assert_eq!(status.failed_local, 0);
+        assert_eq!(status.available_messages, 0);
+
+        let body = serde_json::json!({"text": "ООО Поздняя Компания\nИНН 7707083893\nКПП 773601001\n"}).to_string();
+        db.execute("INSERT INTO bodies(account,folder,validity,uid,payload) VALUES(?1,'INBOX',1,1,?2)", params![account, body]).unwrap();
+        let after_body = extraction_status(&db).unwrap();
+        assert_eq!(after_body.pending_local, 1, "new body must re-queue the local message");
+        assert_eq!(after_body.done_local, 0);
+        let second = process_batch(&mut db, 10, 10, 10).unwrap();
+        assert_eq!(second.headers, 1);
+        let done = extraction_status(&db).unwrap();
+        assert_eq!((done.done_local, done.pending_local, done.failed_local), (1, 0, 0));
+        assert_eq!(db.query_row("SELECT count(*) FROM organizations WHERE inn='7707083893' AND name='ООО Поздняя Компания'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+        // Changing body content re-queues again; unchanged content is not processed twice.
+        let noop = process_batch(&mut db, 10, 10, 10).unwrap();
+        assert_eq!(noop.headers, 0);
+        let changed = serde_json::json!({"text": "ООО Поздняя Компания\nИНН 7707083893\nКПП 773601001\nТелефон: +7 (495) 111-22-33\n"}).to_string();
+        db.execute("UPDATE bodies SET payload=?2 WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=1", params![account, changed]).unwrap();
+        assert_eq!(extraction_status(&db).unwrap().pending_local, 1);
+        assert_eq!(process_batch(&mut db, 10, 10, 10).unwrap().headers, 1);
     }
 
     #[test]

@@ -380,3 +380,16 @@ BEGIN
  UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
  WHERE local_id IN (SELECT id FROM local_mail WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
 END;
+
+-- Stage 4.2: a body arriving/changing after the header was processed re-queues that local message.
+CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_insert AFTER INSERT ON bodies
+BEGIN
+ UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
+ WHERE local_id IN (SELECT id FROM local_mail WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+END;
+CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_update AFTER UPDATE OF payload ON bodies
+WHEN NEW.payload IS NOT OLD.payload
+BEGIN
+ UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
+ WHERE local_id IN (SELECT id FROM local_mail WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+END;

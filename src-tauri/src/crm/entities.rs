@@ -232,6 +232,7 @@ pub(crate) struct OrgListFilter {
     pub offset: Option<u32>,
     pub limit: Option<u32>,
     pub archived: Option<bool>,
+    pub manager_group: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -516,7 +517,10 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
         String::new()
     };
     let archived = if filter.archived.unwrap_or(false) { 1 } else { 0 };
+    let manager_group = filter.manager_group.as_deref().unwrap_or("").trim().to_lowercase();
     let where_sql = "o.merged_into_id IS NULL AND (o.archived_at IS NOT NULL)=?1
+        AND (?5='' OR (?5='none' AND o.manager_id IS NULL)
+          OR EXISTS(SELECT 1 FROM crm_managers m WHERE m.id=o.manager_id AND barabachka_lower(trim(m.name))=?5))
         AND (?2='' OR instr(barabachka_lower(coalesce(o.name,'')),?2)>0
           OR instr(barabachka_lower(coalesce(o.short_name,'')),?2)>0
           OR (?3<>'' AND (instr(o.inn,?3)>0 OR instr(coalesce(o.kpp,''),?3)>0 OR instr(coalesce(o.ogrn,''),?3)>0))
@@ -529,7 +533,7 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
     let total: i64 = db
         .query_row(
             &format!("SELECT count(*) FROM organizations o WHERE {where_sql}"),
-            params![archived, query, digits, phone],
+            params![archived, query, digits, phone, manager_group],
             |r| r.get(0),
         )
         .map_err(err)?;
@@ -551,11 +555,11 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
                 o.updated_at,o.archived_at
          FROM organizations o
          WHERE {where_sql}
-         ORDER BY {order} LIMIT ?5 OFFSET ?6"
+         ORDER BY {order} LIMIT ?6 OFFSET ?7"
     );
     let mut stmt = db.prepare(&sql).map_err(err)?;
     let rows = stmt
-        .query_map(params![archived, query, digits, phone, limit, offset], |r| {
+        .query_map(params![archived, query, digits, phone, manager_group, limit, offset], |r| {
             Ok(OrgSummary {
                 id: r.get(0)?,
                 inn: r.get(1)?,

@@ -33,7 +33,7 @@ import type { Email } from "./components/EmailList";
 
 import EmailView from "./components/EmailView";
 import ContactPanel from "./components/ContactPanel";
-import CrmWorkspace from "./components/CrmWorkspace";
+import CrmWorkspace, { type CrmState } from "./components/CrmWorkspace";
 import { PanelRight } from "lucide-react";
 
 import ConnectModal from "./components/ConnectModal";
@@ -228,7 +228,11 @@ export default function MailPage() {
   const [templates, setTemplates] = useState<MailTemplate[]>([]);
   const [searchNotice, setSearchNotice] = useState("");
   const [crmOpen,setCrmOpen]=useState(false);
-  const [crmFocus,setCrmFocus]=useState<{tab:"orgs"|"contacts";id?:number}|null>(null);
+  const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
+  const openCrm=useCallback((target?:{tab:"orgs"|"contacts";id?:number})=>{
+    if(target)setCrmState(old=>({...old,tab:target.tab,orgId:target.tab==="orgs"&&target.id!==undefined?target.id:old.orgId,contactId:target.tab==="contacts"&&target.id!==undefined?target.id:old.contactId}));
+    setCrmOpen(true);
+  },[]);
   const [crmHits,setCrmHits]=useState<{orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>({orgs:[],contacts:[]});
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const searchHistoryRef = useRef<string[]>([]);
@@ -1514,7 +1518,7 @@ export default function MailPage() {
                 <Sidebar
                   activeFolder={folder}
                   onDropEmail={handleMove}
-                  onFolderChange={next=>{setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
+                  onFolderChange={next=>{setCrmOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
                   onSettings={() => setSettingsOpen(true)}
                   onCompose={handleCompose}
                   account={session?.login ?? config.login}
@@ -1535,7 +1539,8 @@ export default function MailPage() {
                   mailStatus={mailStatus}
                   onOpenJournal={()=>setJournalOpen(true)}
                   onOpenDiagnostics={()=>{setSettingsTab("diagnostics");setSettingsOpen(true);}}
-                  onOpenCrm={(target)=>{setCrmFocus(target??null);setCrmOpen(true);}}
+                  crmOpen={crmOpen}
+                  onOpenCrm={openCrm}
                   urgentCount={urgentCount}
                   urgentLabel={urgentLabel}
                 />
@@ -1547,6 +1552,12 @@ export default function MailPage() {
                 aria-label="Изменить ширину боковой панели"
               />
 
+              {crmOpen ? (
+                <Panel id="crm" order={2} defaultSize={100-sidebarDefaultSize} minSize={30}>
+                  <CrmWorkspace state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
+                </Panel>
+              ) : (
+                <>
               {/* Центральная панель */}
               <Panel
                 id="email-list"
@@ -1577,7 +1588,7 @@ export default function MailPage() {
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
                   crmHits={filtersActive?crmHits:undefined}
-                  onOpenCrm={(target)=>{setCrmFocus(target??null);setCrmOpen(true);}}
+                  onOpenCrm={openCrm}
                   onCrmContact={email=>{setSearch(email);setCrmOpen(false);}}
                   activeLabel={activeLabel}
                   onClearLabel={()=>selectLabel(null)}
@@ -1652,8 +1663,10 @@ export default function MailPage() {
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}
                 </div>}
-                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={(target)=>{setCrmFocus(target);setCrmOpen(true);}}/></div></>}</div>
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
               </Panel>
+                </>
+              )}
             </PanelGroup>
           ) : (
             <div className="flex h-full items-center justify-center">
@@ -1664,7 +1677,6 @@ export default function MailPage() {
       </div>
 
       {journalOpen&&<OutgoingJournal onClose={()=>setJournalOpen(false)}/>}
-      {crmOpen&&<CrmWorkspace initialTab={crmFocus?.tab} initialSelectionId={crmFocus?.id??null} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={handleContactSelect} onClose={()=>{setCrmOpen(false);setCrmFocus(null);}}/>}
       <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} workspaceWidth={contactWidth} workspacePinned={contactPinned} onWorkspaceSettings={applyWorkspaceSettings} onWorkspaceReset={resetPanelLayout} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onDeleteLabel={deleteLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
       <ConnectModal
         open={connectOpen}
