@@ -12,7 +12,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const EXTRACTION_VERSION: i64 = 2;
+pub(super) const EXTRACTION_VERSION: i64 = 3;
 const MAX_EXTRACT_TEXT: usize = 2 * 1024 * 1024;
 
 fn err(e: impl ToString) -> String {
@@ -1204,7 +1204,13 @@ pub(super) fn extract_from_raw(
     let mut parts = Vec::new();
     collect_plain_text(&mail, &mut parts);
     for part in parts {
-        for segment in split_mail_text(&part) {
+        extract_cached_text(&part, &mut out, &own, &own_lines, own_signatures);
+    }
+    Some(out)
+}
+
+fn extract_cached_text(part: &str, out: &mut Extraction, own: &BTreeSet<String>, own_lines: &BTreeSet<String>, own_signatures: &[String]) {
+        for segment in split_mail_text(part) {
             if segment.kind == "quote" {
                 continue;
             }
@@ -1213,7 +1219,7 @@ pub(super) fn extract_from_raw(
             }
             let mut lines = String::new();
             for line in segment.text.lines() {
-                if text_line_is_own(line, &own_lines, own_signatures) {
+                if text_line_is_own(line, own_lines, own_signatures) {
                     continue;
                 }
                 lines.push_str(line);
@@ -1229,11 +1235,9 @@ pub(super) fn extract_from_raw(
                         out.phones.push(phone);
                     }
                 }
-                extract_text_details(&lines, &mut out, &own, &own_lines, own_signatures);
+                extract_text_details(&lines, out, own, own_lines, own_signatures);
             }
         }
-    }
-    Some(out)
 }
 
 pub(super) fn extract_from_incoming(payload: &Incoming, own_addresses: &[String]) -> Extraction {
@@ -2344,7 +2348,17 @@ fn process_header_local(
     incoming.local_folder = Some(local_folder);
     let date = mailparse::dateparse(&incoming.date).unwrap_or(date_utc);
     // Skip automation/system mailbox senders
-    let extraction = extract_from_incoming(&incoming, own_addresses);
+    let mut extraction = extract_from_incoming(&incoming, own_addresses);
+    // The local archive normally stores bodies separately from raw MIME.
+    let own = normalize_own(own_addresses);
+    if extraction.participants.iter().any(|p| p.role == "sender" && !p.is_own && !p.is_system) {
+        let body: Option<String> = tx.query_row("SELECT json_extract(b.payload,'$.text') FROM local_mail l JOIN bodies b ON b.account=l.account AND b.folder=l.folder AND b.validity=l.validity AND b.uid=l.uid WHERE l.id=?1", [local_id], |r| r.get::<_, Option<String>>(0)).optional().map_err(err)?.flatten();
+        if let Some(body) = body {
+            let signatures = own_signatures(&tx);
+            let lines = own_signature_lines(&signatures);
+            extract_cached_text(&body, &mut extraction, &own, &lines, &signatures);
+        }
+    }
     let ctx = ExtractionContext {
         message_id: message_id.as_deref(),
         local_ids: &[local_id],
