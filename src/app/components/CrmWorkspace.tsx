@@ -275,8 +275,8 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
   const editFields: [string, "inn" | "name" | "shortName" | "kpp" | "legalAddress" | "actualAddress" | "region" | "city" | "website"][] = [["ИНН", "inn"], ["Краткое название", "shortName"], ["Полное наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"], ["Город", "city"], ["Сайт", "website"]];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
-      <button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />К списку</button>
-      <div className="min-w-0 flex-1"><div className="truncate text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
+      <button type="button" title="Закрыть карточку" aria-label="Закрыть карточку" className={btn} onClick={onBack}><X size={13}/></button>
+      <div className="min-w-0 flex-1"><div className="break-words text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
       <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
     </div>
@@ -309,6 +309,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           {detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress}</div></div>}
           {detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
         </div>
+        <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
       </div>)}
     </div>
   </div>;
@@ -768,17 +769,15 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       {error && <ErrorLine error={error} />}
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
-          <div className={`${selectedOrgId ? "flex w-[min(360px,42%)] shrink-0 flex-col border-r border-[var(--border)]" : "flex flex-1 flex-col"} min-h-0 overflow-y-auto text-xs`}>
+          <div className={`${selectedOrgId ? "flex w-[min(360px,42%)] min-w-[180px] max-w-[65%] resize-x shrink-0 flex-col border-r border-[var(--border)]" : "flex flex-1 flex-col"} min-h-0 overflow-y-auto text-xs`}>
             <div className="flex items-center justify-between px-3 py-1.5 text-[10px] text-[var(--muted)]"><span>Всего: {orgTotal}</span>{loading && <span>Загрузка…</span>}</div>
-            <table className="w-full text-left"><thead className="sticky top-0 bg-[var(--surface)] text-[10px] uppercase text-[var(--muted)]"><tr><th className="px-3 py-1.5">Организация</th><th className="px-2 py-1.5 whitespace-nowrap">Регион</th><th className="px-2 py-1.5 whitespace-nowrap">Менеджер</th></tr></thead><tbody>
-              {orgs.map(o => <tr key={o.id} onClick={() => setSelectedOrgId(o.id)} className={`cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)] ${selectedOrgId === o.id ? "bg-[var(--selected)]" : ""}`}>
-                <td className="max-w-0 px-3 py-1.5"><div className="truncate font-medium" title={o.shortName || o.name || o.inn}>{shortOrgName(o)}{o.archivedAt ? " · архив" : ""}</div></td>
-                <td className="px-2 py-1.5">{regionLabel(o.city, o.region)}</td>
-                <td className="px-2 py-1.5">{o.managerName || "Без менеджера"}</td>
-              </tr>)}
-              {!orgs.length && !loading && <tr><td colSpan={3} className="p-6 text-center text-[var(--muted)]">Организаций пока нет</td></tr>}
-            </tbody></table>
-            {orgNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
+            <div className="divide-y divide-[var(--border)]">
+              {orgs.map(o => <button type="button" key={o.id} onClick={() => setSelectedOrgId(o.id)} className={`block w-full min-w-0 px-3 py-2 text-left hover:bg-[var(--hover)] ${selectedOrgId === o.id ? "bg-[var(--selected)]" : ""}`}>
+                <span className="block break-words font-medium" title={o.shortName || o.name || o.inn}>{shortOrgName(o)}{o.archivedAt ? " · архив" : ""}</span>
+                <span className="mt-1 block text-[11px] text-[var(--muted)]">{[o.region || o.city, o.managerName || "Без менеджера"].filter(Boolean).join(" · ")}</span>
+              </button>)}
+              {!orgs.length && !loading && <p className="p-6 text-center text-[var(--muted)]">Организаций пока нет</p>}
+            </div>            {orgNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
           </div>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
