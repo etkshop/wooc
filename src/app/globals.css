@@ -4,12 +4,12 @@
   color-scheme: dark;
 
   /* Surfaces & navigation */
-  --background: #111216;
-  --sidebar: #15161b;
-  --list: #18191f;
-  --surface: #1d1e25;
-  --input: #191a20;
-  --surface-raised: #23252e;
+  --background: #151515;
+  --sidebar: #191919;
+  --list: #1c1c1c;
+  --surface: #222222;
+  --input: #202020;
+  --surface-raised: #282828;
 
   /* Text */
   --text: #e8e9ef;
@@ -20,7 +20,7 @@
   --border: #2b2d36;
   --border-strong: #3a3d4a;
   --hover: #ffffff0d;
-  --selected: #30354b;
+  --selected: #333333;
 
   /* Accent & semantic colors */
   --accent: #5271ff;
@@ -37,18 +37,18 @@
   --scrollbar: #353741;
 
   /* Navigation rail & panel */
-  --nav-bg: #14151a;
+  --nav-bg: #191919;
   --nav-text: #e8e9ef;
   --nav-muted: #9296a6;
   --nav-border: #2b2d36;
   --nav-hover: #ffffff0d;
-  --nav-selected: #30354b;
-  --nav-surface: #1d1e25;
+  --nav-selected: #333333;
+  --nav-surface: #222222;
 
   /* Dialog / mail palette */
-  --dialog-incoming: #252330;
-  --dialog-outgoing: #191820;
-  --dialog-selected: #a49bbd;
+  --dialog-incoming: #222222;
+  --dialog-outgoing: #1c1c1c;
+  --dialog-selected: #a0a0a0;
 
   /* Elevation, radius, spacing */
   --elevation-sm: 0 2px 8px #00000040;
@@ -83,10 +83,10 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --background: #ffffff;
-  --sidebar: #f0f1f6;
-  --list: #f8f9fc;
+  --sidebar: #f5f5f5;
+  --list: #fdfdfd;
   --surface: #ffffff;
-  --input: #f5f6fa;
+  --input: #f7f7f7;
   --surface-raised: #ffffff;
   --text: #282b39;
   --text-secondary: #4d566b;
@@ -94,7 +94,7 @@
   --border: #dce0e8;
   --border-strong: #c4cad8;
   --hover: #252b4010;
-  --selected: #e3e6f5;
+  --selected: #eeeeee;
   --accent: #485bc9;
   --accent-hover: #3b4db5;
   --accent-soft: #485bc926;
@@ -107,16 +107,16 @@
   --error: #b91c1c;
   --error-bg: #fee2e2;
   --scrollbar: #c4c8d3;
-  --nav-bg: #f4f5f9;
+  --nav-bg: #f8f8f8;
   --nav-text: #282b39;
   --nav-muted: #5c6578;
   --nav-border: #d8dce6;
   --nav-hover: #252b4010;
-  --nav-selected: #e0e4f3;
+  --nav-selected: #ededed;
   --nav-surface: #ffffff;
-  --dialog-incoming: #eeebf7;
-  --dialog-outgoing: #faf9fc;
-  --dialog-selected: #8174aa;
+  --dialog-incoming: #ffffff;
+  --dialog-outgoing: #f8f8f8;
+  --dialog-selected: #8a8a8a;
   --elevation-sm: 0 2px 8px #26314b14;
   --elevation: 0 12px 36px #26314b22;
   --elevation-lg: 0 18px 48px #26314b30;
