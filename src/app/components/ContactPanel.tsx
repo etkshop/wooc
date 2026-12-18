@@ -165,6 +165,21 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   const fileCache=useRef<Record<string,AttachmentInfo[]>>({});
   const [filesLoading,setFilesLoading]=useState(false);
   const [filesError,setFilesError]=useState("");
+  const [openingFile,setOpeningFile]=useState(false);
+  const [openFileError,setOpenFileError]=useState("");
+  async function openHistoryFile(e:Email,file:AttachmentInfo){
+    if(openingFile)return;
+    setOpeningFile(true);setOpenFileError("");
+    try{
+      if(file.id!==null)await invoke("export_attachment",{id:file.id,preview:true});
+      else if(e.remote&&file.section){
+        const owner=accounts.find(a=>a.login===e.account);
+        if(!owner)throw new Error("Почтовый аккаунт недоступен");
+        await invoke("export_remote_attachment",{...owner,...e.remote,section:file.section,preview:true});
+      }else throw new Error("Вложение недоступно");
+    }catch(error){setOpenFileError(String(error));}
+    finally{setOpeningFile(false);}
+  }
   const locationKey=JSON.stringify(pages.items.map(({login,header})=>({login,folder:header.folder,validity:header.validity,uid:header.uid})));
   const accountKey=JSON.stringify(accounts);
   const scope=JSON.stringify([address,accountKey]);
@@ -360,7 +375,9 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
 
         {tab==="files"&&<div className="min-w-0">
           <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки</p>
-          {files.length>0?files.map(({email:e,file},i)=><button type="button" key={i} onClick={()=>onSelect(e)} className="flex w-full items-center gap-2 border-b border-[var(--border)] p-3 text-left hover:bg-[var(--hover)]"><Paperclip size={15} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0"><span className="block truncate text-xs">{file.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{e.subject}</span></span></button>):!filesLoading&&<p className="p-3 text-xs text-[var(--muted)]">В загруженной части истории нет сведений о вложениях.</p>}
+          {files.length>0?files.map(({email:e,file},i)=><button type="button" key={i} disabled={openingFile} onClick={()=>void openHistoryFile(e,file)} className="flex w-full items-center gap-2 border-b border-[var(--border)] p-3 text-left hover:bg-[var(--hover)]"><Paperclip size={15} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0"><span className="block truncate text-xs">{file.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{e.subject}</span></span></button>):!filesLoading&&<p className="p-3 text-xs text-[var(--muted)]">В загруженной части истории нет сведений о вложениях.</p>}
+          {openingFile&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Открытие вложения…</p>}
+          {openFileError&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось открыть вложение: {openFileError}</p>}
           {filesLoading&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка вложений…</p>}
           {filesError&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Ошибка загрузки вложений: {filesError}</p>}
           {pages.error&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
