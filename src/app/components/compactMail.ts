@@ -62,7 +62,7 @@ export function compactMailStyle(
   if (hideSignatures) rules.push(`${COMPACT_SIGNATURE_SELECTORS.join(",")}{display:none!important}`);
   const style =
     `<style>${rules.join("")}` +
-    `html,body{color-scheme:${light ? "light" : "dark"};background:${light ? "#ffffff" : "#111216"}!important;` +
+    `html,body{color-scheme:${light ? "light" : "dark"};background:transparent!important;` +
     `color:${light ? "#282b39" : "#d4d4d8"}!important;margin:0;padding:0;font:15px/1.85 system-ui,sans-serif;}` +
     `body *:not(img):not(svg):not(path){background-color:transparent!important;color:inherit!important;}` +
     `a,a *{color:${light ? "#485bc9" : "#93b4ff"}!important;}` +
