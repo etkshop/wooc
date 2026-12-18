@@ -301,7 +301,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
   const toggleThisQuote = useCallback(() => onToggleQuote(e.id), [onToggleQuote, e.id]);
   const toggleThisSignature = useCallback(() => onToggleSignature(e.id), [onToggleSignature, e.id]);
   const iconButton = "rounded-lg p-2 text-[var(--muted)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]";
-  return <article id={`thread-message-${e.id}`} className={`mb-3 min-w-0 rounded-xl border ${outgoing ? "ml-[clamp(12px,6%,56px)] rounded-tr-sm border-r-[3px] border-r-[var(--dialog-selected)] bg-[var(--dialog-outgoing)]" : "mr-[clamp(12px,6%,56px)] rounded-tl-sm border-l-[3px] border-l-[var(--dialog-selected)] bg-[var(--dialog-incoming)]"} ${isCurrent ? "border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40" : "border-y-[var(--border)] " + (outgoing ? "border-l-[var(--border)]" : "border-r-[var(--border)]")}`}>
+  return <article id={`thread-message-${e.id}`} className={`mb-3 min-w-0 rounded-xl border shadow-[var(--elevation-sm)] ${outgoing ? "ml-[clamp(12px,6%,56px)] rounded-tr-sm border-r-2 border-r-[var(--border-strong)] bg-[var(--dialog-outgoing)]" : "mr-[clamp(12px,6%,56px)] rounded-tl-sm border-l-2 border-l-[var(--border-strong)] bg-[var(--dialog-incoming)]"} ${isCurrent ? "border-[var(--dialog-selected)] ring-1 ring-[var(--dialog-selected)]/40" : "border-y-[var(--border)] " + (outgoing ? "border-l-[var(--border)]" : "border-r-[var(--border)]")}`}>
     <div className="flex items-start gap-2 px-3 py-2">
       <button type="button" className="flex min-w-0 flex-1 flex-col gap-1 text-left" onClick={toggleThis} aria-expanded={isExpanded}>
         <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
@@ -638,7 +638,7 @@ function EmailViewImpl({
       <div className="min-w-0 px-3 py-2 text-[15px] leading-6 text-[var(--text)]">
         {compactBodyPresent && <>
           {email.html && htmlVisible ? (
-            <iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={htmlSrcDoc} />
+            <iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-transparent" srcDoc={htmlSrcDoc} />
           ) : (
             <div className="max-w-[720px] [overflow-wrap:anywhere]">
               {renderCompactText()}
