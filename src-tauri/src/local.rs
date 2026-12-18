@@ -48,11 +48,25 @@ pub(super) fn publish(
     u: u32,
     op: &str,
 ) -> Result<(), String> {
+    publish_with_origin(db, app, account, folder, v, u, op, None)
+}
+
+pub(super) fn publish_with_origin(
+    db: &Connection,
+    app: &tauri::AppHandle,
+    account: &str,
+    folder: &str,
+    v: u32,
+    u: u32,
+    op: &str,
+    origin: Option<&str>,
+) -> Result<(), String> {
     let id:Option<i64>=db.query_row("SELECT id FROM local_headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u],|r|r.get(0)).optional().map_err(err)?;
     if let Some(id) = id {
         let mut item = header(db, id)?;
         item.account = account.to_owned();
         item.trace_id = Some(op.into());
+        item.origin = origin.map(str::to_owned);
         trace(op, "tauri");
         app.emit("new-email", item).map_err(err)?;
     }

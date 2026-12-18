@@ -29,6 +29,7 @@ import { RulesPanel } from "./RulesModal";
 import { folderDisplayName } from "./folderNames";
 import type { ImapConfig } from "./ConnectModal";
 import type { Label } from "./workspaceTypes";
+import { LABEL_PALETTE, isUrgentLabel } from "./workspaceTypes";
 import type { MailStatus } from "./Sidebar";
 import { useDialogs } from "./Dialogs";
 
@@ -60,21 +61,38 @@ export type SettingsTab =
   | "storage"
   | "diagnostics";
 
-const TABS: { id: SettingsTab; label: string; Icon: typeof Mail }[] = [
-  { id: "general", label: "Основные", Icon: Settings },
-  { id: "appearance", label: "Оформление", Icon: Palette },
-  { id: "workspace", label: "Рабочее пространство", Icon: LayoutDashboard },
-  { id: "accounts", label: "Аккаунты", Icon: UserRound },
-  { id: "signatures", label: "Подписи", Icon: PenLine },
-  { id: "templates", label: "Шаблоны", Icon: FileText },
-  { id: "rules", label: "Правила сортировки", Icon: SlidersHorizontal },
-  { id: "labels", label: "Метки", Icon: Tag },
-  { id: "sync", label: "Синхронизация", Icon: RefreshCw },
-  { id: "processing", label: "Обработка данных", Icon: FolderCog },
-  { id: "integrations", label: "Интеграции", Icon: Plug },
-  { id: "storage", label: "Хранилище", Icon: Database },
-  { id: "diagnostics", label: "Диагностика", Icon: Activity },
+type SettingsTabDef = { id: SettingsTab; label: string; Icon: typeof Mail };
+const TAB_GROUPS: { label: string; items: SettingsTabDef[] }[] = [
+  {
+    label: "ПРИЛОЖЕНИЕ",
+    items: [
+      { id: "general", label: "Основные", Icon: Settings },
+      { id: "appearance", label: "Оформление", Icon: Palette },
+      { id: "workspace", label: "Рабочая область", Icon: LayoutDashboard },
+    ],
+  },
+  {
+    label: "ПОЧТА",
+    items: [
+      { id: "accounts", label: "Аккаунты", Icon: UserRound },
+      { id: "signatures", label: "Подписи", Icon: PenLine },
+      { id: "templates", label: "Шаблоны", Icon: FileText },
+      { id: "rules", label: "Правила сортировки", Icon: SlidersHorizontal },
+      { id: "labels", label: "Метки", Icon: Tag },
+      { id: "sync", label: "Синхронизация", Icon: RefreshCw },
+    ],
+  },
+  {
+    label: "ДАННЫЕ И СИСТЕМА",
+    items: [
+      { id: "processing", label: "Обработка данных", Icon: FolderCog },
+      { id: "storage", label: "Хранилище", Icon: Database },
+      { id: "integrations", label: "Интеграции", Icon: Plug },
+      { id: "diagnostics", label: "Диагностика", Icon: Activity },
+    ],
+  },
 ];
+const TABS: SettingsTabDef[] = TAB_GROUPS.flatMap(group => group.items);
 
 type Props={
   theme:"light"|"dark"|"system";
@@ -99,6 +117,7 @@ type Props={
   labels?:Label[];
   onCreateLabel?:(name:string,color:string)=>Promise<Label|void>;
   onUpdateLabel?:(label:Label)=>Promise<void>;
+  onDeleteLabel?:(label:Label)=>Promise<void>;
   onTemplatesChanged?:()=>void;
   onRulesChanged?:()=>void;
   selectedIds?:number[];
@@ -108,7 +127,7 @@ type Props={
 
 export default function SettingsModal({
   theme,onThemeSaved,syncProgress,defaultView,onDefaultViewSaved,open,folders,accounts,active,workspaceWidth,workspacePinned,onWorkspaceSettings,onWorkspaceReset,onProcessingSaved,onClose,onAdd,onEdit,onRemove,
-  initialTab="general",labels=[],onCreateLabel,onUpdateLabel,onTemplatesChanged,onRulesChanged,selectedIds=[],mailStatus,onOpenJournal,
+  initialTab="general",labels=[],onCreateLabel,onUpdateLabel,onDeleteLabel,onTemplatesChanged,onRulesChanged,selectedIds=[],mailStatus,onOpenJournal,
 }:Props){
  const dialogs=useDialogs();
  const [section,setSection]=useState<SettingsTab>(initialTab);
@@ -144,6 +163,9 @@ export default function SettingsModal({
 
  const [newLabelName,setNewLabelName]=useState("");
  const [newLabelColor,setNewLabelColor]=useState("#5271ff");
+ const [editingLabelId,setEditingLabelId]=useState<number|null>(null);
+ const [editLabelName,setEditLabelName]=useState("");
+ const [editLabelColor,setEditLabelColor]=useState("#5271ff");
  const [labelNotice,setLabelNotice]=useState("");
  const [templatesDirty,setTemplatesDirty]=useState(false);
  const [rulesDirty,setRulesDirty]=useState(false);
@@ -237,11 +259,14 @@ export default function SettingsModal({
     {dirty&&<span className="rounded-full bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] text-[var(--warning)]">Есть несохранённые изменения</span>}
     <button type="button" aria-label="Закрыть настройки" title="Закрыть (Escape)" onClick={()=>void requestClose()} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><X size={18}/></button>
    </header>
-   <div className="grid min-h-0 flex-1 grid-cols-[150px_minmax(0,1fr)] md:grid-cols-[200px_minmax(0,1fr)]">
-    <nav ref={navRef} role="tablist" aria-label="Разделы настроек" aria-orientation="vertical" className="min-h-0 overflow-y-auto border-r border-[var(--border)] bg-[var(--sidebar)] p-2">
-     {TABS.map(({id,label,Icon})=><button key={id} type="button" role="tab" data-tab={id} id={`settings-tab-${id}`} aria-selected={section===id} aria-controls={`settings-panel-${id}`} tabIndex={section===id?0:-1} onClick={()=>void selectSection(id)} onKeyDown={onTabKeyDown} className={`mb-0.5 flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] ${section===id?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--text-secondary)] hover:bg-[var(--hover)]"}`}><Icon size={15} className="shrink-0 opacity-80"/><span className="truncate">{label}</span></button>)}
+   <div className="grid min-h-0 flex-1 grid-cols-[clamp(148px,38%,210px)_minmax(0,1fr)]">
+    <nav ref={navRef} role="tablist" aria-label="Разделы настроек" aria-orientation="vertical" className="min-h-0 min-w-0 overflow-y-auto border-r border-[var(--border)] bg-[var(--sidebar)] p-2">
+     {TAB_GROUPS.map(group=><div key={group.label} className="mb-2 last:mb-0">
+      <div className="px-2 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">{group.label}</div>
+      {group.items.map(({id,label,Icon})=><button key={id} type="button" role="tab" data-tab={id} id={`settings-tab-${id}`} aria-selected={section===id} aria-controls={`settings-panel-${id}`} tabIndex={section===id?0:-1} onClick={()=>void selectSection(id)} onKeyDown={onTabKeyDown} className={`mb-0.5 flex w-full items-start gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] leading-snug ${section===id?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--text-secondary)] hover:bg-[var(--hover)]"}`}><Icon size={15} className="mt-0.5 shrink-0 opacity-80"/><span className="min-w-0 flex-1 whitespace-normal break-words">{label}</span></button>)}
+     </div>)}
     </nav>
-    <section role="tabpanel" id={`settings-panel-${section}`} aria-labelledby={`settings-tab-${section}`} className="min-h-0 overflow-y-auto p-5">
+    <section role="tabpanel" id={`settings-panel-${section}`} aria-labelledby={`settings-tab-${section}`} className="min-h-0 min-w-0 overflow-y-auto p-5">
 
      {section==="general"&&<div>
       <h3 className="text-base font-semibold">Основные</h3>
@@ -309,20 +334,46 @@ export default function SettingsModal({
      {section==="templates"&&<TemplatesPanel key={`templates-${panelResetKey}`} onChanged={onTemplatesChanged} onDirtyChange={setTemplatesDirty} onRegisterSave={handler=>registerHandler("templates",handler)}/>}
      {section==="rules"&&<RulesPanel key={`rules-${panelResetKey}`} labels={labels} folders={Array.from(new Set(folders.filter(f=>!f.attributes.some(a=>/noselect|trash|archive/i.test(a))&&!/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name,f.attributes,f.delimiter))).map(f=>f.name)))} selectedIds={selectedIds} onChanged={onRulesChanged} onDirtyChange={setRulesDirty} onRegisterSave={handler=>registerHandler("rules",handler)}/>}
 
-     {section==="labels"&&<div className="max-w-lg">
+     {section==="labels"&&<div className="max-w-xl">
       <h3 className="text-base font-semibold">Метки</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Метки хранятся локально и не изменяют письма на сервере.</p>
-      <form className="mb-4 flex flex-wrap items-center gap-2" onSubmit={async e=>{e.preventDefault();const name=newLabelName.trim();if(!name||!onCreateLabel)return;try{await onCreateLabel(name,newLabelColor);setNewLabelName("");setLabelNotice("Метка создана");}catch(err){setLabelNotice("Не удалось создать метку: "+String(err));}}}>
-       <input aria-label="Название новой метки" value={newLabelName} onChange={e=>setNewLabelName(e.target.value)} placeholder="Название метки" className={input+" min-w-0 flex-1"}/>
-       <input type="color" aria-label="Цвет новой метки" value={newLabelColor} onChange={e=>setNewLabelColor(e.target.value)} className="h-8 w-8 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"/>
-       <button type="submit" disabled={!newLabelName.trim()} className={primary}>Создать</button>
+      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Метки хранятся локально и не изменяют письма на сервере. Красная системная метка «Срочно» не переименовывается и не удаляется; она не заменяет IMAP-звёздочку «Важное».</p>
+      <form className="mb-4 space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3" onSubmit={async e=>{e.preventDefault();const name=newLabelName.trim();if(!name||!onCreateLabel)return;try{await onCreateLabel(name,newLabelColor);setNewLabelName("");setLabelNotice("Метка создана");}catch(err){setLabelNotice("Не удалось создать метку: "+String(err));}}}>
+       <div className="flex flex-wrap items-center gap-2">
+        <input aria-label="Название новой метки" value={newLabelName} onChange={e=>setNewLabelName(e.target.value)} placeholder="Название метки" className={input+" min-w-0 flex-1"}/>
+        <button type="submit" disabled={!newLabelName.trim()} className={primary}>Создать</button>
+       </div>
+       <div role="group" aria-label="Палитра цвета новой метки" className="flex flex-wrap items-center gap-1.5">
+        {LABEL_PALETTE.map(color=><button key={color} type="button" title={color} aria-label={"Цвет "+color} aria-pressed={newLabelColor.toLowerCase()===color.toLowerCase()} onClick={()=>setNewLabelColor(color)} className={`h-6 w-6 rounded-full border-2 ${newLabelColor.toLowerCase()===color.toLowerCase()?"border-[var(--text)]":"border-transparent"}`} style={{background:color}}/>)}
+        <input type="color" aria-label="Другой цвет новой метки" value={newLabelColor} onChange={e=>setNewLabelColor(e.target.value)} className="h-7 w-7 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"/>
+       </div>
       </form>
       {labels.length===0?<p className="text-sm text-[var(--muted)]">Меток пока нет.</p>:<div className="divide-y divide-[var(--border)] rounded-[var(--radius-md)] border border-[var(--border)]">
-       {labels.map(l=><div key={l.id} className="flex items-center gap-2 p-2 text-sm">
-        <span className="h-3 w-3 shrink-0 rounded-full" style={{background:l.color}}/>
-        <span className="min-w-0 flex-1 truncate">{l.name}</span>
-        <button type="button" title="Изменить метку" aria-label={"Изменить метку "+l.name} onClick={async()=>{if(!onUpdateLabel)return;const name=(await dialogs.promptText({title:"Название метки",label:"Название",initialValue:l.name,confirmLabel:"Далее"})??"").trim();if(!name)return;const color=(await dialogs.promptText({title:"Цвет метки",label:"HEX-цвет",initialValue:l.color,confirmLabel:"Сохранить",validate:value=>/^#[0-9a-fA-F]{6}$/.test(value.trim())?null:"Укажите цвет в формате #RRGGBB"})??"").trim();if(!color)return;try{await onUpdateLabel({...l,name,color});setLabelNotice("Метка обновлена");}catch(err){setLabelNotice("Не удалось изменить метку: "+String(err));}}} className={action}><Pencil size={14}/>Изменить</button>
-       </div>)}
+       {labels.map(l=>{
+        const system=isUrgentLabel(l);
+        const editing=editingLabelId===l.id;
+        return <div key={l.id} className="p-2 text-sm">
+         {editing?<div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+           <span className="h-3 w-3 shrink-0 rounded-full" style={{background:editLabelColor}}/>
+           <input aria-label={"Новое название метки "+l.name} value={editLabelName} onChange={e=>setEditLabelName(e.target.value)} className={input+" min-w-0 flex-1"}/>
+          </div>
+          <div role="group" aria-label={"Палитра цвета метки "+l.name} className="flex flex-wrap items-center gap-1.5">
+           {LABEL_PALETTE.map(color=><button key={color} type="button" title={color} aria-label={"Цвет "+color} aria-pressed={editLabelColor.toLowerCase()===color.toLowerCase()} onClick={()=>setEditLabelColor(color)} className={`h-6 w-6 rounded-full border-2 ${editLabelColor.toLowerCase()===color.toLowerCase()?"border-[var(--text)]":"border-transparent"}`} style={{background:color}}/>)}
+           <input type="color" aria-label={"Другой цвет метки "+l.name} value={editLabelColor} onChange={e=>setEditLabelColor(e.target.value)} className="h-7 w-7 cursor-pointer rounded border border-[var(--border)] bg-transparent p-0.5"/>
+          </div>
+          <div className="flex flex-wrap gap-2">
+           <button type="button" className={primary} disabled={!editLabelName.trim()} onClick={async()=>{if(!onUpdateLabel||!editLabelName.trim())return;try{await onUpdateLabel({...l,name:editLabelName.trim(),color:editLabelColor});setEditingLabelId(null);setLabelNotice("Метка обновлена");}catch(err){setLabelNotice("Не удалось изменить метку: "+String(err));}}}>Сохранить</button>
+           <button type="button" className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)]" onClick={()=>setEditingLabelId(null)}>Отмена</button>
+          </div>
+         </div>:<div className="flex items-center gap-2">
+          <span className="h-3 w-3 shrink-0 rounded-full" style={{background:l.color}}/>
+          <span className="min-w-0 flex-1 break-words">{l.name}</span>
+          {system&&<span className="shrink-0 rounded-full border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">системная</span>}
+          {!system&&onUpdateLabel&&<button type="button" title="Изменить метку" aria-label={"Изменить метку "+l.name} onClick={()=>{setEditingLabelId(l.id);setEditLabelName(l.name);setEditLabelColor(l.color);}} className={action}><Pencil size={14}/>Изменить</button>}
+          {!system&&onDeleteLabel&&<button type="button" title="Удалить метку" aria-label={"Удалить метку "+l.name} onClick={async()=>{if(!await dialogs.confirm({title:"Удалить метку?",message:"Метка «"+l.name+"» будет удалена. Письма не удаляются — удаляется только назначение этой метки.",confirmLabel:"Удалить",danger:true}))return;try{await onDeleteLabel(l);setLabelNotice("Метка удалена");}catch(err){setLabelNotice("Не удалось удалить метку: "+String(err));}}} className={action+" text-[var(--error)]"}><Trash2 size={14}/>Удалить</button>}
+         </div>}
+        </div>;
+       })}
       </div>}
       {labelNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{labelNotice}</p>}
      </div>}

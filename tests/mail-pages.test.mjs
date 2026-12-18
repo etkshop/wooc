@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mergePage,patchRow} from "../src/app/pageState.ts";
+import {isFreshArrival,mergePage,patchRow} from "../src/app/pageState.ts";
+import {MAX_SEARCH_HISTORY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "../src/app/searchHistory.ts";
+import {computeMailStatus} from "../src/app/mailStatus.ts";
 import {
   applyTemplateVariables,
   appendSignatureText,
@@ -91,4 +93,63 @@ test("draft attachment helper enforces the shared 16 MB limit",async()=>{
   const tooBig=await addDraftAttachments([], [file("big.bin",MAX_DRAFT_ATTACHMENT_BYTES+1)]);
   assert.ok(tooBig.error);
   assert.equal(tooBig.attachments.length,0);
+});
+
+
+test("search history keeps only the latest unique non-empty completed queries",()=>{
+  assert.deepEqual(parseSearchHistory(null),[]);
+  assert.deepEqual(parseSearchHistory("not json"),[]);
+  assert.deepEqual(parseSearchHistory(JSON.stringify(["  ", "УТ-11036", 42, "УТ-11036", "счёт"])),["УТ-11036","счёт"]);
+  let history=[];
+  for(let i=0;i<MAX_SEARCH_HISTORY+5;i++)history=addSearchHistory(history,`запрос ${i}`);
+  assert.equal(history.length,MAX_SEARCH_HISTORY);
+  assert.equal(history[0],`запрос ${MAX_SEARCH_HISTORY+4}`);
+  assert.equal(history.at(-1),`запрос 5`);
+  const repeated=addSearchHistory(history,"запрос 8");
+  assert.equal(repeated[0],"запрос 8");
+  assert.equal(repeated.length,MAX_SEARCH_HISTORY);
+  assert.equal(new Set(repeated).size,MAX_SEARCH_HISTORY);
+  assert.equal(addSearchHistory(repeated,"   "),repeated);
+  assert.deepEqual(removeSearchHistory(repeated,"запрос 8").includes("запрос 8"),false);
+});
+
+test("mail status never claims global sync from one ready folder or partial data",()=>{
+  const base={
+    savedAccounts:[{login:"one@example.test"},{login:"two@example.test"}],
+    activeLogins:["one@example.test","two@example.test"],
+    remoteFolders:[
+      {account:"one@example.test",name:"INBOX",attributes:[]},
+      {account:"one@example.test",name:"Sent",attributes:[]},
+      {account:"two@example.test",name:"INBOX",attributes:[]},
+      {account:"two@example.test",name:"Archive",attributes:[]},
+    ],
+    syncProgress:[
+      {account:"one@example.test",folder:"INBOX",status:"ready"},
+      {account:"one@example.test",folder:"Sent",status:"ready"},
+      {account:"two@example.test",folder:"INBOX",status:"ready"},
+      {account:"two@example.test",folder:"Archive",status:"ready"},
+    ],
+    outbox:[],
+    moveJobs:[],
+    inlinePending:0,
+    online:true,
+  };
+  assert.equal(computeMailStatus(base).state,"synced");
+  assert.equal(computeMailStatus({...base,syncProgress:base.syncProgress.slice(0,1)}).state,"unknown");
+  assert.equal(computeMailStatus({...base,activeLogins:["one@example.test"]}).state,"unknown");
+  assert.equal(computeMailStatus({...base,online:false}).state,"local");
+  assert.equal(computeMailStatus({...base,syncProgress:[...base.syncProgress.slice(0,3),{account:"one@example.test",folder:"Sent",status:"syncing"}]}).state,"syncing");
+  assert.equal(computeMailStatus({...base,outbox:[{status:"queued"}]}).state,"sending");
+  assert.equal(computeMailStatus({...base,outbox:[{status:"uncertain"}]}).state,"attention");
+  assert.equal(computeMailStatus({...base,moveJobs:[{phase:"review"}]}).state,"attention");
+  assert.equal(computeMailStatus({...base,moveJobs:[{phase:"verify"}]}).state,"syncing");
+  assert.equal(computeMailStatus({...base,inlinePending:1}).state,"sending");
+});
+
+test("only visible live arrivals with a newer stable revision are highlighted",()=>{
+  assert.equal(isFreshArrival({origin:"live-arrival",local_id:7,revision:3},{previousRevision:2,visible:true}),true);
+  assert.equal(isFreshArrival({origin:"live-arrival",local_id:7,revision:2},{previousRevision:2,visible:true}),false);
+  assert.equal(isFreshArrival({origin:"live-baseline",local_id:7,revision:3},{previousRevision:2,visible:true}),false);
+  assert.equal(isFreshArrival({origin:"live-arrival",local_id:7,revision:3},{previousRevision:2,visible:false}),false);
+  assert.equal(isFreshArrival({local_id:7,revision:3},{previousRevision:2,visible:true}),false);
 });

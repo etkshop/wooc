@@ -1,5 +1,6 @@
 "use client";
 import type { Label } from "./workspaceTypes";
+import { isUrgentLabel } from "./workspaceTypes";
 import {
   MailOpen,
   Mail,
@@ -80,10 +81,6 @@ const iconButton =
 
 const menuItemClass =
   "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-[var(--text)] hover:bg-[var(--hover)] disabled:opacity-40";
-
-function isUrgentLabel(label: Label) {
-  return label.name.trim().toLowerCase() === "срочно";
-}
 
 interface MessageMenuProps {
   email: Email;

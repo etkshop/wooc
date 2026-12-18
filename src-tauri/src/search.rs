@@ -65,10 +65,19 @@ pub(super) fn filters_active(q: &str, f: &SearchFilters) -> bool {
 }
 
 fn fts_query(input: &str, column: Option<&str>) -> Option<String> {
-    let terms: Vec<String> = input
+    let normalized = normalized_phrase(input);
+    let terms: Vec<String> = normalized
         .split_whitespace()
         .filter(|s| s.chars().any(|c| c.is_alphanumeric()))
-        .map(|s| format!("\"{}\"*", s.replace('"', "\"\"")))
+        .map(|s| {
+            let escaped = s.replace('"', "\"\"");
+            // Numeric invoice parts match whole tokens only: `11036` must not find `110360`.
+            if s.chars().all(|c| c.is_ascii_digit()) {
+                format!("\"{escaped}\"")
+            } else {
+                format!("\"{escaped}\"*")
+            }
+        })
         .collect();
     if terms.is_empty() {
         return None;
@@ -87,6 +96,56 @@ fn fts_query(input: &str, column: Option<&str>) -> Option<String> {
 
 fn like_contains(col: &str) -> String {
     format!("instr(barabachka_lower(coalesce({col},'')),barabachka_lower(?))>0")
+}
+
+fn is_numeric_query(input: &str) -> bool {
+    let value = input.trim();
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Invoice variants `11036`, `УТ-11036` and `УТ 11036` share the same normalized tokens.
+fn normalized_phrase(input: &str) -> String {
+    input
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn norm_sql(expr: &str) -> String {
+    let mut sql = format!("barabachka_lower(coalesce({expr},''))");
+    for ch in ["-", "–", "—", "_", ".", "/", ",", ":", ";", "(", ")", "+", "№", "@"] {
+        sql = format!("replace({sql},'{ch}',' ')");
+    }
+    for _ in 0..4 {
+        sql = format!("replace({sql},'  ',' ')");
+    }
+    format!("(' ' || trim({sql}) || ' ')")
+}
+
+fn query_token_match(expr: &str, numeric: bool) -> String {
+    if numeric {
+        format!("instr({},' '||?||' ')>0", norm_sql(expr))
+    } else {
+        format!("instr(barabachka_lower(coalesce({expr},'')),barabachka_lower(?))>0")
+    }
+}
+
+fn fts_phrase_query(input: &str) -> Option<String> {
+    let normalized = normalized_phrase(input);
+    let tokens: Vec<String> = normalized
+        .split_whitespace()
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(format!("body:{}", tokens.join(" ")))
+    }
 }
 
 /// The query runs over `local_headers`/`local_mail`/`mail_search` and never loads the archive into UI memory.
@@ -166,14 +225,22 @@ pub(super) fn search_cache_extended(
         }
         sql.push_str(")");
     }
+    let q_numeric = is_numeric_query(q);
+    let q_phrase = normalized_phrase(q);
     if !q.is_empty() {
         if let Some(fts) = fts_query(q, None) {
             sql.push_str(" AND (EXISTS(SELECT 1 FROM mail_search WHERE mail_search MATCH ? AND account=h.account AND folder=h.folder AND validity=h.validity AND uid=h.uid)");
             values.push(Value::Text(fts));
-            sql.push_str(" OR EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id WHERE ml.account=h.account AND ml.folder=h.folder AND ml.validity=h.validity AND ml.uid=h.uid AND instr(barabachka_lower(a.filename),barabachka_lower(?))>0)");
-            values.push(Value::Text(q.to_string()));
-            sql.push_str(" OR EXISTS(SELECT 1 FROM remote_mime_parts rp WHERE rp.account=h.account AND rp.folder=h.folder AND rp.validity=h.validity AND rp.uid=h.uid AND rp.is_attachment=1 AND instr(barabachka_lower(coalesce(rp.filename,'')),barabachka_lower(?))>0))");
-            values.push(Value::Text(q.to_string()));
+            let attachment_match = |col: &str| query_token_match(col, q_numeric);
+            sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id WHERE ml.account=h.account AND ml.folder=h.folder AND ml.validity=h.validity AND ml.uid=h.uid AND {})", attachment_match("a.filename")));
+            values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
+            sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM remote_mime_parts rp WHERE rp.account=h.account AND rp.folder=h.folder AND rp.validity=h.validity AND rp.uid=h.uid AND rp.is_attachment=1 AND {})", attachment_match("coalesce(rp.filename,'')")));
+            values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
+            for key in ["$.to", "$.cc", "$.reply_to"] {
+                sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(h.payload,'{}'),'[]')) r WHERE {})", key, query_token_match("r.value", q_numeric)));
+                values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
+            }
+            sql.push_str(")");
         } else {
             sql.push_str(" AND 0");
         }
@@ -236,26 +303,68 @@ pub(super) fn search_cache_extended(
         values.push(Value::Integer(unique.len() as i64));
     }
 
-    let cursor_sql = if let Some(c) = cursor {
-        let condition = " WHERE (starred,date_utc,account,folder,validity,uid) < (?,?,?,?,?,?)";
-        values.push(Value::Integer(c.starred));
-        values.push(Value::Integer(c.date_utc));
-        values.push(Value::Text(c.account_key.clone()));
-        values.push(Value::Text(c.folder.clone()));
-        values.push(Value::Integer(c.validity as i64));
-        values.push(Value::Integer(c.uid as i64));
-        condition
-    } else {
-        ""
-    };
+    let mut cursor_sql = String::new();
+    let mut cursor_values: Vec<Value> = Vec::new();
+    if let Some(c) = cursor {
+        cursor_sql = " WHERE (rank,starred,date_utc,account,folder,validity,uid) < (?,?,?,?,?,?,?)".to_string();
+        cursor_values.push(Value::Integer(c.rank));
+        cursor_values.push(Value::Integer(c.starred));
+        cursor_values.push(Value::Integer(c.date_utc));
+        cursor_values.push(Value::Text(c.account_key.clone()));
+        cursor_values.push(Value::Text(c.folder.clone()));
+        cursor_values.push(Value::Integer(c.validity as i64));
+        cursor_values.push(Value::Integer(c.uid as i64));
+    }
+
+    let mut rank_sql = String::from("0");
+    let mut rank_values: Vec<Value> = Vec::new();
+    if !q_phrase.is_empty() && !q.is_empty() {
+        let phrase = format!(" {} ", q_phrase);
+        let subject = norm_sql("json_extract(inner_src.payload,'$.subject')");
+        let sender = norm_sql("json_extract(inner_src.payload,'$.sender')");
+        let address = norm_sql("json_extract(inner_src.payload,'$.address')");
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!("CASE WHEN {subject}=? THEN 5000 ELSE 0 END"));
+        rank_values.push(Value::Text(phrase.clone()));
+        parts.push(format!("CASE WHEN instr({subject},?)>0 THEN 2000 ELSE 0 END"));
+        rank_values.push(Value::Text(phrase.clone()));
+        parts.push(format!("CASE WHEN instr({sender},?)>0 OR {address}=? THEN 1500 ELSE 0 END"));
+        rank_values.push(Value::Text(phrase.clone()));
+        rank_values.push(Value::Text(phrase.clone()));
+        for key in ["$.to", "$.cc", "$.reply_to"] {
+            parts.push(format!(
+                "CASE WHEN EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(inner_src.payload,'{}'),'[]')) r WHERE instr({},?)>0) THEN 1200 ELSE 0 END",
+                key,
+                norm_sql("r.value")
+            ));
+            rank_values.push(Value::Text(phrase.clone()));
+        }
+        parts.push(format!(
+            "CASE WHEN EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id WHERE ml.account=inner_src.account AND ml.folder=inner_src.folder AND ml.validity=inner_src.validity AND ml.uid=inner_src.uid AND instr({},?)>0) OR EXISTS(SELECT 1 FROM remote_mime_parts rp WHERE rp.account=inner_src.account AND rp.folder=inner_src.folder AND rp.validity=inner_src.validity AND rp.uid=inner_src.uid AND rp.is_attachment=1 AND instr({},?)>0) THEN 1000 ELSE 0 END",
+            norm_sql("a.filename"),
+            norm_sql("coalesce(rp.filename,'')")
+        ));
+        rank_values.push(Value::Text(phrase.clone()));
+        rank_values.push(Value::Text(phrase.clone()));
+        if let Some(body_phrase) = fts_phrase_query(q) {
+            parts.push(format!(
+                "CASE WHEN EXISTS(SELECT 1 FROM mail_search WHERE mail_search MATCH ? AND mail_search.account=inner_src.account AND mail_search.folder=inner_src.folder AND mail_search.validity=inner_src.validity AND mail_search.uid=inner_src.uid) THEN 800 ELSE 0 END"
+            ));
+            rank_values.push(Value::Text(body_phrase));
+        }
+        rank_sql = parts.join("+");
+    }
     let final_sql = format!(
-        "SELECT payload,account,folder,validity,uid,starred,date_utc FROM ({}) {} ORDER BY starred DESC,date_utc DESC,account DESC,folder DESC,validity DESC,uid DESC LIMIT ?",
-        sql, cursor_sql
+        "SELECT payload,account,folder,validity,uid,starred,date_utc,rank FROM (SELECT payload,account,folder,validity,uid,starred,date_utc,({}) AS rank FROM ({}) inner_src) ranked {} ORDER BY rank DESC,starred DESC,date_utc DESC,account DESC,folder DESC,validity DESC,uid DESC LIMIT ?",
+        rank_sql, sql, cursor_sql
     );
-    values.push(Value::Integer(size as i64 + 1));
+    let mut final_values = rank_values;
+    final_values.extend(values);
+    final_values.extend(cursor_values);
+    final_values.push(Value::Integer(size as i64 + 1));
     let mut stmt = db.prepare(&final_sql).map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(values.iter()), |r| {
+        .query_map(rusqlite::params_from_iter(final_values.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -264,6 +373,7 @@ pub(super) fn search_cache_extended(
                 r.get::<_, u32>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -271,7 +381,7 @@ pub(super) fn search_cache_extended(
     let mut last = None;
     let mut more = false;
     for row in rows {
-        let (payload, account_key, folder, validity, uid, starred, date_utc) =
+        let (payload, account_key, folder, validity, uid, starred, date_utc, rank) =
             row.map_err(|e| e.to_string())?;
         if items.len() == size {
             more = true;
@@ -289,6 +399,7 @@ pub(super) fn search_cache_extended(
             header,
         });
         last = Some(UnifiedMailCursor {
+            rank,
             starred,
             date_utc,
             account_key,
@@ -740,5 +851,71 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn unified_search_matches_invoice_variants_ranks_exact_and_never_merges_suffixes() {
+        let db = memory();
+        let exact = seed(
+            &db, 1, "INBOX", "INBOX", "УТ-11036", "Иван", "ivan@example.test", 300, false, false,
+            serde_json::json!({"to": ["Бухгалтерия <boss@example.test>"]}),
+        );
+        let spaced = seed(
+            &db, 2, "INBOX", "INBOX", "Счёт УТ 11036 на оплату", "Мария", "maria@example.test", 200, false, false,
+            serde_json::json!({"to": ["alex@example.test"]}),
+        );
+        let bare = seed(
+            &db, 3, "INBOX", "INBOX", "Оплата счёта 11036", "Пётр", "petr@example.test", 100, false, false,
+            serde_json::json!({"to": ["alex@example.test"]}),
+        );
+        let other_invoice = seed(
+            &db, 4, "INBOX", "INBOX", "УТ-211036", "Олег", "oleg@example.test", 400, false, false,
+            serde_json::json!({"to": ["alex@example.test"]}),
+        );
+        db.execute(
+            "INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,encoded_size,is_attachment) VALUES(?1,'INBOX',5,4,'2','application/pdf','211036.pdf',100,1)",
+            [ACCOUNT],
+        )
+        .unwrap();
+        let suffix = seed(
+            &db, 5, "INBOX", "INBOX", "Счёт 110360", "Анна", "anna@example.test", 500, false, false,
+            serde_json::json!({"to": ["alex@example.test"]}),
+        );
+        db.execute(
+            "INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,encoded_size,is_attachment) VALUES(?1,'INBOX',5,5,'2','application/pdf','110360.pdf',100,1)",
+            [ACCOUNT],
+        )
+        .unwrap();
+        let ids = |page: &SearchPage| page.items.iter().map(|i| i.header.local_id).collect::<Vec<_>>();
+
+        // All invoice spelling variants are found by the digits, exact numbering first.
+        let found = run(&db, "11036", None, None, 50);
+        assert_eq!(found.items[0].header.local_id, exact);
+        assert!(ids(&found).contains(&spaced));
+        assert!(ids(&found).contains(&bare));
+        assert!(!ids(&found).contains(&other_invoice));
+        assert!(!ids(&found).contains(&suffix));
+        assert!(ids(&run(&db, "211036", None, None, 50)).contains(&other_invoice));
+        assert_eq!(ids(&run(&db, "110360", None, None, 50)), vec![suffix]);
+
+        // Hyphen and space variants match each other; exact subject is ranked first.
+        let dotted = run(&db, "УТ-11036", None, None, 50);
+        assert_eq!(dotted.items[0].header.local_id, exact);
+        assert!(ids(&dotted).contains(&spaced));
+        let spaced_query = run(&db, "УТ 11036", None, None, 50);
+        assert_eq!(spaced_query.items[0].header.local_id, exact);
+        assert!(ids(&spaced_query).contains(&spaced));
+
+        // Unified search includes recipients by name or address.
+        assert!(ids(&run(&db, "boss@example.test", None, None, 50)).contains(&exact));
+        assert!(ids(&run(&db, "Бухгалтерия", None, None, 50)).contains(&exact));
+
+        // Pagination preserves ranking across pages.
+        let page1 = run(&db, "11036", None, None, 1);
+        assert_eq!(page1.items.len(), 1);
+        let cursor = page1.next_cursor.as_ref().unwrap();
+        let page2 = run(&db, "11036", None, Some(cursor), 10);
+        assert!(!ids(&page2).contains(&page1.items[0].header.local_id));
+        assert!(!ids(&page2).contains(&other_invoice));
     }
 }

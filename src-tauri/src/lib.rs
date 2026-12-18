@@ -968,6 +968,9 @@ pub fn run() {
             search::recipient_suggestions_cmd,
             stage3::list_labels,
             stage3::save_label,
+            stage3::delete_label,
+            stage3::ensure_urgent_label,
+            stage3::label_mail_counts,
             stage3::labels_for_mails,
             stage3::set_mail_labels,
             stage3::list_templates,
@@ -1018,6 +1021,8 @@ struct Incoming {
     outgoing_id: Option<String>,
     #[serde(default)]
     trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     #[serde(default)]
     to: Vec<String>,
     #[serde(default)]
@@ -1113,6 +1118,7 @@ fn spawn_live_flags(
                       let max:Option<u32>=db.query_row("SELECT MAX(uid) FROM headers WHERE account=?1 AND folder=?2 AND validity=?3",params![account_key,folder,validity],|r|r.get(0)).map_err(|e|e.to_string())?;
                       max.map(|m|m.saturating_add(1)).unwrap_or_else(||mailbox.uid_next.unwrap_or(1).saturating_sub(50).max(1))
                     };
+                    let mut baseline=true;
                     let mut full=false;
                     let mut op=format!("live-{}",local::serial());
                     loop {
@@ -1128,13 +1134,14 @@ fn spawn_live_flags(
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
                                 let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
                                 let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
-                                let payload=Incoming{local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let payload=Incoming{local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
-                                if changed>0{local::trace(&op,"sqlite_commit");local::publish(&db,&app_handle,&account_key,&folder,validity,uid,&op)?;}
+                                if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;}
                             }
                         }
                         local::trace(&op,"fetch_done");
+                        baseline=false;
                         if let Some(seq)=modseq.as_mut(){
                           if mail_sync::changed(&mut session,&db_path,&account_key,&folder,validity,seq,qresync,&app_handle).await.is_err(){extensions=false;return Err("Delta failed".into())}
                         }
@@ -1401,7 +1408,7 @@ async fn start_listening(
                             let decode = |v: Option<&[u8]>| v.map(decode_header).unwrap_or_default();
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
-                            let payload = Incoming {local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,
+                            let payload = Incoming {local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,
                                 to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),
                                 thread_metadata_indexed: false, thread_metadata_version: 0, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
@@ -3424,6 +3431,8 @@ struct MailPageAccount {
 }
 #[derive(Serialize, Deserialize)]
 struct UnifiedMailCursor {
+    #[serde(default)]
+    rank: i64,
     starred: i64,
     date_utc: i64,
     account_key: String,
@@ -3510,6 +3519,7 @@ fn cached_inbox_page(
             header,
         });
         last = Some(UnifiedMailCursor {
+            rank: 0,
             starred,
             date_utc,
             account_key,
@@ -3921,6 +3931,7 @@ fn contact_history_page(
             header,
         });
         last = Some(UnifiedMailCursor {
+            rank: 0,
             starred,
             date_utc,
             account_key,

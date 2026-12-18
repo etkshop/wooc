@@ -23,8 +23,10 @@ import {
   RefreshCw,
   Search,
   X,
+  AlertCircle,
 } from "lucide-react";
 import type { Label } from "./workspaceTypes";
+import { isUrgentLabel } from "./workspaceTypes";
 import { useDialogs } from "./Dialogs";
 
 export type Folder =
@@ -34,6 +36,7 @@ export type Folder =
   | "inbox"
   | "sent"
   | "local-sent"
+  | "urgent"
   | "drafts"
   | "archive"
   | "trash"
@@ -81,6 +84,9 @@ interface SidebarProps {
   onRenameFolder?: (account: string, oldName: string, newName: string, delimiter: string) => Promise<void>;
   mailStatus?: MailStatus;
   onOpenJournal?: () => void;
+  onOpenDiagnostics?: () => void;
+  urgentCount?: number;
+  urgentLabel?: Label | null;
 }
 
 const statusDot: Record<MailStatusState, string> = {
@@ -105,7 +111,8 @@ export default function Sidebar({
   remoteFolders = [],
   accounts = [], collapsed = false, onExpandWorkspace,
   labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
-  mailStatus, onOpenJournal,
+  mailStatus, onOpenJournal, onOpenDiagnostics,
+  urgentCount = 0, urgentLabel = null,
 }: SidebarProps) {
   const dialogs = useDialogs();
   const scope = "all-accounts-v2";
@@ -315,6 +322,9 @@ export default function Sidebar({
                 <div className="pr-14"><button aria-current={activeFolder==="all-inbox"?"page":undefined} className={`flex h-[var(--folder-row)] w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left text-[13px] ${activeFolder==="all-inbox"?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--text-secondary)] hover:bg-[var(--hover)]"}`} onClick={()=>onFolderChange("all-inbox")}>
                   <Inbox size={15}/><span className="min-w-0 flex-1 truncate">Все входящие</span>{unreadCount>0&&<span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[11px] font-medium text-[var(--accent)] tabular-nums">{unreadCount}</span>}
                 </button></div>
+                {urgentLabel && urgentCount > 0 && <div className="pr-14"><button aria-current={activeFolder==="urgent"?"page":undefined} title="Письма с меткой «Срочно»" className={`flex h-[var(--folder-row)] w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left text-[13px] ${activeFolder==="urgent"?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--text-secondary)] hover:bg-[var(--hover)]"}`} onClick={()=>onFolderChange("urgent")}>
+                  <AlertCircle size={15} className="shrink-0 text-[var(--error)]"/><span className="min-w-0 flex-1 truncate">Срочно</span><span className="shrink-0 rounded-full bg-[var(--error-bg)] px-1.5 text-[11px] font-medium text-[var(--error)] tabular-nums">{urgentCount}</span>
+                </button></div>}
                 <div className={`rounded-[var(--radius-sm)] ${favOver?"drop-target-active":""}`} onDragOver={e=>{if(drag){e.preventDefault();setFavOver(true);}}} onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setFavOver(false);}} onDrop={e=>{e.preventDefault();if(drag){const next=favorites.filter(n=>n!==drag);next.push(drag);setFavorites(next);persist("imap-favorites:"+scope,next);}setFavOver(false);setDrag(null);setDragOver(null);document.body.classList.remove("barabachka-dragging");}}>
                   {favorites.map(n=>byName.get(n)).filter((f):f is RemoteFolder=>!!f).map(f=>row(f,label(f),"__favorites"))}
                 </div>
@@ -379,7 +389,7 @@ export default function Sidebar({
                     <button title={"Показать письма с меткой «"+l.name+"»"} aria-pressed={activeLabelId===l.id} onClick={()=>onLabelSelect?.(activeLabelId===l.id?null:l)} className={`flex h-[26px] min-w-0 flex-1 items-center gap-2 rounded px-2 text-left text-[13px] ${activeLabelId===l.id?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--text-secondary)] hover:bg-[var(--hover)]"}`}>
                       <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{background:l.color}}/><span className="truncate">{l.name}</span>
                     </button>
-                    {onUpdateLabel&&<button title="Изменить метку" aria-label={"Изменить метку "+l.name} onClick={()=>void editLabel(l)} className="hidden rounded p-1 text-[var(--muted)] hover:text-[var(--text)] group-hover:block group-focus-within:block"><Pencil size={11}/></button>}
+                    {onUpdateLabel&&!isUrgentLabel(l)&&<button title="Изменить метку" aria-label={"Изменить метку "+l.name} onClick={()=>void editLabel(l)} className="hidden rounded p-1 text-[var(--muted)] hover:text-[var(--text)] group-hover:block group-focus-within:block"><Pencil size={11}/></button>}
                   </div>)}
                   {labels.length===0&&!newLabelOpen&&<p className="px-2 py-1 text-[11px] text-[var(--muted)]">Меток пока нет</p>}
                 </div>}
@@ -393,7 +403,10 @@ export default function Sidebar({
           {statusOpen&&<div role="status" className="dialog-enter absolute bottom-full left-2 right-2 mb-1 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2 text-[11px] text-[var(--text)] shadow-[var(--elevation-sm)]">
             <p className="font-medium">{mailStatus?.label??"Состояние неизвестно"}</p>
             {mailStatus?.detail&&<p className="mt-1 text-[var(--muted)]">{mailStatus.detail}</p>}
-            <button type="button" onClick={()=>{setStatusOpen(false);onOpenJournal?.();}} className="mt-2 flex w-full items-center justify-center gap-1 rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]"><Activity size={12}/>Журнал отправки</button>
+            <div className="mt-2 flex flex-col gap-1">
+              {onOpenJournal && <button type="button" onClick={()=>{setStatusOpen(false);onOpenJournal();}} className="flex w-full items-center justify-center gap-1 rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]"><Activity size={12}/>Журнал отправки</button>}
+              {onOpenDiagnostics && <button type="button" onClick={()=>{setStatusOpen(false);onOpenDiagnostics();}} className="flex w-full items-center justify-center gap-1 rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]"><Activity size={12}/>Диагностика</button>}
+            </div>
           </div>}
           <button type="button" aria-expanded={statusOpen} title={mailStatus?.detail||mailStatus?.label||"Состояние почты"} onClick={()=>setStatusOpen(v=>!v)} className="flex h-7 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]">
             <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot[mailStatus?.state??"unknown"]} ${mailStatus?.state==="syncing"||mailStatus?.state==="connecting"?"animate-pulse":""}`}/>

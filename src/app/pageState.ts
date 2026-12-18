@@ -17,3 +17,27 @@ export function patchRow<T>(rows:T[],row:T,key:(item:T)=>string,revision:(item:T
   next[index]=row;
   return next;
 }
+
+export type ArrivalPayload = {
+  origin?: string;
+  local_id?: number;
+  revision?: number;
+};
+
+/**
+ * Only a live IMAP arrival that is new to the rendered page may be highlighted.
+ * MOVE updates, flag changes, baseline loads, search and pagination never qualify.
+ */
+export function isFreshArrival(
+  payload: ArrivalPayload,
+  context: { previousRevision: number; visible: boolean },
+): boolean {
+  return (
+    payload.origin === "live-arrival" &&
+    context.visible &&
+    typeof payload.local_id === "number" &&
+    payload.local_id > 0 &&
+    typeof payload.revision === "number" &&
+    payload.revision > context.previousRevision
+  );
+}

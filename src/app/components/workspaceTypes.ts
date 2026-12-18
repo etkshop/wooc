@@ -4,6 +4,29 @@ export interface Label {
   color: string;
 }
 
+export const URGENT_LABEL_NAME = "Срочно";
+export const URGENT_LABEL_COLOR = "#dc2626";
+export const LABEL_PALETTE = [
+  "#dc2626",
+  "#ea580c",
+  "#d97706",
+  "#16a34a",
+  "#0d9488",
+  "#2563eb",
+  "#5271ff",
+  "#7c3aed",
+  "#c026d3",
+  "#64748b",
+] as const;
+
+export function isUrgentLabelName(name: string): boolean {
+  return name.trim().toLowerCase() === URGENT_LABEL_NAME.toLowerCase();
+}
+
+export function isUrgentLabel(label: Pick<Label, "name">): boolean {
+  return isUrgentLabelName(label.name);
+}
+
 export interface MailTemplate {
   id: string;
   name: string;

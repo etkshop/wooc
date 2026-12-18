@@ -331,6 +331,19 @@ pub(super) struct Label {
     pub color: String,
 }
 
+pub(super) const URGENT_LABEL_NAME: &str = "Срочно";
+pub(super) const URGENT_LABEL_COLOR: &str = "#dc2626";
+
+fn is_urgent_label_name(name: &str) -> bool {
+    name.trim().to_lowercase() == URGENT_LABEL_NAME.to_lowercase()
+}
+
+#[derive(Serialize)]
+pub(super) struct LabelMailCount {
+    pub label_id: i64,
+    pub count: i64,
+}
+
 fn label_color_valid(color: &str) -> bool {
     let c = color.trim();
     c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
@@ -364,17 +377,38 @@ fn save_label_in_db(
     name: &str,
     color: &str,
 ) -> Result<Label, String> {
-    let name = name.trim().to_string();
+    let mut name = name.trim().to_string();
     if name.is_empty() || name.chars().count() > 80 {
         return Err("Название метки должно быть от 1 до 80 символов".into());
     }
-    let color = if color.trim().is_empty() {
+    let urgent = is_urgent_label_name(&name);
+    if urgent {
+        name = URGENT_LABEL_NAME.to_string();
+    }
+    let color = if urgent {
+        URGENT_LABEL_COLOR.to_string()
+    } else if color.trim().is_empty() {
         "#5271ff".to_string()
     } else {
         color.trim().to_string()
     };
     if !label_color_valid(&color) {
         return Err("Некорректный цвет метки".into());
+    }
+    if let Some(id) = id {
+        let existing: Option<String> = db
+            .query_row("SELECT name FROM labels WHERE id=?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let Some(existing) = existing else {
+            return Err("Метка не найдена".into());
+        };
+        if is_urgent_label_name(&existing) && !urgent {
+            return Err("Системную метку «Срочно» нельзя переименовать".into());
+        }
+        if !is_urgent_label_name(&existing) && urgent {
+            return Err("Название «Срочно» зарезервировано для системной метки".into());
+        }
     }
     let duplicate: bool = db
         .query_row(
@@ -438,7 +472,108 @@ pub(super) fn save_label(
     app_handle: tauri::AppHandle,
 ) -> Result<Label, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    save_label_in_db(&db, id, &name, &color)
+    let label = save_label_in_db(&db, id, &name, &color)?;
+    let _ = app_handle.emit("labels-changed", Vec::<i64>::new());
+    Ok(label)
+}
+
+fn ensure_urgent_label_in_db(db: &Connection) -> Result<Label, String> {
+    let existing: Option<Label> = db
+        .query_row(
+            "SELECT id,name,color FROM labels WHERE barabachka_lower(name)=barabachka_lower(?1) ORDER BY id LIMIT 1",
+            [URGENT_LABEL_NAME],
+            label_from_row,
+        )
+        .optional()
+        .map_err(err)?;
+    if let Some(label) = existing {
+        if label.name != URGENT_LABEL_NAME || label.color != URGENT_LABEL_COLOR {
+            db.execute(
+                "UPDATE labels SET name=?2,color=?3,updated_at=unixepoch() WHERE id=?1",
+                params![label.id, URGENT_LABEL_NAME, URGENT_LABEL_COLOR],
+            )
+            .map_err(err)?;
+        }
+        return Ok(Label {
+            id: label.id,
+            name: URGENT_LABEL_NAME.to_string(),
+            color: URGENT_LABEL_COLOR.to_string(),
+        });
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO labels(name,color) VALUES(?1,?2)",
+        params![URGENT_LABEL_NAME, URGENT_LABEL_COLOR],
+    )
+    .map_err(err)?;
+    db.query_row(
+        "SELECT id,name,color FROM labels WHERE barabachka_lower(name)=barabachka_lower(?1) ORDER BY id LIMIT 1",
+        [URGENT_LABEL_NAME],
+        label_from_row,
+    )
+    .map_err(err)
+}
+
+#[tauri::command(async)]
+pub(super) fn ensure_urgent_label(app_handle: tauri::AppHandle) -> Result<Label, String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let label = ensure_urgent_label_in_db(&db)?;
+    let _ = app_handle.emit("labels-changed", Vec::<i64>::new());
+    Ok(label)
+}
+
+fn delete_label_in_db(db: &Connection, id: i64) -> Result<Vec<i64>, String> {
+    let name: Option<String> = db
+        .query_row("SELECT name FROM labels WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(err)?;
+    let Some(name) = name else {
+        return Err("Метка не найдена".into());
+    };
+    if is_urgent_label_name(&name) {
+        return Err("Системную метку «Срочно» нельзя удалить".into());
+    }
+    let mut stmt = db
+        .prepare("SELECT mail_id FROM mail_labels WHERE label_id=?1")
+        .map_err(err)?;
+    let mail_ids = stmt
+        .query_map([id], |r| r.get::<_, i64>(0))
+        .map_err(err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err)?;
+    db.execute("DELETE FROM labels WHERE id=?1", [id])
+        .map_err(err)?;
+    Ok(mail_ids)
+}
+
+#[tauri::command(async)]
+pub(super) fn delete_label(id: i64, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    let mail_ids = delete_label_in_db(&db, id)?;
+    let _ = app_handle.emit("labels-changed", &mail_ids);
+    Ok(())
+}
+
+fn label_mail_counts_in_db(db: &Connection) -> Result<Vec<LabelMailCount>, String> {
+    let mut stmt = db
+        .prepare("SELECT l.id,count(ml.mail_id) FROM labels l LEFT JOIN mail_labels ml ON ml.label_id=l.id GROUP BY l.id ORDER BY l.id")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(LabelMailCount {
+                label_id: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })
+        .map_err(err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(err)
+}
+
+#[tauri::command(async)]
+pub(super) fn label_mail_counts(
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<LabelMailCount>, String> {
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    label_mail_counts_in_db(&db)
 }
 
 #[derive(Serialize)]
@@ -2387,6 +2522,45 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn urgent_system_label_is_stable_and_ordinary_label_deletion_keeps_mail() {
+        let mut db = memory();
+        let urgent = ensure_urgent_label_in_db(&db).unwrap();
+        assert_eq!(urgent.name, URGENT_LABEL_NAME);
+        assert_eq!(urgent.color, URGENT_LABEL_COLOR);
+        let again = ensure_urgent_label_in_db(&db).unwrap();
+        assert_eq!(again.id, urgent.id);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM labels WHERE barabachka_lower(name)='срочно'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(save_label_in_db(&db, Some(urgent.id), "Другое", "#000000").is_err());
+        assert!(delete_label_in_db(&db, urgent.id).is_err());
+
+        let normal = save_label_in_db(&db, None, "Клиенты", "#123456").unwrap();
+        let other = save_label_in_db(&db, None, "VIP", "#654321").unwrap();
+        let mail = seed(&db, ACCOUNT, 1, "INBOX", "Urgent test", "a@example.test", serde_json::json!({}));
+        set_mail_labels_in_db(&mut db, &[mail], &[urgent.id, normal.id, other.id], &[]).unwrap();
+        let counts = label_mail_counts_in_db(&db).unwrap();
+        assert_eq!(counts.iter().find(|c| c.label_id == urgent.id).unwrap().count, 1);
+        let removed = delete_label_in_db(&db, normal.id).unwrap();
+        assert_eq!(removed, vec![mail]);
+        let remaining: Vec<i64> = labels_for_mails_in_db(&db, vec![mail])
+            .unwrap()
+            .into_iter()
+            .flat_map(|g| g.labels)
+            .map(|l| l.id)
+            .collect();
+        assert!(remaining.contains(&urgent.id));
+        assert!(remaining.contains(&other.id));
+        assert!(!remaining.contains(&normal.id));
+        assert!(db
+            .query_row("SELECT count(*) FROM local_mail WHERE id=?1", [mail], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 1);
     }
 
     #[test]
