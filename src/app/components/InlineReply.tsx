@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useEffect } from "react";
-import { Paperclip, Send, X, Save, Maximize2, ChevronDown, ChevronUp, Type, Settings2, LoaderCircle } from "lucide-react";
+import { Paperclip, Send, X, Save, Maximize2, Type, Settings2, LoaderCircle } from "lucide-react";
 import HtmlEditor from "./HtmlEditor";
 import RecipientInput from "./RecipientInput";
 import TemplatePicker from "./TemplatePicker";
@@ -35,7 +35,7 @@ interface InlineReplyProps {
 }
 
 const actionClass =
-  "flex h-7 items-center gap-1 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40";
+  "flex h-8 w-8 shrink-0 items-center justify-center rounded text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40";
 const activeActionClass = "bg-[var(--selected)] text-[var(--text)]";
 
 export default function InlineReply({
@@ -217,29 +217,30 @@ export default function InlineReply({
 
       <div className="flex flex-wrap items-center gap-1.5">
         <input ref={fileRef} type="file" multiple hidden onChange={e => { if (e.target.files?.length) onAddFiles(e.target.files); e.target.value = ""; }} />
-        <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className={actionClass} title="Прикрепить файл">
-          <Paperclip size={14} />Прикрепить
+        <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className={actionClass} title="Прикрепить файл" aria-label="Прикрепить файл">
+          <Paperclip size={17} />
         </button>
         <TemplatePicker
           templates={templates}
           disabled={busy}
           compact
+          iconOnly
           onManage={onManageTemplates}
           vars={templateVars}
           onInsert={(template, html, text, subject) => onTemplate(template, html, text, subject)}
         />
         <button type="button" disabled={busy} aria-pressed={formatOpen} aria-label="Форматирование текста" title="Форматирование" onClick={() => setFormatOpen(value => !value)} className={`${actionClass} ${formatOpen ? activeActionClass : ""}`}>
-          <Type size={14} />Aa
+          <Type size={17} />
         </button>
-        <button type="button" disabled={busy} aria-expanded={detailsOpen} onClick={() => setDetailsOpen(value => !value)} className={actionClass} title="Отправитель, копии и подпись">
-          <Settings2 size={14} />Параметры{detailsOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+        <button type="button" disabled={busy} aria-expanded={detailsOpen} onClick={() => setDetailsOpen(value => !value)} className={`${actionClass} ${detailsOpen ? activeActionClass : ""}`} title="Отправитель, копии и подпись" aria-label="Параметры ответа">
+          <Settings2 size={17} />
         </button>
         <span className="ml-auto flex items-center gap-1.5">
-          <button type="button" disabled={busy || !hasBody} onClick={onSave} className={actionClass} title="Сохранить черновик">
-            {saving ? <LoaderCircle size={14} className="animate-spin" /> : <Save size={14} />}Сохранить
+          <button type="button" disabled={busy || !hasBody} onClick={onSave} className={actionClass} title="Сохранить черновик" aria-label="Сохранить черновик">
+            {saving ? <LoaderCircle size={17} className="animate-spin" /> : <Save size={17} />}
           </button>
-          <button type="button" disabled={busy || !canSend} onClick={onSend} className="flex h-7 items-center gap-1.5 rounded bg-[var(--accent)] px-3 text-xs font-medium text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50">
-            <Send size={14} />Отправить
+          <button type="button" disabled={busy || !canSend} onClick={onSend} title="Отправить" aria-label="Отправить" className="flex h-8 w-9 items-center justify-center rounded bg-[var(--accent)] text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50">
+            <Send size={17} />
           </button>
         </span>
       </div>
