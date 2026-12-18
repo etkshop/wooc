@@ -9,6 +9,8 @@ mod outbox;
 mod search;
 mod secrets;
 mod stage3;
+#[cfg(test)]
+mod perf_bench;
 use local::mail_move_worker;
 
 fn parse_participant_addresses(value: &str) -> Vec<String> {
@@ -930,6 +932,7 @@ pub fn run() {
             stop_listening,
             list_folders,
             read_email,
+            hydrate_mail,
             mark_read,
             mark_unread,
             mark_answered,
@@ -1995,10 +1998,10 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 18 {
+    if version == 19 {
         return Ok(db);
     }
-    if version > 18 {
+    if version > 19 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2006,18 +2009,23 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 18 {
+    if version == 19 {
         return Ok(db);
     }
-    if version > 18 {
+    if version > 19 {
         return Err("Unsupported newer cache schema".into());
     }
+    if version == 18 {
+        return migrate_search_rowids(db);
+    }
     if version == 17 {
-        return stage3::migrate(db);
+        let db = stage3::migrate(db)?;
+        return migrate_search_rowids(db);
     }
     if version == 16 {
         let db = local::migrate(db)?;
-        return stage3::migrate(db);
+        let db = stage3::migrate(db)?;
+        return migrate_search_rowids(db);
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS outgoing_drafts(id TEXT PRIMARY KEY, account_key TEXT, payload TEXT NOT NULL, updated_at INTEGER NOT NULL, operation_id TEXT UNIQUE); CREATE TABLE IF NOT EXISTS outgoing_operations(operation_id TEXT PRIMARY KEY, account_key TEXT NOT NULL, raw BLOB NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()), error TEXT); CREATE TABLE IF NOT EXISTS outgoing_sync_schedule(operation_id TEXT PRIMARY KEY, next_attempt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS folder_cache(account TEXT PRIMARY KEY, payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS navigation(account TEXT PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS headers(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, payload TEXT NOT NULL, PRIMARY KEY(account,folder,validity,uid));
@@ -2164,7 +2172,117 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     db.execute_batch("DROP TRIGGER IF EXISTS search_headers_update; CREATE TRIGGER IF NOT EXISTS search_headers_update AFTER UPDATE ON headers WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject') OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender') OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address') BEGIN DELETE FROM mail_search WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid; INSERT INTO mail_search SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'') FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid) WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid; END; INSERT OR IGNORE INTO storage_migrations VALUES(14);").map_err(|e|e.to_string())?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS headers_by_date ON headers(account,folder,validity,date_utc DESC,uid DESC); INSERT OR IGNORE INTO storage_migrations VALUES(15); CREATE TABLE IF NOT EXISTS missing_mail_locations(account TEXT NOT NULL,folder TEXT NOT NULL,validity INTEGER NOT NULL,uid INTEGER NOT NULL,PRIMARY KEY(account,folder,validity,uid)); INSERT OR IGNORE INTO storage_migrations VALUES(16); PRAGMA user_version=16; COMMIT;").map_err(|e| e.to_string())?;
     let db = local::migrate(db)?;
-    stage3::migrate(db)
+    let db = stage3::migrate(db)?;
+    migrate_search_rowids(db)
+}
+
+/// FTS rowid lookup keeps trigger maintenance O(log N) instead of scanning
+/// the whole virtual table for every header/body insert or update.
+fn migrate_search_rowids(db: Connection) -> Result<Connection, String> {
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mail_search_ids(
+                account TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                validity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                rid INTEGER NOT NULL,
+                PRIMARY KEY(account,folder,validity,uid)
+            );
+            INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                SELECT account,folder,validity,uid,rowid FROM mail_search;
+            DELETE FROM mail_search WHERE rowid NOT IN (SELECT rid FROM mail_search_ids);
+            DROP TRIGGER IF EXISTS search_headers_insert;
+            DROP TRIGGER IF EXISTS search_headers_update;
+            DROP TRIGGER IF EXISTS search_headers_delete;
+            DROP TRIGGER IF EXISTS search_bodies_insert;
+            DROP TRIGGER IF EXISTS search_bodies_update;
+            DROP TRIGGER IF EXISTS search_bodies_delete;
+            CREATE TRIGGER search_headers_insert AFTER INSERT ON headers BEGIN
+                DELETE FROM mail_search WHERE rowid=(SELECT rid FROM mail_search_ids WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+                DELETE FROM mail_search_ids WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid;
+                INSERT INTO mail_search(account,folder,validity,uid,subject,sender,address,body)
+                    SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'')
+                    FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid)
+                    WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+                INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                    VALUES(NEW.account,NEW.folder,NEW.validity,NEW.uid,last_insert_rowid());
+            END;
+            CREATE TRIGGER search_headers_update AFTER UPDATE ON headers
+                WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid
+                    OR json_extract(OLD.payload,'$.subject') IS NOT json_extract(NEW.payload,'$.subject')
+                    OR json_extract(OLD.payload,'$.sender') IS NOT json_extract(NEW.payload,'$.sender')
+                    OR json_extract(OLD.payload,'$.address') IS NOT json_extract(NEW.payload,'$.address')
+                BEGIN
+                DELETE FROM mail_search WHERE rowid IN (SELECT rid FROM mail_search_ids WHERE (account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid) OR (account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid));
+                DELETE FROM mail_search_ids WHERE (account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid) OR (account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+                INSERT INTO mail_search(account,folder,validity,uid,subject,sender,address,body)
+                    SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'')
+                    FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid)
+                    WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+                INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                    SELECT h.account,h.folder,h.validity,h.uid,last_insert_rowid()
+                    FROM headers h WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+            END;
+            CREATE TRIGGER search_headers_delete AFTER DELETE ON headers BEGIN
+                DELETE FROM mail_search WHERE rowid=(SELECT rid FROM mail_search_ids WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid);
+                DELETE FROM mail_search_ids WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid;
+            END;
+            CREATE TRIGGER search_bodies_insert AFTER INSERT ON bodies BEGIN
+                DELETE FROM mail_search WHERE rowid=(SELECT rid FROM mail_search_ids WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+                DELETE FROM mail_search_ids WHERE account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid;
+                INSERT INTO mail_search(account,folder,validity,uid,subject,sender,address,body)
+                    SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'')
+                    FROM headers h JOIN bodies b USING(account,folder,validity,uid)
+                    WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+                INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                    SELECT h.account,h.folder,h.validity,h.uid,last_insert_rowid()
+                    FROM headers h WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+            END;
+            CREATE TRIGGER search_bodies_update AFTER UPDATE ON bodies
+                WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR OLD.payload IS NOT NEW.payload
+                BEGIN
+                DELETE FROM mail_search WHERE rowid IN (SELECT rid FROM mail_search_ids WHERE (account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid) OR (account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid));
+                DELETE FROM mail_search_ids WHERE (account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid) OR (account=NEW.account AND folder=NEW.folder AND validity=NEW.validity AND uid=NEW.uid);
+                INSERT INTO mail_search(account,folder,validity,uid,subject,sender,address,body)
+                    SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),coalesce(json_extract(b.payload,'$.text'),'')
+                    FROM headers h LEFT JOIN bodies b USING(account,folder,validity,uid)
+                    WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+                INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                    SELECT h.account,h.folder,h.validity,h.uid,last_insert_rowid()
+                    FROM headers h WHERE h.account=NEW.account AND h.folder=NEW.folder AND h.validity=NEW.validity AND h.uid=NEW.uid;
+            END;
+            CREATE TRIGGER search_bodies_delete AFTER DELETE ON bodies BEGIN
+                DELETE FROM mail_search WHERE rowid=(SELECT rid FROM mail_search_ids WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid);
+                DELETE FROM mail_search_ids WHERE account=OLD.account AND folder=OLD.folder AND validity=OLD.validity AND uid=OLD.uid;
+                INSERT INTO mail_search(account,folder,validity,uid,subject,sender,address,body)
+                    SELECT h.account,h.folder,h.validity,h.uid,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(h.payload,'$.address'),''),''
+                    FROM headers h WHERE h.account=OLD.account AND h.folder=OLD.folder AND h.validity=OLD.validity AND h.uid=OLD.uid;
+                INSERT OR REPLACE INTO mail_search_ids(account,folder,validity,uid,rid)
+                    SELECT h.account,h.folder,h.validity,h.uid,last_insert_rowid()
+                    FROM headers h WHERE h.account=OLD.account AND h.folder=OLD.folder AND h.validity=OLD.validity AND h.uid=OLD.uid;
+            END;",
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT OR IGNORE INTO storage_migrations(version) VALUES(19)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=19;").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(db)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 fn index_thread_keys(db: &Connection, account: &str, item: &Incoming) -> Result<(), String> {
@@ -2489,6 +2607,119 @@ fn save_body(
     tx.commit().map_err(|e| e.to_string())
 }
 
+fn cached_segments(
+    db: &Connection,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+) -> Result<Option<Vec<MailSegment>>, String> {
+    use rusqlite::OptionalExtension;
+    let cached: Option<String> = db
+        .query_row(
+            "SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=3",
+            params![account, folder, validity, uid],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    cached
+        .map(|payload| serde_json::from_str(&payload).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+fn segments_for_body(
+    db: &Connection,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+    text: &str,
+) -> Result<Vec<MailSegment>, String> {
+    if let Some(segments) = cached_segments(db, account, folder, validity, uid)? {
+        return Ok(segments);
+    }
+    let segments = split_mail_text(text);
+    let payload = serde_json::to_string(&segments).map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
+        params![account, folder, validity, uid, payload],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(segments)
+}
+
+#[derive(Serialize)]
+struct HydratedMail {
+    text: String,
+    html: Option<String>,
+    segments: Vec<MailSegment>,
+    attachments: Vec<AttachmentInfo>,
+    body_cached: bool,
+    attachment_error: bool,
+}
+
+/// Local-only hydration: reads cached body, segments and attachment metadata in one IPC call.
+/// It never opens an IMAP connection; the caller uses the existing read_email path in the
+/// background only when `body_cached` is false.
+fn hydrate_mail_at(
+    path: &std::path::Path,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+) -> Result<HydratedMail, String> {
+    use rusqlite::OptionalExtension;
+    let mut db = open_cache(path)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
+            params![account, folder, validity, uid],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let body = raw
+        .map(|payload| serde_json::from_str::<MailBody>(&payload).map_err(|e| e.to_string()))
+        .transpose()?;
+    let body_cached = body.is_some();
+    let (text, html, segments) = match body {
+        Some(body) => {
+            let segments = segments_for_body(&db, account, folder, validity, uid, &body.text)?;
+            (body.text, body.html, segments)
+        }
+        None => (String::new(), None, Vec::new()),
+    };
+    let (attachments, attachment_error) =
+        match list_attachments_at(&mut db, path, account, folder, validity, uid) {
+            Ok(items) => (items, false),
+            Err(_) => (Vec::new(), true),
+        };
+    Ok(HydratedMail {
+        text,
+        html,
+        segments,
+        attachments,
+        body_cached,
+        attachment_error,
+    })
+}
+
+#[tauri::command(async)]
+fn hydrate_mail(
+    host: String,
+    port: u16,
+    login: String,
+    folder: String,
+    validity: u32,
+    uid: u32,
+    app_handle: tauri::AppHandle,
+) -> Result<HydratedMail, String> {
+    let path = cache_path(&app_handle)?;
+    let account = serde_json::json!([host, port, login]).to_string();
+    hydrate_mail_at(&path, &account, &folder, validity, uid)
+}
+
 #[tauri::command]
 fn cached_mail_segments(
     host: String,
@@ -2499,17 +2730,12 @@ fn cached_mail_segments(
     uid: u32,
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<MailSegment>, String> {
-    use rusqlite::OptionalExtension;
     let account = serde_json::json!([host, port, login]).to_string();
-    let mut db = open_cache(&cache_path(&app_handle)?)?;
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    let cached:Option<String>=tx.query_row("SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=3",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
-    if let Some(payload) = cached {
-        return serde_json::from_str(&payload).map_err(|e| e.to_string());
+    let db = open_cache(&cache_path(&app_handle)?)?;
+    if let Some(segments) = cached_segments(&db, &account, &folder, validity, uid)? {
+        return Ok(segments);
     }
-    let raw: String = tx
+    let raw: String = db
         .query_row(
             "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
             params![account, folder, validity, uid],
@@ -2517,15 +2743,7 @@ fn cached_mail_segments(
         )
         .map_err(|e| e.to_string())?;
     let body: MailBody = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let segments = split_mail_text(&body.text);
-    let payload = serde_json::to_string(&segments).map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
-        params![account, folder, validity, uid, payload],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(segments)
+    segments_for_body(&db, &account, &folder, validity, uid, &body.text)
 }
 
 #[tauri::command(async)]
@@ -3559,6 +3777,52 @@ fn incoming_thread_ids(item: &Incoming) -> Vec<String> {
         .collect()
 }
 
+fn cached_mail_thread_at(
+    path: &std::path::Path,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+) -> Result<Vec<Incoming>, String> {
+    let mut db = open_cache(path)?;
+    let tx = db.transaction().map_err(|e| e.to_string())?;
+    let payload: String = tx.query_row("SELECT payload FROM local_headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let seed: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    let mut members = HashSet::from([(seed.folder.clone(), seed.validity, seed.uid)]);
+    let mut queue = vec![seed];
+    let mut visited = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT h.payload,CASE WHEN coalesce(json_extract(h.payload,'$.preview'),'')='' THEN (SELECT coalesce(json_extract(b.payload,'$.text'),'') FROM bodies b WHERE b.account=h.account AND b.folder=h.folder AND b.validity=h.validity AND b.uid=h.uid) ELSE NULL END FROM mail_thread_keys k CROSS JOIN local_headers h WHERE k.account=?1 AND k.thread_key=?2 AND h.account=k.account AND h.folder=k.folder AND h.validity=k.validity AND h.uid=k.uid ORDER BY h.folder,h.validity,h.uid").map_err(|e|e.to_string())?;
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            for id in incoming_thread_ids(&queue[cursor]) {
+                if !visited.insert(id.clone()) {
+                    continue;
+                }
+                let rows = stmt
+                    .query_map(params![account, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (payload, body_text) = row.map_err(|e| e.to_string())?;
+                    let mut item: Incoming = serde_json::from_str(&payload)
+                        .map_err(|e| e.to_string())?;
+                    if item.preview.is_empty() {
+                        if let Some(text) = body_text {
+                            item.preview = mail_preview(&text);
+                        }
+                    }
+                    if members.insert((item.folder.clone(), item.validity, item.uid)) {
+                        queue.push(item);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(queue)
+}
+
 #[tauri::command]
 fn cached_mail_thread(
     host: String,
@@ -3570,44 +3834,7 @@ fn cached_mail_thread(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<Incoming>, String> {
     let account = serde_json::json!([host, port, login]).to_string();
-    let mut db = open_cache(&cache_path(&app_handle)?)?;
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    let payload: String = tx.query_row("SELECT payload FROM local_headers WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?;
-    let seed: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-    let mut members = HashSet::from([(seed.folder.clone(), seed.validity, seed.uid)]);
-    let mut queue = vec![seed];
-    let mut visited = HashSet::new();
-    {
-        let mut stmt = tx.prepare("SELECT h.payload FROM mail_thread_keys k JOIN local_headers h USING(account,folder,validity,uid) WHERE k.account=?1 AND k.thread_key=?2 ORDER BY h.folder,h.validity,h.uid").map_err(|e|e.to_string())?;
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            for id in incoming_thread_ids(&queue[cursor]) {
-                if !visited.insert(id.clone()) {
-                    continue;
-                }
-                let rows = stmt
-                    .query_map(params![account, id], |r| r.get::<_, String>(0))
-                    .map_err(|e| e.to_string())?;
-                for row in rows {
-                    let item: Incoming = serde_json::from_str(&row.map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                    if members.insert((item.folder.clone(), item.validity, item.uid)) {
-                        queue.push(item);
-                    }
-                }
-            }
-            cursor += 1;
-        }
-    }
-    for item in &mut queue {
-        use rusqlite::OptionalExtension;
-        let body:Option<String>=tx.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,item.folder,item.validity,item.uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
-        if let Some(body) = body.and_then(|raw| serde_json::from_str::<MailBody>(&raw).ok()) {
-            item.preview = mail_preview(&body.text);
-        }
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(queue)
+    cached_mail_thread_at(&cache_path(&app_handle)?, &account, &folder, validity, uid)
 }
 
 #[tauri::command(async)]
@@ -4098,6 +4325,10 @@ fn collect_attachments(
 }
 
 fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
+    let done: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
+    if done {
+        return Ok(());
+    }
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -4167,24 +4398,19 @@ struct AttachmentInfo {
     stored: bool,
 }
 
-#[tauri::command]
-fn list_attachments(
-    host: String,
-    port: u16,
-    login: String,
-    folder: String,
+fn list_attachments_at(
+    db: &mut Connection,
+    path: &std::path::Path,
+    account: &str,
+    folder: &str,
     validity: u32,
     uid: u32,
-    app_handle: tauri::AppHandle,
 ) -> Result<Vec<AttachmentInfo>, String> {
     use rusqlite::OptionalExtension;
-    let path = cache_path(&app_handle)?;
-    let mut db = open_cache(&path)?;
-    let account = serde_json::json!([host, port, login]).to_string();
     let id: Option<String> = db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if let Some(id) = id {
-        if folder_keeps_content(&path, &account, &folder)? {
-            process_mime(&mut db, &id)?;
+        if folder_keeps_content(path, account, folder)? {
+            process_mime(db, &id)?;
         }
         let raw: Vec<u8> = db
             .query_row("SELECT raw FROM mail_messages WHERE id=?1", [&id], |r| {
@@ -4197,7 +4423,7 @@ fn list_attachments(
         }
         let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content),part_path FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([id], |r| {
+            .query_map([id.as_str()], |r| {
                 Ok((
                     r.get::<_, String>(4)?,
                     AttachmentInfo {
@@ -4222,7 +4448,7 @@ fn list_attachments(
                 .collect());
         }
     }
-    let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,\'\'))=\'inline\' AND lower(mime_type) LIKE \'image/%\') ORDER BY section").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map(params![account, folder, validity, uid], |r| {
             Ok(AttachmentInfo {
@@ -4237,6 +4463,22 @@ fn list_attachments(
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_attachments(
+    host: String,
+    port: u16,
+    login: String,
+    folder: String,
+    validity: u32,
+    uid: u32,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<AttachmentInfo>, String> {
+    let path = cache_path(&app_handle)?;
+    let mut db = open_cache(&path)?;
+    let account = serde_json::json!([host, port, login]).to_string();
+    list_attachments_at(&mut db, &path, &account, &folder, validity, uid)
 }
 
 // Quick Look reads a private temporary copy; never execute the attachment.
@@ -5120,7 +5362,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 18),
+                ("storage_migrations", 19),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -5136,7 +5378,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                18
+                19
             );
             assert_eq!(
                 db.query_row(
@@ -5376,7 +5618,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 18);
+        assert_eq!(count("storage_migrations"), 19);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -5678,6 +5920,241 @@ mod stage3_outgoing_tests {
         let mut header_injection = draft(None);
         header_injection.in_reply_to = Some("<a>\r\nBcc: evil@example.test".into());
         assert!(build_outgoing("alex@example.test", header_injection).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hydration_tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "barabachka-{label}-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn hydrate_mail_reads_body_segments_and_metadata_locally() {
+        let path = temp_path("hydrate");
+        let account = serde_json::json!(["imap.example.test", 993, "user@example.test"]).to_string();
+        save_body(
+            &path,
+            &account,
+            "INBOX",
+            1,
+            42,
+            &MailBody {
+                text: "Ответ клиенту\n\nС уважением,\nИван\n\n> Старое письмо".into(),
+                html: Some("<p>Ответ клиенту</p>".into()),
+            },
+        )
+        .unwrap();
+        {
+            let db = open_cache(&path).unwrap();
+            db.execute(
+                "INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,transfer_encoding,charset,encoded_size,is_attachment) VALUES(?1,'INBOX',1,42,'2','application/pdf','invoice.pdf','attachment','base64',NULL,1234,1)",
+                params![account],
+            )
+            .unwrap();
+            db.execute(
+                "DELETE FROM mail_body_segments WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=42",
+                params![account],
+            )
+            .unwrap();
+        }
+        let first = hydrate_mail_at(&path, &account, "INBOX", 1, 42).unwrap();
+        assert!(first.body_cached);
+        assert!(first.text.starts_with("Ответ клиенту"));
+        assert_eq!(first.html.as_deref(), Some("<p>Ответ клиенту</p>"));
+        assert!(first.segments.iter().any(|s| s.kind == "body"));
+        assert!(first.segments.iter().any(|s| s.kind == "quote"));
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!(first.attachments[0].filename, "invoice.pdf");
+        assert!(!first.attachment_error);
+        let second = hydrate_mail_at(&path, &account, "INBOX", 1, 42).unwrap();
+        assert_eq!(second.segments.len(), first.segments.len());
+        let db = open_cache(&path).unwrap();
+        let stored: i64 = db
+            .query_row(
+                "SELECT count(*) FROM mail_body_segments WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=42 AND parser_version=3",
+                params![account],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 1);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hydrate_mail_returns_partial_metadata_without_cached_body() {
+        let path = temp_path("hydrate-partial");
+        let account = serde_json::json!(["imap.example.test", 993, "user@example.test"]).to_string();
+        open_cache(&path).unwrap();
+        {
+            let db = open_cache(&path).unwrap();
+            db.execute(
+                "INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,transfer_encoding,charset,encoded_size,is_attachment) VALUES(?1,'INBOX',1,7,'2','application/pdf','remote.pdf','attachment','base64',NULL,77,1)",
+                params![account],
+            )
+            .unwrap();
+        }
+        let result = hydrate_mail_at(&path, &account, "INBOX", 1, 7).unwrap();
+        assert!(!result.body_cached);
+        assert!(result.text.is_empty());
+        assert!(result.html.is_none());
+        assert!(result.segments.is_empty());
+        assert_eq!(result.attachments.len(), 1);
+        assert_eq!(result.attachments[0].filename, "remote.pdf");
+        assert!(!result.attachments[0].stored);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod search_index_tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "barabachka-{label}-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn matches(db: &Connection, term: &str) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM mail_search WHERE mail_search MATCH ?1",
+            [term],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rowid_search_triggers_track_header_and_body_lifecycle() {
+        let path = temp_path("search-rowid");
+        let db = open_cache(&path).unwrap();
+        db.execute(
+            "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"alpha\"}',0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "alpha"), 1);
+        db.execute(
+            "INSERT INTO bodies(account,folder,validity,uid,payload) VALUES('a','INBOX',1,1,'{\"text\":\"beta body\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "alpha"), 1);
+        assert_eq!(matches(&db, "beta"), 1);
+        db.execute(
+            "UPDATE bodies SET payload='{\"text\":\"gamma body\"}' WHERE account='a' AND folder='INBOX' AND validity=1 AND uid=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "beta"), 0);
+        assert_eq!(matches(&db, "gamma"), 1);
+        assert_eq!(matches(&db, "alpha"), 1);
+        db.execute(
+            "DELETE FROM bodies WHERE account='a' AND folder='INBOX' AND validity=1 AND uid=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "gamma"), 0);
+        assert_eq!(matches(&db, "alpha"), 1);
+        db.execute(
+            "INSERT INTO bodies(account,folder,validity,uid,payload) VALUES('a','INBOX',1,1,'{\"text\":\"delta body\"}')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM headers WHERE account='a' AND folder='INBOX' AND validity=1 AND uid=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "delta"), 0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM mail_search", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.execute(
+            "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"omega\"}',0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "omega"), 1);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM mail_search", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_18_to_19_rebuilds_search_rowid_tracking() {
+        let path = temp_path("search-migrate");
+        {
+            let db = open_cache(&path).unwrap();
+            db.execute(
+                "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"legacy subject\"}',0)",
+                [],
+            )
+            .unwrap();
+            db.execute_batch(
+                "DROP TABLE mail_search_ids;
+                 DROP TRIGGER search_headers_insert;
+                 DROP TRIGGER search_headers_update;
+                 DROP TRIGGER search_headers_delete;
+                 DROP TRIGGER search_bodies_insert;
+                 DROP TRIGGER search_bodies_update;
+                 DROP TRIGGER search_bodies_delete;
+                 DELETE FROM storage_migrations WHERE version=19;
+                 PRAGMA user_version=18;",
+            )
+            .unwrap();
+        }
+        let db = open_cache(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            19
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute(
+            "UPDATE headers SET payload=json_set(payload,'$.subject','updated subject') WHERE account='a' AND folder='INBOX' AND validity=1 AND uid=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(matches(&db, "legacy"), 0);
+        assert_eq!(matches(&db, "updated"), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }
 
