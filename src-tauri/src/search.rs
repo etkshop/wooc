@@ -38,11 +38,33 @@ pub(super) struct SearchFilters {
     pub starred: Option<bool>,
 }
 
+#[derive(Clone, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CrmSearchOrg {
+    pub id: i64,
+    pub inn: String,
+    pub name: Option<String>,
+    pub city: Option<String>,
+    pub region: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CrmSearchContact {
+    pub id: i64,
+    pub email: String,
+    pub name: Option<String>,
+    pub position: Option<String>,
+    pub organization: Option<String>,
+}
+
 #[derive(Serialize)]
 pub(super) struct SearchPage {
     pub items: Vec<UnifiedMailItem>,
     pub next_cursor: Option<UnifiedMailCursor>,
     pub unindexed_bodies: i64,
+    pub crm_organizations: Vec<CrmSearchOrg>,
+    pub crm_contacts: Vec<CrmSearchContact>,
 }
 
 pub(super) fn filters_active(q: &str, f: &SearchFilters) -> bool {
@@ -149,6 +171,51 @@ fn fts_phrase_query(input: &str) -> Option<String> {
 }
 
 /// The query runs over `local_headers`/`local_mail`/`mail_search` and never loads the archive into UI memory.
+pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Result<(Vec<CrmSearchOrg>, Vec<CrmSearchContact>), String> {
+    let q = query.trim().to_lowercase();
+    let digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
+    let phone = if digits.len() >= 5 { crate::crm::normalize_phone(&digits) } else { String::new() };
+    let mut org_stmt = db.prepare(
+        "SELECT o.id,o.inn,coalesce(o.name,o.short_name),o.city,o.region
+         FROM organizations o
+         WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL
+           AND (instr(barabachka_lower(coalesce(o.name,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(o.short_name,'')),?1)>0
+             OR (?2<>'' AND (instr(o.inn,?2)>0 OR instr(coalesce(o.kpp,''),?2)>0 OR instr(coalesce(o.ogrn,''),?2)>0))
+             OR instr(barabachka_lower(coalesce(o.city,'')),?1)>0 OR instr(barabachka_lower(coalesce(o.region,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(o.website,'')),?1)>0
+             OR EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND instr(d.domain,?1)>0)
+             OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND instr(e.normalized,?1)>0)
+             OR EXISTS(SELECT 1 FROM crm_organization_phones p WHERE p.organization_id=o.id AND ?3<>'' AND instr(p.normalized,?3)>0)
+             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,?1)>0)
+             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_phones cp ON cp.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND ?3<>'' AND instr(cp.normalized,?3)>0))
+         ORDER BY (o.inn=?2) DESC, (lower(coalesce(o.name,'')) LIKE ?1 || '%') DESC, barabachka_lower(coalesce(o.name,'')) LIMIT ?4"
+    ).map_err(|e| e.to_string())?;
+    let orgs = org_stmt.query_map(params![q, digits, phone, limit], |r| Ok(CrmSearchOrg {
+        id: r.get(0)?, inn: r.get(1)?, name: r.get(2)?, city: r.get(3)?, region: r.get(4)?,
+    })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let mut c_stmt = db.prepare(
+        "SELECT c.id,c.email,coalesce(c.name,c.last_name,c.first_name),c.position,
+                (SELECT o.name FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id ORDER BY (o.name IS NULL),o.id LIMIT 1)
+         FROM contacts c
+         WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL
+           AND (instr(barabachka_lower(coalesce(c.last_name,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(c.first_name,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(c.middle_name,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(c.name,'')),?1)>0
+             OR instr(barabachka_lower(coalesce(c.position,'')),?1)>0
+             OR instr(lower(trim(c.email)),?1)>0
+             OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=c.id AND instr(e.normalized,?1)>0)
+             OR EXISTS(SELECT 1 FROM crm_contact_phones p WHERE p.contact_id=c.id AND ?3<>'' AND instr(p.normalized,?3)>0)
+             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND (instr(barabachka_lower(coalesce(o.name,'')),?1)>0 OR (?2<>'' AND instr(o.inn,?2)>0))))
+         ORDER BY (instr(lower(trim(c.email)),?1)>0) DESC, c.last_interaction_at DESC, c.id LIMIT ?4"
+    ).map_err(|e| e.to_string())?;
+    let contacts = c_stmt.query_map(params![q, digits, phone, limit], |r| Ok(CrmSearchContact {
+        id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, position: r.get(3)?, organization: r.get(4)?,
+    })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok((orgs, contacts))
+}
+
 pub(super) fn search_cache_extended(
     db: &Connection,
     accounts: &[MailPageAccount],
@@ -170,6 +237,8 @@ pub(super) fn search_cache_extended(
             items: Vec::new(),
             next_cursor: None,
             unindexed_bodies: 0,
+            crm_organizations: Vec::new(),
+            crm_contacts: Vec::new(),
         });
     }
     let keys: Vec<String> = accounts
@@ -415,10 +484,15 @@ pub(super) fn search_cache_extended(
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let (crm_organizations, crm_contacts) = if cursor.is_none() && !q.trim().is_empty() {
+        crm_search_hits(db, q, 8)?
+    } else { (Vec::new(), Vec::new()) };
     Ok(SearchPage {
         items,
         next_cursor: if more { last } else { None },
         unindexed_bodies,
+        crm_organizations,
+        crm_contacts,
     })
 }
 
@@ -466,13 +540,24 @@ pub(super) fn recipient_suggestions(
        ), agg AS (
          SELECT email, max(nullif(trim(name),'')) name, max(last) last_used, count(*) frequency
          FROM history WHERE email<>'' AND instr(email,'@')>0 GROUP BY email
-       ), crm AS (
-         SELECT barabachka_lower(trim(c.email)) email, max(c.name) name, max(o.name) org
+       ), crm_raw AS (
+         SELECT ce.normalized email, c.name name, o.name org
          FROM contacts c
+         JOIN crm_contact_emails ce ON ce.contact_id=c.id
          LEFT JOIN organization_contacts oc ON oc.contact_id=c.id
-         LEFT JOIN organizations o ON o.id=oc.organization_id
-         WHERE trim(coalesce(c.email,''))<>'' AND instr(c.email,'@')>0
-         GROUP BY barabachka_lower(trim(c.email))
+         LEFT JOIN organizations o ON o.id=oc.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
+         WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL AND instr(ce.normalized,'@')>0
+         UNION ALL
+         SELECT oe.normalized, NULL, o.name
+         FROM crm_organization_emails oe JOIN organizations o ON o.id=oe.organization_id
+         WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL
+         UNION ALL
+         SELECT lower(trim(c.email)), c.name,
+                (SELECT o.name FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND o.archived_at IS NULL AND o.merged_into_id IS NULL ORDER BY (o.name IS NULL),o.id LIMIT 1)
+         FROM contacts c WHERE trim(coalesce(c.email,''))<>'' AND instr(c.email,'@')>0
+       ), crm AS (
+         SELECT email, max(nullif(trim(name),'')) name, max(org) org
+         FROM crm_raw WHERE email<>'' GROUP BY email
        ), combined AS (
          SELECT cr.email, coalesce(nullif(trim(cr.name),''),a.name) name, cr.org organization,
                 coalesce(a.frequency,0) frequency, coalesce(a.last_used,0) last_used, 1 in_crm
@@ -918,4 +1003,64 @@ mod tests {
         assert!(!ids(&page2).contains(&page1.items[0].header.local_id));
         assert!(!ids(&page2).contains(&other_invoice));
     }
+    #[test]
+    fn crm_search_hits_and_autocomplete_filter_archived_and_respect_pagination() {
+        let mut db = memory();
+        let org = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
+            inn: "7707083893".into(), name: Some("ООО Ромашка".into()), short_name: Some("Ромашка".into()),
+            kpp: Some("773601001".into()), ogrn: Some("1027700132195".into()), region: Some("Москва".into()),
+            city: Some("Москва".into()), phones: Some(vec!["+7 (495) 111-22-33".into()]),
+            emails: Some(vec!["sales@romashka.ru".into()]), domains: Some(vec!["romashka.ru".into()]), ..Default::default()
+        }).unwrap();
+        let contact = crate::crm::entities::save_contact(&mut db, None, crate::crm::entities::ContactInput {
+            emails: Some(vec!["client@romashka.ru".into()]), phones: Some(vec!["+7 (495) 222-33-44".into()]),
+            first_name: Some("Иван".into()), last_name: Some("Петров".into()), position: Some("Директор".into()),
+            organization_ids: Some(vec![org.id]), ..Default::default()
+        }).unwrap();
+        let archived = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
+            inn: "7736050003".into(), name: Some("ООО Ромашка Архив".into()), ..Default::default()
+        }).unwrap();
+        db.execute("UPDATE organizations SET archived_at=unixepoch() WHERE id=?1", [archived.id]).unwrap();
+        let merged = crate::crm::entities::save_organization(&mut db, None, crate::crm::entities::OrganizationInput {
+            inn: "7707083815".into(), name: Some("ООО Ромашка Слияние".into()), ..Default::default()
+        }).unwrap();
+        db.execute("UPDATE organizations SET merged_into_id=?2,archived_at=unixepoch() WHERE id=?1", params![merged.id, org.id]).unwrap();
+
+        let by_name = run(&db, "ромаш", None, None, 20);
+        assert_eq!(by_name.crm_organizations.len(), 1);
+        assert_eq!(by_name.crm_organizations[0].id, org.id);
+        assert!(by_name.crm_contacts.iter().any(|c| c.id == contact.id));
+        assert_eq!(by_name.crm_contacts[0].organization.as_deref(), Some("ООО Ромашка"));
+
+        let by_inn = run(&db, "7707083893", None, None, 20);
+        assert_eq!(by_inn.crm_organizations[0].id, org.id);
+        let by_phone = run(&db, "+7 (495) 111-22-33", None, None, 20);
+        assert!(by_phone.crm_organizations.iter().any(|o| o.id == org.id));
+        let by_contact_phone = run(&db, "222-33-44", None, None, 20);
+        assert!(by_contact_phone.crm_contacts.iter().any(|c| c.id == contact.id));
+        let by_email = run(&db, "client@romashka.ru", None, None, 20);
+        assert!(by_email.crm_contacts.iter().any(|c| c.id == contact.id));
+        let by_domain = run(&db, "romashka.ru", None, None, 20);
+        assert!(by_domain.crm_organizations.iter().any(|o| o.id == org.id));
+        let none = run(&db, "zzz-no-match", None, None, 20);
+        assert!(none.crm_organizations.is_empty());
+        assert!(none.crm_contacts.is_empty());
+
+        // CRM hits are only attached to the first page.
+        seed(&db, 1, "INBOX", "INBOX", "Письмо от Ромашки", "Иван", "client@romashka.ru", 100, false, false, serde_json::json!({}));
+        seed(&db, 2, "INBOX", "INBOX", "Второе письмо Ромашки", "Иван", "client@romashka.ru", 90, false, false, serde_json::json!({}));
+        let first = run(&db, "ромаш", None, None, 1);
+        assert!(!first.crm_organizations.is_empty());
+        let cursor = first.next_cursor.as_ref().unwrap();
+        let next = run(&db, "ромаш", None, Some(cursor), 20);
+        assert!(next.crm_organizations.is_empty());
+        assert!(next.crm_contacts.is_empty());
+
+        let suggestions = recipient_suggestions(&db, "ромаш", 20).unwrap();
+        assert!(suggestions.iter().any(|s| s.email == "client@romashka.ru" && s.organization.as_deref() == Some("ООО Ромашка")));
+        let by_contact_name = recipient_suggestions(&db, "петров", 20).unwrap();
+        assert!(by_contact_name.iter().any(|s| s.email == "client@romashka.ru"));
+        let _ = merged;
+    }
+
 }

@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { folderDisplayName, folderName } from "./folderNames";
 import { useState, useEffect } from "react";
 import {
+  Users,
   Folder as FolderIcon,
   Plus,
   Star,
@@ -85,6 +86,7 @@ interface SidebarProps {
   mailStatus?: MailStatus;
   onOpenJournal?: () => void;
   onOpenDiagnostics?: () => void;
+  onOpenCrm?: (target?: { tab: "orgs" | "contacts"; id?: number }) => void;
   urgentCount?: number;
   urgentLabel?: Label | null;
 }
@@ -111,7 +113,7 @@ export default function Sidebar({
   remoteFolders = [],
   accounts = [], collapsed = false, onExpandWorkspace,
   labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
-  mailStatus, onOpenJournal, onOpenDiagnostics,
+  mailStatus, onOpenJournal, onOpenDiagnostics, onOpenCrm,
   urgentCount = 0, urgentLabel = null,
 }: SidebarProps) {
   const dialogs = useDialogs();
@@ -277,6 +279,7 @@ export default function Sidebar({
   if(collapsed)return <aside aria-label="Быстрая навигация" className="mail-navigation flex h-full flex-col items-center gap-2 bg-[var(--sidebar)] py-3">
     <button title="Показать папки и письма" aria-label="Показать папки и письма" onClick={onExpandWorkspace} className="rounded-lg p-2 hover:bg-[var(--hover)]"><PanelLeftOpen size={20}/></button>
     <button title="Написать" aria-label="Написать" onClick={onCompose} disabled={!connected} className="rounded-lg p-2 hover:bg-[var(--hover)] disabled:opacity-40"><SquarePen size={20}/></button>
+    {onOpenCrm&&<button title="CRM" aria-label="Открыть CRM" onClick={()=>onOpenCrm()} className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Users size={19}/></button>}
     <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
   </aside>;

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
-import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2 } from "lucide-react";
+import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound } from "lucide-react";
 import { folderDisplayName, folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import AdvancedSearch from "./AdvancedSearch";
@@ -200,6 +200,9 @@ interface EmailListProps {
   onHistoryClear?: () => void;
   freshIds?: ReadonlySet<number>;
   onHighlightEnd?: (id: number) => void;
+  crmHits?: {orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]};
+  onOpenCrm?: (target?:{tab:"orgs"|"contacts";id?:number})=>void;
+  onCrmContact?: (email:string)=>void;
 }
 
 type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove"|"onUrgent">;
@@ -380,6 +383,9 @@ export default function EmailList({
   onHistoryClear,
   freshIds = new Set<number>(),
   onHighlightEnd,
+  crmHits,
+  onOpenCrm,
+  onCrmContact,
 }: EmailListProps) {
   const actionsRef=useRef<RowActions>({onSelect,onStar,onUnread,onMove,onUrgent});
   actionsRef.current={onSelect,onStar,onUnread,onMove,onUrgent};
@@ -408,6 +414,9 @@ export default function EmailList({
     return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("drop-target-active");};
   },[stableActions]);
   const searching = filtering || folder === "urgent";
+  const crmOrgHits = crmHits?.orgs ?? [];
+  const crmContactHits = crmHits?.contacts ?? [];
+  const hasCrmHits = crmOrgHits.length > 0 || crmContactHits.length > 0;
   const viewport=useRef<HTMLDivElement>(null);
   const [scrollTop,setScrollTop]=useState(0);
   const [viewportHeight,setViewportHeight]=useState(600);
@@ -577,9 +586,32 @@ export default function EmailList({
         {searchNotice && <p role="status" className="mt-1.5 text-[11px] text-[var(--warning)]">{searchNotice}</p>}
       </div>
 
+      {searching && hasCrmHits && (
+        <div aria-label="Клиенты CRM" className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
+            <Building2 size={12}/><span>Клиенты CRM</span>
+            {onOpenCrm && <button type="button" onClick={()=>onOpenCrm()} className="ml-auto rounded px-1.5 py-0.5 text-[var(--accent)] hover:bg-[var(--hover)]">Открыть CRM</button>}
+          </div>
+          <div className="max-h-48 overflow-y-auto">
+            {crmOrgHits.map(o=>(
+              <button type="button" key={`org-${o.id}`} onClick={()=>onOpenCrm?.({tab:"orgs",id:o.id})} className="flex w-full items-center gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)]">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--accent-soft,var(--selected))] text-[var(--accent)]"><Building2 size={13}/></span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-[var(--text)]">{o.name??`ИНН ${o.inn}`}</span><span className="block truncate text-[10px] text-[var(--muted)]">Организация · ИНН {o.inn}{o.city?` · ${o.city}`:""}{o.region?`, ${o.region}`:""}</span></span>
+              </button>
+            ))}
+            {crmContactHits.map(c=>(
+              <button type="button" key={`contact-${c.id}`} onClick={()=>{if(onCrmContact)onCrmContact(c.email);else onOpenCrm?.({tab:"contacts",id:c.id});}} className="flex w-full items-center gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)]">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--selected)] text-[var(--text-secondary)]"><UserRound size={13}/></span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-[var(--text)]">{c.name??c.email}</span><span className="block truncate text-[10px] text-[var(--muted)]">Контакт · {c.email}{c.position?` · ${c.position}`:""}{c.organization?` · ${c.organization}`:""}</span></span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Письма */}
       <div ref={viewport} onScroll={handleViewportScroll} className="min-h-0 flex-1 overflow-y-auto">
-        {emails.length === 0 && (
+        {emails.length === 0 && !hasCrmHits && (
           <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
             <Inbox size={30} strokeWidth={1.3} />
             <span className="text-sm">{folder === "urgent" ? "Нет срочных писем" : searching ? "Нет результатов" : "Нет писем"}</span>
