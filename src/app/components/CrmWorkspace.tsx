@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, History, UserCog, Play, Pause, ScanSearch, AlertTriangle } from "lucide-react";
+import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip } from "lucide-react";
 import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
@@ -12,8 +12,8 @@ type Acc = { host: string; port: number; login: string };
 
 type Org = { id: number; inn: string; kpp?: string | null; ogrn?: string | null; name: string | null; shortName?: string | null; city?: string | null; region?: string | null; managerName?: string | null; contactsCount?: number; messagesCount?: number; updatedAt?: number; archivedAt?: number | null };
 type Contact = { id: number; email: string; name: string | null; firstName?: string | null; lastName?: string | null; middleName?: string | null; position: string | null; phone?: string | null; organizationName?: string | null; lastInteractionAt?: number | null; updatedAt?: number; archivedAt?: number | null };
-type Proposal = { id: number; kind: string; email?: string | null; name?: string | null; firstName?: string | null; lastName?: string | null; middleName?: string | null; inn: string; kpp: string; ogrn?: string | null; company?: string | null; position?: string | null; phone?: string | null; region?: string | null; city?: string | null; address?: string | null; website?: string | null; domain?: string | null; confidence: number; samples: number; source: string; status: string };
-type ReviewItem = { id: number; kind: string; email?: string | null; inn?: string | null; kpp?: string | null; organizationId?: number | null; organizationName?: string | null; contactId?: number | null; contactName?: string | null; confidence: number; status: string; payload?: Record<string, unknown>; createdAt?: number };
+type Proposal = { id: number; kind: string; email?: string | null; name?: string | null; firstName?: string | null; lastName?: string | null; middleName?: string | null; inn: string; kpp: string; ogrn?: string | null; company?: string | null; position?: string | null; phone?: string | null; region?: string | null; city?: string | null; address?: string | null; website?: string | null; domain?: string | null; confidence: number; samples: number; source: string; status: string; message_id?: string | null; local_id?: number | null };
+type ReviewItem = { id: number; kind: string; email?: string | null; inn?: string | null; kpp?: string | null; organizationId?: number | null; organizationName?: string | null; contactId?: number | null; contactName?: string | null; confidence: number; status: string; payload?: Record<string, unknown>; createdAt?: number; message_id?: string | null; local_id?: number | null; source?: string };
 type DuplicateEntity = { id: number; title: string; subtitle: string; inn?: string | null; kpp?: string | null; ogrn?: string | null; email?: string | null; phones?: string[]; city?: string | null; region?: string | null };
 type DuplicatePair = { kind: string; score: number; reasons: string[]; left: DuplicateEntity; right: DuplicateEntity };
 type MergeConflict = { field: string; label: string; sourceValue: string | null; targetValue: string | null };
@@ -107,11 +107,11 @@ function DaDataBox({ org, onApplied, onError }: { org: OrgDetail; onApplied: (d:
   const [suggestions, setSuggestions] = useState<DadataSuggestion[]>([]);
   const [cached, setCached] = useState(false);
   const [selected, setSelected] = useState<DadataSuggestion | null>(null);
-  const [fields, setFields] = useState<string[]>(["name", "shortName", "kpp", "ogrn", "legalAddress", "region", "city", "federalDistrict", "website"]);
+  const [fields, setFields] = useState<string[]>(["name", "kpp", "legalAddress", "region"]);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
-  const fieldLabels: [string, keyof DadataSuggestion][] = [["Наименование", "name"], ["Краткое наименование", "shortName"], ["КПП", "kpp"], ["ОГРН", "ogrn"], ["Юридический адрес", "address"], ["Регион", "region"], ["Город", "city"], ["Федеральный округ", "federalDistrict"], ["Сайт", "website"]];
-  const fieldKey: Record<string, keyof DadataSuggestion> = { name: "name", shortName: "shortName", kpp: "kpp", ogrn: "ogrn", legalAddress: "address", region: "region", city: "city", federalDistrict: "federalDistrict", website: "website" };
+  const fieldLabels: [string, keyof DadataSuggestion][] = [["Наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "address"], ["Регион", "region"]];
+  const fieldKey: Record<string, keyof DadataSuggestion> = { name: "name", kpp: "kpp", legalAddress: "address", region: "region" };
   async function search() {
     if (query.trim().length < 2) return;
     setBusy(true); setMsg(""); setSuggestions([]); setSelected(null);
@@ -141,7 +141,7 @@ function DaDataBox({ org, onApplied, onError }: { org: OrgDetail; onApplied: (d:
   return <div className="rounded border border-[var(--border)] p-2">
     <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)]"><ScanSearch size={13} />Поиск и заполнение DaData</div>
     <div className="flex flex-wrap gap-1">
-      <input aria-label="Запрос DaData" placeholder="ИНН, ОГРН или название" className={`${fld} min-w-40 flex-1`} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void search(); } }} />
+      <input aria-label="Запрос DaData" placeholder="ИНН или название" className={`${fld} min-w-40 flex-1`} value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void search(); } }} />
       <button type="button" className={btn} disabled={busy || query.trim().length < 2} onClick={() => void search()}>Найти</button>
     </div>
     {msg && <p role="status" className="mt-1 text-[11px] text-[var(--muted)]">{msg}</p>}
@@ -165,29 +165,61 @@ function DaDataBox({ org, onApplied, onError }: { org: OrgDetail; onApplied: (d:
   </div>;
 }
 
+function OrgDocumentsBox({ id, accounts, convert, onSelectEmail }: { id: number; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void }) {
+  type Entry = { login: string; header: unknown };
+  type FileEntry = { login: string; folder: string; validity: number; uid: number; files: { filename: string }[] };
+  const pages = useMailPages<Entry, InboxCursor>(JSON.stringify(["org-docs", id, accounts]), cursor => invoke<Page<Entry, InboxCursor>>("crm_organization_history_page", { accounts, organizationId: id, cursor, limit: 50 }), e => JSON.stringify([e.login, (e.header as { folder?: string; validity?: number; uid?: number }).folder, (e.header as { validity?: number }).validity, (e.header as { uid?: number }).uid]));
+  const [files, setFiles] = useState<{ email: Email; filename: string }[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState("");
+  const key = JSON.stringify(pages.items.map(({ login, header }) => { const h = header as { folder?: string; validity?: number; uid?: number }; return [login, h.folder, h.validity, h.uid]; }));
+  useEffect(() => {
+    if (!pages.items.length) { setFiles([]); return; }
+    let active = true;
+    const locations = pages.items.slice(0, 100).map(({ login, header }) => { const h = header as { folder: string; validity: number; uid: number }; return { login, folder: h.folder, validity: h.validity, uid: h.uid }; });
+    setLoading(true); setErr("");
+    void invoke<FileEntry[]>("contact_history_attachments", { accounts, locations }).then(entries => {
+      if (!active) return;
+      const map = new Map(entries.map(e => [JSON.stringify([e.login, e.folder, e.validity, e.uid]), e.files || []]));
+      const out: { email: Email; filename: string }[] = [];
+      pages.items.forEach(({ login, header }) => { const h = header as { folder: string; validity: number; uid: number }; const list = map.get(JSON.stringify([login, h.folder, h.validity, h.uid])) || []; for (const f of list) out.push({ email: convert(header, login), filename: f.filename }); });
+      setFiles(out);
+    }).catch(e => { if (active) setErr(String(e)); }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return <div className="min-w-0">
+    <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки организации</p>
+    {files.map((f, i) => <button type="button" key={i} onClick={() => onSelectEmail?.(f.email)} className="flex w-full items-center gap-2 border-b border-[var(--border)] px-3 py-2 text-left hover:bg-[var(--hover)]"><Paperclip size={14} className="shrink-0 text-[var(--muted)]" /><span className="min-w-0"><span className="block truncate text-xs">{f.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{f.email.subject || "(без темы)"}</span></span></button>)}
+    {loading && <p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка вложений…</p>}
+    {err && <p role="alert" className="p-3 text-xs text-[var(--error)]">Ошибка загрузки вложений: {err}</p>}
+    {pages.error && <p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
+    {!loading && !err && !pages.loading && !pages.error && !files.length && <p className="p-3 text-xs text-[var(--muted)]">Вложений в загруженной части истории нет.</p>}
+    {pages.hasMore && !pages.loading && <button type="button" className="w-full p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={() => void pages.loadMore()}>Загрузить ещё</button>}
+  </div>;
+}
+
 function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [sub, setSub] = useState<"data" | "history" | "notes">("data");
+  const [sub, setSub] = useState<"card" | "contacts" | "history" | "docs" | "notes">("card");
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<OrgInput>({ inn: "" });
   const [phonesText, setPhonesText] = useState("");
   const [emailsText, setEmailsText] = useState("");
   const [domainsText, setDomainsText] = useState("");
-  const [branch, setBranch] = useState({ kpp: "", name: "", address: "", region: "", city: "" });
   const [saving, setSaving] = useState(false);
-  const [note, setNote] = useState("");
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const d = await invoke<OrgDetail>("crm_organization_detail", { id });
-      setDetail(d); setNote(d.notes || "");
+      setDetail(d);
       setForm({ inn: d.inn, name: d.name, shortName: d.shortName, kpp: d.kpp, ogrn: d.ogrn, legalAddress: d.legalAddress, actualAddress: d.actualAddress, region: d.region, city: d.city, federalDistrict: d.federalDistrict, website: d.website, serviceRegion: d.serviceRegion, notes: d.notes, managerId: d.manager?.id ?? null });
       setPhonesText(d.phones.map(p => p.phone).join("\n")); setEmailsText(d.emails.join("\n")); setDomainsText(d.domains.join("\n"));
     } catch (e) { onError(String(e)); } finally { setLoading(false); }
   }, [id, onError]);
-  useEffect(() => { void load(); setEditing(false); setSub("data"); }, [load]);
+  useEffect(() => { void load(); setEditing(false); setSub("card"); }, [load]);
   if (loading && !detail) return <div className="p-4 text-xs text-[var(--muted)]">Загрузка карточки организации…</div>;
   if (!detail) return <div className="p-4 text-xs text-[var(--muted)]"><button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />Назад</button></div>;
   async function save() {
@@ -203,67 +235,48 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     try { await invoke("crm_set_organization_manager", { organizationId: detail!.id, managerId }); await load(); onChanged(); }
     catch (e) { onError(String(e)); }
   }
-  async function toggleExcluded() {
-    try { await invoke("crm_set_assignment_exclusion", { organizationId: detail!.id, excluded: !detail!.excludedFromAssignment, reason: detail!.excludedFromAssignment ? null : "Ручное исключение" }); await load(); onChanged(); }
-    catch (e) { onError(String(e)); }
-  }
   async function archive(archived: boolean) {
     if (archived && !await dialogs.confirm({ title: "Архивировать организацию?", message: "Карточка будет скрыта из активного списка, связи и история сохранятся.", confirmLabel: "Архивировать", danger: true })) return;
     try { await invoke("crm_archive_organization", { id: detail!.id, archived }); await load(); onChanged(); }
     catch (e) { onError(String(e)); }
   }
-  async function addBranch() {
-    if (!branch.name.trim() && !branch.kpp.trim()) return;
-    try { await invoke("crm_save_branch", { input: { organizationId: detail!.id, kpp: branch.kpp.trim() || null, name: branch.name.trim() || null, address: branch.address.trim() || null, region: branch.region.trim() || null, city: branch.city.trim() || null } }); setBranch({ kpp: "", name: "", address: "", region: "", city: "" }); await load(); }
-    catch (e) { await dialogs.alert({ title: "Не удалось добавить филиал", message: String(e), tone: "error" }); }
-  }
-  async function deleteBranch(bid: number) {
-    if (!await dialogs.confirm({ title: "Удалить филиал?", message: "Запись филиала будет удалена.", confirmLabel: "Удалить", danger: true })) return;
-    try { await invoke("crm_delete_branch", { id: bid }); await load(); } catch (e) { onError(String(e)); }
-  }
   const display = detail.name || detail.shortName || `ИНН ${detail.inn}`;
+  const tabs: [typeof sub, string][] = [["card", "Карточка"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"]];
+  const editFields: [string, "inn" | "name" | "kpp" | "legalAddress" | "actualAddress" | "region"][] = [["ИНН", "inn"], ["Наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"]];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
       <button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />К списку</button>
       <div className="min-w-0 flex-1"><div className="truncate text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">ИНН {detail.inn}{detail.kpp ? ` · КПП ${detail.kpp}` : ""}{detail.archivedAt ? " · в архиве" : ""}</div></div>
-      <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => setEditing(v => !v)}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
+      <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
     </div>
-    <div role="tablist" aria-label="Разделы организации" className="flex shrink-0 border-b border-[var(--border)] px-2 text-xs">
-      {(["data", "history", "notes"] as const).map(id2 => <button key={id2} type="button" role="tab" aria-selected={sub === id2} onClick={() => setSub(id2)} className={`border-b-2 px-3 py-2 ${sub === id2 ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{id2 === "data" ? "Данные" : id2 === "history" ? "История" : "Заметки"}</button>)}
+    <div role="tablist" aria-label="Разделы организации" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
+      {tabs.map(([id2, label]) => <button key={id2} type="button" role="tab" aria-selected={sub === id2} onClick={() => { setSub(id2); if (id2 !== "card") setEditing(false); }} className={`shrink-0 border-b-2 px-3 py-2 ${sub === id2 ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{label}</button>)}
     </div>
     <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs">
       {sub === "history" && <HistoryBox kind="organization" id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
+      {sub === "docs" && <OrgDocumentsBox id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
       {sub === "notes" && <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />}
-      {sub === "data" && (editing ? <div className="space-y-2">
+      {sub === "contacts" && <div>
+        {detail.contacts.map(c => <button type="button" key={c.id} onClick={() => onOpenContact(c.id)} className="flex w-full items-center gap-2 border-b border-[var(--border)] py-2 text-left hover:bg-[var(--hover)]"><span className="min-w-0 flex-1"><span className="block truncate font-medium">{c.name || c.email}</span><span className="block truncate text-[10px] text-[var(--muted)]">{c.position ? `${c.position} · ` : ""}{c.email}</span></span></button>)}
+        {!detail.contacts.length && <p className="text-[var(--muted)]">Связанных контактов пока нет.</p>}
+      </div>}
+      {sub === "card" && (editing ? <div className="space-y-2">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {([["ИНН", "inn"], ["Наименование", "name"], ["Краткое наименование", "shortName"], ["КПП", "kpp"], ["ОГРН", "ogrn"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"], ["Город", "city"], ["Федеральный округ", "federalDistrict"], ["Сайт", "website"], ["Регион обслуживания", "serviceRegion"]] as const).map(([label, key]) => <label key={key} className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">{label}</span><input className={`${fld} w-full`} value={String(form[key] ?? "")} disabled={key === "inn"} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} /></label>)}
+          {editFields.map(([label, key]) => <label key={key} className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">{label}</span><input className={`${fld} w-full`} value={String(form[key] ?? "")} disabled={key === "inn"} onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))} /></label>)}
         </div>
-        <label className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">Телефоны (по одному в строке)</span><textarea rows={2} className={area} value={phonesText} onChange={e => setPhonesText(e.target.value)} /></label>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <label className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">Email (по одному в строке)</span><textarea rows={2} className={area} value={emailsText} onChange={e => setEmailsText(e.target.value)} /></label>
-          <label className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">Домены (по одному в строке)</span><textarea rows={2} className={area} value={domainsText} onChange={e => setDomainsText(e.target.value)} /></label>
-        </div>
-        <label className="block space-y-1"><span className="text-[11px] text-[var(--muted)]">Заметка</span><textarea rows={2} className={area} value={form.notes ?? ""} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} /></label>
         <button type="button" className={primary} disabled={saving} onClick={() => void save()}>{saving ? "Сохранение…" : "Сохранить изменения"}</button>
+        <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
       </div> : <div className="space-y-3">
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div><div className="text-[11px] text-[var(--muted)]">Реквизиты</div><div className="mt-1 space-y-1"><div className="flex items-center gap-1">ИНН: <span className="font-mono">{detail.inn}</span><CopyBtn value={detail.inn} label="ИНН" /></div>{detail.kpp && <div>КПП: <span className="font-mono">{detail.kpp}</span></div>}{detail.ogrn && <div>ОГРН: <span className="font-mono">{detail.ogrn}</span></div>}{detail.legalAddress && <div className="text-[var(--muted)]">{detail.legalAddress}</div>}{detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div className="text-[var(--muted)]">Факт.: {detail.actualAddress}</div>}</div></div>
-          <div><div className="text-[11px] text-[var(--muted)]">Ответственный и регион</div><div className="mt-1 space-y-1.5">
-            <select aria-label="Ответственный менеджер" className={`${fld} w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
-            <div>{[detail.region, detail.city, detail.federalDistrict].filter(Boolean).join(", ") || "Регион не указан"}</div>
-            <label className="flex items-center gap-1.5 text-[11px]"><input type="checkbox" checked={detail.excludedFromAssignment} onChange={() => void toggleExcluded()} />Исключить из автоматических правил</label>
-            {detail.website && <div className="break-all text-[var(--muted)]">{detail.website}</div>}
-          </div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Наименование</div><div className="mt-1 font-medium break-words">{detail.name || detail.shortName || "—"}</div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Ответственный менеджер</div><select aria-label="Ответственный менеджер" className={`${fld} mt-1 w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
+          <div><div className="text-[11px] text-[var(--muted)]">ИНН</div><div className="mt-1 flex items-center gap-1 font-mono">{detail.inn}<CopyBtn value={detail.inn} label="ИНН" /></div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">КПП</div><div className="mt-1 font-mono">{detail.kpp || "—"}</div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress || "—"}</div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress || "—"}</div></div>
+          <div><div className="text-[11px] text-[var(--muted)]">Регион</div><div className="mt-1">{detail.region || "—"}</div></div>
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div><div className="text-[11px] text-[var(--muted)]">Телефоны</div>{detail.phones.length ? detail.phones.map(p => <div key={p.id} className="flex items-center gap-1"><span>{p.phone}</span><CopyBtn value={p.phone} label="телефон" /></div>) : <span className="text-[var(--muted)]">—</span>}</div>
-          <div><div className="text-[11px] text-[var(--muted)]">Email и домены</div>{detail.emails.map(e => <div key={e} className="flex items-center gap-1"><span className="min-w-0 break-all">{e}</span><CopyBtn value={e} label="email" /></div>)}{detail.domains.map(d => <div key={d} className="text-[var(--muted)]">{d}</div>)}{!detail.emails.length && !detail.domains.length && <span className="text-[var(--muted)]">—</span>}</div>
-        </div>
-        <div><div className="mb-1 text-[11px] text-[var(--muted)]">Сотрудники и контакты ({detail.contacts.length})</div>{detail.contacts.map(c => <button type="button" key={c.id} onClick={() => onOpenContact(c.id)} className="flex w-full items-center gap-2 border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]"><span className="min-w-0 flex-1"><span className="block truncate font-medium">{c.name || c.email}</span><span className="block truncate text-[10px] text-[var(--muted)]">{c.position ? `${c.position} · ` : ""}{c.email}</span></span></button>)}{!detail.contacts.length && <p className="text-[var(--muted)]">Сотрудники пока не привязаны.</p>}</div>
-        <div><div className="mb-1 text-[11px] text-[var(--muted)]">Филиалы ({detail.branches.length})</div>{detail.branches.map(b => <div key={b.id} className="flex items-center gap-2 border-t border-[var(--border)] py-1"><span className="min-w-0 flex-1 truncate">{[b.name, b.kpp && `КПП ${b.kpp}`, b.address, b.city].filter(Boolean).join(" · ")}</span><button type="button" title="Удалить филиал" aria-label="Удалить филиал" className="rounded p-1 text-[var(--error)] hover:bg-[var(--hover)]" onClick={() => void deleteBranch(b.id)}><Trash2 size={12} /></button></div>)}<div className="mt-1 grid grid-cols-2 gap-1 sm:grid-cols-5"><input aria-label="КПП филиала" placeholder="КПП" className={fld} value={branch.kpp} onChange={e => setBranch(b => ({ ...b, kpp: e.target.value.replace(/\D/g, "").slice(0, 9) }))} /><input aria-label="Название филиала" placeholder="Название" className={fld} value={branch.name} onChange={e => setBranch(b => ({ ...b, name: e.target.value }))} /><input aria-label="Адрес филиала" placeholder="Адрес" className={fld} value={branch.address} onChange={e => setBranch(b => ({ ...b, address: e.target.value }))} /><input aria-label="Город филиала" placeholder="Город" className={fld} value={branch.city} onChange={e => setBranch(b => ({ ...b, city: e.target.value }))} /><button type="button" className={btn} onClick={() => void addBranch()} disabled={!branch.kpp && !branch.name.trim()}><Plus size={12} />Филиал</button></div></div>
-        {detail.notes && <div><div className="text-[11px] text-[var(--muted)]">Заметка</div><p className="whitespace-pre-wrap break-words">{detail.notes}</p></div>}
-        <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
       </div>)}
     </div>
   </div>;
@@ -350,24 +363,45 @@ function ContactDetailPanel({ id, accounts, convert, onBack, onOpenOrg, onSelect
   </div>;
 }
 
+const REVIEW_LABELS: Record<string, string> = {
+  ambiguous_domain: "Домен связан с несколькими организациями",
+  ambiguous_organization: "Найдено несколько организаций",
+  contact_organization: "Конфликт привязки контакта к организации",
+  role_address: "Общий или ролевой адрес",
+  branch_candidate: "Другой КПП у известной организации",
+  new_contact: "Новый контакт требует проверки",
+  new_organization: "Организация с неполными или спорными данными",
+  existing_organization: "Связь с существующей организацией",
+  move_rejected: "Перемещение не выполнено",
+};
+const REVIEW_NEEDS_ORG = ["ambiguous_domain", "ambiguous_organization", "branch_candidate", "contact_organization"];
+
+function payloadString(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number") return String(v);
+  return "";
+}
+
 function ReviewTab({ onError }: { onError: (s: string) => void }) {
-  const dialogs = useDialogs();
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [review, setReview] = useState<ReviewItem[]>([]);
+  const [orgs, setOrgs] = useState<Org[]>([]);
   const [status, setStatus] = useState<Status | null>(null);
   const [loading, setLoading] = useState(false);
   const seq = useRef(0);
   const [kindFilter, setKindFilter] = useState("");
+  const [orgChoice, setOrgChoice] = useState<Record<number, string>>({});
   const load = useCallback(async () => {
     const my = ++seq.current; setLoading(true);
     try {
-      const [p, r, s] = await Promise.all([
+      const [p, r, s, o] = await Promise.all([
         invoke<Proposal[]>("crm_list_proposals", { kind: null, status: "pending" }),
         invoke<ReviewItem[]>("crm_list_review_items", { kind: kindFilter || null, status: "pending", limit: 200 }),
         invoke<Status>("crm_extraction_status"),
+        invoke<{ items: Org[] }>("crm_list_organizations", { filter: { query: null, sort: "name", limit: 200 } }),
       ]);
       if (my !== seq.current) return;
-      setProposals(p); setReview(r); setStatus(s);
+      setProposals(p); setReview(r); setStatus(s); setOrgs(o.items);
     } catch (e) { if (my === seq.current) onError(String(e)); }
     finally { if (my === seq.current) setLoading(false); }
   }, [kindFilter, onError]);
@@ -375,16 +409,16 @@ function ReviewTab({ onError }: { onError: (s: string) => void }) {
   async function decide(id: number, accept: boolean) {
     try { await invoke("crm_confirm_proposal", { id, accept }); await load(); } catch (e) { onError(String(e)); }
   }
-  async function resolve(item: ReviewItem, action: "confirm" | "reject", organizationId?: number) {
+  async function resolve(item: ReviewItem, action: "confirm" | "reject") {
     if (action === "confirm") {
-      let orgId = organizationId ?? item.organizationId ?? null;
-      if (!orgId && (item.kind === "ambiguous_domain" || item.kind === "ambiguous_organization" || item.kind === "branch_candidate" || item.kind === "contact_organization")) {
-        const input = await dialogs.promptText({ title: "Укажите организацию", message: `Подтверждение: ${item.email || item.inn || item.kind}. Введите ID организации или оставьте пустым для создания по данным письма.`, label: "ID организации", inputType: "text" });
-        if (input === null) return;
-        if (input.trim()) orgId = Number(input.trim()) || null;
+      const requiresOrg = REVIEW_NEEDS_ORG.includes(item.kind);
+      const orgId = item.organizationId ?? (orgChoice[item.id] ? Number(orgChoice[item.id]) : null);
+      if (requiresOrg && !orgId) {
+        onError("Выберите организацию для подтверждения");
+        return;
       }
       try { await invoke("crm_resolve_review_item", { id: item.id, action, organizationId: orgId, contactId: item.contactId ?? null }); await load(); }
-      catch (e) { await dialogs.alert({ title: "Не удалось подтвердить элемент", message: String(e), tone: "error" }); }
+      catch (e) { onError(String(e)); }
     } else {
       try { await invoke("crm_resolve_review_item", { id: item.id, action, organizationId: null, contactId: null }); await load(); } catch (e) { onError(String(e)); }
     }
@@ -397,7 +431,6 @@ function ReviewTab({ onError }: { onError: (s: string) => void }) {
     try { await invoke("crm_process_batch", { limit: 20 }); await load(); } catch (e) { onError(String(e)); }
   }
   async function rejectAll() {
-    if (!await dialogs.confirm({ title: "Отклонить все ожидающие предложения?", message: "Автоматически созданные данные не будут созданы. Уже существующие карточки не изменятся.", confirmLabel: "Отклонить", danger: true })) return;
     for (const p of proposals) await invoke("crm_confirm_proposal", { id: p.id, accept: false }).catch(() => {});
     await load();
   }
@@ -414,26 +447,64 @@ function ReviewTab({ onError }: { onError: (s: string) => void }) {
     </div>}
     <section>
       <h3 className="mb-1 text-[11px] font-semibold uppercase text-[var(--muted)]">Требующие проверки ({review.length})</h3>
-      <div className="mb-2 flex items-center gap-2"><select aria-label="Тип проверки" className={fld} value={kindFilter} onChange={e => setKindFilter(e.target.value)}><option value="">Все типы</option>{["ambiguous_domain", "ambiguous_organization", "contact_organization", "role_address", "branch_candidate", "new_contact", "new_organization", "existing_organization", "move_rejected"].map(k => <option key={k} value={k}>{k}</option>)}</select></div>
-      {review.map(item => <div key={item.id} className="mb-1 flex flex-wrap items-center gap-2 rounded border border-[var(--border)] p-2">
-        <span className="rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px]">{item.kind}</span>
-        <div className="min-w-0 flex-1"><div className="truncate font-medium">{item.email || item.inn || item.contactName || `#${item.id}`}</div><div className="truncate text-[var(--muted)]">{[item.organizationName, item.kpp && `КПП ${item.kpp}`, item.contactName, item.payload && typeof item.payload.company === "string" ? String(item.payload.company) : ""].filter(Boolean).join(" · ") || (item.payload ? JSON.stringify(item.payload).slice(0, 120) : "")}</div></div>
-        <span className="text-[10px] text-[var(--muted)]">{Math.round(item.confidence * 100)}%</span>
-        <button type="button" className={btn} onClick={() => void resolve(item, "confirm")}><Check size={12} />Подтвердить</button>
-        <button type="button" className={btn} onClick={() => void resolve(item, "reject")}><Ban size={12} />Отклонить</button>
-      </div>)}
+      <div className="mb-2 flex items-center gap-2"><select aria-label="Тип проверки" className={fld} value={kindFilter} onChange={e => setKindFilter(e.target.value)}><option value="">Все типы</option>{Object.entries(REVIEW_LABELS).map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></div>
+      {review.map(item => {
+        const p = item.payload ?? {};
+        const title = item.organizationName || item.contactName || item.email || (item.inn ? `ИНН ${item.inn}` : `Запись #${item.id}`);
+        const company = payloadString(p.company);
+        const address = payloadString(p.address);
+        const region = payloadString(p.region);
+        const city = payloadString(p.city);
+        const phone = payloadString(p.phone) || (Array.isArray(p.phones) ? payloadString(p.phones[0]) : "");
+        const requisites = [
+          item.inn ? `ИНН ${item.inn}` : "",
+          item.kpp ? `КПП ${item.kpp}` : "",
+          company && company !== title ? company : "",
+          address,
+          [region, city].filter(Boolean).join(", "),
+          item.email,
+          phone,
+        ].filter(Boolean).join(" · ");
+        const source = [item.message_id, item.local_id != null ? `письмо #${item.local_id}` : ""].filter(Boolean).join(" · ");
+        const requiresOrg = REVIEW_NEEDS_ORG.includes(item.kind) && !item.organizationId;
+        return <div key={item.id} className="mb-1 flex flex-wrap items-start gap-2 rounded border border-[var(--border)] p-2">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="font-medium break-words">{title}</div>
+            <div className="text-[var(--text-secondary)]">{REVIEW_LABELS[item.kind] || "Требуется проверка связи или реквизитов"}</div>
+            {requisites && <div className="text-[var(--muted)] break-words">{requisites}</div>}
+            {source && <div className="text-[10px] text-[var(--muted)]">Источник — письмо: {source}{item.source ? ` (${item.source})` : ""}</div>}
+            {requiresOrg && <select aria-label={`Организация для проверки #${item.id}`} className={`${fld} mt-1 w-full`} value={orgChoice[item.id] ?? ""} onChange={e => setOrgChoice(v => ({ ...v, [item.id]: e.target.value }))}><option value="">Выберите организацию…</option>{orgs.map(o => <option key={o.id} value={o.id}>{o.name || o.shortName || `ИНН ${o.inn}`}</option>)}</select>}
+          </div>
+          <span className="text-[10px] text-[var(--muted)]">{Math.round(item.confidence * 100)}%</span>
+          <button type="button" className={btn} onClick={() => void resolve(item, "confirm")}><Check size={12} />Подтвердить</button>
+          <button type="button" className={btn} onClick={() => void resolve(item, "reject")}><Ban size={12} />Отклонить</button>
+        </div>;
+      })}
       {!review.length && <p className="rounded border border-dashed border-[var(--border)] p-4 text-center text-[var(--muted)]">Нет элементов, требующих проверки</p>}
     </section>
     <section>
       <h3 className="mb-1 text-[11px] font-semibold uppercase text-[var(--muted)]">Предложения по данным ({proposals.length})</h3>
-      <p className="mb-2 text-[var(--muted)]">Массовое создание не выполняется автоматически: подтвердите каждое предложение отдельно.</p>
-      {proposals.map(p => <div key={p.id} className="mb-1 flex items-center gap-2 rounded border border-[var(--border)] p-2">
-        <span className="rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px]">{p.kind === "contact" ? "Контакт" : "Организация"}</span>
-        <div className="min-w-0 flex-1"><div className="truncate font-medium">{p.kind === "contact" ? (p.name || p.email) : (p.company || `ИНН ${p.inn}`)}</div><div className="truncate text-[var(--muted)]">{p.kind === "contact" ? [p.email, p.phone, p.position].filter(Boolean).join(" · ") : [`ИНН ${p.inn}`, p.kpp && `КПП ${p.kpp}`, p.city, p.region].filter(Boolean).join(" · ")}</div></div>
-        <span className="text-[10px] text-[var(--muted)]">{Math.round(p.confidence * 100)}% · {p.samples}</span>
-        <button type="button" title="Подтвердить" aria-label="Подтвердить предложение" className={btn} onClick={() => void decide(p.id, true)}><Check size={13} /></button>
-        <button type="button" title="Отклонить" aria-label="Отклонить предложение" className={btn} onClick={() => void decide(p.id, false)}><Ban size={13} /></button>
-      </div>)}
+      <p className="mb-2 text-[var(--muted)]">Обычные однозначные контакты и организации с достоверным ИНН и названием создаются автоматически. Здесь остаются только спорные случаи.</p>
+      {proposals.map(p => {
+        const title = p.kind === "contact" ? (p.name || p.email || "Контакт") : (p.company || `ИНН ${p.inn}`);
+        const requisites = p.kind === "contact"
+          ? [p.email, p.phone, p.position, p.company].filter(Boolean).join(" · ")
+          : [`ИНН ${p.inn}`, p.kpp && `КПП ${p.kpp}`, p.region, p.address].filter(Boolean).join(" · ");
+        const source = [p.message_id, p.local_id != null ? `письмо #${p.local_id}` : ""].filter(Boolean).join(" · ");
+        const reason = p.kind === "contact" ? "Контакт требует подтверждения" : "Недостаточно достоверных данных для автоматического создания организации";
+        return <div key={p.id} className="mb-1 flex items-center gap-2 rounded border border-[var(--border)] p-2">
+          <span className="rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px]">{p.kind === "contact" ? "Контакт" : "Организация"}</span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-medium">{title}</div>
+            <div className="truncate text-[var(--muted)]">{reason}</div>
+            {requisites && <div className="truncate text-[var(--muted)]">{requisites}</div>}
+            {source && <div className="truncate text-[10px] text-[var(--muted)]">Источник — письмо: {source}</div>}
+          </div>
+          <span className="text-[10px] text-[var(--muted)]">{Math.round(p.confidence * 100)}% · {p.samples}</span>
+          <button type="button" title="Подтвердить" aria-label="Подтвердить предложение" className={btn} onClick={() => void decide(p.id, true)}><Check size={13} /></button>
+          <button type="button" title="Отклонить" aria-label="Отклонить предложение" className={btn} onClick={() => void decide(p.id, false)}><Ban size={13} /></button>
+        </div>;
+      })}
       {!proposals.length && <p className="rounded border border-dashed border-[var(--border)] p-4 text-center text-[var(--muted)]">Нет предложений, требующих проверки</p>}
     </section>
   </div>;
@@ -490,115 +561,61 @@ function DupesTab({ onError }: { onError: (s: string) => void }) {
   </div>;
 }
 
+const REGION_GROUP_NAMES = ["Шевченко", "Лиля и Света", "Олеся", "Общие"] as const;
+
 function RulesTab({ onError }: { onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [managers, setManagers] = useState<Manager[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
-  const [orgs, setOrgs] = useState<Org[]>([]);
   const [loading, setLoading] = useState(false);
-  const [mForm, setMForm] = useState({ id: 0, name: "", email: "", phone: "", note: "", active: true });
-  const [rForm, setRForm] = useState<{ id: number; name: string; enabled: boolean; priority: number; kind: "organization" | "territory"; organizationId: number | null; region: string; federalDistrict: string; city: string; managerId: number; autoMove: boolean; targetFolder: string }>({ id: 0, name: "", enabled: true, priority: 100, kind: "organization", organizationId: null, region: "", federalDistrict: "", city: "", managerId: 0, autoMove: false, targetFolder: "" });
-  const [preview, setPreview] = useState<RulePreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [inputs, setInputs] = useState<Record<string, string>>({});
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [ms, rs, os] = await Promise.all([
+      const [ms, rs] = await Promise.all([
         invoke<Manager[]>("crm_list_managers"),
         invoke<Rule[]>("crm_list_assignment_rules"),
-        invoke<{ items: Org[] }>("crm_list_organizations", { filter: { query: null, sort: "name", limit: 200 } }),
       ]);
-      setManagers(ms); setRules(rs); setOrgs(os.items);
-      setRForm(f => f.managerId ? f : { ...f, managerId: ms.find(m => m.active)?.id ?? 0 });
+      setManagers(ms); setRules(rs);
     } catch (e) { onError(String(e)); } finally { setLoading(false); }
   }, [onError]);
   useEffect(() => { void load(); }, [load]);
-  async function saveManager() {
-    if (!mForm.name.trim()) return;
+  async function addRegion(group: string) {
+    const region = (inputs[group] || "").trim();
+    const manager = managers.find(m => m.name.trim().toLowerCase() === group.toLowerCase());
+    if (!region) return;
+    if (!manager) { onError(`Группа «${group}» не найдена среди менеджеров`); return; }
+    setBusy(true);
     try {
-      await invoke("crm_save_manager", { input: { id: mForm.id || null, name: mForm.name.trim(), email: mForm.email.trim() || null, phone: mForm.phone.trim() || null, note: mForm.note.trim(), active: mForm.active } });
-      setMForm({ id: 0, name: "", email: "", phone: "", note: "", active: true }); await load();
-    } catch (e) { await dialogs.alert({ title: "Не удалось сохранить менеджера", message: String(e), tone: "error" }); }
+      await invoke("crm_save_assignment_rule", { input: { name: `${group}: ${region}`, enabled: true, priority: 100, kind: "territory", organizationId: null, region, federalDistrict: null, city: null, managerId: manager.id, autoMove: false, targetFolder: null } });
+      setInputs(old => ({ ...old, [group]: "" }));
+      await load();
+    } catch (e) { await dialogs.alert({ title: "Не удалось добавить регион", message: String(e), tone: "error" }); }
+    finally { setBusy(false); }
   }
-  async function deleteManager(m: Manager) {
-    if (!await dialogs.confirm({ title: "Деактивировать менеджера?", message: `Менеджер «${m.name}» будет отключён. Уже назначенные организации не изменятся.`, confirmLabel: "Деактивировать", danger: true })) return;
-    try { await invoke("crm_save_manager", { input: { id: m.id, name: m.name, email: m.email, phone: m.phone, note: m.note, active: false } }); await load(); }
-    catch (e) { onError(String(e)); }
-  }
-  function buildRuleInput(): RuleInput {
-    return { id: rForm.id || null, name: rForm.name.trim(), enabled: rForm.enabled, priority: rForm.priority, kind: rForm.kind, organizationId: rForm.kind === "organization" ? rForm.organizationId : null, region: rForm.kind === "territory" ? rForm.region.trim() || null : null, federalDistrict: rForm.kind === "territory" ? rForm.federalDistrict.trim() || null : null, city: rForm.kind === "territory" ? rForm.city.trim() || null : null, managerId: rForm.managerId, autoMove: rForm.autoMove, targetFolder: rForm.autoMove ? (rForm.targetFolder.trim() || null) : null };
-  }
-  async function saveRule() {
-    if (!rForm.name.trim() || !rForm.managerId) return;
-    if (rForm.autoMove && !await dialogs.confirm({ title: "Включить автоматическое перемещение?", message: "Правило будет автоматически перемещать только новые письма в указанную папку. Старый архив не будет перемещён без вашего явного подтверждения.", confirmLabel: "Включить MOVE", danger: true })) return;
-    try {
-      await invoke("crm_save_assignment_rule", { input: buildRuleInput() });
-      setPreview(null); await load();
-    } catch (e) { await dialogs.alert({ title: "Не удалось сохранить правило", message: String(e), tone: "error" }); }
-  }
-  async function previewRule() {
-    try { setPreview(await invoke<RulePreview>("crm_preview_assignment_rule", { ruleId: rForm.id || null, input: buildRuleInput() })); }
-    catch (e) { await dialogs.alert({ title: "Не удалось построить предпросмотр", message: String(e), tone: "error" }); }
-  }
-  async function applyRule(rule: Rule) {
-    if (rule.autoMove && !await dialogs.confirm({ title: "Применить правило и включить MOVE?", message: `Правило «${rule.name}» назначит ответственного и переместит новые письма в папку «${rule.targetFolder ?? ""}». Старые письма не перемещаются.`, confirmLabel: "Применить", danger: true })) return;
-    try { const s = await invoke<{ assignments: number }>("crm_apply_assignment_rule", { ruleId: rule.id }); dialogs.notify(`Обработано писем: ${s.assignments}`, "success"); await load(); }
-    catch (e) { await dialogs.alert({ title: "Не удалось применить правило", message: String(e), tone: "error" }); }
-  }
-  async function deleteRule(r: Rule) {
-    if (!await dialogs.confirm({ title: "Удалить правило?", message: `Правило «${r.name}» будет удалено. Назначения, созданные ранее, сохранятся.`, confirmLabel: "Удалить", danger: true })) return;
-    try { await invoke("crm_delete_assignment_rule", { id: r.id }); await load(); } catch (e) { onError(String(e)); }
+  async function removeRule(rule: Rule) {
+    if (!await dialogs.confirm({ title: "Удалить регион из группы?", message: `Регион «${rule.region || rule.name}» будет убран из группы «${rule.managerName}». Уже назначенные организации сохранят менеджера.`, confirmLabel: "Удалить", danger: true })) return;
+    try { await invoke("crm_delete_assignment_rule", { id: rule.id }); await load(); } catch (e) { onError(String(e)); }
   }
   return <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs space-y-4">
-    <section className="space-y-2">
-      <h3 className="text-[11px] font-semibold uppercase text-[var(--muted)]">Ответственные менеджеры ({managers.length})</h3>
-      <div className="grid grid-cols-1 gap-1 sm:grid-cols-5">
-        <input aria-label="Имя менеджера" placeholder="Имя" className={fld} value={mForm.name} onChange={e => setMForm(f => ({ ...f, name: e.target.value }))} />
-        <input aria-label="Email менеджера" placeholder="Email" className={fld} value={mForm.email} onChange={e => setMForm(f => ({ ...f, email: e.target.value }))} />
-        <input aria-label="Телефон менеджера" placeholder="Телефон" className={fld} value={mForm.phone} onChange={e => setMForm(f => ({ ...f, phone: e.target.value }))} />
-        <input aria-label="Заметка менеджера" placeholder="Заметка" className={fld} value={mForm.note} onChange={e => setMForm(f => ({ ...f, note: e.target.value }))} />
-        <button type="button" className={primary} disabled={!mForm.name.trim()} onClick={() => void saveManager()}>{mForm.id ? "Сохранить" : <><Plus size={12} />Менеджер</>}</button>
-      </div>
-      {managers.map(m => <div key={m.id} className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] p-2">
-        <span className="min-w-0 flex-1 truncate font-medium">{m.name}{!m.active ? " · неактивен" : ""}</span>
-        <span className="text-[var(--muted)]">{[m.email, m.phone].filter(Boolean).join(" · ")}</span>
-        <button type="button" title="Изменить" aria-label="Изменить менеджера" className={btn} onClick={() => setMForm({ id: m.id, name: m.name, email: m.email || "", phone: m.phone || "", note: m.note, active: m.active })}><Pencil size={12} /></button>
-        {m.active && <button type="button" title="Деактивировать" aria-label="Деактивировать менеджера" className={btn} onClick={() => void deleteManager(m)}><Ban size={12} /></button>}
-      </div>)}
-      {!managers.length && !loading && <p className="text-[var(--muted)]">Менеджеры пока не добавлены.</p>}
-    </section>
-    <section className="space-y-2">
-      <h3 className="text-[11px] font-semibold uppercase text-[var(--muted)]">Правила назначения и территории ({rules.length})</h3>
-      <p className="text-[var(--muted)]">Ручное назначение имеет приоритет. Автоматический MOVE выключен по умолчанию и никогда не перемещает старый архив.</p>
-      <div className="grid grid-cols-1 gap-1 sm:grid-cols-3">
-        <input aria-label="Название правила" placeholder="Название правила" className={fld} value={rForm.name} onChange={e => setRForm(f => ({ ...f, name: e.target.value }))} />
-        <select aria-label="Тип правила" className={fld} value={rForm.kind} onChange={e => setRForm(f => ({ ...f, kind: e.target.value as "organization" | "territory" }))}><option value="organization">Организация</option><option value="territory">Территория</option></select>
-        <select aria-label="Менеджер правила" className={fld} value={rForm.managerId} onChange={e => setRForm(f => ({ ...f, managerId: Number(e.target.value) }))}><option value={0}>Менеджер…</option>{managers.filter(m => m.active || m.id === rForm.managerId).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select>
-        {rForm.kind === "organization" ? <select aria-label="Организация правила" className={`${fld} sm:col-span-2`} value={rForm.organizationId ?? ""} onChange={e => setRForm(f => ({ ...f, organizationId: e.target.value ? Number(e.target.value) : null }))}><option value="">Выберите организацию…</option>{orgs.map(o => <option key={o.id} value={o.id}>{o.name || `ИНН ${o.inn}`}</option>)}</select> : <>
-          <input aria-label="Регион правила" placeholder="Регион" className={fld} value={rForm.region} onChange={e => setRForm(f => ({ ...f, region: e.target.value }))} />
-          <input aria-label="Федеральный округ правила" placeholder="Федеральный округ" className={fld} value={rForm.federalDistrict} onChange={e => setRForm(f => ({ ...f, federalDistrict: e.target.value }))} />
-          <input aria-label="Город правила" placeholder="Город" className={fld} value={rForm.city} onChange={e => setRForm(f => ({ ...f, city: e.target.value }))} />
-        </>}
-        <label className="flex items-center gap-1"><span>Приоритет</span><input type="number" className={`${fld} w-20`} value={rForm.priority} onChange={e => setRForm(f => ({ ...f, priority: Number(e.target.value) || 0 }))} /></label>
-        <label className="flex items-center gap-1"><input type="checkbox" checked={rForm.enabled} onChange={e => setRForm(f => ({ ...f, enabled: e.target.checked }))} />Включено</label>
-        <label className="flex items-center gap-1"><input type="checkbox" checked={rForm.autoMove} onChange={e => setRForm(f => ({ ...f, autoMove: e.target.checked }))} />Автоматический MOVE</label>
-        {rForm.autoMove && <input aria-label="Папка для MOVE" placeholder="Папка для MOVE" className={fld} value={rForm.targetFolder} onChange={e => setRForm(f => ({ ...f, targetFolder: e.target.value }))} />}
-      </div>
-      <div className="flex flex-wrap gap-1"><button type="button" className={primary} disabled={!rForm.name.trim() || !rForm.managerId || (rForm.kind === "organization" && !rForm.organizationId)} onClick={() => void saveRule()}>{rForm.id ? "Сохранить правило" : "Создать правило"}</button><button type="button" className={btn} onClick={() => void previewRule()}>Предпросмотр</button>{rForm.id > 0 && <button type="button" className={btn} onClick={() => { setRForm({ id: 0, name: "", enabled: true, priority: 100, kind: "organization", organizationId: null, region: "", federalDistrict: "", city: "", managerId: managers.find(m => m.active)?.id ?? 0, autoMove: false, targetFolder: "" }); setPreview(null); }}>Сбросить</button>}</div>
-      {preview && <div className="rounded border border-[var(--border)] p-2">
-        <div className="font-medium">Предпросмотр: {preview.items.length} организаций, писем {preview.totalMessages}, новых {preview.totalNewMessages}, будет перемещено {preview.wouldMove}</div>
-        <div className="mt-1 max-h-40 overflow-y-auto">{preview.items.map(i => <div key={i.organizationId} className="flex gap-2 border-t border-[var(--border)] py-1"><span className="min-w-0 flex-1 truncate">{i.organizationName}</span><span className="text-[var(--muted)]">{i.managerName || "—"} · писем {i.messages}/{i.newMessages}</span></div>)}</div>
-      </div>}
-      {rules.map(r => <div key={r.id} className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] p-2">
-        <span className="rounded bg-[var(--selected)] px-1.5 py-0.5 text-[10px]">{r.kind === "organization" ? "Организация" : "Территория"}</span>
-        <span className="min-w-0 flex-1 truncate font-medium">{r.name}</span>
-        <span className="text-[var(--muted)]">{[r.region, r.federalDistrict, r.city].filter(Boolean).join(", ")}</span>
-        <span>{r.managerName}</span><span className="text-[var(--muted)]">приоритет {r.priority}{r.autoMove ? ` · MOVE → ${r.targetFolder ?? ""}` : ""}{!r.enabled ? " · выключено" : ""}</span>
-        <button type="button" title="Применить" aria-label="Применить правило" className={btn} onClick={() => void applyRule(r)}><Play size={12} /></button>
-        <button type="button" title="Изменить" aria-label="Изменить правило" className={btn} onClick={() => { setRForm({ id: r.id, name: r.name, enabled: r.enabled, priority: r.priority, kind: r.kind as "organization" | "territory", organizationId: r.organizationId, region: r.region || "", federalDistrict: r.federalDistrict || "", city: r.city || "", managerId: r.managerId, autoMove: r.autoMove, targetFolder: r.targetFolder || "" }); setPreview(null); }}><Pencil size={12} /></button>
-        <button type="button" title="Удалить" aria-label="Удалить правило" className={btn} onClick={() => void deleteRule(r)}><Trash2 size={12} /></button>
-      </div>)}
-      {!rules.length && !loading && <p className="text-[var(--muted)]">Правила назначения не настроены.</p>}
-    </section>
+    <p className="text-[var(--muted)]">Регионы распределены между четырьмя группами. Один регион может быть только в одной группе. Ручное назначение менеджера имеет приоритет; неизвестный регион или регион без правила остаётся без менеджера. «Общие» — конкретная группа регионов. Изменения сохраняются сразу.</p>
+    {REGION_GROUP_NAMES.map(group => {
+      const manager = managers.find(m => m.name.trim().toLowerCase() === group.toLowerCase());
+      const groupRules = manager ? rules.filter(r => r.kind === "territory" && r.managerId === manager.id && r.region) : [];
+      return <section key={group} className="space-y-2 rounded border border-[var(--border)] p-3">
+        <h3 className="text-[11px] font-semibold uppercase text-[var(--muted)]">{group} ({groupRules.length})</h3>
+        {!manager && !loading && <p className="text-[var(--error)]">Группа не найдена среди менеджеров.</p>}
+        <div className="flex flex-wrap gap-1">
+          {groupRules.map(r => <span key={r.id} className="inline-flex items-center gap-1 rounded bg-[var(--selected)] px-2 py-0.5">{r.region}<button type="button" title="Убрать регион" aria-label={`Убрать регион ${r.region} из группы ${group}`} disabled={busy} className="rounded p-0.5 text-[var(--error)] hover:bg-[var(--hover)]" onClick={() => void removeRule(r)}><X size={11} /></button></span>)}
+          {!groupRules.length && !loading && <span className="text-[var(--muted)]">Регионы не добавлены</span>}
+        </div>
+        <div className="flex gap-1">
+          <input aria-label={`Добавить регион в группу ${group}`} placeholder="Новый регион" className={`${fld} min-w-0 flex-1`} value={inputs[group] || ""} disabled={!manager || busy} onChange={e => setInputs(old => ({ ...old, [group]: e.target.value }))} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void addRegion(group); } }} />
+          <button type="button" className={primary} disabled={!manager || busy || !(inputs[group] || "").trim()} onClick={() => void addRegion(group)}><Plus size={12} />Добавить</button>
+        </div>
+      </section>;
+    })}
   </div>;
 }
 
