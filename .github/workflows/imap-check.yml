@@ -14,13 +14,23 @@ jobs:
       - run: npm ci
       - run: npx next typegen
       - run: npx tsc --noEmit
-      - run: cargo check
+      - run: cargo check --locked
         if: always()
         working-directory: src-tauri
-      - run: cargo test --lib
+      - run: cargo test --lib --locked
         working-directory: src-tauri
       - name: Production frontend build
         run: npm run build
       - name: Compile macOS desktop executable
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --locked
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked
+        working-directory: src-tauri
+      - run: cargo test --lib --locked
+        working-directory: src-tauri

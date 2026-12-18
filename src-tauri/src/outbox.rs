@@ -1,0 +1,160 @@
+//! Only 'queued' may enter SMTP. No timeout or restart requeues 'sending'.
+use super::*;
+use lettre::{Transport, address::Envelope};
+use rusqlite::OptionalExtension;
+use std::path::Path;
+pub(super) static READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(super) static SENT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+
+pub(super) fn save(
+    db: &Connection,
+    id: &str,
+    key: &str,
+    message: &lettre::Message,
+    raw: &[u8],
+) -> Result<(), String> {
+    let envelope = message.envelope();
+    let from = envelope.from().ok_or("Missing sender")?.to_string();
+    let to = envelope
+        .to()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES(?1,?2,?3,'queued')",params![id,key,raw]).map_err(err)?;
+    db.execute(
+        "INSERT INTO smtp_envelopes(operation_id,sender,recipients) VALUES(?1,?2,?3)",
+        params![id, from, serde_json::json!(to).to_string()],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+fn claim(db: &Connection, id: &str) -> Result<bool, String> {
+    db.execute(
+        "UPDATE outgoing_operations SET status='sending' WHERE operation_id=? AND status='queued'",
+        [id],
+    )
+    .map(|n| n == 1)
+    .map_err(err)
+}
+fn recover(db: &Connection) -> Result<(), String> {
+    db.execute(
+        "UPDATE outgoing_operations SET status='uncertain' WHERE status='sending'",
+        [],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
+    let db = open_cache(path)?;
+    let row=db.query_row("SELECT operation_id,account_key,raw,sender,recipients FROM outgoing_operations JOIN smtp_envelopes USING(operation_id) WHERE status='queued' AND due<=unixepoch() ORDER BY created_at LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().map_err(err)?;
+    let Some((id, key, raw, from, to)) = row else {
+        return Ok(false);
+    };
+    // Persist backoff before fallible Keychain/config operations. No network yet.
+    db.execute("UPDATE smtp_envelopes SET due=unixepoch()+min(900,2 << min(attempts,9)),attempts=attempts+1 WHERE operation_id=?",[&id]).map_err(err)?;
+    let config: String = db
+        .query_row("SELECT payload FROM settings WHERE key=?", [&key], |r| {
+            r.get(0)
+        })
+        .map_err(err)?;
+    let config: SmtpConfig = serde_json::from_str(&config).map_err(err)?;
+    if config.login != from {
+        return Err("Sender settings changed".into());
+    }
+    let password = load_smtp_password(key)?.ok_or("Keychain unavailable")?;
+    let transport = smtp_transport(&config, password)?;
+    let to: Vec<String> = serde_json::from_str(&to).map_err(err)?;
+    let envelope = Envelope::new(
+        Some(from.parse().map_err(err)?),
+        to.iter()
+            .map(|s| s.parse())
+            .collect::<Result<_, _>>()
+            .map_err(err)?,
+    )
+    .map_err(err)?;
+    if !claim(&db, &id)? {
+        return Ok(true);
+    }
+    local::trace(&id, "smtp_start");
+    let status = match transport.send_raw(&envelope, &raw) {
+        Ok(_) => "accepted",
+        Err(_) => "uncertain",
+    };
+    local::trace(&id, status);
+    db.execute(
+        "UPDATE outgoing_operations SET status=?2 WHERE operation_id=?1 AND status='sending'",
+        params![id, status],
+    )
+    .map_err(err)?;
+    let _ = app.emit("outgoing-operation-changed", &id);
+    if status == "accepted" {
+        let _ = app.emit("smtp-accepted", id);
+        SENT.notify_one();
+    }
+    Ok(true)
+}
+
+pub(super) async fn worker(app: tauri::AppHandle) {
+    let Ok(path) = cache_path(&app) else { return };
+    loop {
+        let (p, a) = (path.clone(), app.clone());
+        match tokio::task::spawn_blocking(move || process(&p, &a)).await {
+            Ok(Ok(true)) => continue,
+            Ok(Err(_)) => log::warn!("SMTP preparation deferred"),
+            _ => {}
+        }
+        tokio::select! {_=READY.notified()=>{},_=tokio::time::sleep(Duration::from_secs(5))=>{}}
+    }
+}
+pub(super) fn startup(path: &Path) -> Result<(), String> {
+    recover(&open_cache(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restart_never_replays_uncertain_smtp() {
+        let db = open_cache(Path::new(":memory:")).unwrap();
+        let draft = OutgoingDraft {
+            to: vec!["a@example.org".into()],
+            cc: vec![],
+            bcc: vec!["b@example.org".into()],
+            subject: "test".into(),
+            body: "test".into(),
+            attachments: vec![],
+            html: None,
+            signature_id: None,
+            in_reply_to: None,
+            references: None,
+        };
+        let msg = build_outgoing("s@example.org", draft).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        save(&tx, "a", "smtp:key", &msg, &msg.formatted()).unwrap();
+        tx.commit().unwrap();
+        recover(&db).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT json_array_length(recipients) FROM smtp_envelopes",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert!(claim(&db, "a").unwrap());
+        assert!(!claim(&db, "a").unwrap());
+        recover(&db).unwrap();
+        assert!(!claim(&db, "a").unwrap());
+        assert_eq!(
+            db.query_row("SELECT status FROM outgoing_operations", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "uncertain"
+        );
+    }
+}

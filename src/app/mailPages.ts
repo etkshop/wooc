@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type MailAccount = { host: string; port: number; login: string };
-export type FolderCursor = { validity: number; starred: number; date_utc: number; uid: number };
-export type InboxCursor = FolderCursor & { account_key: string; folder: string };
+export type FolderCursor = { date_utc:number;local_id:number };
+export type InboxCursor = { validity:number;starred:number;date_utc:number;uid:number;account_key:string;folder:string };
 export type FolderCount = { folder: string; total: number; unread: number };
 export type Page<T, C> = { items: T[]; next_cursor: C | null };
 export type InboxItem<T> = { account_key: string; login: string; header: T };
