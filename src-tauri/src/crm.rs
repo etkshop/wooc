@@ -2520,6 +2520,24 @@ fn mark_header_failed(db: &Connection, local_id: i64, fingerprint: &str, error: 
     Ok(())
 }
 
+// Run the existing header/body extraction for the currently visible mail only.
+pub(super) fn process_visible_text(db:&mut Connection,account:&str,folder:&str,validity:u32,uid:u32)->Result<Vec<String>,String>{
+    if setting(db,"crm-extraction-paused").as_deref()==Some("true") {return Ok(Vec::new());}
+    let row:Option<(i64,String,Option<String>,Option<String>,Option<i64>)>=db.query_row(
+        "SELECT l.id,h.payload,q.status,q.fingerprint,q.algorithm_version FROM local_mail l JOIN headers h USING(account,folder,validity,uid) JOIN bodies b USING(account,folder,validity,uid) LEFT JOIN crm_header_queue q ON q.local_id=l.id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4",
+        params![account,folder,validity,uid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(err)?;
+    let Some((id,payload,status,previous,version))=row else {return Ok(Vec::new())};
+    let fp=fnv64(payload.as_bytes());
+    if status.as_deref()==Some("done") && previous.as_deref()==Some(fp.as_str()) && version==Some(EXTRACTION_VERSION) {return Ok(Vec::new());}
+    let own=own_account_addresses(db);
+    if !process_header_local(db,id,&fp,&own)? {return Ok(Vec::new());}
+    let Ok(incoming)=serde_json::from_str::<Incoming>(&payload) else {return Ok(Vec::new())};
+    let mut addresses=vec![incoming.address];
+    addresses.extend(incoming.to);
+    addresses.extend(incoming.cc);
+    Ok(addresses.iter().filter_map(|a|normalize_email(a)).collect())
+}
+
 fn process_header_local(
     db: &mut Connection,
     local_id: i64,
@@ -2722,7 +2740,7 @@ pub(super) fn process_batch(
 
         let header_rows: Vec<(i64, String, i64, String, i64)> = {
             let mut stmt = db
-                .prepare("SELECT local_id,fingerprint,algorithm_version,status,attempts FROM crm_header_queue WHERE (status IN ('pending','failed') OR algorithm_version<?1) AND (status<>'failed' OR attempts<3) ORDER BY updated_at,local_id LIMIT ?2")
+                .prepare("SELECT q.local_id,q.fingerprint,q.algorithm_version,q.status,q.attempts FROM crm_header_queue q JOIN local_mail l ON l.id=q.local_id WHERE (q.status IN ('pending','failed') OR q.algorithm_version<?1) AND (q.status<>'failed' OR q.attempts<3) ORDER BY l.date_utc DESC,q.updated_at,q.local_id LIMIT ?2")
                 .map_err(err)?;
             let mapped = stmt
                 .query_map(params![EXTRACTION_VERSION, header_limit.clamp(1, 200) as i64], |r| {
@@ -2732,6 +2750,7 @@ pub(super) fn process_batch(
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         for (local_id, old_fp, old_version, _status, _attempts) in header_rows {
+            if mail_sync::foreground_pending() { return Ok(stats); }
             let payload: Option<String> = db
                 .query_row(
                     "SELECT h.payload FROM local_mail l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE l.id=?1",
@@ -2764,7 +2783,7 @@ pub(super) fn process_batch(
 
         let raw_rows: Vec<(String, String, i64, String)> = {
             let mut stmt = db
-                .prepare("SELECT message_id,fingerprint,algorithm_version,status FROM crm_extraction_queue WHERE (status IN ('pending','failed') OR algorithm_version<?1) AND (status<>'failed' OR attempts<3) ORDER BY updated_at,message_id LIMIT ?2")
+                .prepare("SELECT q.message_id,q.fingerprint,q.algorithm_version,q.status FROM crm_extraction_queue q WHERE (q.status IN ('pending','failed') OR q.algorithm_version<?1) AND (q.status<>'failed' OR q.attempts<3) ORDER BY coalesce((SELECT max(lm.date_utc) FROM mail_locations ml JOIN local_mail lm USING(account,folder,validity,uid) WHERE ml.message_id=q.message_id),0) DESC,q.updated_at,q.message_id LIMIT ?2")
                 .map_err(err)?;
             let mapped = stmt
                 .query_map(params![EXTRACTION_VERSION, raw_limit.clamp(1, 200) as i64], |r| {
@@ -2774,6 +2793,7 @@ pub(super) fn process_batch(
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         for (message_id, old_fp, old_version, _status) in raw_rows {
+            if mail_sync::foreground_pending() { return Ok(stats); }
             let raw: Option<Vec<u8>> = db
                 .query_row("SELECT raw FROM mail_messages WHERE id=?1", [&message_id], |r| r.get(0))
                 .optional()
@@ -3368,12 +3388,14 @@ fn auto_dadata_tick(db: &Connection, app: &tauri::AppHandle) -> Result<(), Strin
 pub(super) async fn extraction_worker(app: tauri::AppHandle) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        if mail_sync::foreground_pending() { continue; }
         let Ok(path) = cache_path(&app) else { continue; };
         let worker_app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
             match open_cache(&path) {
                 Ok(mut db) => {
-                    if let Err(e) = process_batch(&mut db, 25, 25, 40) { log::debug!("CRM worker: {}", e); }
+                    if let Err(e) = process_batch(&mut db, 5, 5, 20) { log::debug!("CRM worker: {}", e); }
+                    if mail_sync::foreground_pending() { return; }
                     if auto_dadata_tick(&db, &worker_app).is_err() { log::debug!("CRM DaData enrichment postponed"); }
                 }
                 Err(e) => log::debug!("CRM cache: {}", e),
