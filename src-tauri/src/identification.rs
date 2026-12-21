@@ -282,7 +282,10 @@ fn selected_legacy_card_creates_crm_link_once_without_processing_archive() {
     assert!(card.organizations.is_empty());
     assert_eq!(card.suspect_organizations.len(),1);
     assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
+    db.execute("INSERT INTO client_resolution_checked(message_id,checked_at) VALUES('selected',unixepoch())",[]).unwrap();
     super::document_extraction::process_for_message(&mut db,Some("selected")).unwrap();
+    let checked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM client_resolution_checked WHERE message_id='selected')",[],|r|r.get(0)).unwrap();
+    assert!(!checked, "new document evidence must invalidate a previous negative check");
     assert_eq!(resolve_for_message(&db,Some("selected")).unwrap(),vec!["client2@example.test".to_string()]);
     assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
     let count=|sql:&str|db.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap();
