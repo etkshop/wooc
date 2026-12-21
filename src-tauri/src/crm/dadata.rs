@@ -71,15 +71,15 @@ pub(crate) fn parse_dadata_response(body: &serde_json::Value) -> Vec<DadataSugge
                 &["address", "data", "source"],
             ],
         );
-        let region = first_str(
-            data,
-            &[
-                &["region"],
-                &["region_with_type"],
-                &["address", "data", "region"],
-                &["address", "data", "region_with_type"],
-            ],
-        );
+        let typed_region = first_str(data, &[
+            &["address", "data", "region_with_type"], &["region_with_type"],
+        ]);
+        let bare_region = first_str(data, &[
+            &["address", "data", "region"], &["region"],
+        ]);
+        let region = typed_region.as_deref().and_then(crate::crm::normalize_region)
+            .or_else(|| bare_region.as_deref().and_then(crate::crm::normalize_region))
+            .or(typed_region).or(bare_region);
         let city = first_str(
             data,
             &[
@@ -432,6 +432,17 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].inn.as_deref(), Some("7707083893"));
         assert_eq!(list[0].city.as_deref(), Some("Москва"));
+    }
+
+    #[test]
+    fn dadata_prefers_full_region_and_normalizes_short_field() {
+        let body=serde_json::json!({"suggestions":[
+            {"value":"ООО Пример","data":{"inn":"2466290387","address":{"data":{"region":"Красноярский","region_with_type":"Красноярский край"}}}},
+            {"value":"ООО Пример 2","data":{"inn":"7707083893","region":"Свердловская"}}
+        ]});
+        let items=parse_dadata_response(&body);
+        assert_eq!(items[0].region.as_deref(),Some("Красноярский край"));
+        assert_eq!(items[1].region.as_deref(),Some("Свердловская область"));
     }
 
     #[test]
