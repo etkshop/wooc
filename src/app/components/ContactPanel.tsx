@@ -103,7 +103,7 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
 function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm}:{pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
   const dialogs=useDialogs();
   const [invoiceError,setInvoiceError]=useState("");
-  const [tab,setTab]=useState<"contact"|"org"|"history"|"files"|"notes">("contact");
+  const [tab,setTab]=useState<"contact"|"org"|"history"|"files"|"notes">("org");
   const [expanded,setExpanded]=useState(false);
   useEffect(()=>{if(tab==="history"||tab==="files")setExpanded(true);},[tab]);
   const own=new Set(ownAddresses.map(a=>a.trim().toLowerCase()));
@@ -122,7 +122,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   const [editForm,setEditForm]=useState({name:"",position:"",notes:"",emails:"",phones:""});
   const [reviewChoice,setReviewChoice]=useState<Record<number,string>>({});
   const needsOrganizations=Boolean(address)&&(tab==="org"||tab==="notes");
-  useEffect(()=>{setOrganizations([]);},[address]);
+  useEffect(()=>{setOrganizations([]);setCard(null);setEditing(false);},[address]);
   useEffect(()=>{
     if(!needsOrganizations)return;
     let active=true;
@@ -261,12 +261,12 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     catch(e){await dialogs.alert({title:"Не удалось обработать элемент проверки",message:String(e),tone:"error"});}
   }
 
-  const tabs:[typeof tab,string][]=[["contact","Контакт"],["org","Организация"],["history","История"],["files","Документы"],["notes","Заметки"]];
+  const tabs:[typeof tab,string][]=[["org","Организация"],["contact","Контакт"],["history","История"],["files","Документы"],["notes","Заметки"]];
 
   return <aside aria-label="Карточка клиента" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 text-sm font-medium">
       <span className="mr-auto truncate">Карточка клиента</span>
-      {address&&onOpenCrm&&<button type="button" title="Открыть полную карточку в CRM" aria-label="Открыть полную карточку в CRM" onClick={()=>onOpenCrm(card?.contact?{tab:"contacts",id:card.contact.id}:card?.organizations[0]?{tab:"orgs",id:card.organizations[0].id}:{tab:"contacts"})} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><ExternalLink size={15}/></button>}
+      {address&&onOpenCrm&&<button type="button" title="Открыть полную карточку в CRM" aria-label="Открыть полную карточку в CRM" onClick={()=>onOpenCrm(tab==="contact"&&card?.contact?{tab:"contacts",id:card.contact.id}:card?.organizations[0]?{tab:"orgs",id:card.organizations[0].id}:card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"orgs"})} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><ExternalLink size={15}/></button>}
       <button type="button" title={pinned?"Открепить панель":"Закрепить панель"} aria-label={pinned?"Открепить панель":"Закрепить панель"} aria-pressed={!!pinned} onClick={onTogglePin} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">{pinned?<PinOff size={15}/>:<Pin size={15}/>}</button>
       <button type="button" title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><X size={15}/></button>
     </header>
@@ -274,23 +274,20 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
       <div role="tablist" aria-label="Разделы карточки" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] text-[11px]">
         {tabs.map(([id,label])=><button key={id} type="button" role="tab" aria-selected={tab===id} onClick={()=>setTab(id)} className={`shrink-0 border-b-2 px-2.5 py-2 ${tab===id?"border-[var(--accent)] text-[var(--text)]":"border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{label}</button>)}
       </div>
+      {candidates.length>1&&<div className="shrink-0 border-b border-[var(--border)] px-3 py-1.5"><select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-1 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select></div>}
       {cardError&&<p role="alert" className="border-b border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--error)]">CRM: {cardError}</p>}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab==="contact"&&<>
-          <div className="flex flex-col items-center gap-1.5 border-b border-[var(--border)] p-3 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full text-base font-semibold text-white" style={{backgroundColor:email.color}}>{(displayName??"?").slice(0,2).toUpperCase()}</div>
-            <div className="max-w-full break-words text-sm font-semibold">{displayName??"Нет внешнего участника"}</div>
-            <div className="flex max-w-full items-center gap-1 text-xs text-[var(--muted)]"><span className="min-w-0 break-all">{address??"Адрес не определён"}</span>{address&&<CopyButton value={address} label="Email"/>}</div>
-            {card?.contact?.position&&<span className="text-[11px] text-[var(--text-secondary)]">{card.contact.position}</span>}
-            <span className="text-[11px] text-[var(--muted)]">Внешний участник переписки</span>
-            {candidates.length>1&&<select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-1.5 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select>}
+          <div className="flex items-start gap-2.5 border-b border-[var(--border)] px-3 py-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white" style={{backgroundColor:email.color}}><UserRound size={15}/></div>
+            <div className="min-w-0 flex-1">
+              <div className="break-words text-sm font-medium">{displayName||address||"Нет внешнего участника"}</div>
+              {address&&<div className="flex items-center gap-1 text-xs text-[var(--muted)]">{displayName!==address&&<span className="min-w-0 break-all">{address}</span>}<CopyButton value={address} label="Email"/></div>}
+              {card?.contact?.position&&<div className="break-words text-[11px] text-[var(--muted)]">{card.contact.position}</div>}
+            </div>
+            {card?.contact&&<button type="button" title={editing?"Отмена":"Редактировать контакт"} aria-label={editing?"Отмена":"Редактировать контакт"} className="shrink-0 rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setEditing(v=>!v)}>{editing?<X size={14}/>:<Pencil size={14}/>}</button>}
           </div>
-          {address&&<div className="flex flex-wrap gap-1 border-b border-[var(--border)] p-2 text-[11px]">
-            {!card?.contact&&<button type="button" disabled={cardLoading} className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)] disabled:opacity-40" onClick={()=>void createContact()}>Создать контакт</button>}
-            <button type="button" disabled={cardLoading} className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)] disabled:opacity-40" onClick={()=>void createOrganization()}>Создать организацию</button>
-            {card?.contact&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>setEditing(v=>!v)}><Pencil size={11} className="mr-1 inline"/>{editing?"Отмена":"Редактировать"}</button>}
-            {onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm(card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"contacts"})}>Полная карточка</button>}
-          </div>}
+          {address&&!card?.contact&&!cardLoading&&<div className="px-3 py-2"><button type="button" className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]" onClick={()=>void createContact()}>Создать контакт</button></div>}
           {address&&cardLoading&&!card&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка CRM-данных…</p>}
           {address&&card&&card.contact&&editing&&<div className="space-y-2 border-b border-[var(--border)] p-3 text-xs">
             {([["Имя","name"],["Должность","position"]] as const).map(([label,key])=><label key={key} className="block space-y-1"><span className="text-[var(--muted)]">{label}</span><input className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5" value={editForm[key]} onChange={e=>setEditForm(f=>({...f,[key]:e.target.value}))}/></label>)}
@@ -301,36 +298,38 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           </div>}
           {address&&card?.contact&&!editing&&<div className="space-y-2 border-b border-[var(--border)] p-3 text-xs">
             {card.contact.phones.length>0&&<div><div className="text-[11px] text-[var(--muted)]">Телефоны</div>{card.contact.phones.map(p=><div key={p.id} className="flex items-center gap-1">{p.phone}<CopyButton value={p.phone} label="телефон"/></div>)}</div>}
-            {card.contact.organizations.length>0&&<div><div className="text-[11px] text-[var(--muted)]">Организации</div>{card.contact.organizations.map(o=><div key={o.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate">{o.name||`ИНН ${o.inn}`}</span><CopyButton value={o.inn} label="ИНН"/></div>)}</div>}
-            <div><div className="mb-1 text-[11px] text-[var(--muted)]">Заметки CRM</div><PanelNotes entityType="contact" entityId={card.contact.id} notes={card.contact.noteItems} onChanged={reloadCard}/></div>
+            {card.contact.emails.filter(e=>e.email.toLowerCase()!==address?.toLowerCase()).map(e=><div key={e.email} className="flex items-center gap-1"><span className="min-w-0 break-all">{e.email}</span><CopyButton value={e.email} label="Email"/></div>)}
+            {card.contact.organizations.length>0&&<div><div className="text-[11px] text-[var(--muted)]">Организация</div>{card.contact.organizations.map(o=><button type="button" key={o.id} onClick={()=>setTab("org")} className="block w-full break-words py-1 text-left text-[var(--accent)] hover:underline">{o.name||`ИНН ${o.inn}`}</button>)}</div>}
           </div>}
-          {address?<ContactDetailsEditor key={`details:${address}`} address={address}/>:<p className="p-3 text-xs text-[var(--muted)]">В письме не найден внешний адрес.</p>}
+          {address&&<div className="flex flex-wrap gap-3 px-3 py-2 text-[11px] text-[var(--muted)]"><button type="button" className="hover:text-[var(--text)]" onClick={()=>setTab("notes")}>Заметки и пометки</button>{onOpenCrm&&<button type="button" className="hover:text-[var(--text)]" onClick={()=>onOpenCrm(card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"contacts"})}>Полная карточка</button>}</div>}
         </>}
 
         {tab==="org"&&<div className="space-y-3 p-3 text-xs">
           {!address&&<p className="text-[var(--muted)]">Выберите письмо с внешним участником.</p>}
           {address&&card?.organizations.map(o=><div key={o.id} className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3">
             <div className="flex items-start gap-1">
-              <div className="min-w-0 flex-1"><div className="text-sm font-medium">{o.name||o.shortName||"Организация"}</div>{o.manager&&<div className="text-[11px] text-[var(--muted)]">Ответственный: {o.manager.name}</div>}<div className="text-[11px] text-[var(--muted)]">{[o.region,o.city,o.federalDistrict].filter(Boolean).join(", ")}</div></div>
+              <div className="min-w-0 flex-1"><div className="text-sm font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</div>{o.manager&&<div className="text-[11px] text-[var(--muted)]">Ответственный: {o.manager.name}</div>}<div className="text-[11px] text-[var(--muted)]">{[...new Set([o.region,o.city].filter(Boolean))].join(" · ")}</div></div>
               {onOpenCrm&&<button type="button" title="Открыть карточку организации" aria-label="Открыть карточку организации" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}><ExternalLink size={13}/></button>}
             </div>
             <div className="space-y-1">
               <div className="flex items-center gap-1">ИНН: <span className="font-mono">{o.inn}</span><CopyButton value={o.inn} label="ИНН"/></div>
               {o.kpp&&<div>КПП: <span className="font-mono">{o.kpp}</span></div>}
-              {o.ogrn&&<div>ОГРН: <span className="font-mono">{o.ogrn}</span></div>}
-              {o.legalAddress&&<div className="text-[var(--muted)]">{o.legalAddress}</div>}
+              {o.legalAddress&&<div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="break-words">{o.legalAddress}</div></div>}
+              {o.actualAddress&&o.actualAddress!==o.legalAddress&&<div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="break-words">{o.actualAddress}</div></div>}
             </div>
             {o.phones.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Телефоны</h4>{o.phones.map(p=><div key={p.id} className="flex items-center gap-1"><span>{p.phone}</span><CopyButton value={p.phone} label="телефон"/></div>)}</div>}
             {o.emails.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Email</h4>{o.emails.map(e=><div key={e} className="flex items-center gap-1"><span className="min-w-0 flex-1 break-all">{e}</span><CopyButton value={e} label="email"/></div>)}</div>}
             {o.contacts.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Сотрудники</h4>{o.contacts.map(c=><div key={c.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate">{c.name||c.email}{c.position?` · ${c.position}`:""}</span><CopyButton value={c.email} label="email"/></div>)}</div>}
             {o.branches.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Филиалы</h4>{o.branches.map(b=><div key={b.id} className="text-[var(--muted)]">{[b.kpp&&`КПП ${b.kpp}`,b.name,b.address,b.city].filter(Boolean).join(" · ")}</div>)}</div>}
-            <div><h4 className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">Заметки</h4><PanelNotes entityType="organization" entityId={o.id} notes={o.noteItems} onChanged={reloadCard}/></div>
+            <button type="button" className="text-[11px] text-[var(--muted)] hover:text-[var(--text)]" onClick={()=>setTab("notes")}>Заметки{o.noteItems.length?` (${o.noteItems.length})`:""}</button>
             {(()=>{const legacy=organizations.find(x=>x.inn===o.inn);return legacy&&legacy.invoices.length>0?<div><h4 className="mt-2 text-[11px] font-medium text-[var(--text-secondary)]">Выставленные счета</h4>{legacy.invoices.map((i,n)=><button type="button" key={n} className="block w-full border-t border-[var(--border)] py-2 text-left hover:bg-[var(--hover)]" onClick={async()=>{setInvoiceError("");try{const entry=await invoke<Entry|null>("crm_invoice_mail",{inn:o.inn,number:i.number,accounts});if(entry)onSelect(convert(entry.header,entry.login));else setInvoiceError("Исходное письмо не найдено");}catch(e){setInvoiceError(String(e));}}}>{i.number} · {i.date}<div>{(i.total/100).toLocaleString("ru-RU")} ₽</div></button>)}</div>:null;})()}
             {invoiceError&&<p role="status" className="text-[var(--error)]">{invoiceError}</p>}
           </div>)}
+          {address&&cardLoading&&!card&&<p role="status" className="text-[var(--muted)]">Загрузка CRM-данных…</p>}
           {address&&card&&card.organizations.length===0&&<>
             {card.candidates.length>0&&<div className="rounded border border-[var(--border)] p-3"><div className="mb-1 font-medium">Возможные организации</div><p className="mb-2 text-[11px] text-[var(--muted)]">Связь не определена однозначно. Выберите организацию вручную — автоматическая привязка не выполняется.</p>{card.candidates.map(c=><button type="button" key={c.id} className="block w-full border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>void linkOrganization(c.id)}><span className="font-medium">{c.name||`ИНН ${c.inn}`}</span> <span className="font-mono text-[10px] text-[var(--muted)]">{c.inn}</span></button>)}</div>}
             <p className="text-[var(--muted)]">Организация пока не определена.</p>
+            <button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-left hover:bg-[var(--hover)]" onClick={()=>void createOrganization()}>Создать организацию по ИНН</button>
             <button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>onRequestCard(address)}>Запросить карточку организации</button>
             <div className="space-y-1 rounded border border-[var(--border)] p-3">
               <label className="block">Привязать существующую организацию<input aria-label="Поиск организации по названию или ИНН" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-1.5" value={linkQuery} onChange={e=>setLinkQuery(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();void searchOrganizations();}}} placeholder="Название или ИНН"/></label>
@@ -367,9 +366,11 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           {pages.hasMore&&!pages.loading&&<button type="button" className="w-full p-3 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>void pages.loadMore()}>Загрузить ещё</button>}
         </div>}
 
-        {tab==="notes"&&<div className="p-3 text-xs">
-          {card?.organizations[0]?<PanelNotes entityType="organization" entityId={card.organizations[0].id} notes={card.organizations[0].noteItems} onChanged={reloadCard}/>:null}
-          {organizations[0]?<OrganizationNotes key={organizations[0].inn} inn={organizations[0].inn}/>:<p className="mt-2 text-[var(--muted)]">Заметки об организации появятся после определения ИНН. Заметки о клиенте доступны во вкладке «Контакт».</p>}
+        {tab==="notes"&&<div className="space-y-4 p-3 text-xs">
+          {card?.organizations.map(o=><section key={o.id} className="space-y-2"><h4 className="font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</h4><PanelNotes entityType="organization" entityId={o.id} notes={o.noteItems} onChanged={reloadCard}/></section>)}
+          {card?.contact&&<section className="space-y-2"><h4 className="font-medium">Заметки о контакте</h4><PanelNotes entityType="contact" entityId={card.contact.id} notes={card.contact.noteItems} onChanged={reloadCard}/></section>}
+          {address&&<details className="rounded border border-[var(--border)]"><summary className="cursor-pointer px-3 py-2 text-[var(--muted)]">Особые пометки и дополнительные данные</summary><ContactDetailsEditor key={`details:${address}`} address={address}/></details>}
+          {organizations[0]&&<details className="rounded border border-[var(--border)] p-2"><summary className="cursor-pointer text-[var(--muted)]">Ранее сохранённые заметки об организации</summary><OrganizationNotes key={organizations[0].inn} inn={organizations[0].inn}/></details>}
         </div>}
       </div>
     </>}
