@@ -1377,7 +1377,6 @@ async fn start_listening(
         loop {
             if mail_sync::foreground_pending() { tokio::time::sleep(Duration::from_millis(250)).await; continue; }
             let mut background_caught_up = false;
-            let mut batches = 0;
             let Ok(_slot) = mail_sync::permit(&account_key, mail_sync::Lane::Archive).await else {
                 return;
             };
@@ -1447,18 +1446,17 @@ async fn start_listening(
                     let mut pending: Vec<_> = ids.iter().copied().filter(|uid| !seen.contains(&(validity, *uid))).collect();
                     // Newest messages first. Yield between bounded batches during backfill.
                     pending.sort_unstable_by(|a,b| b.cmp(a));
-                    let backfill_remaining = pending.len() > 25;
                     let mut completed=total-pending.len();
                     let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
-                    pending.truncate(25);
+                    pending.truncate(8);
                     let mut batch_count=0usize;
+                    // Newest text first in this batch. Original MIME is retained in a second pass.
+                    let mut retain_after_text=Vec::new();
                     for uid in pending {
                         if mail_sync::foreground_pending() { break; }
                         tokio::task::yield_now().await;
-                        let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
-                        let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
-                        let mut stream = session.uid_fetch(uid.to_string(), query).await.map_err(|e| e.to_string())?;
+                        let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS BODYSTRUCTURE)").await.map_err(|e| e.to_string())?;
                         let mut indexed_payload = None;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
                             let Some(env) = item.envelope() else { continue };
@@ -1483,15 +1481,6 @@ async fn start_listening(
                             save_header(&db_path, &account_key, &payload)?;
                             // Make the destination visible before further MIME and thread indexing.
                             local::publish(&open_cache(&db_path)?,&app_handle,&account_key,&folder,validity,uid,"archive")?;
-                            if let Some(raw)=item.body() {
-                                if keep_content && folder_keeps_content(&db_path,&account_key,&folder)? {
-                                    save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
-                                }
-                                if let Ok(parsed)=mailparse::parse_mail(raw) {
-                                    let body=MailBody{text:mime_body(&parsed,"text/plain").unwrap_or_default(),html:mime_body(&parsed,"text/html")};
-                                    save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
-                                }
-                            }
                             indexed_payload=Some(payload);
                         }
                         drop(stream);
@@ -1521,7 +1510,7 @@ async fn start_listening(
                             }
                             payload.thread_metadata_indexed=true;
                             payload.thread_metadata_version=3;
-                            if !keep_content && cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
+                            if cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none() {
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
                             }
@@ -1531,15 +1520,39 @@ async fn start_listening(
                             payload.starred=starred;
                             payload.preview.clear();
                             local::publish(&open_cache(&db_path)?,&app_handle,&account_key,&folder,validity,uid,"indexed")?;
-                            seen.insert((validity, uid));
-                            completed+=1;
+                            if keep_content && !has_raw(&db_path,&account_key,&folder,validity,uid)? {
+                                retain_after_text.push(uid);
+                            } else {
+                                seen.insert((validity,uid));
+                                completed+=1;
+                            }
                             batch_count+=1;
                             if completed==total || batch_count%5==0 { report(completed); }
                         }
                     }
-                    if batch_count%5!=0 && completed!=total { report(completed); }
+                    for uid in retain_after_text {
+                        if mail_sync::foreground_pending() { break; }
+                        if !folder_keeps_content(&db_path,&account_key,&folder)? { break; }
+                        if !has_raw(&db_path,&account_key,&folder,validity,uid)? {
+                            let mut stream=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
+                            let mut retained=false;
+                            while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+                                if item.uid==Some(uid) {
+                                    if let Some(raw)=item.body() {
+                                        if folder_keeps_content(&db_path,&account_key,&folder)? {
+                                            save_raw(&db_path,&account_key,&folder,validity,uid,raw)?;
+                                            retained=true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !retained { continue; }
+                        }
+                        seen.insert((validity,uid));
+                        completed+=1;
+                    }
+                    if batch_count!=0 { report(completed); }
 
-                    batches+=1; if backfill_remaining && batches<2 && !mail_sync::foreground_pending() {continue;}
                     background_caught_up=completed==total;
                     // EXAMINE is read-only. Never CLOSE or expunge on a folder switch.
                     *pool.lock().await=Some(session);
@@ -1856,6 +1869,8 @@ async fn read_email(
 ) -> Result<MailBody, String> {
     let retain_original = retain_original.unwrap_or(true);
     let _priority = mail_sync::foreground();
+    let timeout = if retain_original { 120 } else { 35 };
+    tokio::time::timeout(Duration::from_secs(timeout), async move {
     let path = cache_path(&app_handle)?;
     let account = serde_json::json!([host, port, login]).to_string();
     if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? {
@@ -1910,6 +1925,7 @@ async fn read_email(
         save_body(&path, &account, &folder, validity, uid, &result)?;
         return Ok(result);
     }
+    let cached = cached_body(&path, &account, &folder, validity, uid)?;
     let result = {
         let mut stream = session
             .uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")
@@ -1924,15 +1940,18 @@ async fn read_email(
         if folder_keeps_content(&path, &account, &folder)? {
             save_raw(&path, &account, &folder, validity, uid, raw)?;
         }
+        if let Some(ref body)=cached { MailBody{text:body.text.clone(),html:body.html.clone()} } else {
         let parsed = mailparse::parse_mail(raw).map_err(|e| e.to_string())?;
         MailBody {
             text: mime_body(&parsed, "text/plain").unwrap_or_default(),
             html: mime_body(&parsed, "text/html"),
         }
+        }
     };
     let _ = session.logout().await;
-    save_body(&path, &account, &folder, validity, uid, &result)?;
+    if cached.is_none(){save_body(&path, &account, &folder, validity, uid, &result)?;}
     Ok(result)
+    }).await.map_err(|_| "IMAP message download timeout".to_string())?
 }
 
 #[cfg(test)]
