@@ -543,15 +543,23 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
         "inn" => "o.inn ASC,o.id ASC",
         "city" => "barabachka_lower(coalesce(o.city,'')) ASC,barabachka_lower(coalesce(o.name,'')) ASC",
         "messages" => "messages_count DESC,o.id DESC",
-        _ => "barabachka_lower(coalesce(o.name,o.short_name,o.inn,'')) ASC,o.id ASC",
+        "contacts" => "contacts_count DESC,o.id DESC",
+        "region" => "(nullif(trim(o.region),'') IS NULL),barabachka_lower(coalesce(o.region,'')),barabachka_lower(coalesce(o.city,'')),o.id ASC",
+        _ => "(coalesce(nullif(trim(o.short_name),''),nullif(trim(o.name),'')) IS NULL),barabachka_lower(coalesce(nullif(trim(o.short_name),''),nullif(trim(o.name),''),o.inn,'')) ASC,o.id ASC",
     };
     let limit = filter.limit.unwrap_or(50).clamp(1, 200) as i64;
     let offset = filter.offset.unwrap_or(0) as i64;
     let sql = format!(
         "SELECT o.id,o.inn,o.kpp,o.ogrn,o.name,o.short_name,o.city,o.region,
                 (SELECT m.name FROM crm_managers m WHERE m.id=o.manager_id),
-                (SELECT count(*) FROM crm_verified_contact_links oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND c.merged_into_id IS NULL),
-                (SELECT count(*) FROM organization_messages om WHERE om.organization_id=o.id),
+                (SELECT count(*) FROM crm_verified_contact_links oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND c.merged_into_id IS NULL) AS contacts_count,
+                (SELECT count(*) FROM (
+                    SELECT lo.local_id AS id FROM crm_verified_mail_links lo WHERE lo.organization_id=o.id
+                    UNION
+                    SELECT l.id FROM crm_verified_message_links om JOIN mail_locations ml ON ml.message_id=om.message_id
+                    JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
+                    WHERE om.organization_id=o.id
+                ) linked JOIN local_headers lh ON lh.id=linked.id) AS messages_count,
                 o.updated_at,o.archived_at
          FROM organizations o
          WHERE {where_sql}
