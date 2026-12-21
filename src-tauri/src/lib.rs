@@ -1057,6 +1057,9 @@ struct Listener(
 struct Incoming {
     #[serde(default)]
     local_id: i64,
+    // Omitted on ordinary live headers; a page read supplies either a name or null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manager_name: Option<Option<String>>,
     #[serde(default)]
     revision: i64,
     #[serde(default)]
@@ -1180,7 +1183,7 @@ fn spawn_live_flags(
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
                                 let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
                                 let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
-                                let payload=Incoming{local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let payload=Incoming{local_id:0,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
                                 if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;}
@@ -1454,7 +1457,7 @@ async fn start_listening(
                             let decode = |v: Option<&[u8]>| v.map(decode_header).unwrap_or_default();
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
-                            let payload = Incoming {local_id:0,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,
+                            let payload = Incoming {local_id:0,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,
                                 to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),
                                 thread_metadata_indexed: false, thread_metadata_version: 0, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
@@ -3614,6 +3617,20 @@ fn cached_mail_page(
     folder_page(&db, &account, &folder, cursor, limit)
 }
 
+// Attach the manager to the same local page response before the list becomes visible.
+fn attach_page_managers<'a>(db: &Connection, headers: impl Iterator<Item = &'a mut Incoming>) {
+    let headers: Vec<&mut Incoming> = headers.collect();
+    let ids: Vec<i64> = headers.iter().map(|h| h.local_id).collect();
+    match stage3::mail_manager_names(db, &ids) {
+        Ok(mut names) => {
+            for header in headers {
+                header.manager_name = Some(names.remove(&header.local_id));
+            }
+        }
+        Err(_) => log::debug!("CRM manager metadata unavailable for local page"),
+    }
+}
+
 fn folder_page(
     db: &Connection,
     account: &str,
@@ -3655,6 +3672,7 @@ fn folder_page(
         items.push(item);
         last = Some(MailPageCursor { date_utc, local_id });
     }
+    attach_page_managers(db, items.iter_mut());
     Ok(MailPage {
         items,
         next_cursor: if has_more { last } else { None },
@@ -3796,6 +3814,7 @@ fn cached_inbox_page(
             uid,
         });
     }
+    attach_page_managers(&db, items.iter_mut().map(|item| &mut item.header));
     Ok(UnifiedMailPage {
         items,
         next_cursor: if more { last } else { None },
@@ -4426,14 +4445,16 @@ fn search_cache_page(
     app_handle: tauri::AppHandle,
 ) -> Result<search::SearchPage, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    search::search_cache_extended(
+    let mut page = search::search_cache_extended(
         &db,
         &accounts,
         &query,
         filters.as_ref(),
         cursor.as_ref(),
         limit.unwrap_or(100),
-    )
+    )?;
+    attach_page_managers(&db, page.items.iter_mut().map(|item| &mut item.header));
+    Ok(page)
 }
 
 // Only explicitly selected processing folders may persist full MIME messages.
