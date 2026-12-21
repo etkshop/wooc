@@ -31,7 +31,7 @@ import {
 
 import { invoke } from "@tauri-apps/api/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { Email } from "./EmailList";
+import { managerAvatarColor, isManagerLabel, type Email } from "./EmailList";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import { folderDisplayName } from "./folderNames";
 import { compactMailDocument } from "./compactMail";
@@ -94,6 +94,8 @@ interface EmailViewProps {
   labels?: Label[];
   mailLabels?: Label[];
   allMailLabels?: Record<number, Label[]>;
+  mailManagers?: Record<number,string>;
+  managerColors?: Record<string,string>;
   onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
   onOpenRules?: () => void;
   // Controlled by the conversation card menu in compact mode.
@@ -242,6 +244,8 @@ const EmailView = memo(EmailViewImpl);
 
 interface ThreadMessageCardProps {
   email: Email;
+  mailManagers: Record<number,string>;
+  managerColors: Record<string,string>;
   isCurrent: boolean;
   expanded: boolean;
   menuOpen: boolean;
@@ -269,6 +273,7 @@ interface ThreadMessageCardProps {
 
 const ThreadMessageCard = memo(function ThreadMessageCard({
   email: e,
+  mailManagers,managerColors,
   isCurrent,
   expanded: isExpanded,
   menuOpen,
@@ -307,7 +312,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
         <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
           <span className="flex min-w-0 items-center gap-2">
             <span className={`shrink-0 text-xs ${outgoing ? "text-[var(--muted)]" : "text-[var(--text)]"}`}>{outgoing ? "↗ Исходящее" : "↙ Входящее"}</span>
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{ backgroundColor: e.color }}>{e.avatar}</span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{ backgroundColor: managerAvatarColor(mailManagers[e.id],managerColors) }}>{e.avatar}</span>
             <span className="truncate font-medium">{e.sender}</span>
             {urgent && <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: "var(--error)" }}>Срочно</span>}
           </span>
@@ -316,7 +321,8 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
         <span className="flex w-full flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
           <span>{folderDisplayName(e.remote?.folder ?? e.folder).split(/[/.]/).filter(Boolean).pop()}</span>
           {(count ? count > 0 : e.attachment) && <span className="flex items-center gap-1" title="Вложения"><Paperclip size={13} />{count || ""}</span>}
-          {labelsFor.filter(l => !isUrgentLabel(l)).map(label => <span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: label.color }}>{label.name}</span>)}
+          {mailManagers[e.id]&&<span className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{background:managerAvatarColor(mailManagers[e.id],managerColors)}}>{mailManagers[e.id]}</span>}
+          {labelsFor.filter(l => !isUrgentLabel(l)&&!isManagerLabel(l)).map(label => <span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: label.color }}>{label.name}</span>)}
           <span className="ml-auto" title={isExpanded ? "Свернуть" : "Раскрыть"}>{isExpanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</span>
         </span>
         {!isExpanded && <span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview || "Нет текстового превью"}</span>}
@@ -326,7 +332,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
       </div>
     </div>
     {isExpanded && <div className="border-t border-[var(--border)]">
-      <EmailView compact email={e} onClose={toggleThis} isSpam={isSpam} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} labels={labels} mailLabels={labelsFor} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules} showQuote={showQuote} showSignature={showSignature} onToggleQuote={toggleThisQuote} onToggleSignature={toggleThisSignature} showOriginal={showOriginal} />
+      <EmailView compact email={e} mailManagers={mailManagers} managerColors={managerColors} onClose={toggleThis} isSpam={isSpam} folders={folders} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} labels={labels} mailLabels={labelsFor} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules} showQuote={showQuote} showSignature={showSignature} onToggleQuote={toggleThisQuote} onToggleSignature={toggleThisSignature} showOriginal={showOriginal} />
     </div>}
   </article>;
 });
@@ -347,6 +353,7 @@ function EmailViewImpl({
   labels = [],
   mailLabels = [],
   allMailLabels = {},
+  mailManagers = {},managerColors = {},
   onToggleLabel,
   onOpenRules,
   showQuote: controlledShowQuote,
@@ -563,7 +570,7 @@ function EmailViewImpl({
       </header>
       <h1 className="shrink-0 border-b border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--text)]" title={email.subject}>{email.subject}</h1>
       <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>
-        <ThreadMessageCard key={e.id} email={e} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
+        <ThreadMessageCard key={e.id} email={e} mailManagers={mailManagers} managerColors={managerColors} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
       )}</div>
       {menu&&menuEmail&&<MessageMenu key={menuEmail.id} email={menuEmail} labels={labels} mailLabels={menuLabelsFor} folders={folders} isSpam={folders.some(f=>f.account===menuEmail.account&&f.name===menuEmail.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} x={menu.x} y={menu.y} showOriginal={showOriginals.has(menuEmail.id)} showQuotes={showQuotes.has(menuEmail.id)} showSignature={showSignatures.has(menuEmail.id)} onClose={()=>setMenu(null)} onReply={onReply} onMove={onMove} onToggleLabel={onToggleLabel} onStar={onStar} onUrgent={onUrgent} onRead={onRead} onUnread={onUnread} onToggleOriginal={()=>toggleOriginal(menuEmail.id)} onToggleQuotes={()=>toggleReveal(menuEmail.id)} onOpenRules={onOpenRules}/>}
     </section>;
@@ -715,11 +722,11 @@ function EmailViewImpl({
           <h1 className="mb-1.5 [overflow-wrap:anywhere] text-base font-semibold leading-relaxed tracking-tight text-[var(--text)]">
             {email.subject}
           </h1>
-          {mailLabels.length>0&&<div className="mb-2 flex flex-wrap gap-1">{mailLabels.map(l=><span key={l.id} className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:l.color}}>{l.name}</span>)}</div>}
+          {(mailManagers[email.id]||mailLabels.some(l=>!isManagerLabel(l)))&&<div className="mb-2 flex flex-wrap gap-1">{mailManagers[email.id]&&<span className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:managerAvatarColor(mailManagers[email.id],managerColors)}}>Ответственный: {mailManagers[email.id]}</span>}{mailLabels.filter(l=>!isManagerLabel(l)).map(l=><span key={l.id} className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:l.color}}>{l.name}</span>)}</div>}
 
           <div className="border-b border-[var(--border)] pb-3">
             <button type="button" aria-expanded={detailsOpen} onClick={()=>setDetailsOpen(v=>!v)} className="flex w-full items-center gap-2.5 rounded text-left hover:bg-[var(--hover)]">
-              <span title="Карточка клиента" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white" style={{ backgroundColor: email.color }}>{email.avatar}</span>
+              <span title="Карточка клиента" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white" style={{ backgroundColor: managerAvatarColor(mailManagers[email.id],managerColors) }}>{email.avatar}</span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-medium text-[var(--text)]">{email.sender}</span>
                 <span className="block truncate text-xs text-[var(--muted)]">{email.address}</span>
