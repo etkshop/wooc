@@ -224,6 +224,7 @@ export default function MailPage() {
   const [labelCountsLoaded, setLabelCountsLoaded] = useState(false);
   const [recentLabels, setRecentLabels] = useState<number[]>([]);
   const [mailLabels, setMailLabels] = useState<Record<number, Label[]>>({});
+  const [mailManagers, setMailManagers] = useState<Record<number, string>>({});
   const [activeLabelId, setActiveLabelId] = useState<number | null>(null);
   const [templates, setTemplates] = useState<MailTemplate[]>([]);
   const [searchNotice, setSearchNotice] = useState("");
@@ -656,16 +657,34 @@ export default function MailPage() {
 
   const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations,filtersActive]);
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
-  const labelIdsSig = useMemo(()=>visibleEmails.filter(e=>e.id>0).slice(0,400).map(e=>e.id).join(","),[visibleEmails]);
+  const labelIdsSig = useMemo(()=>visibleEmails.filter(e=>e.id>0).map(e=>e.id).join(","),[visibleEmails]);
   useEffect(()=>{
-    if(!labelIdsSig){setMailLabels({});return;}
+    if(!labelIdsSig){setMailLabels({});setMailManagers({});return;}
     let active=true;
+    let loading=false;
     const ids=labelIdsSig.split(",").map(Number);
-    void invoke<{mail_id:number;labels:Label[]}[]>("labels_for_mails",{mailIds:ids}).then(rows=>{
-      if(active)setMailLabels(Object.fromEntries(rows.map(r=>[r.mail_id,r.labels])));
-    }).catch(()=>{});
-    return ()=>{active=false;};
-  },[labelIdsSig, labelsVersion]);
+    const refresh=async()=>{
+      if(!active||loading)return;
+      loading=true;
+      try{
+        const rows: {mail_id:number;labels:Label[];manager_name?:string|null}[]=[];
+        for(let i=0;i<ids.length&&active;i+=1000){
+          rows.push(...await invoke<typeof rows>("labels_for_mails",{mailIds:ids.slice(i,i+1000)}));
+        }
+        if(active){
+          const nextLabels=Object.fromEntries(rows.filter(r=>r.labels.length).map(r=>[r.mail_id,r.labels]));
+          const nextManagers=Object.fromEntries(rows.flatMap(r=>r.manager_name?[[r.mail_id,r.manager_name] as const]:[]));
+          setMailLabels(old=>JSON.stringify(old)===JSON.stringify(nextLabels)?old:nextLabels);
+          setMailManagers(old=>JSON.stringify(old)===JSON.stringify(nextManagers)?old:nextManagers);
+        }
+      }catch{/* preserve existing metadata on transient errors */}
+      finally{loading=false;}
+    };
+    void refresh();
+    const timer=window.setInterval(()=>{if(document.visibilityState==="visible")void refresh();},30000);
+    window.addEventListener("focus",refresh);
+    return ()=>{active=false;window.clearInterval(timer);window.removeEventListener("focus",refresh);};
+  },[labelIdsSig, labelsVersion, crmOpen]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
@@ -1585,6 +1604,7 @@ export default function MailPage() {
                   onFiltersChange={handleFiltersChange}
                   labels={orderedLabels}
                   mailLabels={mailLabels}
+                  mailManagers={mailManagers}
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
