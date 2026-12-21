@@ -3689,6 +3689,45 @@ mod tests {
         db.query_row("SELECT id FROM local_mail WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=?2", params![account, uid], |r| r.get(0)).unwrap()
     }
 
+
+    #[test]
+    fn legacy_mixed_domains_are_quarantined_without_deleting_contacts_and_manager_uses_valid_link() {
+        let mut db=memory();
+        let org=entities::save_organization(&mut db,None,entities::OrganizationInput{
+            inn:"7707083893".into(), name:Some("ООО Проверенная".into()),
+            domains:Some(vec!["verified.example".into()]),..Default::default()
+        }).unwrap();
+        let manager=assignment::save_manager(&db,assignment::ManagerInput{name:"Тестовый ответственный".into(),..Default::default()}).unwrap();
+        assignment::set_org_manager_for_tests(&db,org.id,Some(manager.id)).unwrap();
+        for n in 0..12 {
+            let email=format!("person{n}@domain{}.example",n%4);
+            db.execute("INSERT INTO contacts(email,source) VALUES(?1,'extraction')",[email]).unwrap();
+            let cid=db.last_insert_rowid();
+            db.execute("INSERT INTO organization_contacts VALUES(?1,?2)",params![org.id,cid]).unwrap();
+        }
+        db.execute("INSERT INTO contacts(email,source) VALUES('employee@verified.example','extraction')",[]).unwrap();
+        let cid=db.last_insert_rowid();
+        db.execute("INSERT INTO organization_contacts VALUES(?1,?2)",params![org.id,cid]).unwrap();
+        let bad=seed_header(&db,51,"person0@domain0.example","Unknown","Request");
+        let good=seed_header(&db,52,"employee@verified.example","Employee","Request");
+        for local in [bad,good] {
+            db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'header')",params![local,org.id]).unwrap();
+        }
+        audit_legacy_links(&db).unwrap();
+        let count=|sql:&str|db.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM organization_contacts"),13);
+        assert_eq!(count("SELECT count(*) FROM crm_contact_org_quarantine"),12);
+        assert_eq!(count("SELECT count(*) FROM crm_verified_contact_links"),1);
+        assert_eq!(count("SELECT count(*) FROM crm_verified_mail_links"),1);
+        let card=entities::contact_card(&db,"person0@domain0.example").unwrap();
+        assert!(card.organizations.is_empty());
+        assert_eq!(card.quarantined_organizations.len(),1);
+        assert_eq!(entities::organization_detail(&db,org.id).unwrap().contacts.len(),1);
+        let names=crate::stage3::mail_manager_names(&db,&[bad,good]).unwrap();
+        assert!(!names.contains_key(&bad));
+        assert_eq!(names.get(&good).map(String::as_str),Some("Тестовый ответственный"));
+    }
+
     #[test]
     fn extraction_queue_pause_resume_fingerprint_and_idempotency() {
         let mut db = memory();
