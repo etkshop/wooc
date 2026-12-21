@@ -81,6 +81,12 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
 }
 
 const STAGE42_QUEUE_TRIGGERS: &str = r#"
+CREATE TABLE IF NOT EXISTS crm_contact_org_exclusions(
+ contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+ organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+ created_at INTEGER NOT NULL DEFAULT(unixepoch()),
+ PRIMARY KEY(contact_id,organization_id)
+);
 CREATE VIEW IF NOT EXISTS crm_suspect_organizations AS
 SELECT DISTINCT o.id FROM organizations o JOIN crm_organization_phones p ON p.organization_id=o.id
 WHERE o.source='extraction' AND p.source='extraction' AND length(o.inn)=10 AND length(p.normalized)=11 AND substr(p.normalized,2)=o.inn
@@ -2237,6 +2243,12 @@ fn process_extraction_in_tx(
         )?;
     }
 
+    if let (Some(org_id),Some(email))=(reliable_org,primary_email) {
+        if let Some(contact_id)=matched_contacts.get(email) {
+            let excluded:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2)",params![contact_id,org_id],|r|r.get(0)).map_err(err)?;
+            if excluded {reliable_org=None;}
+        }
+    }
     if let Some(org_id)=reliable_org {
         let suspect:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_suspect_organizations WHERE id=?1)",[org_id],|r|r.get(0)).map_err(err)?;
         if suspect { reliable_org=None; }
