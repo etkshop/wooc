@@ -640,38 +640,36 @@ pub(super) fn mail_manager_names(db: &Connection, mail_ids: &[i64]) -> Result<st
     let json = serde_json::to_string(&ids).map_err(err)?;
     let mut stmt = db.prepare(
         "WITH requested AS (SELECT value AS id FROM json_each(?1)),
-         saved AS (
-            SELECT r.id AS mail_id,s.organization_id
-            FROM requested r JOIN crm_assignment_state s ON s.local_mail_id=r.id
-            JOIN crm_local_organizations lo ON lo.local_id=r.id AND lo.organization_id=s.organization_id
-            WHERE NOT EXISTS(SELECT 1 FROM crm_assignment_pending p WHERE p.local_mail_id=r.id)
-              AND NOT EXISTS(SELECT 1 FROM crm_local_organizations other WHERE other.local_id=r.id AND other.organization_id<>s.organization_id)
-         ), unresolved AS (
-            SELECT id FROM requested r WHERE NOT EXISTS(SELECT 1 FROM saved s WHERE s.mail_id=r.id)
+         direct AS (
+            SELECT lo.local_id AS mail_id,lo.organization_id
+            FROM requested r JOIN crm_verified_mail_links lo ON lo.local_id=r.id
+            JOIN organizations o ON o.id=lo.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
          ), sender_addresses AS (
             SELECT h.id AS mail_id,lower(trim(json_extract(h.payload,'$.address'))) AS email
-            FROM unresolved r JOIN local_headers h ON h.id=r.id
+            FROM requested r JOIN local_headers h ON h.id=r.id
+            WHERE NOT EXISTS(SELECT 1 FROM direct d WHERE d.mail_id=r.id)
          ), linked AS (
-            SELECT mail_id,organization_id FROM saved
-            UNION
-            SELECT lo.local_id AS mail_id,lo.organization_id
-            FROM unresolved r JOIN crm_local_organizations lo ON lo.local_id=r.id
+            SELECT mail_id,organization_id FROM direct
             UNION
             SELECT a.mail_id,oc.organization_id FROM sender_addresses a
             JOIN crm_contact_emails e ON e.normalized=a.email
             JOIN contacts c ON c.id=e.contact_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL
-            JOIN organization_contacts oc ON oc.contact_id=c.id
+            JOIN crm_verified_contact_links oc ON oc.contact_id=c.id
             UNION
             SELECT a.mail_id,oc.organization_id FROM sender_addresses a
             JOIN contacts c ON lower(trim(c.email))=a.email AND c.archived_at IS NULL AND c.merged_into_id IS NULL
-            JOIN organization_contacts oc ON oc.contact_id=c.id
-            WHERE a.email<>''
+            JOIN crm_verified_contact_links oc ON oc.contact_id=c.id WHERE a.email<>''
+         ), unique_org AS (
+            SELECT l.mail_id,min(o.id) AS organization_id FROM linked l JOIN organizations o
+            ON o.id=l.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
+            WHERE NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id)
+            GROUP BY l.mail_id HAVING count(*)=1
          )
-         SELECT l.mail_id,MIN(m.name)
-         FROM linked l JOIN organizations o ON o.id=l.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
-         LEFT JOIN crm_managers m ON m.id=o.manager_id AND m.active=1
-         GROUP BY l.mail_id
-         HAVING COUNT(*)=1 AND COUNT(m.id)=1"
+         SELECT u.mail_id,m.name FROM unique_org u JOIN organizations o ON o.id=u.organization_id
+         LEFT JOIN crm_assignment_state s ON s.local_mail_id=u.mail_id AND s.organization_id=u.organization_id
+           AND EXISTS(SELECT 1 FROM direct d WHERE d.mail_id=u.mail_id AND d.organization_id=u.organization_id)
+           AND NOT EXISTS(SELECT 1 FROM crm_assignment_pending p WHERE p.local_mail_id=u.mail_id)
+         JOIN crm_managers m ON m.id=coalesce(s.manager_id,o.manager_id) AND m.active=1"
     ).map_err(err)?;
     let rows = stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(err)?;
     rows.collect::<Result<std::collections::BTreeMap<_, _>, _>>().map_err(err)
