@@ -348,7 +348,7 @@ fn org_contacts(db: &Connection, id: i64) -> Result<Vec<ContactSummary>, String>
     let mut stmt = db
         .prepare(
             "SELECT c.id,c.email,c.name,c.first_name,c.last_name,c.middle_name,c.position,c.phone,c.last_interaction_at,c.updated_at
-             FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id
+             FROM crm_verified_contact_links oc JOIN contacts c ON c.id=oc.contact_id
              WHERE oc.organization_id=?1 AND c.archived_at IS NULL AND c.merged_into_id IS NULL
              ORDER BY barabachka_lower(coalesce(c.last_name,c.name,c.email,'')),c.id",
         )
@@ -550,7 +550,7 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
     let sql = format!(
         "SELECT o.id,o.inn,o.kpp,o.ogrn,o.name,o.short_name,o.city,o.region,
                 (SELECT m.name FROM crm_managers m WHERE m.id=o.manager_id),
-                (SELECT count(*) FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND c.merged_into_id IS NULL),
+                (SELECT count(*) FROM crm_verified_contact_links oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND c.merged_into_id IS NULL),
                 (SELECT count(*) FROM organization_messages om WHERE om.organization_id=o.id),
                 o.updated_at,o.archived_at
          FROM organizations o
@@ -1346,6 +1346,7 @@ fn save_contact_tx(tx: &Connection, id: Option<i64>, input: ContactInput) -> Res
             .map_err(err)?;
         for org_id in clean {
             tx.execute("DELETE FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2",params![contact_id,org_id]).map_err(err)?;
+            tx.execute("DELETE FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2",params![contact_id,org_id]).map_err(err)?;
             tx.execute(
                 "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
                 params![org_id, contact_id],
@@ -1458,6 +1459,7 @@ pub(crate) fn link_contact_organization(db: &Connection, contact_id: i64, organi
         return Err("Контакт или организация не найдены".into());
     }
     let tx=db.unchecked_transaction().map_err(err)?;
+    tx.execute("DELETE FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2",params![contact_id,organization_id]).map_err(err)?;
     tx.execute("DELETE FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2",params![contact_id,organization_id]).map_err(err)?;
     tx.execute(
         "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
@@ -1470,6 +1472,7 @@ pub(crate) fn unlink_contact_organization(db: &Connection, contact_id: i64, orga
     let tx=db.unchecked_transaction().map_err(err)?;
     tx.execute("INSERT OR IGNORE INTO crm_contact_org_exclusions(contact_id,organization_id) VALUES(?1,?2)",params![contact_id,organization_id]).map_err(err)?;
     tx.execute("DELETE FROM organization_contacts WHERE organization_id=?1 AND contact_id=?2",params![organization_id,contact_id]).map_err(err)?;
+    tx.execute("DELETE FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2",params![contact_id,organization_id]).map_err(err)?;
     tx.commit().map_err(err)
 }
 
@@ -1523,6 +1526,7 @@ pub(crate) struct ContactPanelCard {
     pub organizations: Vec<OrganizationDetail>,
     pub candidates: Vec<OrgRef>,
     pub suspect_organizations: Vec<OrgRef>,
+    pub quarantined_organizations: Vec<OrgRef>,
     pub review_items: Vec<serde_json::Value>,
 }
 
@@ -1536,12 +1540,14 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
     };
     let mut org_ids = organizations_for_email(db, &normalized)?;
     let mut suspect_organizations=Vec::new();
+    let mut quarantined_organizations=Vec::new();
     let mut confirmed_ids=Vec::new();
     if let Some(ref contact)=contact {
         for org in &contact.organizations {
             let (active,suspect):(bool,bool)=db.query_row("SELECT archived_at IS NULL AND merged_into_id IS NULL, EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=organizations.id) FROM organizations WHERE id=?1",[org.id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
             if !active {continue;}
-            if suspect {suspect_organizations.push(org.clone());} else {confirmed_ids.push(org.id);}
+            let quarantined:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2)",params![contact.id,org.id],|r|r.get(0)).map_err(err)?;
+            if suspect {suspect_organizations.push(org.clone());} else if quarantined {quarantined_organizations.push(org.clone());} else {confirmed_ids.push(org.id);}
         }
     }
     // Pending review items may reference candidate organizations that are not yet linked by domain/email.
@@ -1599,6 +1605,7 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
         organizations,
         candidates,
         suspect_organizations,
+        quarantined_organizations,
         review_items,
     })
 }
@@ -1624,14 +1631,14 @@ pub(crate) fn organization_history_page(
     let mut stmt = db
         .prepare(
             "WITH linked_messages AS (
-                SELECT message_id FROM organization_messages WHERE organization_id=?2
+                SELECT message_id FROM crm_verified_message_links WHERE organization_id=?2
                 UNION
-                SELECT ml.message_id FROM crm_local_organizations lo
+                SELECT ml.message_id FROM crm_verified_mail_links lo
                   JOIN local_mail l ON l.id=lo.local_id
                   JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid
                   WHERE lo.organization_id=?2
              ), local_ids AS (
-                SELECT lo.local_id AS id FROM crm_local_organizations lo WHERE lo.organization_id=?2
+                SELECT lo.local_id AS id FROM crm_verified_mail_links lo WHERE lo.organization_id=?2
                 UNION
                 SELECT l.id FROM linked_messages lm
                   JOIN mail_locations ml ON ml.message_id=lm.message_id
