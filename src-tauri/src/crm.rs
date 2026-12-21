@@ -2750,7 +2750,7 @@ pub(super) fn process_batch(
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         for (local_id, old_fp, old_version, _status, _attempts) in header_rows {
-            if mail_sync::foreground_pending() { return Ok(stats); }
+            if mail_sync::background_yield() { return Ok(stats); }
             let payload: Option<String> = db
                 .query_row(
                     "SELECT h.payload FROM local_mail l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE l.id=?1",
@@ -2793,7 +2793,7 @@ pub(super) fn process_batch(
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         for (message_id, old_fp, old_version, _status) in raw_rows {
-            if mail_sync::foreground_pending() { return Ok(stats); }
+            if mail_sync::background_yield() { return Ok(stats); }
             let raw: Option<Vec<u8>> = db
                 .query_row("SELECT raw FROM mail_messages WHERE id=?1", [&message_id], |r| r.get(0))
                 .optional()
@@ -3388,14 +3388,14 @@ fn auto_dadata_tick(db: &Connection, app: &tauri::AppHandle) -> Result<(), Strin
 pub(super) async fn extraction_worker(app: tauri::AppHandle) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-        if mail_sync::foreground_pending() { continue; }
+        if mail_sync::background_yield() { continue; }
         let Ok(path) = cache_path(&app) else { continue; };
         let worker_app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
             match open_cache(&path) {
                 Ok(mut db) => {
                     if let Err(e) = process_batch(&mut db, 5, 5, 20) { log::debug!("CRM worker: {}", e); }
-                    if mail_sync::foreground_pending() { return; }
+                    if mail_sync::background_yield() { return; }
                     if auto_dadata_tick(&db, &worker_app).is_err() { log::debug!("CRM DaData enrichment postponed"); }
                 }
                 Err(e) => log::debug!("CRM cache: {}", e),
