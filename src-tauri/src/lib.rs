@@ -362,6 +362,10 @@ async fn reconcile_sent_message_with_policy(operation_id:String,app_handle:tauri
     }
     result
 }
+fn claim_sent_append(db:&Connection,operation_id:&str)->Result<bool,String>{
+    db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",[operation_id])
+        .map(|n|n==1).map_err(|e|e.to_string())
+}
 async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppHandle,allow_append:bool)->Result<String,String>{
     use mailparse::MailHeaderMap;
     let path = cache_path(&app_handle)?;
@@ -462,7 +466,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         if exact.is_none() && status=="accepted" && (save_mode=="client" || allow_append) {
             let claimed={
                 let db=open_cache(&path)?;
-                db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
+                claim_sent_append(&db,&operation_id)?
             };
             if claimed {
                 if let Err(e)=session.append(&sent[0],Some("(\\Seen)"),None,&raw).await {
@@ -6095,6 +6099,22 @@ mod stage3_outgoing_tests {
         append_signature(&mut unchanged, "", "");
         assert_eq!(unchanged.html.as_deref(), Some("<p>Hi</p>"));
         assert_eq!(unchanged.body, "Привет");
+    }
+
+    #[test]
+    fn sent_copy_recovery_claim_only_accepts_smtp_confirmed_message_once() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        let message=build_outgoing("alex@example.test",draft(Some("<p>Test body</p>"))).unwrap();
+        outbox::save(&db,"copy-test","smtp:test",&message,&message.formatted()).unwrap();
+        for status in ["queued","sending","uncertain","synced"] {
+            db.execute("UPDATE outgoing_operations SET status=?1 WHERE operation_id='copy-test'",[status]).unwrap();
+            assert!(!claim_sent_append(&db,"copy-test").unwrap());
+        }
+        db.execute("UPDATE outgoing_operations SET status='accepted' WHERE operation_id='copy-test'",[]).unwrap();
+        assert!(claim_sent_append(&db,"copy-test").unwrap());
+        assert!(!claim_sent_append(&db,"copy-test").unwrap());
+        let status:String=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id='copy-test'",[],|r|r.get(0)).unwrap();
+        assert_eq!(status,"append_pending");
     }
 
     #[test]
