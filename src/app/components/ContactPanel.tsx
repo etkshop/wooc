@@ -172,7 +172,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   const remote=email?.remote;
   const hasDocuments=Boolean(email?.attachments?.some(a=>/\.(docx?|pdf|xlsx?)$/i.test(a.filename)));
   const emailId=email?.id;
-  const documentKey=remote&&hasDocuments?JSON.stringify([email?.account,remote.folder,remote.validity,remote.uid,address]):"";
+  const documentKey=remote&&hasDocuments&&email?.bodyPending===false?JSON.stringify([email?.account,remote.folder,remote.validity,remote.uid,address]):"";
   const unresolved=Boolean(address&&card&&card.address===address&&card.organizations.length===0);
   useEffect(()=>{
     if(!address)return;
@@ -191,7 +191,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
         if(!active)return;
         setDocumentState(state);
         setContactRefresh(v=>v+1);
-        if(state==="pending")timer=setTimeout(run,10000);
+        if(state==="pending"||state==="deferred")timer=setTimeout(run,2000);
       }).catch(error=>{if(active)setDocumentState("error: "+String(error));});
     };
     run();
