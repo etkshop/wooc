@@ -626,18 +626,36 @@ pub(super) fn labels_for_mails(
     let db = open_cache(&cache_path(&app_handle)?)?;
     let mut groups: std::collections::BTreeMap<i64, MailLabelGroup> =
         labels_for_mails_in_db(&db, mail_ids.clone())?.into_iter().map(|g| (g.mail_id, g)).collect();
-    let ids: Vec<i64> = mail_ids.into_iter().take(2000).collect();
+    for (mail_id, name) in mail_manager_names(&db, &mail_ids)? {
+        groups.entry(mail_id).or_insert_with(|| MailLabelGroup { mail_id, labels: Vec::new(), manager_name: None }).manager_name = Some(name);
+    }
+    Ok(groups.into_values().collect())
+}
+
+/// Resolve display metadata from existing local CRM links. Already assigned mail
+/// uses its persisted organization; no assignment rules are run on a UI read.
+pub(super) fn mail_manager_names(db: &Connection, mail_ids: &[i64]) -> Result<std::collections::BTreeMap<i64, String>, String> {
+    if mail_ids.is_empty() { return Ok(std::collections::BTreeMap::new()); }
+    let ids: Vec<i64> = mail_ids.iter().copied().take(2000).collect();
     let json = serde_json::to_string(&ids).map_err(err)?;
-    // Read current CRM assignments, rather than relying on an old automatic label.
-    // Exact sender/contact membership also covers newly linked contacts.
     let mut stmt = db.prepare(
         "WITH requested AS (SELECT value AS id FROM json_each(?1)),
-         sender_addresses AS (
+         saved AS (
+            SELECT r.id AS mail_id,s.organization_id
+            FROM requested r JOIN crm_assignment_state s ON s.local_mail_id=r.id
+            JOIN crm_local_organizations lo ON lo.local_id=r.id AND lo.organization_id=s.organization_id
+            WHERE NOT EXISTS(SELECT 1 FROM crm_assignment_pending p WHERE p.local_mail_id=r.id)
+              AND NOT EXISTS(SELECT 1 FROM crm_local_organizations other WHERE other.local_id=r.id AND other.organization_id<>s.organization_id)
+         ), unresolved AS (
+            SELECT id FROM requested r WHERE NOT EXISTS(SELECT 1 FROM saved s WHERE s.mail_id=r.id)
+         ), sender_addresses AS (
             SELECT h.id AS mail_id,lower(trim(json_extract(h.payload,'$.address'))) AS email
-            FROM requested r JOIN local_headers h ON h.id=r.id
+            FROM unresolved r JOIN local_headers h ON h.id=r.id
          ), linked AS (
+            SELECT mail_id,organization_id FROM saved
+            UNION
             SELECT lo.local_id AS mail_id,lo.organization_id
-            FROM requested r JOIN crm_local_organizations lo ON lo.local_id=r.id
+            FROM unresolved r JOIN crm_local_organizations lo ON lo.local_id=r.id
             UNION
             SELECT a.mail_id,oc.organization_id FROM sender_addresses a
             JOIN crm_contact_emails e ON e.normalized=a.email
@@ -656,11 +674,7 @@ pub(super) fn labels_for_mails(
          HAVING COUNT(*)=1 AND COUNT(m.id)=1"
     ).map_err(err)?;
     let rows = stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(err)?;
-    for row in rows {
-        let (mail_id, name) = row.map_err(err)?;
-        groups.entry(mail_id).or_insert_with(|| MailLabelGroup { mail_id, labels: Vec::new(), manager_name: None }).manager_name = Some(name);
-    }
-    Ok(groups.into_values().collect())
+    rows.collect::<Result<std::collections::BTreeMap<_, _>, _>>().map_err(err)
 }
 
 fn set_mail_labels_in_db(
