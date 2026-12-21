@@ -441,6 +441,9 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
         let validity=session.select(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
         let (original,_)=mailparse::parse_headers(&raw).map_err(|e|e.to_string())?;
+        // Verify again on the same connection immediately after a successful APPEND.
+        // A second pass is search-only, even if the server has not indexed the copy yet.
+        let exact=loop {
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
         let mut exact=None;
         let mut conflicting_id=false;
@@ -463,7 +466,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         if exact.is_none() && conflicting_id {
             return Err("Найдено письмо с тем же Message-ID, но отличающимися заголовками; APPEND заблокирован до проверки".into());
         }
-        if exact.is_none() && status=="accepted" && (save_mode=="client" || allow_append) {
+        if exact.is_none() && !appended && status=="accepted" && (save_mode=="client" || allow_append) {
             let claimed={
                 let db=open_cache(&path)?;
                 claim_sent_append(&db,&operation_id)?
@@ -476,10 +479,11 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                 }
                 appended=true;
                 let _=app_handle.emit("outgoing-operation-changed",&operation_id);
-                let _=session.logout().await;
-                return Ok::<_,String>(None);
+                continue;
             }
         }
+        break exact;
+        };
         let _=session.logout().await;
         Ok::<_,String>(exact.map(|u|(sent[0].clone(),validity,u)))
     }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
