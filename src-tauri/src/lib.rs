@@ -342,7 +342,18 @@ async fn reconcile_sent_message(
     operation_id: String,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
-    let result=reconcile_sent_message_inner(operation_id.clone(),app_handle.clone()).await;
+    reconcile_sent_message_with_policy(operation_id,app_handle,false).await
+}
+
+// Explicit recovery of one already accepted message. Does not change the
+// account's saving mode and never enters the SMTP worker.
+#[tauri::command]
+async fn save_sent_copy(operation_id:String,app_handle:tauri::AppHandle)->Result<String,String>{
+    reconcile_sent_message_with_policy(operation_id,app_handle,true).await
+}
+
+async fn reconcile_sent_message_with_policy(operation_id:String,app_handle:tauri::AppHandle,allow_append:bool)->Result<String,String>{
+    let result=reconcile_sent_message_inner(operation_id.clone(),app_handle.clone(),allow_append).await;
     if let Err(ref error)=result {
         if let Ok(db)=cache_path(&app_handle).and_then(|path|open_cache(&path)){
             let _=db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,format!("IMAP: {error}")]);
@@ -351,7 +362,7 @@ async fn reconcile_sent_message(
     }
     result
 }
-async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppHandle)->Result<String,String>{
+async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppHandle,allow_append:bool)->Result<String,String>{
     use mailparse::MailHeaderMap;
     let path = cache_path(&app_handle)?;
     let (key, raw, status): (String, Vec<u8>, String) = {
@@ -404,6 +415,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                 .to_owned(),
         )
     };
+    let mut appended=false;
     let found=tokio::time::timeout(Duration::from_secs(60),async {
     let _slot=mail_sync::permit(&serde_json::json!([host,port,login]).to_string(),mail_sync::Lane::Maintenance).await?;
         let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
@@ -427,19 +439,27 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         let (original,_)=mailparse::parse_headers(&raw).map_err(|e|e.to_string())?;
         let ids=session.uid_search(format!("HEADER Message-ID \"{}\"",message_id)).await.map_err(|e|e.to_string())?;
         let mut exact=None;
+        let mut conflicting_id=false;
         for uid in ids {
+            let mut inspected=false;
             let mut headers=session.uid_fetch(uid.to_string(),"(BODY.PEEK[HEADER])").await.map_err(|e|e.to_string())?;
             while let Some(item)=headers.try_next().await.map_err(|e|e.to_string())?{
                 if let Some(raw)=item.header(){
                     let (fields,_)=mailparse::parse_headers(raw).map_err(|e|e.to_string())?;
+                    inspected=true;
                     if ["Message-ID","From","Date","Subject","To"].iter().all(|k|fields.get_first_value(k)==original.get_first_value(k)){
                        if exact.replace(uid).is_some(){return Err("Ambiguous Sent match".into())}
+                    } else if fields.get_first_value("Message-ID").as_deref()==Some(message_id.as_str()){
+                        conflicting_id=true;
                     }
                 }
             }
-
+            if !inspected {return Err("Не удалось проверить найденную серверную копию; APPEND не выполнялся".into());}
         }
-        if exact.is_none() && status=="accepted" && save_mode=="client" {
+        if exact.is_none() && conflicting_id {
+            return Err("Найдено письмо с тем же Message-ID, но отличающимися заголовками; APPEND заблокирован до проверки".into());
+        }
+        if exact.is_none() && status=="accepted" && (save_mode=="client" || allow_append) {
             let claimed={
                 let db=open_cache(&path)?;
                 db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",params![operation_id]).map_err(|e|e.to_string())?==1
@@ -450,6 +470,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                     db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1",params![operation_id,e.to_string()]).map_err(|e|e.to_string())?;
                     return Err(e.to_string());
                 }
+                appended=true;
                 let _=app_handle.emit("outgoing-operation-changed",&operation_id);
                 let _=session.logout().await;
                 return Ok::<_,String>(None);
@@ -475,7 +496,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         Ok("synced".into())
     } else {
         let db = open_cache(&path)?;
-        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if save_mode=="client" {"IMAP: копия пока не найдена; повторный APPEND заблокирован до подтверждения"} else {"IMAP: сервер пока не сохранил копию в папке отправленных; проверьте режим сохранения"}]).map_err(|e|e.to_string())?;
+        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if appended {"IMAP: сервер принял копию через APPEND; ожидается сверка Message-ID"} else if status=="append_pending" {"IMAP: результат предыдущего APPEND ожидает сверки; повторное сохранение заблокировано"} else if save_mode=="client" || allow_append {"IMAP: копия пока не подтверждена; проверьте статус"} else {"IMAP: копия не найдена в папке отправленных. Используйте «Сохранить копию на сервере» или измените режим сохранения в настройках SMTP."}]).map_err(|e|e.to_string())?;
         let _=app_handle.emit("outgoing-operation-changed",&operation_id);
         db.query_row(
             "SELECT status FROM outgoing_operations WHERE operation_id=?1",
@@ -985,6 +1006,7 @@ pub fn run() {
             list_outgoing_drafts,
             discard_outgoing_draft,
             reconcile_sent_message,
+            save_sent_copy,
             send_smtp_message,
             store_smtp_password,
             load_smtp_password,
