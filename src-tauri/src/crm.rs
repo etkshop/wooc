@@ -270,7 +270,8 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
         && setting_exists(&db, "crm-role-addresses-auto-v1")
         && setting_exists(&db, "crm-legacy-link-audit-v1")
         && setting_exists(&db, "mail-performance-schema-v1")
-        && setting_exists(&db, "crm-region-alias-repair-v2");
+        && setting_exists(&db, "crm-region-alias-repair-v2")
+        && setting_exists(&db, "mail-attachment-projection-v1");
     if base_done {
         return Ok(db);
     }
@@ -291,6 +292,34 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
         if !setting_exists(&db,"crm-region-alias-repair-v2") {
             repair_region_aliases(&db)?;
             set_setting(&db,"crm-region-alias-repair-v2","true")?;
+        }
+        if !setting_exists(&db,"mail-attachment-projection-v1") {
+            // Derive the indicator from indexed metadata, including existing mail.
+            // No raw MIME reads, FTS rebuild, or archive download is needed.
+            db.execute_batch(r#"
+                DROP VIEW IF EXISTS local_headers;
+                CREATE VIEW local_headers AS SELECT l.id,l.account,l.folder,l.validity,l.uid,l.local_folder,l.date_utc,
+                json_set(h.payload,'$.local_id',l.id,'$.revision',l.revision,'$.local_folder',l.local_folder,'$.sync_status',j.phase,'$.outgoing_id',s.operation_id,
+                  '$.has_attachment',json(CASE
+                    WHEN EXISTS(SELECT 1 FROM remote_mime_parts p
+                      WHERE p.account=l.account AND p.folder=l.folder AND p.validity=l.validity AND p.uid=l.uid
+                        AND p.is_attachment=1 AND NOT (lower(coalesce(p.disposition,''))='inline' AND lower(p.mime_type) LIKE 'image/%'))
+                    THEN 'true'
+                    WHEN EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid AND lower(a.mime_type) NOT LIKE 'image/%')
+                    THEN 'true'
+                    WHEN EXISTS(SELECT 1 FROM remote_message_structure p
+                      WHERE p.account=l.account AND p.folder=l.folder AND p.validity=l.validity AND p.uid=l.uid AND p.structure='indexed-v1')
+                    THEN 'false'
+                    ELSE 'null' END)) AS payload
+                FROM local_mail l JOIN headers h USING(account,folder,validity,uid)
+                LEFT JOIN move_jobs j ON j.mail_id=l.id
+                LEFT JOIN sent_links s USING(account,folder,validity,uid)
+                LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid)
+                LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder
+                WHERE j.mail_id IS NOT NULL OR (m.uid IS NULL AND (e.validity IS NULL OR e.validity=l.validity));
+            "#).map_err(err)?;
+            set_setting(&db,"mail-attachment-projection-v1","true")?;
         }
         Ok(())
     })();
