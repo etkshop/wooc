@@ -250,13 +250,15 @@ export class MailHydrationCache {
     }
   }
 
-  private schedule(task: () => Promise<void>) {
-    this.queue.push(() => {
+  private schedule(task: () => Promise<void>, priority = false) {
+    const run = () => {
       void task().finally(() => {
         this.active -= 1;
         this.pump();
       });
-    });
+    };
+    if (priority) this.queue.unshift(run);
+    else this.queue.push(run);
     this.pump();
   }
 
@@ -280,6 +282,7 @@ export class MailHydrationCache {
     email: Email,
     loader: () => Promise<HydratedMail>,
     protectedIds?: ReadonlySet<number>,
+    priority = false,
   ): Promise<HydrationLoadResult> {
     const key = mailCacheKey(email);
     const cached = this.get(email);
@@ -320,7 +323,7 @@ export class MailHydrationCache {
       } catch {
         // The caller observes the rejection through the returned promise.
       }
-    });
+    }, priority);
     return promise;
   }
 }
