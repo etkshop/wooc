@@ -1,6 +1,6 @@
 //! Conservative, auditable INN candidate detection from retained MIME text.
 //! Candidates are NOT client confirmations.
-use super::inn::find_inns;
+use super::inn::find_labeled_inns;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const KIND: &str = "inn-identification";
@@ -29,10 +29,11 @@ fn candidates(raw: &[u8]) -> Result<Vec<(String, String)>, String> {
     let mut found = std::collections::BTreeMap::new();
     for body in parts {
         // Preserve the actual text excerpt without fusing unrelated MIME parts.
-        for line in body.lines() {
-            if line.len() > MAX_TEXT_BYTES { continue; }
-            for inn in find_inns(line) {
-                found.entry(inn).or_insert_with(|| line.chars().take(500).collect::<String>());
+        for segment in super::split_mail_text(&body) {
+            if segment.kind == "quote" { continue; }
+            for inn in find_labeled_inns(&segment.text) {
+                let excerpt=segment.text.lines().find(|line|line.contains(&inn)).unwrap_or(&segment.text);
+                found.entry(inn).or_insert_with(|| excerpt.chars().take(500).collect::<String>());
             }
         }
     }
@@ -214,19 +215,24 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         let mut known=tx.prepare("SELECT DISTINCT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)").map_err(|e|e.to_string())?;
         let ids=known.query_map([&email],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
         drop(known);
-        let org=if ids.len()==1 {ids[0]} else if ids.is_empty(){
+        let org=if ids.len()<=1 {
             // Do not bind a sender from only the first of several unfinished documents.
             let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND (lower(a.filename) LIKE '%.doc' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.xlsx') AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.status IN ('completed','failed')))",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
             if pending {continue;}
             let mut hits=std::collections::BTreeSet::new();
             for (inn,_) in candidates(&raw)? {hits.insert(inn);}
-            let mut docs=tx.prepare("SELECT b.text FROM document_blocks b JOIN document_extractions e ON e.id=b.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND b.kind IN ('page','paragraph') UNION ALL SELECT c.raw_text FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1").map_err(|e|e.to_string())?;
+            let mut docs=tx.prepare("SELECT b.text FROM document_blocks b JOIN document_extractions e ON e.id=b.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND e.status='completed' AND b.kind IN ('page','paragraph') UNION ALL SELECT coalesce(c.raw_text,'')||' | '||coalesce(next.raw_text,'') FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id LEFT JOIN document_cells next ON next.table_id=c.table_id AND next.row_index=c.row_index AND next.column_index=c.column_index+1 WHERE a.message_id=?1 AND e.status='completed'").map_err(|e|e.to_string())?;
             let texts=docs.query_map([&id],|r|r.get::<_,Option<String>>(0)).map_err(|e|e.to_string())?;
-            for t in texts {if let Some(t)=t.map_err(|e|e.to_string())? {hits.extend(find_inns(&t));}}
+            for t in texts {if let Some(t)=t.map_err(|e|e.to_string())? {hits.extend(find_labeled_inns(&t));}}
             let mut filtered=Vec::new();
             for inn in hits {let own:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM own_organizations x JOIN organizations o ON o.id=x.organization_id WHERE o.inn=?1)",[&inn],|r|r.get(0)).map_err(|e|e.to_string())?;if !own {filtered.push(inn);}}
-            if filtered.len()!=1 {continue;}
+            if filtered.len()>1 {continue;}
+            if filtered.is_empty() {continue;}
             let inn=&filtered[0];
+            if let Some(existing)=ids.first() {
+                let same:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM organizations WHERE id=?1 AND inn=?2)",params![existing,inn],|r|r.get(0)).map_err(|e|e.to_string())?;
+                if !same {continue;}
+            }
             tx.execute("INSERT OR IGNORE INTO organizations(inn,source) VALUES(?1,'extraction')",[inn]).map_err(|e|e.to_string())?;
             let org=tx.query_row("SELECT id FROM organizations WHERE inn=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[inn],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())?;
             let Some(org)=org else {continue}; org
