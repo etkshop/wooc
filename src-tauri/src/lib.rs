@@ -885,7 +885,7 @@ pub fn run() {
                             if let Err(e) = document_extraction::process_selected(&mut db) {
                                 log::warn!("Document extraction: {}", e);
                             }
-                            if mail_sync::foreground_pending() { return; }
+                            if mail_sync::background_yield() { return; }
                             match identification::resolve_clients(&db) {
                                 Ok(addresses) if !addresses.is_empty() => { let _ = worker_app.emit("crm-client-resolved", addresses); }
                                 Ok(_) => {},
@@ -1193,7 +1193,7 @@ fn spawn_live_flags(
                                 let payload=Incoming{local_id:0,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
-                                if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;}
+                                if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;if !baseline{mail_sync::note_arrival(&account_key,&folder,validity,uid);}}
                             }
                         }
                         local::trace(&op,"fetch_done");
@@ -1350,6 +1350,7 @@ async fn start_listening(
                 return;
             }
         };
+        let wake = mail_sync::archive_wake(&account_key,&folder);
         let initial_index = (|| -> Result<HashSet<(u32, u32)>, String> {
             let keep = folder_keeps_content(&db_path, &account_key, &folder)?;
             let db = open_cache(&db_path)?;
@@ -1375,11 +1376,12 @@ async fn start_listening(
         let mut retry_delay = 5u64;
         let mut last_progress: Option<(usize, usize)> = None;
         loop {
-            if mail_sync::foreground_pending() { tokio::time::sleep(Duration::from_millis(250)).await; continue; }
+            if mail_sync::foreground_pending() || mail_sync::recent_elsewhere(&account_key,&folder) { tokio::time::sleep(Duration::from_millis(250)).await; continue; }
             let mut background_caught_up = false;
             let Ok(_slot) = mail_sync::permit(&account_key, mail_sync::Lane::Archive).await else {
                 return;
             };
+            if mail_sync::foreground_pending() || mail_sync::recent_elsewhere(&account_key,&folder) {drop(_slot);tokio::time::sleep(Duration::from_millis(250)).await;continue;}
             let result: Result<(), String> = tokio::time::timeout(Duration::from_secs(180),async {
                 let mut session=mail_sync::archive_session(&pool,&host,port,&login,&password).await?;
                 // Discover negotiated capabilities once per listener, without downloading messages.
@@ -1444,17 +1446,22 @@ async fn start_listening(
                     }
                     let total=ids.len();
                     let mut pending: Vec<_> = ids.iter().copied().filter(|uid| !seen.contains(&(validity, *uid))).collect();
-                    // Newest messages first. Yield between bounded batches during backfill.
-                    pending.sort_unstable_by(|a,b| b.cmp(a));
+                    // Newly arrived mail beats historical UID backfill, even on a different folder.
+                    let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
+                    for uid in &recent {if seen.contains(&(validity,*uid)){mail_sync::finish_recent_text(&account_key,&folder,validity,*uid);}}
+                    let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
+                    pending.sort_unstable_by_key(|uid|(!recent.contains(uid),std::cmp::Reverse(*uid)));
                     let mut completed=total-pending.len();
                     let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
+                    if !recent.is_empty(){pending.retain(|uid|recent.contains(uid));}
                     pending.truncate(8);
                     let mut batch_count=0usize;
                     // Newest text first in this batch. Original MIME is retained in a second pass.
                     let mut retain_after_text=Vec::new();
                     for uid in pending {
-                        if mail_sync::foreground_pending() { break; }
+                        if mail_sync::foreground_pending() || mail_sync::recent_elsewhere(&account_key,&folder) { break; }
+                        if !recent.contains(&uid) && !mail_sync::recent_for_folder(&account_key,&folder,validity).is_empty(){break;}
                         tokio::task::yield_now().await;
                         let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS BODYSTRUCTURE)").await.map_err(|e| e.to_string())?;
                         let mut indexed_payload = None;
@@ -1514,7 +1521,7 @@ async fn start_listening(
                                 let body=fetch_indexed_text(&mut session,&db_path,&account_key,&folder,validity,uid).await?;
                                 save_body(&db_path,&account_key,&folder,validity,uid,&body)?;
                             }
-                            if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=mail_preview(&body.text); }
+                            if let Some(body)=cached_body(&db_path,&account_key,&folder,validity,uid)? { payload.preview=mail_preview(&body.text);mail_sync::finish_recent_text(&account_key,&folder,validity,uid); }
                             let (unread,starred)=save_header(&db_path,&account_key,&payload)?;
                             payload.unread=unread;
                             payload.starred=starred;
@@ -1531,7 +1538,7 @@ async fn start_listening(
                         }
                     }
                     for uid in retain_after_text {
-                        if mail_sync::foreground_pending() { break; }
+                        if mail_sync::background_yield() { break; }
                         if !folder_keeps_content(&db_path,&account_key,&folder)? { break; }
                         if !has_raw(&db_path,&account_key,&folder,validity,uid)? {
                             let mut stream=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
@@ -1582,7 +1589,7 @@ async fn start_listening(
                 // Give other accounts and folders a chance between archive batches.
                 if background_caught_up { 45 } else { 1 }
             };
-            tokio::time::sleep(Duration::from_secs(delay)).await;
+            tokio::select!{_=tokio::time::sleep(Duration::from_secs(delay))=>{},_=wake.notified()=>{}}
         }
     });
     // Tauri's runtime returns its own JoinHandle wrapper.
@@ -1921,8 +1928,8 @@ async fn read_email(
         }
         let result =
             fetch_indexed_text(&mut session, &path, &account, &folder, validity, uid).await?;
-        let _ = session.logout().await;
         save_body(&path, &account, &folder, validity, uid, &result)?;
+        let _ = tokio::time::timeout(Duration::from_millis(300),session.logout()).await;
         return Ok(result);
     }
     let cached = cached_body(&path, &account, &folder, validity, uid)?;
@@ -2736,7 +2743,9 @@ fn save_body(
         params![account, folder, validity, uid, payload],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    mail_sync::finish_recent_text(account,folder,validity,uid);
+    Ok(())
 }
 
 fn cached_segments(
@@ -4411,7 +4420,7 @@ fn folder_keeps_content(
 }
 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
-    if mail_sync::foreground_pending() { return Ok(()); }
+    if mail_sync::background_yield() { return Ok(()); }
     // Yield background MIME processing while a user MOVE is waiting or executing.
     {
         let db = open_cache(path)?;
@@ -4430,7 +4439,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
     for id in ids {
-        if mail_sync::foreground_pending() { return Ok(()); }
+        if mail_sync::background_yield() { return Ok(()); }
         if let Err(error) = process_mime(&mut db, &id) {
             db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
         }
