@@ -185,6 +185,7 @@ interface EmailListProps {
   labels?: Label[];
   mailLabels?: Record<number, Label[]>;
   mailManagers?: Record<number, string>;
+  managerColors?: Record<string, string>;
   onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
   accounts?: { login: string; key: string }[];
   searchNotice?: string;
@@ -212,22 +213,24 @@ const syncLabels:Record<string,string>={
  sending:"Отправляется",uncertain:"Отправка не подтверждена",accepted:"Отправлено",append_pending:"Сохранение копии",synced:"Отправлено",
 };
 const managerAvatarColors: Record<string,string> = {
-  "шевченко": "#4168ad",
-  "лиля и света": "#287d69",
-  "олеся": "#98602d",
-  "общие": "#8061a5",
+  "шевченко": "#2563eb",
+  "лиля и света": "#16a34a",
+  "олеся": "#ea580c",
+  "общие": "#a855f7",
 };
-function managerAvatarColor(manager?:string):string {
-  const name=manager?.trim().toLowerCase().replace(/\s+/g," ");
-  if(!name)return "#697586";
+export const managerColorKey=(name:string)=>name.trim().toLowerCase().replace(/\s+/g," ");
+export function managerAvatarColor(manager?:string,colors:Record<string,string>={}):string {
+  const name=manager?managerColorKey(manager):"";
+  if(!name)return "#94a3b8";
+  if(/^#[0-9a-f]{6}$/i.test(colors[name]??""))return colors[name];
   if(managerAvatarColors[name])return managerAvatarColors[name];
-  const palette=["#4168ad","#287d69","#98602d","#8061a5","#a05269","#357887"];
+  const palette=["#2563eb","#16a34a","#ea580c","#a855f7","#db2777","#0891b2"];
   let hash=0;
   for(const char of name)hash=(Math.imul(hash,31)+char.charCodeAt(0))>>>0;
   return palette[hash%palette.length];
 }
 
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,checked,onCheck,fresh,onHighlightEnd}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,avatarColor,checked,onCheck,fresh,onHighlightEnd}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onUrgent}=actions;
   const urgent=labels.some(isUrgentLabel);
@@ -266,7 +269,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     <input type="checkbox" checked={checked} onChange={e=>onCheck(email.id,e.target.checked)} onClick={e=>e.stopPropagation()} aria-label={"Выбрать письмо: "+email.subject} className={`mt-1 h-3.5 w-3.5 shrink-0 self-start accent-[var(--accent)] ${checked?"":"opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}/>
                     <div
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
-                      style={{ backgroundColor: managerAvatarColor(manager) }}
+                      style={{ backgroundColor: avatarColor }}
                       title={manager?`Ответственный: ${manager}`:"Ответственный не определён"}
                       aria-label={manager?`Ответственный: ${manager}`:"Ответственный не определён"}
                     >
@@ -387,6 +390,7 @@ export default function EmailList({
   labels = [],
   mailLabels = {},
   mailManagers = {},
+  managerColors = {},
   onToggleLabel,
   accounts = [],
   searchNotice,
@@ -644,7 +648,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>
