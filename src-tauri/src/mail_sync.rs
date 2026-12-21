@@ -218,6 +218,19 @@ pub(super) fn background_yield()->bool{
     foreground_pending() || recent_pending()
 }
 
+// Only one expensive background analysis batch across the application.
+// Never wait for this slot on an interactive path. Workers retry on their
+// existing timers and the durable queues remain untouched.
+static BACKGROUND_ANALYSIS: Mutex<()> = Mutex::new(());
+pub(super) fn try_background_analysis() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if background_yield() { return None; }
+    match BACKGROUND_ANALYSIS.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 // Reserve capacity for interactive work even when backfill is saturated.
 pub(super) async fn permit(account: &str, lane: Lane) -> Result<OwnedSemaphorePermit, String> {
     static LANES: LazyLock<Mutex<HashMap<(String, Lane), Arc<Semaphore>>>> =
