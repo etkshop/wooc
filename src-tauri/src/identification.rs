@@ -95,7 +95,7 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
     for id in ids {
-        if super::mail_sync::foreground_pending() { break; }
+        if super::mail_sync::background_yield() { break; }
         if let Err(error) = process(db, &id) {
             db.execute(
                 "UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?4
@@ -171,18 +171,18 @@ mod persistence_tests {
 pub(super) fn resolve_clients(db:&Connection)->Result<Vec<String>,String>{
     // A rotating cursor bounds archive work, even for messages without an INN.
     // Always check a small recent window first, then advance through older mail.
-    if super::mail_sync::foreground_pending() {return Ok(Vec::new());}
+    if super::mail_sync::background_yield() {return Ok(Vec::new());}
     let mut changed=Vec::new();
     let recent=resolution_ids(db,i64::MAX,4)?;
     for (_,id) in &recent {
-        if super::mail_sync::foreground_pending() {return Ok(changed);}
+        if super::mail_sync::background_yield() {return Ok(changed);}
         changed.extend(resolve_for_message(db,Some(id))?);
     }
     let cursor: i64=db.query_row("SELECT coalesce((SELECT cast(payload AS INTEGER) FROM settings WHERE key='client-resolution-cursor'),?1)",[i64::MAX],|r|r.get(0)).map_err(|e|e.to_string())?;
     let older=resolution_ids(db,cursor,12)?;
     let mut next=cursor;
     for (rowid,id) in &older {
-        if super::mail_sync::foreground_pending() {break;}
+        if super::mail_sync::background_yield() {break;}
         if !recent.iter().any(|(_,recent_id)|recent_id==id) { changed.extend(resolve_for_message(db,Some(id))?); }
         next=*rowid;
     }
