@@ -219,6 +219,8 @@ const managerAvatarColors: Record<string,string> = {
   "общие": "#a855f7",
 };
 export const managerColorKey=(name:string)=>name.trim().toLowerCase().replace(/\s+/g," ");
+// Responsible-manager badges are projections of CRM, not independent mail labels.
+export const isManagerLabel=(label:Pick<Label,"name">)=>/^ответственный\s*:/i.test(label.name.trim());
 export function managerAvatarColor(manager?:string,colors:Record<string,string>={}):string {
   const name=manager?managerColorKey(manager):"";
   if(!name)return "#94a3b8";
@@ -292,13 +294,14 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           {email.sender}
                         </span>
 
-                        {labels.slice(0, 2).map(l => (
+                        {manager&&<span title={`Ответственный: ${manager}`} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]"><span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{backgroundColor:avatarColor}}/><span className="truncate">{manager}</span></span>}
+                        {labels.filter(l=>!isManagerLabel(l)).slice(0, manager?1:2).map(l => (
                           <span key={l.id} title={l.name} className="flex h-4 max-w-20 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]">
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: l.color }} />
                             <span className="truncate">{l.name}</span>
                           </span>
                         ))}
-                        {labels.length > 2 && <span className="shrink-0 text-[10px] text-[var(--muted)]" title={labels.slice(2).map(l => l.name).join(", ")}>+{labels.length - 2}</span>}
+                        {labels.filter(l=>!isManagerLabel(l)).length>(manager?1:2)&&<span className="shrink-0 text-[10px] text-[var(--muted)]" title={labels.filter(l=>!isManagerLabel(l)).slice(manager?1:2).map(l=>l.name).join(", ")}>+{labels.filter(l=>!isManagerLabel(l)).length-(manager?1:2)}</span>}
                         <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
                           {email.date}
                         </span>
