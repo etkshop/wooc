@@ -6,6 +6,7 @@ import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
 import type { Email } from "./EmailList";
+import { managerAvatarColor, managerColorKey } from "./EmailList";
 import type { HydratedMail } from "../mailHydration";
 
 type Tab = "orgs" | "contacts" | "review" | "dupes" | "rules";
@@ -591,7 +592,37 @@ function DupesTab({ onError }: { onError: (s: string) => void }) {
 
 const REGION_GROUP_NAMES = ["Шевченко", "Лиля и Света", "Олеся", "Общие"] as const;
 
-function RulesTab({ onError }: { onError: (s: string) => void }) {
+function ManagerColors({managers,colors,onSave,onError}:{managers:Manager[];colors:Record<string,string>;onSave:(colors:Record<string,string>)=>Promise<void>;onError:(s:string)=>void}){
+  const [draft,setDraft]=useState(colors);
+  const [saving,setSaving]=useState(false);
+  useEffect(()=>setDraft(colors),[colors]);
+  const dirty=JSON.stringify(draft)!==JSON.stringify(colors);
+  async function save(){
+    setSaving(true);
+    try{await onSave(draft);}catch(e){onError(String(e));}finally{setSaving(false);}
+  }
+  return <section className="space-y-3 rounded border border-[var(--border)] p-3">
+    <h3 className="text-sm font-semibold">Цвета менеджеров в списке писем</h3>
+    <p className="text-[var(--muted)]">Нажмите на цвет, чтобы выбрать любой оттенок.</p>
+    <div className="grid gap-2 sm:grid-cols-2">
+      {managers.filter(m=>m.active).map(m=>{
+        const key=managerColorKey(m.name);
+        const color=managerAvatarColor(m.name,draft);
+        return <label key={m.id} className="flex items-center gap-2 rounded border border-[var(--border)] p-2">
+          <input type="color" aria-label={`Цвет: ${m.name}`} value={color} disabled={saving} onChange={e=>setDraft(old=>({...old,[key]:e.target.value}))} className="h-8 w-10 cursor-pointer rounded bg-transparent"/>
+          <span className="min-w-0 flex-1 truncate">{m.name}</span>
+          <span className="text-[10px] text-[var(--muted)]">{color.toUpperCase()}</span>
+        </label>;
+      })}
+    </div>
+    <div className="flex flex-wrap gap-2">
+      <button type="button" className={primary} disabled={!dirty||saving} onClick={()=>void save()}>{saving?"Сохранение…":"Сохранить цвета"}</button>
+      <button type="button" className={btn} disabled={saving} onClick={()=>setDraft({})}>По умолчанию</button>
+    </div>
+  </section>;
+}
+
+function RulesTab({ onError, managerColors, onSaveManagerColors }: { onError: (s: string) => void; managerColors:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void> }) {
   const dialogs = useDialogs();
   const [managers, setManagers] = useState<Manager[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
@@ -627,6 +658,7 @@ function RulesTab({ onError }: { onError: (s: string) => void }) {
     try { await invoke("crm_delete_assignment_rule", { id: rule.id }); await load(); } catch (e) { onError(String(e)); }
   }
   return <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs space-y-4">
+    {onSaveManagerColors&&<ManagerColors managers={managers} colors={managerColors} onSave={onSaveManagerColors} onError={onError}/>}
     <p className="text-[var(--muted)]">Регионы распределены между четырьмя группами. Один регион может быть только в одной группе. Ручное назначение менеджера имеет приоритет; неизвестный регион или регион без правила остаётся без менеджера. «Общие» — конкретная группа регионов. Изменения сохраняются сразу.</p>
     {REGION_GROUP_NAMES.map(group => {
       const manager = managers.find(m => m.name.trim().toLowerCase() === group.toLowerCase());
@@ -675,7 +707,7 @@ function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accou
   </div>;
 }
 
-export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onClose }: { initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onClose?: () => void }) {
+export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onClose?: () => void }) {
   const dialogs = useDialogs();
   const startTab = state?.tab ?? initialTab;
   const [tab, setTab] = useState<Tab>(startTab);
@@ -807,7 +839,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}
         {tab === "dupes" && <DupesTab onError={setError} />}
-        {tab === "rules" && <RulesTab onError={setError} />}
+        {tab === "rules" && <RulesTab onError={setError} managerColors={managerColors} onSaveManagerColors={onSaveManagerColors} />}
       </div>
       {previewMail && <MailPreview email={previewMail} accounts={accounts} onClose={() => setPreviewMail(null)} onOpen={() => { onSelectEmail?.(previewMail); }} />}
     </section>;
