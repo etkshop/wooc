@@ -311,3 +311,18 @@ test("compact mail documents are cached per variant and keep CSP intact", () => 
   assert.match(dark, /color-scheme:dark/);
   assert.equal(COMPACT_HTML_CSP.includes("script-src 'none'"), true);
 });
+
+
+test("selected mail overtakes queued archive hydration without cancelling an active read", async () => {
+  const cache = new MailHydrationCache(10, 100_000, 1);
+  const gate = deferred();
+  const started = [];
+  const first = cache.load(makeEmail(71), () => { started.push(71); return gate.promise; });
+  const queued = cache.load(makeEmail(72), async () => { started.push(72); return hydration(); });
+  const visible = cache.load(makeEmail(73), async () => { started.push(73); return hydration(); }, new Set([73]), true);
+  await flush();
+  assert.deepEqual(started, [71]);
+  gate.resolve(hydration());
+  await Promise.all([first, queued, visible]);
+  assert.deepEqual(started, [71, 73, 72]);
+});
