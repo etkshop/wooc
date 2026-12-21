@@ -72,16 +72,16 @@ const EMPTY_DRAFT: Draft = {
 };
 const EMPTY_LABELS: Label[] = [];
 
-type IncomingHeader={manager_name?:string|null;local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;origin?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
+type IncomingHeader={has_attachment?:boolean|null;manager_name?:string|null;local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;origin?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
  const location=h.local_folder??h.folder;
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
- return {id:h.local_id||id,localFolder:location,revision:h.revision,syncStatus:h.sync_status,traceId:h.trace_id,outgoingId:h.outgoing_id,to:h.to,cc:h.cc,replyTo:h.reply_to,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,answered:h.answered,folder:location.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,location])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"",bodyPending:true};
+ return {id:h.local_id||id,localFolder:location,revision:h.revision,syncStatus:h.sync_status,traceId:h.trace_id,outgoingId:h.outgoing_id,to:h.to,cc:h.cc,replyTo:h.reply_to,references:h.references,messageId:h.message_id,inReplyTo:h.in_reply_to,sender:h.sender,address:h.address,subject:h.subject||"Без темы",date:valid?d.toLocaleString("ru-RU"):h.date,timestamp:valid?d.getTime():undefined,group:valid&&d.toDateString()===today.toDateString()?"Сегодня":valid&&d.toDateString()===yesterday.toDateString()?"Вчера":"Ранее",avatar:h.sender.slice(0,2).toUpperCase(),color:"#4568a8",unread:h.unread,starred:h.starred,answered:h.answered,folder:location.toUpperCase()==="INBOX"?"inbox":`mailbox:${JSON.stringify([login,location])}`,account:login,remote:{folder:h.folder,uid:h.uid,validity:h.validity},preview:h.preview??"",body:"",bodyPending:true,attachment:h.has_attachment??undefined};
 }
 function mergeHeader(old:Email,h:IncomingHeader,login:string):Email{
  const updated=fromHeader(h,login,h.local_id);
  if(mailCacheKey(old)!==mailCacheKey(updated))return updated;
- return {...old,...updated,body:old.body,preview:updated.preview||old.preview,bodyPending:old.bodyPending,attachments:old.attachments,segments:old.segments,html:old.html,attachmentError:old.attachmentError};
+ return {...old,...updated,attachment:updated.attachment??old.attachment,body:old.body,preview:updated.preview||old.preview,bodyPending:old.bodyPending,attachments:old.attachments,segments:old.segments,html:old.html,attachmentError:old.attachmentError};
 }
 export default function MailPage() {
   const dialogs = useDialogs();
