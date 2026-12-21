@@ -159,6 +159,7 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
 
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
+    if super::mail_sync::foreground_pending() { return Ok(()); }
     process_for_message(db, None)
 }
 
@@ -170,8 +171,9 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
     db.execute("UPDATE document_jobs SET status='failed',error='Interrupted extraction: retry limit reached' WHERE status='running' AND updated_at<=unixepoch()-1800 AND attempts>=3", []).map_err(|e| e.to_string())?;
     let ids = {
         let mut stmt = db.prepare(
-            "SELECT DISTINCT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
+            "SELECT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
              JOIN mail_locations l ON l.message_id=a.message_id
+             LEFT JOIN local_mail lm USING(account,folder,validity,uid)
              JOIN settings s ON s.key='processing-folders'
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
                AND json_extract(f.value,'$.folder')=l.folder
@@ -180,11 +182,12 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
                AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.doc')
                AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END)
                AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
-             ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
+             GROUP BY d.id ORDER BY max(coalesce(lm.date_utc,0)) DESC,d.id LIMIT 2").map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION,message_id], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
+        if message_id.is_none() && super::mail_sync::foreground_pending() { break; }
         let (name, bytes): (String, Option<Vec<u8>>) = db.query_row(
             "SELECT a.filename, CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
@@ -326,7 +329,8 @@ mod tests {
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL);
-             CREATE TABLE raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB);"
+             CREATE TABLE raw_messages(account TEXT, folder TEXT, validity INTEGER, uid INTEGER, raw BLOB);
+             CREATE TABLE local_mail(account TEXT,folder TEXT,validity INTEGER,uid INTEGER,date_utc INTEGER);"
         ).unwrap();
         db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
         db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).unwrap();
