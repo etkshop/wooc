@@ -1190,6 +1190,8 @@ export default function MailPage() {
 
   const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
   const [inlineTracked,setInlineTracked]=useState<Record<number,string>>({});
+  const [inlineCopyBusy,setInlineCopyBusy]=useState<string|null>(null);
+  const inlineCopyLock=useRef(false);
   const inlineStatusFor=(id:number)=>outboxOperations.find(o=>o.operation_id===inlineTracked[id])?.status??inlineStatuses[id]??"";
   const inlineOperationError=(id:number)=>outboxOperations.find(o=>o.operation_id===inlineTracked[id])?.error;
   const [inlineSignatures,setInlineSignatures]=useState<Signature[]>([]);
@@ -1260,10 +1262,13 @@ export default function MailPage() {
     }
     finally{inlineSendLock.current=false;setInlineSaving(false);}
   }
-  async function checkInline(email:Email){
-    const operationId=inlineTracked[email.id]??inlineOperations[email.id];if(!operationId)return;
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));void loadOutbox();if(status==="synced"||status==="accepted"||status==="append_pending"){void refreshLocalSent();void markReplyAccepted(email);const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);if(draftId)inlineSaved.current.delete(draftId);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
+  async function checkInline(email:Email,saveCopy=false){
+    const operationId=inlineTracked[email.id]??inlineOperations[email.id];if(!operationId||inlineCopyLock.current)return;
+    inlineCopyLock.current=true;setInlineCopyBusy(operationId);
+    setInlineError("");
+    try{const status=await invoke<string>(saveCopy?"save_sent_copy":"reconcile_sent_message",{operationId});setInlineStatuses(old=>({...old,[email.id]:status}));void loadOutbox();if(status==="synced"||status==="accepted"||status==="append_pending"){void refreshLocalSent();void markReplyAccepted(email);const draftId=inlineReplies[email.id]?.id;setEmails(old=>old.filter(e=>!draftId||e.localDraft?.id!==draftId));closeInline(email.id);if(draftId)inlineSaved.current.delete(draftId);setInlineOperations(old=>{const next={...old};delete next[email.id];return next;});}}
     catch(e){setInlineError(String(e));void loadOutbox();}
+    finally{inlineCopyLock.current=false;setInlineCopyBusy(null);}
   }
   useEffect(()=>{
     const completed=Object.entries(inlineOperations).filter(([,op])=>outboxOperations.some(o=>o.operation_id===op&&["accepted","append_pending","synced"].includes(o.status)));
@@ -1801,7 +1806,7 @@ export default function MailPage() {
                 />
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
-                  {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button>}{inlineOperationError(selectedEmail.id)&&<p className="mt-1 text-[var(--muted)]">{inlineOperationError(selectedEmail.id)}</p>}</div>}
+                  {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail)}>{inlineCopyBusy?"Проверяется…":"Проверить статус"}</button>}{inlineStatusFor(selectedEmail.id)==="accepted"&&<button type="button" className="ml-2 rounded border border-[var(--border)] px-2 py-1 text-[var(--accent)] disabled:opacity-50" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail,true)}>Сохранить копию на сервере</button>}{(inlineError||inlineOperationError(selectedEmail.id))&&<p className="mt-1 text-[var(--muted)]">{inlineError||inlineOperationError(selectedEmail.id)}</p>}</div>}
                   {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<InlineReply
                     draft={inlineDraft}
                     accounts={panelAccounts}
