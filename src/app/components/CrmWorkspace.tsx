@@ -71,6 +71,57 @@ function regionLabel(city?: string | null, region?: string | null): string {
   return r.toLowerCase().includes(c.toLowerCase()) ? r : `${r}, ${c}`;
 }
 const CONTACT_GROUPS = [["", "Все организации"], ["Шевченко", "Шевченко"], ["Лиля и Света", "Лиля и Света"], ["Олеся", "Олеся"], ["Общие", "Общие"], ["none", "Без менеджера"]] as const;
+const ORG_SORTS = [["name","По названию"],["inn","По ИНН"],["region","По региону"],["contacts","По контактам"],["messages","По письмам"],["updated","По изменению"]] as const;
+const CONTACT_SORTS = [["name","По имени"],["updated","По изменению"],["interaction","По активности"],["messages","По письмам"]] as const;
+const fmtOrgDate = (v?:number|null) => v && v>0 ? new Date(v*1000).toLocaleDateString("ru-RU") : "—";
+
+function OrgManager({name,colors}:{name?:string|null;colors:Record<string,string>}) {
+  return <span className="inline-flex max-w-full items-center gap-1.5" title={name || "Ответственный не назначен"}>
+    <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{backgroundColor:managerAvatarColor(name||undefined,colors)}}/>
+    <span className={`truncate ${name?"":"text-[var(--muted)]"}`}>{name||"Не назначен"}</span>
+  </span>;
+}
+function OrgList({items,total,loading,selected,onSelect,onMore,hasMore,sort,onSort,colors}:{
+  items:Org[];total:number;loading:boolean;selected:number|null;onSelect:(id:number)=>void;onMore:()=>void;hasMore:boolean;sort:string;onSort:(s:string)=>void;colors:Record<string,string>
+}) {
+  const compact=selected!==null;
+  const columns=[["name","Организация"],["inn","ИНН"],["region","Регион / город"],["manager","Ответственный"],["contacts","Контакты"],["messages","Письма"],["updated","Обновлено"]] as const;
+  const open=(o:Org)=>onSelect(o.id);
+  return <div className={`${compact?"flex w-[min(360px,42%)] min-w-[180px] max-w-[65%] resize-x shrink-0 flex-col border-r border-[var(--border)]":"flex min-w-0 flex-1 flex-col"} min-h-0 text-xs`}>
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2 text-[11px] text-[var(--muted)]">
+      <span>Организаций: <strong className="font-medium tabular-nums text-[var(--text)]">{total.toLocaleString("ru-RU")}</strong> · показано {items.length.toLocaleString("ru-RU")}</span>
+      {loading&&<span role="status">Загрузка…</span>}
+    </div>
+    <div className="min-h-0 flex-1 overflow-auto">
+      {compact?<div className="divide-y divide-[var(--border)]">
+        {items.map(o=><button type="button" key={o.id} onClick={()=>open(o)} className={`block w-full min-w-0 border-l-2 px-2.5 py-2 text-left hover:bg-[var(--hover)] ${selected===o.id?"border-l-[var(--accent)] bg-[var(--selected)]":"border-l-transparent"}`}>
+          <span className="block truncate font-medium" title={o.name||o.shortName||o.inn}>{shortOrgName(o)}</span>
+          <span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]"><span className="truncate tabular-nums">{o.inn||"ИНН не указан"}</span><span className="shrink-0 tabular-nums" title="Контакты / письма">{o.contactsCount??"—"} / {o.messagesCount??"—"}</span></span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]"><OrgManager name={o.managerName} colors={colors}/><span className="truncate text-[var(--muted)]">{regionLabel(o.city,o.region)||"Регион не указан"}</span></span>
+        </button>)}
+      </div>:<table aria-label="Список организаций" className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-left">
+        <colgroup><col style={{width:"28%"}}/><col style={{width:"12%"}}/><col style={{width:"19%"}}/><col style={{width:"15%"}}/><col style={{width:"8%"}}/><col style={{width:"8%"}}/><col style={{width:"10%"}}/></colgroup>
+        <thead className="sticky top-0 z-10 bg-[var(--surface)] text-[11px] text-[var(--muted)]"><tr>{columns.map(([key,label])=><th key={key} scope="col" aria-sort={sort===key?(["contacts","messages","updated"].includes(key)?"descending":"ascending"):undefined} className={`border-b border-[var(--border)] px-2.5 py-2 font-medium ${["contacts","messages"].includes(key)?"text-right":""}`}>
+          {key==="manager"?label:<button type="button" onClick={()=>onSort(key)} className="inline-flex max-w-full items-center gap-1 text-left hover:text-[var(--text)]" title={`Сортировать: ${label}`}>{label}{sort===key&&<span aria-hidden="true" className="text-[var(--accent)]">{["contacts","messages","updated"].includes(key)?"↓":"↑"}</span>}</button>}
+        </th>)}</tr></thead>
+        <tbody>{items.map(o=><tr key={o.id} onClick={()=>open(o)} className="cursor-pointer hover:bg-[var(--hover)] [&>td]:border-b [&>td]:border-[var(--border)]">
+          <td className="px-2.5 py-2"><button type="button" onClick={e=>{e.stopPropagation();open(o);}} className="block w-full min-w-0 text-left" title={o.name||o.shortName||o.inn}>
+            <span className={`block truncate font-medium ${!o.name?.trim()&&!o.shortName?.trim()?"text-[var(--muted)]":""}`}>{shortOrgName(o)}</span>
+            {o.archivedAt&&<span className="text-[10px] text-[var(--muted)]">Архив</span>}
+          </button></td>
+          <td className="px-2.5 py-2"><span className="block truncate tabular-nums" title={o.inn}>{o.inn||"—"}</span></td>
+          <td className="px-2.5 py-2"><span className="block truncate" title={o.region||o.city||""}>{o.region||o.city||"—"}</span>{o.city&&o.region&&o.city.trim().toLowerCase()!==o.region.trim().toLowerCase()&&<span className="block truncate text-[11px] text-[var(--muted)]" title={o.city}>{o.city}</span>}</td>
+          <td className="px-2.5 py-2"><OrgManager name={o.managerName} colors={colors}/></td>
+          <td className="px-2.5 py-2 text-right tabular-nums"><span className={o.contactsCount?"":"text-[var(--muted)]"}>{o.contactsCount??"—"}</span></td>
+          <td className="px-2.5 py-2 text-right tabular-nums"><span className={o.messagesCount?"":"text-[var(--muted)]"}>{o.messagesCount??"—"}</span></td>
+          <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[var(--muted)]">{fmtOrgDate(o.updatedAt)}</td>
+        </tr>)}</tbody>
+      </table>}
+      {!items.length&&!loading&&<p className="p-6 text-center text-[var(--muted)]">Организации не найдены</p>}
+      {hasMore&&<button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)] disabled:opacity-40" disabled={loading} onClick={onMore}>Загрузить ещё</button>}
+    </div>
+  </div>;
+}
 
 function ErrorLine({ error }: { error: string }) {
   return error ? <p role="alert" className="border-b border-[var(--border)] px-3 py-1.5 text-xs text-[var(--error)]">{error}</p> : null;
@@ -788,12 +839,12 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         {settingsTabs.map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 rounded px-2 py-1 ${tab === id ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </div>}
       <nav role="tablist" aria-label="Разделы CRM" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
-        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setSort("name"); setCreating(false); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </nav>
       {(tab === "orgs" || tab === "contacts") && <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] p-2">
         <input aria-label="Поиск" placeholder="Название, ИНН, email, телефон, город…" value={query} onChange={e => setQuery(e.target.value)} className={`${fld} min-w-44 flex-1`} />
-        {tab === "orgs" && <select aria-label="Группа менеджеров" className={fld} value={groupFilter} onChange={e => setGroupFilter(e.target.value)}>{CONTACT_GROUPS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>}
-        <select aria-label="Сортировка" className={fld} value={sort} onChange={e => setSort(e.target.value)}>{[["name", "По названию"], ["updated", "По изменению"], ["interaction", "По активности"], ["messages", "По письмам"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
+        {tab === "orgs" && <select aria-label="Группа менеджеров" className={fld} value={groupFilter} onChange={e => setGroupFilter(e.target.value)}>{(managers.length?[["","Все организации"],...managers.map(m=>[m.name,m.name]),["none","Без менеджера"]]:CONTACT_GROUPS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>}
+        <select aria-label="Сортировка" className={fld} value={sort} onChange={e => setSort(e.target.value)}>{(tab==="orgs"?ORG_SORTS:CONTACT_SORTS).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select>
         <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />Архив</label>
         <button type="button" className={btn} onClick={() => setCreating(v => !v)}><Plus size={13}/>{creating ? "Отмена" : "Добавить"}</button>
         {creating && (tab === "orgs" ? <><input aria-label="ИНН" inputMode="numeric" placeholder="ИНН" value={newInn} onChange={e => setNewInn(e.target.value.replace(/\D/g, "").slice(0, 12))} className={`${fld} w-28`} /><input aria-label="Название организации" placeholder="Название" value={newOrgName} onChange={e => setNewOrgName(e.target.value)} className={`${fld} w-36`} /><button title="Создать организацию" aria-label="Создать организацию" className={btn} onClick={() => void createOrg()} disabled={![10, 12].includes(newInn.length)}><Plus size={13} /></button></> : <><input aria-label="Email контакта" placeholder="Email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className={`${fld} w-44`} /><input aria-label="Имя контакта" placeholder="Имя" value={newContactName} onChange={e => setNewContactName(e.target.value)} className={`${fld} w-32`} /><button title="Создать контакт" aria-label="Создать контакт" className={btn} onClick={() => void createContact()} disabled={!newEmail.includes("@")}><Plus size={13} /></button></>)}
@@ -801,16 +852,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       {error && <ErrorLine error={error} />}
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
-          <div className={`${selectedOrgId ? "flex w-[min(360px,42%)] min-w-[180px] max-w-[65%] resize-x shrink-0 flex-col border-r border-[var(--border)]" : "flex flex-1 flex-col"} min-h-0 overflow-y-auto text-xs`}>
-            <div className="flex items-center justify-between px-3 py-1.5 text-[10px] text-[var(--muted)]"><span>Всего: {orgTotal}</span>{loading && <span>Загрузка…</span>}</div>
-            <div className="divide-y divide-[var(--border)]">
-              {orgs.map(o => <button type="button" key={o.id} onClick={() => setSelectedOrgId(o.id)} className={`block w-full min-w-0 px-3 py-2 text-left hover:bg-[var(--hover)] ${selectedOrgId === o.id ? "bg-[var(--selected)]" : ""}`}>
-                <span className="block break-words font-medium" title={o.shortName || o.name || o.inn}>{shortOrgName(o)}{o.archivedAt ? " · архив" : ""}</span>
-                <span className="mt-1 block text-[11px] text-[var(--muted)]">{[o.region || o.city, o.managerName || "Без менеджера"].filter(Boolean).join(" · ")}</span>
-              </button>)}
-              {!orgs.length && !loading && <p className="p-6 text-center text-[var(--muted)]">Организаций пока нет</p>}
-            </div>            {orgNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
-          </div>
+          <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={setSelectedOrgId} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
