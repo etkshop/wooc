@@ -1855,7 +1855,7 @@ async fn prepare_client_documents(host: String, port: u16, login: String, folder
         document_extraction::process_for_message(&mut db,Some(&id))?;
         let addresses=identification::resolve_for_message(&db,Some(&id))?;
         if !addresses.is_empty() {let _=app_handle.emit("crm-client-resolved",addresses);}
-        let linked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM organization_messages WHERE message_id=?1)",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let linked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM organization_messages om WHERE message_id=?1 AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=om.organization_id))",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
         let (pending,failed):(i64,i64)=db.query_row("SELECT coalesce(sum(CASE WHEN e.status IS NULL THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN e.status='failed' THEN 1 ELSE 0 END),0) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN document_extractions e ON e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id) WHERE a.message_id=?1 AND (lower(a.filename) LIKE '%.doc' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.xlsx')",[&id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
         Ok(if pending>0 {"pending"} else if linked {"linked"} else if failed>0 {"failed"} else {"unresolved"}.into())
     }).await.map_err(|e|e.to_string())?
