@@ -2,6 +2,7 @@
 import { memo, useState, useEffect, useRef } from "react";
 import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, Building2, ExternalLink, Pencil, Plus, Trash2, Ban } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useMailPages } from "../useMailPages";
 import type { MailAccount, InboxCursor, Page } from "../mailPages";
 import type { Email, AttachmentInfo } from "./EmailList";
@@ -121,7 +122,7 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
   </div>;
 }
 
-function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm}:{pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
+function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments}:{onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
   const dialogs=useDialogs();
   const [invoiceError,setInvoiceError]=useState("");
   const [tab,setTab]=useState<"contact"|"org"|"history"|"files"|"notes">("org");
@@ -166,6 +167,36 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     void invoke<ContactPanelCard>("crm_contact_card",{address}).then(v=>{if(active)setCard(v);}).catch(e=>{if(active)setCardError(String(e));}).finally(()=>{if(active)setCardLoading(false);});
     return()=>{active=false;};
   },[address,contactRefresh]);
+  const [documentState,setDocumentState]=useState("");
+  const [documentAttempt,setDocumentAttempt]=useState(0);
+  const remote=email?.remote;
+  const hasDocuments=Boolean(email?.attachments?.some(a=>/\.(docx?|pdf|xlsx?)$/i.test(a.filename)));
+  const emailId=email?.id;
+  const documentKey=remote&&hasDocuments?JSON.stringify([email?.account,remote.folder,remote.validity,remote.uid,address]):"";
+  const unresolved=Boolean(address&&card&&card.address===address&&card.organizations.length===0);
+  useEffect(()=>{
+    if(!address)return;
+    let active=true;let off:(()=>void)|undefined;
+    void listen<string[]>("crm-client-resolved",({payload})=>{if(active&&payload.includes(address))setContactRefresh(v=>v+1);}).then(fn=>{if(active){off=fn;setContactRefresh(v=>v+1);}else fn();}).catch(console.error);
+    return()=>{active=false;off?.();};
+  },[address]);
+  useEffect(()=>{
+    setDocumentState("");
+    if(!documentKey||!unresolved||emailId===undefined)return;
+    let active=true;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const run=()=>{
+      setDocumentState("working");
+      void onPrepareDocuments(emailId).then(state=>{
+        if(!active)return;
+        setDocumentState(state);
+        setContactRefresh(v=>v+1);
+        if(state==="pending")timer=setTimeout(run,10000);
+      }).catch(error=>{if(active)setDocumentState("error: "+String(error));});
+    };
+    run();
+    return()=>{active=false;if(timer!==undefined)clearTimeout(timer);};
+  },[documentKey,unresolved,emailId,documentAttempt,onPrepareDocuments]);
   const contactId=card?.contact?.id;
   useEffect(()=>{
     if(!card?.contact){setEditing(false);return;}
@@ -350,9 +381,12 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           {address&&cardLoading&&!card&&<p role="status" className="text-[var(--muted)]">Загрузка CRM-данных…</p>}
           {address&&card&&card.organizations.length===0&&<>
             {card.candidates.length>0&&<div className="rounded border border-[var(--border)] p-3"><div className="mb-1 font-medium">Возможные организации</div><p className="mb-2 text-[11px] text-[var(--muted)]">Связь не определена однозначно. Выберите организацию вручную — автоматическая привязка не выполняется.</p>{card.candidates.map(c=><button type="button" key={c.id} className="block w-full border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>void linkOrganization(c.id)}><span className="font-medium">{c.name||`ИНН ${c.inn}`}</span> <span className="font-mono text-[10px] text-[var(--muted)]">{c.inn}</span></button>)}</div>}
-            <p className="text-[var(--muted)]">Организация пока не определена.</p>
+            {hasDocuments&&documentState ? <div role="status" className="space-y-1 rounded border border-[var(--border)] p-2 text-[var(--muted)]">
+              <p>{documentState==="working"?"Загрузка и анализ вложений…":documentState==="pending"?"Документы ожидают завершения анализа.":documentState==="disabled"?"Для этой папки не включена обработка документов.":documentState==="failed"?"Не удалось извлечь реквизиты из одного или нескольких документов.":documentState==="linked"?"Связь найдена. Обновление карточки…":documentState.startsWith("error: ")?"Ошибка загрузки или обработки: "+documentState.slice(7):"В документах не найден однозначный ИНН клиента."}</p>
+              {documentState!=="working"&&documentState!=="linked"&&<button type="button" className="text-[var(--accent)] hover:underline" onClick={()=>setDocumentAttempt(v=>v+1)}>Проверить повторно</button>}
+            </div>:<p className="text-[var(--muted)]">Организация пока не определена.</p>}
             <button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-left hover:bg-[var(--hover)]" onClick={()=>void createOrganization()}>Создать организацию по ИНН</button>
-            <button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>onRequestCard(address)}>Запросить карточку организации</button>
+            {!hasDocuments&&<button type="button" className="w-full rounded border border-[var(--border)] px-3 py-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>onRequestCard(address)}>Запросить карточку организации</button>}
             <div className="space-y-1 rounded border border-[var(--border)] p-3">
               <label className="block">Привязать существующую организацию<input aria-label="Поиск организации по названию или ИНН" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-1.5" value={linkQuery} onChange={e=>setLinkQuery(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();void searchOrganizations();}}} placeholder="Название или ИНН"/></label>
               <button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>void searchOrganizations()} disabled={!linkQuery.trim()}>Найти</button>
