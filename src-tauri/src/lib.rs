@@ -6323,6 +6323,8 @@ mod search_index_tests {
                  DROP TRIGGER IF EXISTS crm_headers_crm_update;
                  DROP TABLE IF EXISTS crm_managers;
                  DROP TABLE IF EXISTS crm_organization_branches;
+                 DROP VIEW IF EXISTS crm_suspect_organizations;
+                 DROP TABLE IF EXISTS crm_contact_org_exclusions;
                  DROP TABLE IF EXISTS crm_organization_phones;
                  DROP TABLE IF EXISTS crm_organization_emails;
                  DROP TABLE IF EXISTS crm_organization_domains;
