@@ -269,7 +269,8 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
         && setting_exists(&db, "crm-regions-backfilled-v1")
         && setting_exists(&db, "crm-role-addresses-auto-v1")
         && setting_exists(&db, "crm-legacy-link-audit-v1")
-        && setting_exists(&db, "mail-performance-schema-v1");
+        && setting_exists(&db, "mail-performance-schema-v1")
+        && setting_exists(&db, "crm-region-alias-repair-v2");
     if base_done {
         return Ok(db);
     }
@@ -287,6 +288,10 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
             set_setting(&db,"crm-legacy-link-audit-v1","true")?;
         }
         set_setting(&db,"mail-performance-schema-v1","true")?;
+        if !setting_exists(&db,"crm-region-alias-repair-v2") {
+            repair_region_aliases(&db)?;
+            set_setting(&db,"crm-region-alias-repair-v2","true")?;
+        }
         Ok(())
     })();
     match result {
@@ -460,7 +465,24 @@ pub(super) fn normalize_region(value: &str) -> Option<String> {
             if !rest.trim().is_empty() { key = rest.trim().to_string(); break; }
         }
     }
-    region_aliases().get(&key).map(|s| (*s).to_string())
+    if let Some(region)=region_aliases().get(&key) {return Some((*region).to_string());}
+    // DaData's bare region field omits the administrative type (e.g.
+    // Красноярский). Match only a complete, unambiguous region field.
+    // Do not add these short aliases to free-text address scanning.
+    let mut matched=None;
+    for (_, regions) in REGION_GROUPS {
+        for &region in *regions {
+            for suffix in [" край"," область"] {
+                if let Some(base)=region.strip_suffix(suffix) {
+                    if region_key(base)==key {
+                        if matched.is_some_and(|previous|previous!=region){return None;}
+                        matched=Some(region);
+                    }
+                }
+            }
+        }
+    }
+    matched.map(str::to_owned)
 }
 
 fn region_key(value: &str) -> String {
@@ -771,6 +793,23 @@ pub(super) fn refresh_org_region_and_manager_hints(
     }
     assignment::assign_manager_for_region_auto(db, org_id)?;
     Ok(changed)
+}
+
+// One-time repair of existing cards; preserve manual fields and existing rules.
+fn repair_region_aliases(db:&Connection)->Result<(),String>{
+    let rows:Vec<(i64,String,Option<i64>)>={
+        let mut stmt=db.prepare("SELECT id,region,manager_id FROM organizations WHERE archived_at IS NULL AND merged_into_id IS NULL AND region IS NOT NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=organizations.id)").map_err(err)?;
+        let mapped=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(err)?;
+        mapped.collect::<Result<Vec<_>,_>>().map_err(err)?
+    };
+    for (id,region,manager) in rows {
+        if let Some(canonical)=normalize_region(&region) {
+            if canonical!=region || manager.is_none() {
+                refresh_org_region_and_manager_hints(db,id,None,None,false)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn backfill_missing_regions(db: &Connection) -> Result<(), String> {
@@ -3888,6 +3927,27 @@ mod tests {
         let reject_id = db.last_insert_rowid();
         assert_eq!(resolve_review_item(&mut db, reject_id, "reject", None, None).unwrap()["status"], "rejected");
         assert!(resolve_review_item(&mut db, reject_id, "confirm", None, None).is_err());
+    }
+
+    #[test]
+    fn short_dadata_region_repairs_existing_manager_assignment() {
+        let mut db=memory();
+        assert_eq!(normalize_region("Красноярский").as_deref(),Some("Красноярский край"));
+        assert_eq!(normalize_region("Свердловская").as_deref(),Some("Свердловская область"));
+        assert_eq!(normalize_region("Пермский").as_deref(),Some("Пермский край"));
+        assert_eq!(region_from_address("ул. Красноярский тракт, 1"),None);
+        let org=entities::save_organization(&mut db,None,org_input("2466290387",None,None)).unwrap();
+        db.execute("UPDATE organizations SET region='Красноярский',manager_id=NULL WHERE id=?1",[org.id]).unwrap();
+        db.execute("DELETE FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field IN ('region','manager_id')",[org.id]).unwrap();
+        repair_region_aliases(&db).unwrap();
+        let card=entities::organization_detail(&db,org.id).unwrap();
+        assert_eq!(card.region.as_deref(),Some("Красноярский край"));
+        assert_eq!(card.manager.as_ref().map(|m|m.name.as_str()),Some("Шевченко"));
+        let custom=save_manager(&db,ManagerInput{name:"Ручной".into(),..Default::default()}).unwrap();
+        set_org_manager_for_tests(&db,org.id,Some(custom.id)).unwrap();
+        db.execute("UPDATE organizations SET region='Красноярский' WHERE id=?1",[org.id]).unwrap();
+        repair_region_aliases(&db).unwrap();
+        assert_eq!(entities::organization_detail(&db,org.id).unwrap().manager.unwrap().id,custom.id);
     }
 
     #[test]
