@@ -193,7 +193,7 @@ pub(super) fn resolve_clients(db:&Connection)->Result<Vec<String>,String>{
 }
 
 fn resolution_ids(db:&Connection,cursor:i64,limit:i64)->Result<Vec<(i64,String)>,String>{
-    let mut stmt=db.prepare("SELECT m.rowid,m.id FROM mail_messages m WHERE m.rowid<?1 AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM organization_messages om WHERE om.message_id=m.id AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=om.organization_id)) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT ?2").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT m.rowid,m.id FROM mail_messages m WHERE m.rowid<?1 AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT ?2").map_err(|e|e.to_string())?;
     let rows=stmt.query_map(params![cursor,limit],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
     rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
@@ -202,7 +202,7 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
     if message_id.is_none(){return resolve_clients(db);}
     use mailparse::MailHeaderMap;
     let mut changed = Vec::new();
-    let mut stmt=db.prepare("SELECT DISTINCT m.id,m.account,m.raw FROM mail_messages m JOIN mail_locations l ON l.message_id=m.id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND (?1 IS NULL OR m.id=?1) AND NOT EXISTS(SELECT 1 FROM organization_messages om WHERE om.message_id=m.id AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=om.organization_id)) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed')").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT DISTINCT m.id,m.account,m.raw FROM mail_messages m JOIN mail_locations l ON l.message_id=m.id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND (?1 IS NULL OR m.id=?1) AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed')").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([message_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     drop(stmt);
     for (id,account,raw) in rows {
@@ -212,7 +212,7 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         if addresses.len()!=1 || addresses[0].eq_ignore_ascii_case(&account_login){continue;}
         let Some(email)=super::crm::normalize_email(&addresses[0]) else {continue};
         let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
-        let mut known=tx.prepare("SELECT DISTINCT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id)").map_err(|e|e.to_string())?;
+        let mut known=tx.prepare("SELECT DISTINCT o.id FROM organizations o JOIN crm_verified_contact_links oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id)").map_err(|e|e.to_string())?;
         let ids=known.query_map([&email],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
         drop(known);
         let org=if ids.len()<=1 {
@@ -241,6 +241,11 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         let contact=match contact { Some(id)=>id, None=>{tx.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&email]).map_err(|e|e.to_string())?; let Some(id)=tx.query_row("SELECT id FROM contacts WHERE email=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[&email],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())? else {continue}; id} };
         let excluded:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2)",params![contact,org],|r|r.get(0)).map_err(|e|e.to_string())?;
         if excluded {continue;}
+        // Explicit labeled INN evidence can restore a quarantined link. An old
+        // contact association by itself is never used as evidence.
+        tx.execute("DELETE FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2",params![contact,org]).map_err(|e|e.to_string())?;
+        tx.execute("DELETE FROM crm_message_org_quarantine WHERE message_id=?1 AND organization_id=?2",params![&id,org]).map_err(|e|e.to_string())?;
+        tx.execute("DELETE FROM crm_mail_org_quarantine WHERE organization_id=?1 AND local_id IN (SELECT lm.id FROM local_mail lm JOIN mail_locations l USING(account,folder,validity,uid) WHERE l.message_id=?2)",params![org,&id]).map_err(|e|e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO organization_contacts VALUES(?1,?2)",params![org,contact]).map_err(|e|e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO organization_messages VALUES(?1,?2)",params![org,id]).map_err(|e|e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO crm_local_organizations(local_id,organization_id,source) SELECT lm.id,?1,'document' FROM local_mail lm JOIN mail_locations l USING(account,folder,validity,uid) WHERE l.message_id=?2",params![org,id]).map_err(|e|e.to_string())?;
