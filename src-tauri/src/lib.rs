@@ -1856,9 +1856,8 @@ async fn prepare_client_documents(host: String, port: u16, login: String, folder
         let addresses=identification::resolve_for_message(&db,Some(&id))?;
         if !addresses.is_empty() {let _=app_handle.emit("crm-client-resolved",addresses);}
         let linked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM organization_messages WHERE message_id=?1)",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if linked {return Ok("linked".into());}
         let (pending,failed):(i64,i64)=db.query_row("SELECT coalesce(sum(CASE WHEN e.status IS NULL THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN e.status='failed' THEN 1 ELSE 0 END),0) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN document_extractions e ON e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id) WHERE a.message_id=?1 AND (lower(a.filename) LIKE '%.doc' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.xlsx')",[&id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
-        Ok(if pending>0 {"pending"} else if failed>0 {"failed"} else {"unresolved"}.into())
+        Ok(if pending>0 {"pending"} else if linked {"linked"} else if failed>0 {"failed"} else {"unresolved"}.into())
     }).await.map_err(|e|e.to_string())?
 }
 
@@ -1883,6 +1882,7 @@ async fn read_email(
     if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? {
         // A cached text body is not a retained original with attachments.
         if !retain_original || !folder_keeps_content(&path, &account, &folder)? || has_raw(&path, &account, &folder, validity, uid)? {
+            mail_sync::finish_recent_text(&account,&folder,validity,uid);
             return Ok(body);
         }
     }
@@ -2811,7 +2811,6 @@ fn hydrate_mail_at(
     uid: u32,
 ) -> Result<HydratedMail, String> {
     use rusqlite::OptionalExtension;
-    let _priority = mail_sync::foreground();
     let mut db = open_cache(path)?;
     let raw: Option<String> = db
         .query_row(
@@ -2859,6 +2858,7 @@ fn hydrate_mail(
 ) -> Result<HydratedMail, String> {
     let path = cache_path(&app_handle)?;
     let account = serde_json::json!([host, port, login]).to_string();
+    let _priority = mail_sync::foreground();
     hydrate_mail_at(&path, &account, &folder, validity, uid)
 }
 
@@ -6152,6 +6152,30 @@ mod hydration_tests {
         assert_eq!(stored, 1);
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+
+    #[test]
+    fn hydration_does_not_decode_retained_attachments_before_displaying_text() {
+        let path=temp_path("hydrate-no-mime");
+        let account="owner@example.test";
+        let raw=b"From: client@example.test\r\nTo: owner@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=example\r\n\r\n--example\r\nContent-Type: text/plain\r\n\r\nRequest\r\n--example\r\nContent-Type: application/msword\r\nContent-Disposition: attachment; filename=card.doc\r\n\r\nabc\r\n--example--\r\n";
+        save_raw(&path,account,"INBOX",1,7,raw).unwrap();
+        save_body(&path,account,"INBOX",1,7,&MailBody{text:"Request".into(),html:None}).unwrap();
+        let mut db=open_cache(&path).unwrap();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[serde_json::json!([{"account":account,"folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
+        db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,encoded_size,is_attachment) VALUES(?1,'INBOX',1,7,'2','application/msword','card.doc','attachment',3,1)",[account]).unwrap();
+        let result=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
+        assert_eq!(result.text,"Request");
+        assert_eq!(result.attachments.len(),1);
+        assert!(!result.attachments[0].stored);
+        assert_eq!(db.query_row("SELECT count(*) FROM attachments",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let id:String=db.query_row("SELECT id FROM mail_messages WHERE account=?1",[account],|r|r.get(0)).unwrap();
+        process_mime(&mut db,&id).unwrap();
+        let result=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
+        assert!(result.attachments[0].stored);
+        drop(db);
+        let _=std::fs::remove_file(&path);
     }
 
     #[test]
