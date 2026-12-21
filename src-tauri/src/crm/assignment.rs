@@ -484,7 +484,7 @@ pub(super) fn process_assignment_pending(db: &mut Connection, limit: usize) -> R
     let mut processed = 0usize;
     for local_id in ids {
         let org_ids: Vec<i64> = {
-            let mut stmt = db.prepare("SELECT organization_id FROM (SELECT organization_id FROM crm_local_organizations WHERE local_id=?1 UNION SELECT organization_id FROM crm_assignment_state WHERE local_mail_id=?1) WHERE NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=organization_id) ORDER BY organization_id").map_err(err)?;
+            let mut stmt = db.prepare("SELECT DISTINCT lo.organization_id FROM crm_verified_mail_links lo JOIN organizations o ON o.id=lo.organization_id WHERE lo.local_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL ORDER BY lo.organization_id").map_err(err)?;
             let rows = stmt.query_map([local_id], |r| r.get(0)).map_err(err)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
