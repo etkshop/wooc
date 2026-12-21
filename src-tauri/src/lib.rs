@@ -865,6 +865,7 @@ pub fn run() {
                 loop {
                     let p = path.clone();
                     let _ = tokio::task::spawn_blocking(move || {
+                        let Some(_batch)=mail_sync::try_background_analysis() else { return; };
                         if let Err(e) = process_selected_folders(&p) {
                             log::warn!("Background MIME: {}", e);
                         }
@@ -880,7 +881,9 @@ pub fn run() {
                 loop {
                     let p = document_path.clone();
                     let worker_app = document_app.clone();
-                    let _ = tokio::task::spawn_blocking(move || match open_cache(&p) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let Some(_batch)=mail_sync::try_background_analysis() else { return; };
+                        match open_cache(&p) {
                         Ok(mut db) => {
                             if let Err(e) = document_extraction::process_selected(&mut db) {
                                 log::warn!("Document extraction: {}", e);
@@ -893,6 +896,7 @@ pub fn run() {
                             }
                         }
                         Err(e) => log::warn!("Document cache: {}", e),
+                        }
                     })
                     .await;
                     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1455,7 +1459,7 @@ async fn start_listening(
                     let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
                     if !recent.is_empty(){pending.retain(|uid|recent.contains(uid));}
-                    pending.truncate(8);
+                    pending.truncate(if recent.is_empty(){3}else{8});
                     let mut batch_count=0usize;
                     // Newest text first in this batch. Original MIME is retained in a second pass.
                     let mut retain_after_text=Vec::new();
@@ -1587,7 +1591,7 @@ async fn start_listening(
             } else {
                 retry_delay = 5;
                 // Give other accounts and folders a chance between archive batches.
-                if background_caught_up { 45 } else { 1 }
+                if background_caught_up { 45 } else { 3 }
             };
             tokio::select!{_=tokio::time::sleep(Duration::from_secs(delay))=>{},_=wake.notified()=>{}}
         }
@@ -2488,7 +2492,7 @@ fn cached_body(
     uid: u32,
 ) -> Result<Option<MailBody>, String> {
     use rusqlite::OptionalExtension;
-    let db = open_cache(path)?;
+    let db = open_mail_read_cache(path)?;
     let raw: Option<String> = db
         .query_row(
             "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
@@ -4456,7 +4460,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
     }
     let mut db = open_cache(path)?;
     let ids = {
-        let mut stmt = db.prepare("SELECT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id LEFT JOIN local_mail lm USING(account,folder,validity,uid) JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) GROUP BY j.message_id ORDER BY max(coalesce(lm.date_utc,0)) DESC,j.message_id LIMIT 5").map_err(|e|e.to_string())?;
+        let mut stmt = db.prepare("SELECT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id LEFT JOIN local_mail lm USING(account,folder,validity,uid) JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) GROUP BY j.message_id ORDER BY max(coalesce(lm.date_utc,0)) DESC,j.message_id LIMIT 2").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
@@ -4478,7 +4482,9 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
          JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
            AND json_extract(f.value,'$.folder')=l.folder
          WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
-           AND j.kind='mime' AND j.version=1 AND j.status='completed'",
+           AND j.kind='mime' AND j.version=1 AND j.status='completed'
+           AND NOT EXISTS(SELECT 1 FROM processing_jobs existing WHERE existing.message_id=j.message_id AND existing.kind='inn-identification' AND existing.version=1)
+         LIMIT 20",
         [],
     )
     .map_err(|e| e.to_string())?;
