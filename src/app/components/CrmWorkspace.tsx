@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip } from "lucide-react";
+import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip, StickyNote } from "lucide-react";
 import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
@@ -13,7 +13,7 @@ type Tab = "orgs" | "contacts" | "review" | "dupes" | "rules";
 export type CrmState = { tab: Tab; query: string; orgId: number | null; contactId: number | null };
 type Acc = { host: string; port: number; login: string };
 
-type Org = { id: number; inn: string; kpp?: string | null; ogrn?: string | null; name: string | null; shortName?: string | null; city?: string | null; region?: string | null; managerName?: string | null; contactsCount?: number; messagesCount?: number; updatedAt?: number; archivedAt?: number | null };
+type Org = { id: number; inn: string; kpp?: string | null; ogrn?: string | null; name: string | null; shortName?: string | null; city?: string | null; region?: string | null; managerName?: string | null; contactsCount?: number; messagesCount?: number; lastMailAt?: number | null; notesCount?: number; updatedAt?: number; archivedAt?: number | null };
 type Contact = { id: number; email: string; name: string | null; firstName?: string | null; lastName?: string | null; middleName?: string | null; position: string | null; phone?: string | null; organizationName?: string | null; lastInteractionAt?: number | null; updatedAt?: number; archivedAt?: number | null };
 type Proposal = { id: number; kind: string; email?: string | null; name?: string | null; firstName?: string | null; lastName?: string | null; middleName?: string | null; inn: string; kpp: string; ogrn?: string | null; company?: string | null; position?: string | null; phone?: string | null; region?: string | null; city?: string | null; address?: string | null; website?: string | null; domain?: string | null; confidence: number; samples: number; source: string; status: string; message_id?: string | null; local_id?: number | null };
 type ReviewItem = { id: number; kind: string; email?: string | null; inn?: string | null; kpp?: string | null; organizationId?: number | null; organizationName?: string | null; contactId?: number | null; contactName?: string | null; confidence: number; status: string; payload?: Record<string, unknown>; createdAt?: number; message_id?: string | null; local_id?: number | null; source?: string };
@@ -71,9 +71,11 @@ function regionLabel(city?: string | null, region?: string | null): string {
   return r.toLowerCase().includes(c.toLowerCase()) ? r : `${r}, ${c}`;
 }
 const CONTACT_GROUPS = [["", "Все организации"], ["Шевченко", "Шевченко"], ["Лиля и Света", "Лиля и Света"], ["Олеся", "Олеся"], ["Общие", "Общие"], ["none", "Без менеджера"]] as const;
-const ORG_SORTS = [["name","По названию"],["inn","По ИНН"],["region","По региону"],["contacts","По контактам"],["messages","По письмам"],["updated","По изменению"]] as const;
+const ORG_SORTS = [["name","По названию"],["inn","По ИНН"],["region","По региону"],["contacts","По контактам"],["messages","По письмам"],["activity","По последней переписке"],["updated","По изменению"]] as const;
 const CONTACT_SORTS = [["name","По имени"],["updated","По изменению"],["interaction","По активности"],["messages","По письмам"]] as const;
 const fmtOrgDate = (v?:number|null) => v && v>0 ? new Date(v*1000).toLocaleDateString("ru-RU") : "—";
+const orgMissing = (o:Org) => [!o.name?.trim()&&!o.shortName?.trim()?"Название":null,!o.region?.trim()?"Регион":null,!o.managerName?"Ответственный":null].filter(Boolean).join(", ");
+function OrgIndicators({org}:{org:Org}) {const missing=orgMissing(org);return <span className="inline-flex shrink-0 items-center gap-1.5">{Boolean(org.notesCount)&&<span className="inline-flex items-center gap-0.5 text-[var(--accent)]" title={`Заметок: ${org.notesCount}`}><StickyNote size={12}/><span className="tabular-nums text-[10px]">{org.notesCount}</span></span>}{missing&&<span className="text-[var(--warning)]" title={`Не заполнено: ${missing}`} aria-label={`Не заполнено: ${missing}`}><AlertTriangle size={13}/></span>}</span>;}
 
 function OrgManager({name,colors}:{name?:string|null;colors:Record<string,string>}) {
   return <span className="inline-flex max-w-full items-center gap-1.5" title={name || "Ответственный не назначен"}>
@@ -85,7 +87,7 @@ function OrgList({items,total,loading,selected,onSelect,onMore,hasMore,sort,onSo
   items:Org[];total:number;loading:boolean;selected:number|null;onSelect:(id:number)=>void;onMore:()=>void;hasMore:boolean;sort:string;onSort:(s:string)=>void;colors:Record<string,string>
 }) {
   const compact=selected!==null;
-  const columns=[["name","Организация"],["inn","ИНН"],["region","Регион / город"],["manager","Ответственный"],["contacts","Контакты"],["messages","Письма"],["updated","Обновлено"]] as const;
+  const columns=[["name","Организация"],["inn","ИНН"],["region","Регион / город"],["manager","Ответственный"],["contacts","Контакты"],["messages","Письма"],["activity","Последнее письмо"]] as const;
   const open=(o:Org)=>onSelect(o.id);
   return <div className={`${compact?"flex w-[min(360px,42%)] min-w-[180px] max-w-[65%] resize-x shrink-0 flex-col border-r border-[var(--border)]":"flex min-w-0 flex-1 flex-col"} min-h-0 text-xs`}>
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2 text-[11px] text-[var(--muted)]">
@@ -95,18 +97,18 @@ function OrgList({items,total,loading,selected,onSelect,onMore,hasMore,sort,onSo
     <div className="min-h-0 flex-1 overflow-auto">
       {compact?<div className="divide-y divide-[var(--border)]">
         {items.map(o=><button type="button" key={o.id} onClick={()=>open(o)} className={`block w-full min-w-0 border-l-2 px-2.5 py-2 text-left hover:bg-[var(--hover)] ${selected===o.id?"border-l-[var(--accent)] bg-[var(--selected)]":"border-l-transparent"}`}>
-          <span className="block truncate font-medium" title={o.name||o.shortName||o.inn}>{shortOrgName(o)}</span>
+          <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium" title={o.name||o.shortName||o.inn}>{shortOrgName(o)}</span><OrgIndicators org={o}/></span>
           <span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]"><span className="truncate tabular-nums">{o.inn||"ИНН не указан"}</span><span className="shrink-0 tabular-nums" title="Контакты / письма">{o.contactsCount??"—"} / {o.messagesCount??"—"}</span></span>
           <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]"><OrgManager name={o.managerName} colors={colors}/><span className="truncate text-[var(--muted)]">{regionLabel(o.city,o.region)||"Регион не указан"}</span></span>
         </button>)}
       </div>:<table aria-label="Список организаций" className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-left">
         <colgroup><col style={{width:"28%"}}/><col style={{width:"12%"}}/><col style={{width:"19%"}}/><col style={{width:"15%"}}/><col style={{width:"8%"}}/><col style={{width:"8%"}}/><col style={{width:"10%"}}/></colgroup>
-        <thead className="sticky top-0 z-10 bg-[var(--surface)] text-[11px] text-[var(--muted)]"><tr>{columns.map(([key,label])=><th key={key} scope="col" aria-sort={sort===key?(["contacts","messages","updated"].includes(key)?"descending":"ascending"):undefined} className={`border-b border-[var(--border)] px-2.5 py-2 font-medium ${["contacts","messages"].includes(key)?"text-right":""}`}>
-          {key==="manager"?label:<button type="button" onClick={()=>onSort(key)} className="inline-flex max-w-full items-center gap-1 text-left hover:text-[var(--text)]" title={`Сортировать: ${label}`}>{label}{sort===key&&<span aria-hidden="true" className="text-[var(--accent)]">{["contacts","messages","updated"].includes(key)?"↓":"↑"}</span>}</button>}
+        <thead className="sticky top-0 z-10 bg-[var(--surface)] text-[11px] text-[var(--muted)]"><tr>{columns.map(([key,label])=><th key={key} scope="col" aria-sort={sort===key?(["contacts","messages","activity"].includes(key)?"descending":"ascending"):undefined} className={`border-b border-[var(--border)] px-2.5 py-2 font-medium ${["contacts","messages"].includes(key)?"text-right":""}`}>
+          {key==="manager"?label:<button type="button" onClick={()=>onSort(key)} className="inline-flex max-w-full items-center gap-1 text-left hover:text-[var(--text)]" title={`Сортировать: ${label}`}>{label}{sort===key&&<span aria-hidden="true" className="text-[var(--accent)]">{["contacts","messages","activity"].includes(key)?"↓":"↑"}</span>}</button>}
         </th>)}</tr></thead>
         <tbody>{items.map(o=><tr key={o.id} onClick={()=>open(o)} className="cursor-pointer hover:bg-[var(--hover)] [&>td]:border-b [&>td]:border-[var(--border)]">
           <td className="px-2.5 py-2"><button type="button" onClick={e=>{e.stopPropagation();open(o);}} className="block w-full min-w-0 text-left" title={o.name||o.shortName||o.inn}>
-            <span className={`block truncate font-medium ${!o.name?.trim()&&!o.shortName?.trim()?"text-[var(--muted)]":""}`}>{shortOrgName(o)}</span>
+            <span className="flex items-center gap-2"><span className={`min-w-0 flex-1 truncate font-medium ${!o.name?.trim()&&!o.shortName?.trim()?"text-[var(--muted)]":""}`}>{shortOrgName(o)}</span><OrgIndicators org={o}/></span>
             {o.archivedAt&&<span className="text-[10px] text-[var(--muted)]">Архив</span>}
           </button></td>
           <td className="px-2.5 py-2"><span className="block truncate tabular-nums" title={o.inn}>{o.inn||"—"}</span></td>
@@ -114,7 +116,7 @@ function OrgList({items,total,loading,selected,onSelect,onMore,hasMore,sort,onSo
           <td className="px-2.5 py-2"><OrgManager name={o.managerName} colors={colors}/></td>
           <td className="px-2.5 py-2 text-right tabular-nums"><span className={o.contactsCount?"":"text-[var(--muted)]"}>{o.contactsCount??"—"}</span></td>
           <td className="px-2.5 py-2 text-right tabular-nums"><span className={o.messagesCount?"":"text-[var(--muted)]"}>{o.messagesCount??"—"}</span></td>
-          <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[var(--muted)]">{fmtOrgDate(o.updatedAt)}</td>
+          <td className="px-2.5 py-2 whitespace-nowrap tabular-nums text-[var(--muted)]">{fmtOrgDate(o.lastMailAt)}</td>
         </tr>)}</tbody>
       </table>}
       {!items.length&&!loading&&<p className="p-6 text-center text-[var(--muted)]">Организации не найдены</p>}
@@ -770,6 +772,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
   const [sort, setSort] = useState("name");
   const [archived, setArchived] = useState(false);
   const [groupFilter, setGroupFilter] = useState("");
+  const [incompleteOnly,setIncompleteOnly]=useState(false);
   const [orgs, setOrgs] = useState<Org[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [orgTotal, setOrgTotal] = useState(0);
@@ -796,7 +799,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
     try {
       if (tab === "orgs") {
         const offset = append ? orgNext : 0;
-        const res = await invoke<{ items: Org[]; total: number; nextOffset: number | null }>("crm_list_organizations", { filter: { query: debouncedQuery || null, sort, offset: offset ?? 0, limit: 100, archived, managerGroup: groupFilter || null } });
+        const res = await invoke<{ items: Org[]; total: number; nextOffset: number | null }>("crm_list_organizations", { filter: { query: debouncedQuery || null, sort, offset: offset ?? 0, limit: 100, archived, managerGroup: groupFilter || null, incomplete:incompleteOnly } });
         if (my !== seq.current) return;
         setOrgs(old => append ? [...old, ...res.items] : res.items); setOrgTotal(res.total); setOrgNext(res.nextOffset ?? null);
       } else {
@@ -807,8 +810,8 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       }
     } catch (e) { if (my === seq.current) setError(String(e)); }
     finally { if (my === seq.current) setLoading(false); }
-  }, [tab, debouncedQuery, sort, archived, groupFilter, orgNext, contactNext]);
-  useEffect(() => { if (tab === "orgs" || tab === "contacts") void loadList(false); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [tab, debouncedQuery, sort, archived, groupFilter]);
+  }, [tab, debouncedQuery, sort, archived, groupFilter, incompleteOnly, orgNext, contactNext]);
+  useEffect(() => { if (tab === "orgs" || tab === "contacts") void loadList(false); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [tab, debouncedQuery, sort, archived, groupFilter, incompleteOnly]);
   useEffect(() => { void invoke<Manager[]>("crm_list_managers").then(setManagers).catch(() => {}); }, []);
 
   async function createOrg() {
@@ -845,6 +848,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         <input aria-label="Поиск" placeholder="Название, ИНН, email, телефон, город…" value={query} onChange={e => setQuery(e.target.value)} className={`${fld} min-w-44 flex-1`} />
         {tab === "orgs" && <select aria-label="Группа менеджеров" className={fld} value={groupFilter} onChange={e => setGroupFilter(e.target.value)}>{(managers.length?[["","Все организации"],...managers.map(m=>[m.name,m.name]),["none","Без менеджера"]]:CONTACT_GROUPS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>}
         <select aria-label="Сортировка" className={fld} value={sort} onChange={e => setSort(e.target.value)}>{(tab==="orgs"?ORG_SORTS:CONTACT_SORTS).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select>
+        {tab==="orgs"&&<label className="flex items-center gap-1 text-[11px]" title="Без названия, региона или ответственного"><input type="checkbox" checked={incompleteOnly} onChange={e=>setIncompleteOnly(e.target.checked)}/>Неполные карточки</label>}
         <label className="flex items-center gap-1 text-[11px]"><input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />Архив</label>
         <button type="button" className={btn} onClick={() => setCreating(v => !v)}><Plus size={13}/>{creating ? "Отмена" : "Добавить"}</button>
         {creating && (tab === "orgs" ? <><input aria-label="ИНН" inputMode="numeric" placeholder="ИНН" value={newInn} onChange={e => setNewInn(e.target.value.replace(/\D/g, "").slice(0, 12))} className={`${fld} w-28`} /><input aria-label="Название организации" placeholder="Название" value={newOrgName} onChange={e => setNewOrgName(e.target.value)} className={`${fld} w-36`} /><button title="Создать организацию" aria-label="Создать организацию" className={btn} onClick={() => void createOrg()} disabled={![10, 12].includes(newInn.length)}><Plus size={13} /></button></> : <><input aria-label="Email контакта" placeholder="Email" value={newEmail} onChange={e => setNewEmail(e.target.value)} className={`${fld} w-44`} /><input aria-label="Имя контакта" placeholder="Имя" value={newContactName} onChange={e => setNewContactName(e.target.value)} className={`${fld} w-32`} /><button title="Создать контакт" aria-label="Создать контакт" className={btn} onClick={() => void createContact()} disabled={!newEmail.includes("@")}><Plus size={13} /></button></>)}
