@@ -90,7 +90,7 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
                AND (j.status='pending' OR (j.status='failed' AND j.attempts<3))
                AND EXISTS(SELECT 1 FROM processing_jobs mime
                  WHERE mime.message_id=j.message_id AND mime.kind='mime' AND mime.version=1 AND mime.status='completed')
-             ORDER BY (SELECT coalesce(max(lm.date_utc),0) FROM mail_locations ml JOIN local_mail lm USING(account,folder,validity,uid) WHERE ml.message_id=j.message_id) DESC,j.message_id LIMIT 5"
+             ORDER BY (SELECT coalesce(max(lm.date_utc),0) FROM mail_locations ml JOIN local_mail lm USING(account,folder,validity,uid) WHERE ml.message_id=j.message_id) DESC,j.message_id LIMIT 2"
         ).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params![KIND, VERSION], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
@@ -170,39 +170,34 @@ mod persistence_tests {
  
 // Resolve client contacts after MIME and document extraction, including older messages.
 pub(super) fn resolve_clients(db:&Connection)->Result<Vec<String>,String>{
-    // A rotating cursor bounds archive work, even for messages without an INN.
-    // Always check a small recent window first, then advance through older mail.
+    // Cache even negative/ambiguous results. Extraction triggers invalidate the
+    // marker when new evidence arrives; explicit foreground requests bypass it.
     if super::mail_sync::background_yield() {return Ok(Vec::new());}
     let mut changed=Vec::new();
-    let recent=resolution_ids(db,i64::MAX,4)?;
-    for (_,id) in &recent {
-        if super::mail_sync::background_yield() {return Ok(changed);}
-        changed.extend(resolve_for_message(db,Some(id))?);
-    }
-    let cursor: i64=db.query_row("SELECT coalesce((SELECT cast(payload AS INTEGER) FROM settings WHERE key='client-resolution-cursor'),?1)",[i64::MAX],|r|r.get(0)).map_err(|e|e.to_string())?;
-    let older=resolution_ids(db,cursor,12)?;
-    let mut next=cursor;
-    for (rowid,id) in &older {
+    let mut stmt=db.prepare("SELECT m.id FROM mail_messages m WHERE NOT EXISTS(SELECT 1 FROM client_resolution_checked c WHERE c.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT 3").map_err(|e|e.to_string())?;
+    let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    drop(stmt);
+    for id in ids {
         if super::mail_sync::background_yield() {break;}
-        if !recent.iter().any(|(_,recent_id)|recent_id==id) { changed.extend(resolve_for_message(db,Some(id))?); }
-        next=*rowid;
+        // Mark before resolving: a concurrent new extraction can safely
+        // invalidate the marker even if it arrives during this attempt.
+        db.execute("INSERT OR REPLACE INTO client_resolution_checked(message_id,checked_at) VALUES(?1,unixepoch())",[&id]).map_err(|e|e.to_string())?;
+        match resolve_for_message(db,Some(&id)) {
+            Ok(addresses)=>changed.extend(addresses),
+            Err(error)=>{
+                db.execute("DELETE FROM client_resolution_checked WHERE message_id=?1",[&id]).map_err(|e|e.to_string())?;
+                return Err(error);
+            }
+        }
     }
-    if older.is_empty(){next=i64::MAX;}
-    if next!=cursor {db.execute("INSERT INTO settings(key,payload) VALUES('client-resolution-cursor',?1) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload",[next.to_string()]).map_err(|e|e.to_string())?;}
     Ok(changed)
-}
-
-fn resolution_ids(db:&Connection,cursor:i64,limit:i64)->Result<Vec<(i64,String)>,String>{
-    let mut stmt=db.prepare("SELECT m.rowid,m.id FROM mail_messages m WHERE m.rowid<?1 AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT ?2").map_err(|e|e.to_string())?;
-    let rows=stmt.query_map(params![cursor,limit],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
-    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
 }
 
 pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Result<Vec<String>,String>{
     if message_id.is_none(){return resolve_clients(db);}
     use mailparse::MailHeaderMap;
     let mut changed = Vec::new();
-    let mut stmt=db.prepare("SELECT DISTINCT m.id,m.account,m.raw FROM mail_messages m JOIN mail_locations l ON l.message_id=m.id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND (?1 IS NULL OR m.id=?1) AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed')").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT m.id,m.account,m.raw FROM mail_messages m WHERE m.id=?1 AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed')").map_err(|e|e.to_string())?;
     let rows=stmt.query_map([message_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     drop(stmt);
     for (id,account,raw) in rows {
