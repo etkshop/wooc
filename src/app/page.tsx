@@ -700,7 +700,7 @@ export default function MailPage() {
 
   const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations,filtersActive]);
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
-  const labelIdsSig = useMemo(()=>visibleEmails.filter(e=>e.id>0).map(e=>e.id).join(","),[visibleEmails]);
+  const labelIdsSig = useMemo(()=>[...new Set([...visibleEmails.filter(e=>e.id>0).map(e=>e.id),...(selectedId&&selectedId>0?[selectedId]:[])])].join(","),[visibleEmails,selectedId]);
   useEffect(()=>{
     if(!labelIdsSig){setMailLabels({});return;}
     let active=true;
@@ -726,7 +726,9 @@ export default function MailPage() {
     void refresh();
     const timer=window.setInterval(()=>{if(document.visibilityState==="visible")void refresh();},30000);
     window.addEventListener("focus",refresh);
-    return ()=>{active=false;window.clearInterval(timer);window.removeEventListener("focus",refresh);};
+    let unlisten:(()=>void)|undefined;
+    void listen("crm-client-resolved",()=>void refresh()).then(off=>{if(active)unlisten=off;else off();}).catch(console.error);
+    return ()=>{active=false;unlisten?.();window.clearInterval(timer);window.removeEventListener("focus",refresh);};
   },[labelIdsSig, labelsVersion, crmOpen, rememberMailManagers]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
@@ -1755,6 +1757,9 @@ export default function MailPage() {
                   onReply={handleReply}
                   labels={orderedLabels}
                   mailLabels={selectedMailLabels}
+                  allMailLabels={mailLabels}
+                  mailManagers={mailManagers}
+                  managerColors={managerColors}
                   onToggleLabel={handleToggleLabel}
                   onOpenRules={openRulesSettings}
                 />
