@@ -159,7 +159,7 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
 
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
-    if super::mail_sync::foreground_pending() { return Ok(()); }
+    if super::mail_sync::background_yield() { return Ok(()); }
     process_for_message(db, None)
 }
 
@@ -187,7 +187,7 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
-        if message_id.is_none() && super::mail_sync::foreground_pending() { break; }
+        if message_id.is_none() && super::mail_sync::background_yield() { break; }
         let (name, bytes): (String, Option<Vec<u8>>) = db.query_row(
             "SELECT a.filename, CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
