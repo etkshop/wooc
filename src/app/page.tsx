@@ -72,7 +72,7 @@ const EMPTY_DRAFT: Draft = {
 };
 const EMPTY_LABELS: Label[] = [];
 
-type IncomingHeader={local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;origin?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
+type IncomingHeader={manager_name?:string|null;local_id:number;local_folder:string;revision:number;sync_status?:string;trace_id?:string;origin?:string;outgoing_id?:string;to?:string[];cc?:string[];reply_to?:string[];references?:string;message_id?:string;in_reply_to?:string;preview?:string;sender:string;address:string;subject:string;date:string;unread:boolean;starred:boolean;answered?:boolean;folder:string;uid:number;validity:number};
 function fromHeader(h:IncomingHeader,login:string,id:number):Email{
  const location=h.local_folder??h.folder;
  const d=new Date(h.date),valid=!Number.isNaN(d.getTime()),today=new Date(),yesterday=new Date();yesterday.setDate(today.getDate()-1);
@@ -225,6 +225,21 @@ export default function MailPage() {
   const [recentLabels, setRecentLabels] = useState<number[]>([]);
   const [mailLabels, setMailLabels] = useState<Record<number, Label[]>>({});
   const [mailManagers, setMailManagers] = useState<Record<number, string>>({});
+  // Keep the metadata of previously visited folders. Explicit null removes an
+  // old assignment, while an omitted field on a live header leaves it alone.
+  const rememberMailManagers=useCallback((rows: {mail_id:number;manager_name?:string|null}[])=>{
+    setMailManagers(old=>{
+      let next=old;
+      for(const row of rows){
+        if(row.manager_name===undefined)continue;
+        const name=row.manager_name||undefined;
+        if(next[row.mail_id]===name)continue;
+        if(next===old)next={...old};
+        if(name)next[row.mail_id]=name;else delete next[row.mail_id];
+      }
+      return next;
+    });
+  },[]);
   const [managerColors,setManagerColors]=useState<Record<string,string>>({});
   useEffect(()=>{
     let active=true;
@@ -526,8 +541,13 @@ export default function MailPage() {
   crmSearchKeyRef.current=crmSearchKey;
   useEffect(()=>{setCrmHits({orgs:[],contacts:[]});},[crmSearchKey]);
   const pageKey=JSON.stringify([pageEnabled,searchQuery,effectiveFilters,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login,folderRefresh]);
+  const pageKeyRef=useRef(pageKey);
+  pageKeyRef.current=pageKey;
   const pages=useMailPages<PageEntry,PageCursor>(pageKey,async cursor=>{
     const requestKey=crmSearchKey;
+    const rememberHeaders=(headers:IncomingHeader[])=>{
+      if(pageKeyRef.current===pageKey)rememberMailManagers(headers.map(h=>({mail_id:h.local_id,manager_name:h.manager_name})));
+    };
     if(filtersActive){
       const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number;crmOrganizations?:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];crmContacts?:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters:effectiveFilters,cursor,limit:100});
       if(crmSearchKeyRef.current===requestKey){
@@ -536,6 +556,7 @@ export default function MailPage() {
       }
       const missing=result.unindexed_bodies??0;
       if(crmSearchKeyRef.current===requestKey)setSearchNotice(missing>0?`Тексты писем ещё не загружены локально (${missing} шт.): поиск по содержимому и вложениям может быть неполным.`:"");
+      rememberHeaders(result.items.map(item=>item.header));
       return {items:result.items,next_cursor:result.next_cursor};
     }
     if(crmSearchKeyRef.current===requestKey){
@@ -543,8 +564,13 @@ export default function MailPage() {
       setCrmHits({orgs:[],contacts:[]});
     }
     if(!pageEnabled||!pageTarget||!savedAccounts.length)return {items:[],next_cursor:null};
-    if(pageTarget.kind==="all")return fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
+    if(pageTarget.kind==="all"){
+      const result=await fetchInboxPage<IncomingHeader>(savedAccounts,cursor as InboxCursor|null);
+      rememberHeaders(result.items.map(item=>item.header));
+      return result;
+    }
     const result=await fetchFolderPage<IncomingHeader>(pageTarget.owner,pageTarget.name,cursor as FolderCursor|null);
+    rememberHeaders(result.items);
     return {items:result.items.map(header=>({login:pageTarget.owner.login,header})),next_cursor:result.next_cursor};
   },item=>String(item.header.local_id));
   const patch=pages.patch;
@@ -598,6 +624,7 @@ export default function MailPage() {
     const subscriptions=[
       listen<number>("mail-retired",({payload})=>{
         revisions.current.set(payload,Infinity);
+        rememberMailManagers([{mail_id:payload,manager_name:null}]);
         invalidateMailHydration(payload);
         patch(rows=>rows.filter(r=>r.header.local_id!==payload));
         setEmails(old=>old.filter(e=>e.id!==payload));
@@ -619,7 +646,7 @@ export default function MailPage() {
       })
     ];
     return()=>subscriptions.forEach(p=>void p.then(off=>off()).catch(console.error));
-  },[savedAccounts,patch,loadMoveJobs,invalidateMailHydration,invalidateAllMailHydration]);
+  },[savedAccounts,patch,loadMoveJobs,invalidateMailHydration,invalidateAllMailHydration,rememberMailManagers]);
 
   useLayoutEffect(()=>{
     if(!pages.items.length)return;
@@ -675,7 +702,7 @@ export default function MailPage() {
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
   const labelIdsSig = useMemo(()=>visibleEmails.filter(e=>e.id>0).map(e=>e.id).join(","),[visibleEmails]);
   useEffect(()=>{
-    if(!labelIdsSig){setMailLabels({});setMailManagers({});return;}
+    if(!labelIdsSig){setMailLabels({});return;}
     let active=true;
     let loading=false;
     const ids=labelIdsSig.split(",").map(Number);
@@ -689,9 +716,9 @@ export default function MailPage() {
         }
         if(active){
           const nextLabels=Object.fromEntries(rows.filter(r=>r.labels.length).map(r=>[r.mail_id,r.labels]));
-          const nextManagers=Object.fromEntries(rows.flatMap(r=>r.manager_name?[[r.mail_id,r.manager_name] as const]:[]));
+          const names=new Map(rows.map(r=>[r.mail_id,r.manager_name??null]));
           setMailLabels(old=>JSON.stringify(old)===JSON.stringify(nextLabels)?old:nextLabels);
-          setMailManagers(old=>JSON.stringify(old)===JSON.stringify(nextManagers)?old:nextManagers);
+          rememberMailManagers(ids.map(mail_id=>({mail_id,manager_name:names.get(mail_id)??null})));
         }
       }catch{/* preserve existing metadata on transient errors */}
       finally{loading=false;}
@@ -700,7 +727,7 @@ export default function MailPage() {
     const timer=window.setInterval(()=>{if(document.visibilityState==="visible")void refresh();},30000);
     window.addEventListener("focus",refresh);
     return ()=>{active=false;window.clearInterval(timer);window.removeEventListener("focus",refresh);};
-  },[labelIdsSig, labelsVersion, crmOpen]);
+  },[labelIdsSig, labelsVersion, crmOpen, rememberMailManagers]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
