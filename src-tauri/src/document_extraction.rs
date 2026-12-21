@@ -159,6 +159,11 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
 
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
+    process_for_message(db, None)
+}
+
+// A visible message uses the same durable queue and claims, ahead of the archive.
+pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>) -> Result<(), String> {
     ensure_queue_guards(db)?;
     // Recover abandoned claims after a conservative lease; never reset active claims each pass.
     db.execute("UPDATE document_jobs SET status='pending',error='Interrupted extraction' WHERE status='running' AND updated_at<=unixepoch()-1800 AND attempts<3", []).map_err(|e| e.to_string())?;
@@ -171,11 +176,12 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
                AND json_extract(f.value,'$.folder')=l.folder
              WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
+               AND (?5 IS NULL OR a.message_id=?5)
                AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.doc')
                AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END)
                AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
              ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION,message_id], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
