@@ -225,6 +225,22 @@ export default function MailPage() {
   const [recentLabels, setRecentLabels] = useState<number[]>([]);
   const [mailLabels, setMailLabels] = useState<Record<number, Label[]>>({});
   const [mailManagers, setMailManagers] = useState<Record<number, string>>({});
+  const [managerColors,setManagerColors]=useState<Record<string,string>>({});
+  useEffect(()=>{
+    let active=true;
+    void invoke<string|null>("load_setting",{key:"crm-manager-avatar-colors"}).then(raw=>{
+      if(!active||!raw)return;
+      const parsed:unknown=JSON.parse(raw);
+      if(parsed&&typeof parsed==="object"&&!Array.isArray(parsed)){
+        setManagerColors(Object.fromEntries(Object.entries(parsed).filter(([,v])=>typeof v==="string"&&/^#[0-9a-f]{6}$/i.test(v))));
+      }
+    }).catch(()=>{});
+    return()=>{active=false;};
+  },[]);
+  const saveManagerColors=useCallback(async(colors:Record<string,string>)=>{
+    await saveSettingQueued("crm-manager-avatar-colors",JSON.stringify(colors));
+    setManagerColors(colors);
+  },[saveSettingQueued]);
   const [activeLabelId, setActiveLabelId] = useState<number | null>(null);
   const [templates, setTemplates] = useState<MailTemplate[]>([]);
   const [searchNotice, setSearchNotice] = useState("");
@@ -1574,7 +1590,7 @@ export default function MailPage() {
 
               {crmOpen ? (
                 <Panel id="crm" order={2} defaultSize={100-sidebarDefaultSize} minSize={30}>
-                  <CrmWorkspace state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
+                  <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
                 </Panel>
               ) : (
                 <>
@@ -1605,6 +1621,7 @@ export default function MailPage() {
                   labels={orderedLabels}
                   mailLabels={mailLabels}
                   mailManagers={mailManagers}
+                  managerColors={managerColors}
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
