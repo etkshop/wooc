@@ -580,6 +580,7 @@ pub(super) fn label_mail_counts(
 pub(super) struct MailLabelGroup {
     pub mail_id: i64,
     pub labels: Vec<Label>,
+    pub manager_name: Option<String>,
 }
 
 fn labels_for_mails_in_db(
@@ -613,7 +614,7 @@ fn labels_for_mails_in_db(
     }
     Ok(map
         .into_iter()
-        .map(|(mail_id, labels)| MailLabelGroup { mail_id, labels })
+        .map(|(mail_id, labels)| MailLabelGroup { mail_id, labels, manager_name: None })
         .collect())
 }
 
@@ -623,7 +624,43 @@ pub(super) fn labels_for_mails(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<MailLabelGroup>, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    labels_for_mails_in_db(&db, mail_ids)
+    let mut groups: std::collections::BTreeMap<i64, MailLabelGroup> =
+        labels_for_mails_in_db(&db, mail_ids.clone())?.into_iter().map(|g| (g.mail_id, g)).collect();
+    let ids: Vec<i64> = mail_ids.into_iter().take(2000).collect();
+    let json = serde_json::to_string(&ids).map_err(err)?;
+    // Read current CRM assignments, rather than relying on an old automatic label.
+    // Exact sender/contact membership also covers newly linked contacts.
+    let mut stmt = db.prepare(
+        "WITH requested AS (SELECT value AS id FROM json_each(?1)),
+         sender_addresses AS (
+            SELECT h.id AS mail_id,lower(trim(json_extract(h.payload,'$.address'))) AS email
+            FROM requested r JOIN local_headers h ON h.id=r.id
+         ), linked AS (
+            SELECT lo.local_id AS mail_id,lo.organization_id
+            FROM requested r JOIN crm_local_organizations lo ON lo.local_id=r.id
+            UNION
+            SELECT a.mail_id,oc.organization_id FROM sender_addresses a
+            JOIN crm_contact_emails e ON e.normalized=a.email
+            JOIN contacts c ON c.id=e.contact_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL
+            JOIN organization_contacts oc ON oc.contact_id=c.id
+            UNION
+            SELECT a.mail_id,oc.organization_id FROM sender_addresses a
+            JOIN contacts c ON lower(trim(c.email))=a.email AND c.archived_at IS NULL AND c.merged_into_id IS NULL
+            JOIN organization_contacts oc ON oc.contact_id=c.id
+            WHERE a.email<>''
+         )
+         SELECT l.mail_id,MIN(m.name)
+         FROM linked l JOIN organizations o ON o.id=l.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
+         LEFT JOIN crm_managers m ON m.id=o.manager_id AND m.active=1
+         GROUP BY l.mail_id
+         HAVING COUNT(*)=1 AND COUNT(m.id)=1"
+    ).map_err(err)?;
+    let rows = stmt.query_map([json], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(err)?;
+    for row in rows {
+        let (mail_id, name) = row.map_err(err)?;
+        groups.entry(mail_id).or_insert_with(|| MailLabelGroup { mail_id, labels: Vec::new(), manager_name: None }).manager_name = Some(name);
+    }
+    Ok(groups.into_values().collect())
 }
 
 fn set_mail_labels_in_db(
