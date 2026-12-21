@@ -246,7 +246,8 @@ fn audit_legacy_links(db:&Connection)->Result<(),String>{
 }
 
 pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
-    db.execute_batch(STAGE42_QUEUE_TRIGGERS).map_err(err)?;
+    // All additive schema changes are committed with the completion marker.
+    // Avoid executing DDL on every ordinary connection to an initialized cache.
     let base_done = setting_exists(&db, "crm-region-groups-seeded-v1")
         && setting_exists(&db, "crm-regions-backfilled-v1")
         && setting_exists(&db, "crm-role-addresses-auto-v1")
@@ -256,6 +257,7 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
     }
     db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
     let result = (|| -> Result<(), String> {
+        db.execute_batch(STAGE42_QUEUE_TRIGGERS).map_err(err)?;
         seed_region_groups(&db)?;
         backfill_missing_regions(&db)?;
         if !setting_exists(&db, "crm-role-addresses-auto-v1") {
