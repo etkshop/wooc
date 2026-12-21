@@ -62,6 +62,7 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
             db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(20)", [])
                 .map_err(err)?;
         }
+        db.execute_batch(STAGE42_QUEUE_TRIGGERS).map_err(err)?;
         seed_region_groups(&db)?;
         backfill_missing_regions(&db)?;
         db.execute_batch("PRAGMA user_version=20;").map_err(err)?;
@@ -3451,6 +3452,21 @@ mod tests {
         assert!(!is_valid_ogrn("1027700132196"));
         assert_eq!(normalize_org_domain("https://www.Romashka.ru/about?x=1").as_deref(), Some("romashka.ru"));
         assert_eq!(normalize_org_domain("mail.ru").as_deref(), None);
+    }
+
+
+    #[test]
+    fn phone_is_not_inn_and_cc_is_not_an_employee() {
+        let mut db=memory();
+        let raw="From: client@client.ru\r\nTo: me@mycompany.ru\r\nCc: external@another.ru\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nООО Ромашка\r\nТел. +7 951 110 68 39\r\n";
+        let e=extract_from_raw(raw.as_bytes(),&["me@mycompany.ru".into()],&[]).unwrap();
+        assert!(e.inns.is_empty());
+        let org=entities::save_organization(&mut db,None,entities::OrganizationInput{inn:"7707083893".into(),name:Some("ООО Ромашка".into()),domains:Some(vec!["client.ru".into()]),..Default::default()}).unwrap();
+        set_setting(&db,"accounts",r#"[{"login":"me@mycompany.ru"}]"#).unwrap();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('cc-test','me@mycompany.ru',?1)",[raw.as_bytes()]).unwrap();
+        process_batch(&mut db,10,10,10).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=?1 AND c.email='client@client.ru'",[org.id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=?1 AND c.email='external@another.ru'",[org.id],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]
