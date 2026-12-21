@@ -1520,6 +1520,7 @@ pub(crate) struct ContactPanelCard {
     pub contact: Option<ContactDetail>,
     pub organizations: Vec<OrganizationDetail>,
     pub candidates: Vec<OrgRef>,
+    pub suspect_organizations: Vec<OrgRef>,
     pub review_items: Vec<serde_json::Value>,
 }
 
@@ -1532,6 +1533,15 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
         None
     };
     let mut org_ids = organizations_for_email(db, &normalized)?;
+    let mut suspect_organizations=Vec::new();
+    let mut confirmed_ids=Vec::new();
+    if let Some(ref contact)=contact {
+        for org in &contact.organizations {
+            let (active,suspect):(bool,bool)=db.query_row("SELECT archived_at IS NULL AND merged_into_id IS NULL, EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=organizations.id) FROM organizations WHERE id=?1",[org.id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+            if !active {continue;}
+            if suspect {suspect_organizations.push(org.clone());} else {confirmed_ids.push(org.id);}
+        }
+    }
     // Pending review items may reference candidate organizations that are not yet linked by domain/email.
     {
         let mut stmt = db
@@ -1547,24 +1557,21 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
         }
     }
     let mut organizations = Vec::new();
-    for org_id in &org_ids {
+    for org_id in &confirmed_ids {
         if let Ok(detail) = organization_detail(db, *org_id) {
             organizations.push(detail);
         }
     }
-    let mut candidates: Vec<OrgRef> = organizations
-        .iter()
-        .map(|o| OrgRef {
-            id: o.id,
-            inn: o.inn.clone(),
-            name: o.name.clone(),
-        })
-        .collect();
+    let mut candidates: Vec<OrgRef> = Vec::new();
+    for id in org_ids {
+        let candidate=db.query_row("SELECT id,inn,coalesce(name,short_name) FROM organizations o WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id)",[id],|r|Ok(OrgRef{id:r.get(0)?,inn:r.get(1)?,name:r.get(2)?})).optional().map_err(err)?;
+        if let Some(candidate)=candidate {candidates.push(candidate);}
+    }
     // Also expose organizations matching the corporate domain as candidates even when ambiguous,
     // without linking anything automatically.
     if let Some(domain) = normalized.split_once('@').map(|(_, d)| d.to_string()).filter(|d| !crate::crm::is_public_domain(d)) {
         let mut stmt = db
-            .prepare("SELECT DISTINCT o.id,o.inn,coalesce(o.name,o.short_name) FROM organizations o WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) AND (EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.domain=?1) OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND substr(e.normalized,instr(e.normalized,'@')+1)=?1)) ORDER BY o.id LIMIT 20")
+            .prepare("SELECT DISTINCT o.id,o.inn,coalesce(o.name,o.short_name) FROM organizations o WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) AND (EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.domain=?1) OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND substr(e.normalized,instr(e.normalized,'@')+1)=?1)) ORDER BY o.id LIMIT 20")
             .map_err(err)?;
         let rows = stmt
             .query_map([domain], |r| Ok(OrgRef { id: r.get(0)?, inn: r.get(1)?, name: r.get(2)? }))
@@ -1589,6 +1596,7 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
         contact,
         organizations,
         candidates,
+        suspect_organizations,
         review_items,
     })
 }
@@ -2298,7 +2306,7 @@ mod tests {
         }).unwrap();
         let card = contact_card(&db, "IVAN@client.ru").unwrap();
         assert_eq!(card.contact.as_ref().map(|c| c.id), Some(contact.id));
-        assert_eq!(card.organizations.len(), 2, "both organizations sharing the domain are exposed as candidates");
+        assert_eq!(card.organizations.len(), 1, "only the actual contact relationship is shown as confirmed");
         assert_eq!(card.candidates.len(), 2);
         assert!(card.candidates.iter().any(|c| c.id == org1.id));
         assert!(card.candidates.iter().any(|c| c.id == org2.id));
