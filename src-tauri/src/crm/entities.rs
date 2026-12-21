@@ -193,6 +193,8 @@ pub(crate) struct OrgSummary {
     pub manager_name: Option<String>,
     pub contacts_count: i64,
     pub messages_count: i64,
+    pub last_mail_at: Option<i64>,
+    pub notes_count: i64,
     pub updated_at: i64,
     pub archived_at: Option<i64>,
 }
@@ -233,6 +235,7 @@ pub(crate) struct OrgListFilter {
     pub limit: Option<u32>,
     pub archived: Option<bool>,
     pub manager_group: Option<String>,
+    pub incomplete: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -518,7 +521,9 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
     };
     let archived = if filter.archived.unwrap_or(false) { 1 } else { 0 };
     let manager_group = filter.manager_group.as_deref().unwrap_or("").trim().to_lowercase();
+    let incomplete=filter.incomplete.unwrap_or(false);
     let where_sql = "o.merged_into_id IS NULL AND (o.archived_at IS NOT NULL)=?1
+        AND (NOT ?6 OR coalesce(nullif(trim(o.short_name),''),nullif(trim(o.name),'')) IS NULL OR nullif(trim(o.region),'') IS NULL OR o.manager_id IS NULL)
         AND (?5='' OR (?5='none' AND o.manager_id IS NULL)
           OR EXISTS(SELECT 1 FROM crm_managers m WHERE m.id=o.manager_id AND barabachka_lower(trim(m.name))=?5))
         AND (?2='' OR instr(barabachka_lower(coalesce(o.name,'')),?2)>0
@@ -533,7 +538,7 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
     let total: i64 = db
         .query_row(
             &format!("SELECT count(*) FROM organizations o WHERE {where_sql}"),
-            params![archived, query, digits, phone, manager_group],
+            params![archived, query, digits, phone, manager_group,incomplete],
             |r| r.get(0),
         )
         .map_err(err)?;
@@ -542,6 +547,7 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
         "created" => "o.created_at DESC,o.id DESC",
         "inn" => "o.inn ASC,o.id ASC",
         "city" => "barabachka_lower(coalesce(o.city,'')) ASC,barabachka_lower(coalesce(o.name,'')) ASC",
+        "activity" => "(last_mail_at IS NULL),last_mail_at DESC,o.id DESC",
         "messages" => "messages_count DESC,o.id DESC",
         "contacts" => "contacts_count DESC,o.id DESC",
         "region" => "(nullif(trim(o.region),'') IS NULL),barabachka_lower(coalesce(o.region,'')),barabachka_lower(coalesce(o.city,'')),o.id ASC",
@@ -560,14 +566,22 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
                     JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
                     WHERE om.organization_id=o.id
                 ) linked JOIN local_headers lh ON lh.id=linked.id) AS messages_count,
+                (SELECT max(lh.date_utc) FROM (
+                    SELECT lo.local_id AS id FROM crm_verified_mail_links lo WHERE lo.organization_id=o.id
+                    UNION
+                    SELECT l.id FROM crm_verified_message_links om JOIN mail_locations ml ON ml.message_id=om.message_id
+                    JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
+                    WHERE om.organization_id=o.id
+                ) linked JOIN local_headers lh ON lh.id=linked.id) AS last_mail_at,
+                (SELECT count(*) FROM crm_notes n WHERE n.entity_type='organization' AND n.entity_id=o.id) AS notes_count,
                 o.updated_at,o.archived_at
          FROM organizations o
          WHERE {where_sql}
-         ORDER BY {order} LIMIT ?6 OFFSET ?7"
+         ORDER BY {order} LIMIT ?7 OFFSET ?8"
     );
     let mut stmt = db.prepare(&sql).map_err(err)?;
     let rows = stmt
-        .query_map(params![archived, query, digits, phone, manager_group, limit, offset], |r| {
+        .query_map(params![archived, query, digits, phone, manager_group,incomplete, limit, offset], |r| {
             Ok(OrgSummary {
                 id: r.get(0)?,
                 inn: r.get(1)?,
@@ -580,8 +594,10 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
                 manager_name: r.get(8)?,
                 contacts_count: r.get(9)?,
                 messages_count: r.get(10)?,
-                updated_at: r.get(11)?,
-                archived_at: r.get(12)?,
+                last_mail_at: r.get(11)?,
+                notes_count: r.get(12)?,
+                updated_at: r.get(13)?,
+                archived_at: r.get(14)?,
             })
         })
         .map_err(err)?;
@@ -2327,6 +2343,11 @@ mod tests {
         db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'manual')",params![m1,org_id]).unwrap();
         let summary=org_list(&db,&OrgListFilter{sort:Some("messages".into()),..Default::default()}).unwrap();
         assert_eq!(summary.items[0].messages_count,3);
+        assert_eq!(summary.items[0].last_mail_at,Some(300));
+        assert_eq!(summary.items[0].notes_count,0);
+        db.execute("INSERT INTO crm_notes(entity_type,entity_id,body) VALUES('organization',?1,'Test note')",[org_id]).unwrap();
+        let with_note=org_list(&db,&OrgListFilter{sort:Some("activity".into()),..Default::default()}).unwrap();
+        assert_eq!(with_note.items[0].notes_count,1);
         assert_eq!(summary.items[0].contacts_count,2);
         // Quarantined mail links must not inflate the visible organization count.
         db.execute("INSERT INTO crm_mail_org_quarantine(local_id,organization_id) VALUES(?1,?2)",params![m2,org_id]).unwrap();
