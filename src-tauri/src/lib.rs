@@ -2109,6 +2109,14 @@ fn cache_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("mail-cache.sqlite3"))
 }
+// The interactive read path needs neither CRM migrations nor a writer lock.
+fn open_mail_read_cache(path: &std::path::Path) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_millis(750)).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5))
@@ -2811,7 +2819,7 @@ fn hydrate_mail_at(
     uid: u32,
 ) -> Result<HydratedMail, String> {
     use rusqlite::OptionalExtension;
-    let mut db = open_cache(path)?;
+    let mut db = open_mail_read_cache(path)?;
     let raw: Option<String> = db
         .query_row(
             "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
@@ -2826,7 +2834,9 @@ fn hydrate_mail_at(
     let body_cached = body.is_some();
     let (text, html, segments) = match body {
         Some(body) => {
-            let segments = segments_for_body(&db, account, folder, validity, uid, &body.text)?;
+            // Missing or stale segments must not turn a read into a write transaction.
+            let segments = cached_segments(&db, account, folder, validity, uid)
+                .ok().flatten().unwrap_or_else(|| split_mail_text(&body.text));
             (body.text, body.html, segments)
         }
         None => (String::new(), None, Vec::new()),
@@ -2859,7 +2869,10 @@ fn hydrate_mail(
     let path = cache_path(&app_handle)?;
     let account = serde_json::json!([host, port, login]).to_string();
     let _priority = mail_sync::foreground();
-    hydrate_mail_at(&path, &account, &folder, validity, uid)
+    let started = std::time::Instant::now();
+    let result = hydrate_mail_at(&path, &account, &folder, validity, uid);
+    log::debug!("mail_open local_read_ms={} cached={} ok={}",started.elapsed().as_millis(),result.as_ref().map(|m|m.body_cached).unwrap_or(false),result.is_ok());
+    result
 }
 
 #[tauri::command]
@@ -6149,7 +6162,7 @@ mod hydration_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(stored, 1);
+        assert_eq!(stored, 0, "hydration must not write segments");
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
