@@ -1950,7 +1950,7 @@ fn process_extraction_in_tx(
         .or_else(|| address_hint.and_then(region_from_address));
     let city_hint = extraction.cities.first().map(String::as_str);
     let website_hint = extraction.websites.first().map(String::as_str);
-    let domain_hint = primary_domain.as_deref().filter(|d| extraction.domains.iter().any(|v| v == d));
+    let domain_hint = primary_domain.as_deref().filter(|d| extraction.domains.iter().any(|v| v.as_str() == *d));
     let phone_hint = first_phone.map(|p| p.raw.as_str());
 
     let mut unresolved_org_review = false;
