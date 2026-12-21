@@ -17,7 +17,7 @@ type Manager={id:number;name:string;email:string|null;phone:string|null;note:str
 type OrganizationDetail={id:number;inn:string;kpp:string|null;ogrn:string|null;name:string|null;shortName:string|null;legalAddress:string|null;actualAddress:string|null;region:string|null;city:string|null;federalDistrict:string|null;website:string|null;serviceRegion:string|null;notes:string|null;manager:Manager|null;phones:CrmPhone[];emails:string[];domains:string[];branches:{id:number;kpp:string|null;name:string|null;address:string|null;region:string|null;city:string|null}[];contacts:{id:number;email:string;name:string|null;position:string|null}[];noteItems:NoteDto[]};
 type ContactDetail={id:number;email:string;name:string|null;firstName:string|null;lastName:string|null;middleName:string|null;position:string|null;department:string|null;notes:string|null;emails:{email:string;isPrimary:boolean}[];phones:CrmPhone[];organizations:OrgRef[];noteItems:NoteDto[]};
 type ReviewItem={id:number;kind:string;email?:string|null;inn?:string|null;kpp?:string|null;organizationId?:number|null;contactId?:number|null;confidence?:number;payload?:Record<string,unknown>};
-type ContactPanelCard={address:string;contact:ContactDetail|null;organizations:OrganizationDetail[];candidates:OrgRef[];reviewItems:ReviewItem[]};
+type ContactPanelCard={address:string;contact:ContactDetail|null;organizations:OrganizationDetail[];candidates:OrgRef[];suspectOrganizations:OrgRef[];reviewItems:ReviewItem[]};
 type OrgList={items:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[]};
 
 const cleanLines=(s:string)=>s.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
@@ -294,6 +294,11 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     try{await invoke("crm_link_contact_organization",{contactId:cid,organizationId:orgId});setLinkQuery("");setLinkResults([]);reloadCard();dialogs.notify("Организация привязана","success");}
     catch(e){dialogs.notify(String(e),"error");}
   }
+  async function unlinkEmployee(contactId:number,organizationId:number,name:string){
+    if(!await dialogs.confirm({title:"Отвязать контакт?",message:`Контакт «${name}» останется в CRM, но больше не будет автоматически привязываться к этой организации. Переписка не удаляется.`,confirmLabel:"Отвязать"}))return;
+    try{await invoke("crm_unlink_contact_organization",{contactId,organizationId});reloadCard();dialogs.notify("Связь удалена","success");}
+    catch(e){dialogs.notify(String(e),"error");}
+  }
   async function saveContact(){
     if(!card?.contact)return;
     try{
@@ -359,6 +364,12 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
         {tab==="org"&&<div className="space-y-3 p-3 text-xs">
           {!address&&<p className="text-[var(--muted)]">Выберите письмо с внешним участником.</p>}
           {address&&<NotePreview key={address} title="Заметки о контакте" notes={[card?.contact?.notes??"",...(card?.contact?.noteItems??[]).map(n=>n.body)]} legacyKey={`contact-details:${address}`} onOpen={()=>setTab("notes")}/>}
+          {address&&card?.suspectOrganizations?.map(o=><div key={o.id} role="status" className="space-y-2 rounded border border-[var(--border)] p-3">
+            <div className="font-medium text-[var(--warning)]">Сомнительная связь с организацией</div>
+            <div>{o.name||`ИНН ${o.inn}`}</div>
+            <p className="text-[var(--muted)]">ИНН {o.inn} совпадает с автоматически извлечённым телефоном. Автопривязка отключена до проверки реквизитов.</p>
+            <div className="flex flex-wrap gap-2">{onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}>Проверить организацию</button>}{card.contact&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>void unlinkEmployee(card.contact!.id,o.id,card.contact!.name||card.contact!.email)}>Отвязать контакт</button>}</div>
+          </div>)}
           {address&&card?.organizations.map(o=><div key={o.id} className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3">
             <div className="flex items-start gap-1">
               <div className="min-w-0 flex-1"><div className="text-sm font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</div>{o.manager&&<div className="text-[11px] text-[var(--muted)]">Ответственный: {o.manager.name}</div>}<div className="text-[11px] text-[var(--muted)]">{[...new Set([o.region,o.city].filter(Boolean))].join(" · ")}</div></div>
@@ -373,7 +384,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
             </div>
             {o.phones.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Телефоны</h4>{o.phones.map(p=><div key={p.id} className="flex items-center gap-1"><span>{p.phone}</span><CopyButton value={p.phone} label="телефон"/></div>)}</div>}
             {o.emails.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Email</h4>{o.emails.map(e=><div key={e} className="flex items-center gap-1"><span className="min-w-0 flex-1 break-all">{e}</span><CopyButton value={e} label="email"/></div>)}</div>}
-            {o.contacts.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Сотрудники</h4>{o.contacts.map(c=><div key={c.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate">{c.name||c.email}{c.position?` · ${c.position}`:""}</span><CopyButton value={c.email} label="email"/></div>)}</div>}
+            {o.contacts.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Сотрудники</h4>{o.contacts.map(c=><div key={c.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate">{c.name||c.email}{c.position?` · ${c.position}`:""}</span><CopyButton value={c.email} label="email"/><button type="button" className="shrink-0 rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--error)]" title="Отвязать контакт от организации" aria-label={`Отвязать ${c.name||c.email}`} onClick={()=>void unlinkEmployee(c.id,o.id,c.name||c.email)}><X size={12}/></button></div>)}</div>}
             {o.branches.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Филиалы</h4>{o.branches.map(b=><div key={b.id} className="text-[var(--muted)]">{[b.kpp&&`КПП ${b.kpp}`,b.name,b.address,b.city].filter(Boolean).join(" · ")}</div>)}</div>}
             {(()=>{const legacy=organizations.find(x=>x.inn===o.inn);return legacy&&legacy.invoices.length>0?<div><h4 className="mt-2 text-[11px] font-medium text-[var(--text-secondary)]">Выставленные счета</h4>{legacy.invoices.map((i,n)=><button type="button" key={n} className="block w-full border-t border-[var(--border)] py-2 text-left hover:bg-[var(--hover)]" onClick={async()=>{setInvoiceError("");try{const entry=await invoke<Entry|null>("crm_invoice_mail",{inn:o.inn,number:i.number,accounts});if(entry)onSelect(convert(entry.header,entry.login));else setInvoiceError("Исходное письмо не найдено");}catch(e){setInvoiceError(String(e));}}}>{i.number} · {i.date}<div>{(i.total/100).toLocaleString("ru-RU")} ₽</div></button>)}</div>:null;})()}
             {invoiceError&&<p role="status" className="text-[var(--error)]">{invoiceError}</p>}
