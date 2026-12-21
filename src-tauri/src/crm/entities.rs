@@ -528,8 +528,8 @@ pub(crate) fn org_list(db: &Connection, filter: &OrgListFilter) -> Result<OrgLis
           OR EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND instr(d.domain,?2)>0)
           OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND instr(e.normalized,?2)>0)
           OR EXISTS(SELECT 1 FROM crm_organization_phones p WHERE p.organization_id=o.id AND (?4<>'' AND instr(p.normalized,?4)>0))
-          OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,?2)>0)
-          OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_phones cp ON cp.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND (?4<>'' AND instr(cp.normalized,?4)>0)))";
+          OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,?2)>0)
+          OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN crm_contact_phones cp ON cp.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND (?4<>'' AND instr(cp.normalized,?4)>0)))";
     let total: i64 = db
         .query_row(
             &format!("SELECT count(*) FROM organizations o WHERE {where_sql}"),
@@ -607,7 +607,7 @@ pub(crate) fn contact_list(db: &Connection, filter: &ContactListFilter) -> Resul
     let archived = if filter.archived.unwrap_or(false) { 1 } else { 0 };
     let org_filter = filter.organization_id.unwrap_or(0);
     let where_sql = "c.merged_into_id IS NULL AND (c.archived_at IS NOT NULL)=?1
-        AND (?5=0 OR EXISTS(SELECT 1 FROM organization_contacts oc WHERE oc.contact_id=c.id AND oc.organization_id=?5))
+        AND (?5=0 OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc WHERE oc.contact_id=c.id AND oc.organization_id=?5))
         AND (?2='' OR instr(barabachka_lower(coalesce(c.last_name,'')),?2)>0
           OR instr(barabachka_lower(coalesce(c.first_name,'')),?2)>0
           OR instr(barabachka_lower(coalesce(c.middle_name,'')),?2)>0
@@ -616,7 +616,7 @@ pub(crate) fn contact_list(db: &Connection, filter: &ContactListFilter) -> Resul
           OR instr(lower(trim(c.email)),?2)>0
           OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND instr(ce.normalized,?2)>0)
           OR EXISTS(SELECT 1 FROM crm_contact_phones cp WHERE cp.contact_id=c.id AND (?4<>'' AND instr(cp.normalized,?4)>0))
-          OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND (instr(barabachka_lower(coalesce(o.name,'')),?2)>0 OR (?3<>'' AND instr(o.inn,?3)>0))))";
+          OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND (instr(barabachka_lower(coalesce(o.name,'')),?2)>0 OR (?3<>'' AND instr(o.inn,?3)>0))))";
     let total: i64 = db
         .query_row(
             &format!("SELECT count(*) FROM contacts c WHERE {where_sql}"),
@@ -635,7 +635,7 @@ pub(crate) fn contact_list(db: &Connection, filter: &ContactListFilter) -> Resul
     let offset = filter.offset.unwrap_or(0) as i64;
     let sql = format!(
         "SELECT c.id,c.email,c.name,c.first_name,c.last_name,c.middle_name,c.position,c.phone,
-                (SELECT o.name FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id ORDER BY (o.name IS NULL),o.id LIMIT 1),
+                (SELECT o.name FROM crm_verified_contact_links oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id ORDER BY (o.name IS NULL),o.id LIMIT 1),
                 c.last_interaction_at,c.updated_at
          FROM contacts c WHERE {where_sql} ORDER BY {order} LIMIT ?6 OFFSET ?7"
     );
@@ -1471,6 +1471,19 @@ pub(crate) fn link_contact_organization(db: &Connection, contact_id: i64, organi
 pub(crate) fn unlink_contact_organization(db: &Connection, contact_id: i64, organization_id: i64) -> Result<(), String> {
     let tx=db.unchecked_transaction().map_err(err)?;
     tx.execute("INSERT OR IGNORE INTO crm_contact_org_exclusions(contact_id,organization_id) VALUES(?1,?2)",params![contact_id,organization_id]).map_err(err)?;
+    // Unlinking a contact also stops automatically inherited correspondence
+    // assignments. Explicitly assigned individual messages remain untouched.
+    tx.execute("INSERT OR IGNORE INTO crm_mail_org_quarantine(local_id,organization_id)
+        SELECT lo.local_id,lo.organization_id FROM crm_local_organizations lo JOIN local_headers h ON h.id=lo.local_id
+        WHERE lo.organization_id=?2 AND lo.source<>'manual' AND
+        lower(trim(json_extract(h.payload,'$.address'))) IN (
+           SELECT lower(trim(email)) FROM contacts WHERE id=?1
+           UNION SELECT normalized FROM crm_contact_emails WHERE contact_id=?1)",params![contact_id,organization_id]).map_err(err)?;
+    tx.execute("INSERT OR IGNORE INTO crm_message_org_quarantine(message_id,organization_id)
+        SELECT ml.message_id,q.organization_id FROM crm_mail_org_quarantine q JOIN local_mail l ON l.id=q.local_id
+        JOIN mail_locations ml USING(account,folder,validity,uid)
+        WHERE q.organization_id=?1 AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo JOIN local_mail ll ON ll.id=lo.local_id JOIN mail_locations m2 ON m2.account=ll.account AND m2.folder=ll.folder AND m2.validity=ll.validity AND m2.uid=ll.uid WHERE m2.message_id=ml.message_id AND lo.organization_id=q.organization_id)",[organization_id]).map_err(err)?;
+    tx.execute("INSERT OR IGNORE INTO crm_assignment_pending(local_mail_id) SELECT local_id FROM crm_mail_org_quarantine WHERE organization_id=?1",[organization_id]).map_err(err)?;
     tx.execute("DELETE FROM organization_contacts WHERE organization_id=?1 AND contact_id=?2",params![organization_id,contact_id]).map_err(err)?;
     tx.execute("DELETE FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2",params![contact_id,organization_id]).map_err(err)?;
     tx.commit().map_err(err)
@@ -1503,11 +1516,10 @@ pub(crate) fn organizations_for_email(db: &Connection, address: &str) -> Result<
              WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)
                AND (
-                 EXISTS(SELECT 1 FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=c.id AND e.normalized=?1)))
+                 EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=c.id AND e.normalized=?1)))
                  OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND e.normalized=?1)
-                 OR (?2<>'' AND NOT ?3 AND (EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.domain=?2)
-                    OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND substr(e.normalized,instr(e.normalized,'@')+1)=?2)
-                    OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND substr(ce.normalized,instr(ce.normalized,'@')+1)=?2)))
+                 OR (?2<>'' AND NOT ?3 AND (EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.source IN ('manual','dadata') AND d.domain=?2)
+                    OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND e.source IN ('manual','dadata') AND substr(e.normalized,instr(e.normalized,'@')+1)=?2)))
                )
              ORDER BY o.id",
         )
