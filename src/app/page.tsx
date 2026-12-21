@@ -492,7 +492,7 @@ export default function MailPage() {
   const contactFocus=contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
   const workspaceFocus=contactFocus||readingFocus;
   const contactTargetWidth=Math.min(contactWidth,Math.floor((containerWidth-64)*0.55));
-  const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout);
+  const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout,crmOpen);
   const applyWorkspaceSettings=useCallback(async(next:{width:number;pinned:boolean})=>{
     setContactWidth(next.width);setContactPinned(next.pinned);
     let ok=true;
@@ -1601,6 +1601,38 @@ export default function MailPage() {
     );
   }
 
+  const navigation = (
+    <Sidebar
+      activeFolder={folder}
+      onDropEmail={handleMove}
+      onFolderChange={next=>{setCrmOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
+      onSettings={() => setSettingsOpen(true)}
+      onCompose={handleCompose}
+      account={session?.login ?? config.login}
+      connected={connected}
+      unreadCount={unreadCount} folderCounts={folderCounts}
+      remoteFolders={remoteFolders}
+      accounts={savedAccounts.map(a=>a.login)}
+      collapsed={crmOpen||workspaceFocus||collapsed}
+      onExpandWorkspace={()=>{if(crmOpen){setCrmOpen(false);setReadingFocus(false);toggleContact(false);return;}setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
+      onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
+      labels={orderedLabels}
+      activeLabelId={activeLabelId}
+      onLabelSelect={selectLabel}
+      onCreateLabel={createLabel}
+      onUpdateLabel={updateLabel}
+      onCreateFolder={createFolder}
+      onRenameFolder={renameFolder}
+      mailStatus={mailStatus}
+      onOpenJournal={()=>setJournalOpen(true)}
+      onOpenDiagnostics={()=>{setSettingsTab("diagnostics");setSettingsOpen(true);}}
+      crmOpen={crmOpen}
+      onOpenCrm={openCrm}
+      urgentCount={urgentCount}
+      urgentLabel={urgentLabel}
+    />
+  );
+
   return (
     <main className="h-screen w-screen overflow-hidden bg-[var(--background)]">
       {/* Минимальная рабочая ширина 800px */}
@@ -1609,7 +1641,16 @@ export default function MailPage() {
           ref={containerRef}
           className="h-full w-full min-w-[800px]"
         >
-          {connected ? (
+          {connected ? crmOpen ? (
+            <div className="flex h-full w-full min-w-0">
+              <div className="w-11 shrink-0 border-r border-[var(--border)]">
+                {navigation}
+              </div>
+              <div className="h-full min-w-0 flex-1 overflow-hidden">
+                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
+              </div>
+            </div>
+          ) : (
             <PanelGroup
               direction="horizontal"
               ref={groupRef}
@@ -1628,35 +1669,7 @@ export default function MailPage() {
                 onExpand={()=>setCollapsed(false)}
                 maxSize={sidebarMaxSize}
               >
-                <Sidebar
-                  activeFolder={folder}
-                  onDropEmail={handleMove}
-                  onFolderChange={next=>{setCrmOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
-                  onSettings={() => setSettingsOpen(true)}
-                  onCompose={handleCompose}
-                  account={session?.login ?? config.login}
-                  connected={connected}
-                  unreadCount={unreadCount} folderCounts={folderCounts}
-                  remoteFolders={remoteFolders}
-                  accounts={savedAccounts.map(a=>a.login)}
-                  collapsed={workspaceFocus||collapsed}
-                  onExpandWorkspace={()=>{setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
-                  onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
-                  labels={orderedLabels}
-                  activeLabelId={activeLabelId}
-                  onLabelSelect={selectLabel}
-                  onCreateLabel={createLabel}
-                  onUpdateLabel={updateLabel}
-                  onCreateFolder={createFolder}
-                  onRenameFolder={renameFolder}
-                  mailStatus={mailStatus}
-                  onOpenJournal={()=>setJournalOpen(true)}
-                  onOpenDiagnostics={()=>{setSettingsTab("diagnostics");setSettingsOpen(true);}}
-                  crmOpen={crmOpen}
-                  onOpenCrm={openCrm}
-                  urgentCount={urgentCount}
-                  urgentLabel={urgentLabel}
-                />
+                {navigation}
               </Panel>
 
               <PanelResizeHandle
@@ -1665,12 +1678,6 @@ export default function MailPage() {
                 aria-label="Изменить ширину боковой панели"
               />
 
-              {crmOpen ? (
-                <Panel id="crm" order={2} defaultSize={100-sidebarDefaultSize} minSize={30}>
-                  <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
-                </Panel>
-              ) : (
-                <>
               {/* Центральная панель */}
               <Panel
                 id="email-list"
@@ -1780,8 +1787,6 @@ export default function MailPage() {
                 </div>}
                 </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
               </Panel>
-                </>
-              )}
             </PanelGroup>
           ) : (
             <div className="flex h-full items-center justify-center">
