@@ -131,7 +131,7 @@ mod persistence_tests {
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE mail_messages(id TEXT PRIMARY KEY, raw BLOB NOT NULL);
-             CREATE TABLE mail_locations(message_id TEXT NOT NULL, account TEXT NOT NULL, folder TEXT NOT NULL);
+             CREATE TABLE mail_locations(message_id TEXT NOT NULL, account TEXT NOT NULL, folder TEXT NOT NULL, validity INTEGER NOT NULL DEFAULT 1, uid INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE processing_jobs(message_id TEXT NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(message_id,kind,version));
              CREATE TABLE local_mail(account TEXT,folder TEXT,validity INTEGER,uid INTEGER,date_utc INTEGER);
@@ -141,7 +141,7 @@ mod persistence_tests {
         ).unwrap();
         db.execute("INSERT INTO mail_messages VALUES('m1',?1)", [b"Content-Type: text/plain\r\n\r\nCustomer INN 7707083893\r\nOur INN 500100732259\r\n".as_slice()]).unwrap();
         db.execute_batch(
-            "INSERT INTO mail_locations VALUES('m1','account','INBOX');
+            "INSERT INTO mail_locations(message_id,account,folder) VALUES('m1','account','INBOX');
              INSERT INTO processing_jobs VALUES('m1','mime',1,'completed',1,NULL);
              INSERT INTO processing_jobs VALUES('m1','inn-identification',1,'pending',0,NULL);
              INSERT INTO organizations(id,inn) VALUES(1,'500100732259');
