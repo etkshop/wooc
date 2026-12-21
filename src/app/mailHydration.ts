@@ -17,12 +17,11 @@ export type HydrationLoadResult = {
   key: string;
 };
 
-/** Stable identity of a message location plus its content revision. */
+/** IMAP content is immutable for a UID within UIDVALIDITY. Flag/header revisions do not change it. */
 export function mailCacheKey(email: Pick<Email, "id" | "revision" | "account" | "remote">): string {
   const remote = email.remote;
   return [
     email.id,
-    email.revision ?? 0,
     email.account ?? "",
     remote?.folder ?? "",
     remote?.validity ?? 0,
@@ -82,13 +81,15 @@ export function applyMailHydration(email: Email, data: HydratedMail): Email {
       bodyPending: false,
     };
   }
+  // A partial metadata response must never hide an already loaded message.
   const attachment = data.attachments.length > 0;
   const attachmentError = Boolean(data.attachment_error);
+  const pending = email.bodyPending !== false;
   if (
     email.attachments === data.attachments &&
     email.attachment === attachment &&
     email.attachmentError === attachmentError &&
-    email.bodyPending === true
+    email.bodyPending === pending
   ) {
     return email;
   }
@@ -97,7 +98,7 @@ export function applyMailHydration(email: Email, data: HydratedMail): Email {
     attachments: data.attachments,
     attachment,
     attachmentError,
-    bodyPending: true,
+    bodyPending: pending,
   };
 }
 
@@ -115,7 +116,7 @@ type QueuedTask = () => void;
 /**
  * Bounded LRU cache with in-flight deduplication, concurrency limiting,
  * stale-response rejection and protected visible messages. A changed
- * revision/location gets a new key; old entries for the same id are dropped.
+ * location gets a new key; old entries for the same id are dropped.
  */
 export class MailHydrationCache {
   readonly maxEntries: number;
