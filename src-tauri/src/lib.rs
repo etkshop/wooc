@@ -6191,6 +6191,25 @@ mod hydration_tests {
         let _=std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn cached_mail_opens_while_background_writer_holds_transaction() {
+        let path=temp_path("hydrate-active-writer");
+        let account="local-test";
+        save_body(&path,account,"INBOX",1,7,&MailBody{text:"Already cached".into(),html:None}).unwrap();
+        let writer=open_cache(&path).unwrap();
+        writer.execute("DELETE FROM mail_body_segments",[]).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        writer.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('test-active-writer','1')",[]).unwrap();
+        let mail=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
+        assert!(mail.body_cached);
+        assert_eq!(mail.text,"Already cached");
+        assert!(!mail.segments.is_empty());
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        let _=std::fs::remove_file(&path);
+    }
+
     #[test]
     fn hydrate_mail_returns_partial_metadata_without_cached_body() {
         let path = temp_path("hydrate-partial");
