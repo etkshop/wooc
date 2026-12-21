@@ -60,8 +60,11 @@ fn local_sent_messages(
     operation_id: Option<String>,
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let db = open_mail_read_cache(&cache_path(&app_handle)?)?;
+    local_sent_messages_at(&db,operation_id)
+}
+fn local_sent_messages_at(db:&Connection,operation_id:Option<String>)->Result<Vec<serde_json::Value>,String>{
     use mailparse::MailHeaderMap;
-    let db = open_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations o WHERE (?1 IS NULL OR o.operation_id=?1) AND status IN ('accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([operation_id], |r| {
@@ -98,6 +101,17 @@ fn local_sent_messages(
     Ok(result)
 }
 
+#[derive(serde::Serialize)]
+struct OutgoingStatus {
+    status:String,
+    error:Option<String>,
+}
+#[tauri::command(async)]
+fn outgoing_operation_status(operation_id:String,app_handle:tauri::AppHandle)->Result<OutgoingStatus,String>{
+    let db=open_mail_read_cache(&cache_path(&app_handle)?)?;
+    db.query_row("SELECT status,error FROM outgoing_operations WHERE operation_id=?1",[operation_id],|r|Ok(OutgoingStatus{status:r.get(0)?,error:r.get(1)?})).map_err(|e|e.to_string())
+}
+
 #[tauri::command(async)]
 fn list_outgoing_operations(
     app_handle: tauri::AppHandle,
@@ -121,15 +135,9 @@ fn list_outgoing_operations(
         use mailparse::MailHeaderMap;
         let (operation_id, account_key, status, created_at, error, raw) =
             row.map_err(|e| e.to_string())?;
-        let parsed = mailparse::parse_mail(&raw).ok();
-        let subject = parsed
-            .as_ref()
-            .and_then(|m| m.headers.get_first_value("Subject"))
-            .unwrap_or_default();
-        let recipient = parsed
-            .as_ref()
-            .and_then(|m| m.headers.get_first_value("To"))
-            .unwrap_or_default();
+        let parsed = mailparse::parse_headers(&raw).ok();
+        let subject = parsed.as_ref().and_then(|(headers,_)| headers.get_first_value("Subject")).unwrap_or_default();
+        let recipient = parsed.as_ref().and_then(|(headers,_)| headers.get_first_value("To")).unwrap_or_default();
         result.push(OutgoingOperationSummary {
             operation_id,
             account_key,
@@ -972,6 +980,7 @@ pub fn run() {
             outgoing_draft_submission,
             local_sent_messages,
             list_outgoing_operations,
+            outgoing_operation_status,
             save_outgoing_draft,
             list_outgoing_drafts,
             discard_outgoing_draft,
@@ -6064,6 +6073,22 @@ mod stage3_outgoing_tests {
         append_signature(&mut unchanged, "", "");
         assert_eq!(unchanged.html.as_deref(), Some("<p>Hi</p>"));
         assert_eq!(unchanged.body, "Привет");
+    }
+
+    #[test]
+    fn accepted_local_copy_is_visible_without_imap_and_survives_linking() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        let message=build_outgoing("alex@example.test",draft(Some("<p>Test body</p>"))).unwrap();
+        let key=r#"smtp:["imap.example.test",993,"alex@example.test"]"#;
+        outbox::save(&db,"send-test",key,&message,&message.formatted()).unwrap();
+        assert!(local_sent_messages_at(&db,None).unwrap().is_empty());
+        db.execute("UPDATE outgoing_operations SET status='accepted' WHERE operation_id='send-test'",[]).unwrap();
+        let copies=local_sent_messages_at(&db,None).unwrap();
+        assert_eq!(copies.len(),1);
+        assert_eq!(copies[0]["id"],"send-test");
+        assert_eq!(copies[0]["status"],"accepted");
+        db.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id='send-test'",[]).unwrap();
+        assert_eq!(local_sent_messages_at(&db,None).unwrap()[0]["status"],"synced");
     }
 
     #[test]
