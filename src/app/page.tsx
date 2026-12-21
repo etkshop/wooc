@@ -1503,6 +1503,20 @@ export default function MailPage() {
 
   const ownAddresses=useMemo(()=>accounts.map(a=>a.login),[accounts]);
   const panelAccounts=useMemo(()=>savedAccounts.map(({host,port,login})=>({host,port,login})),[savedAccounts]);
+  const prepareClientDocuments=useCallback(async(emailId:number)=>{
+    const email=emailsRef.current.find(e=>e.id===emailId);
+    if(!email?.remote)throw new Error("Письмо недоступно");
+    const owner=savedAccounts.find(a=>a.login===email.account);
+    if(!owner)throw new Error("Почтовый аккаунт недоступен");
+    const args={host:owner.host,port:owner.port,login:owner.login,...email.remote};
+    let status=await invoke<string>("prepare_client_documents",args);
+    if(status==="download_required"){
+      await downloadMailBody(email,owner,mailCacheKey(email));
+      status=await invoke<string>("prepare_client_documents",args);
+      if(status==="download_required")throw new Error("Не удалось загрузить оригинал письма. Проверьте подключение и повторите.");
+    }
+    return status;
+  },[savedAccounts,downloadMailBody]);
   const convertContactHeader=useCallback((header:unknown,login:string)=>fromHeader(header as IncomingHeader,login,0),[]);
   const closeContact=useCallback(()=>toggleContact(false),[toggleContact]);
   const openContact=useCallback(()=>toggleContact(true),[toggleContact]);
@@ -1728,7 +1742,7 @@ export default function MailPage() {
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}
                 </div>}
-                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
               </Panel>
                 </>
               )}
