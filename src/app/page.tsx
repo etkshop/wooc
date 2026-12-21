@@ -915,6 +915,7 @@ export default function MailPage() {
       email,
       ()=>invoke<HydratedMail>("hydrate_mail",{host:owner.host,port:owner.port,login:owner.login,...email.remote}),
       new Set(visibleMailIds.current),
+      true,
     ).then(result=>{
       if(result.stale)return;
       const current=emailsRef.current.find(item=>item.id===email.id);
@@ -1540,7 +1541,7 @@ export default function MailPage() {
     void task.then(cleanup,cleanup);
     return task;
   },[savedAccounts,applyHydratedMail]);
-  const visibleAnalysisKey=selectedEmail?.remote&&selectedEmail.bodyPending===false?JSON.stringify([selectedEmail.id,selectedEmail.account,selectedEmail.remote.folder,selectedEmail.remote.validity,selectedEmail.remote.uid]):"";
+  const visibleAnalysisKey=selectedEmail?.remote&&selectedEmail.bodyPending===false&&selectedEmail.body!=="Не удалось загрузить письмо. Откройте его повторно."?JSON.stringify([selectedEmail.id,selectedEmail.account,selectedEmail.remote.folder,selectedEmail.remote.validity,selectedEmail.remote.uid]):"";
   const visibleAnalysisId=selectedEmail?.id;
   useEffect(()=>{
     if(!visibleAnalysisKey||visibleAnalysisId===undefined)return;
