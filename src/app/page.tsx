@@ -118,8 +118,10 @@ export default function MailPage() {
   },[]);
   useEffect(()=>{let cancelled=false;let off:(()=>void)|undefined;void listen<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}>("mail-sync-progress",({payload})=>{if(!cancelled)setSyncProgress(old=>{const previous=old.find(x=>x.account===payload.account&&x.folder===payload.folder);return [...old.filter(x=>x.account!==payload.account||x.folder!==payload.folder),{...previous,...payload}];});}).then(fn=>{if(cancelled)fn();else off=fn;}).catch(console.error);return()=>{cancelled=true;off?.();};},[]);
   useEffect(()=>{let active=true;void invoke<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>("cached_sync_progress").then(rows=>{if(active)setSyncProgress(old=>[...old,...rows.filter(r=>!old.some(x=>x.account===r.account&&x.folder===r.folder))]);}).catch(console.error);return()=>{active=false;};},[]);
+  const outboxRequest=useRef(0);
   const loadOutbox=useCallback(async()=>{
-    try{setOutboxOperations(await invoke<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string}[]>("list_outgoing_operations"));}catch(error){console.error(error);}
+    const request=++outboxRequest.current;
+    try{const rows=await invoke<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string}[]>("list_outgoing_operations");if(request===outboxRequest.current)setOutboxOperations(rows);}catch(error){console.error(error);}
   },[]);
   const loadMoveJobs=useCallback(async()=>{
     try{setMoveJobs(await invoke<{id:number;mailId:number;phase:string;attempts:number}[]>("mail_move_recovery_status"));}catch(error){console.error(error);}
@@ -198,12 +200,12 @@ export default function MailPage() {
     try{
       const request=++sentRequest.current;
       latestSent.current.set(operationId??"*",request);
-      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string}[]>("local_sent_messages",{operationId:operationId??null});
+      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string;html?:string|null}[]>("local_sent_messages",{operationId:operationId??null});
       if(latestSent.current.get(operationId??"*")!==request)return;
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
-        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body};
+        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body,html:row.html,bodyPending:false};
       });
       const latest=new Map(latestSent.current);
       const replace=(id:string)=>operationId?id===operationId:(latest.get(id)??0)<=request;
@@ -683,7 +685,7 @@ export default function MailPage() {
     const query = debouncedSearch.trim().toLowerCase();
 
     return emails
-      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.localFolder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : (email.folder === folder || (folder==="sent"&&email.folder==="local-sent")) && (folder !== "inbox" || email.account === session?.login)))
+      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.localFolder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : (email.folder === folder || (folder==="sent"&&(email.folder==="local-sent"||!!email.outgoingId||remoteFolders.some(f=>f.account===email.account&&f.name===email.localFolder&&(f.attributes.some(a=>/sent/i.test(a))||/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(f.name)))))) && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
         if(email.remote)return pageLocations.has(email.id);
@@ -1188,7 +1190,8 @@ export default function MailPage() {
 
   const [inlineStatuses,setInlineStatuses]=useState<Record<number,string>>({});
   const [inlineTracked,setInlineTracked]=useState<Record<number,string>>({});
-  const inlineStatusFor=(id:number)=>outboxOperations.find(o=>o.operation_id===inlineTracked[id])?.status??inlineStatuses[id];
+  const inlineStatusFor=(id:number)=>outboxOperations.find(o=>o.operation_id===inlineTracked[id])?.status??inlineStatuses[id]??"";
+  const inlineOperationError=(id:number)=>outboxOperations.find(o=>o.operation_id===inlineTracked[id])?.error;
   const [inlineSignatures,setInlineSignatures]=useState<Signature[]>([]);
   const [inlineSignaturesFor,setInlineSignaturesFor]=useState("");
   useEffect(()=>{
@@ -1798,7 +1801,7 @@ export default function MailPage() {
                 />
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
-                  {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button>}</div>}
+                  {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" onClick={()=>void checkInline(selectedEmail)}>Проверить статус</button>}{inlineOperationError(selectedEmail.id)&&<p className="mt-1 text-[var(--muted)]">{inlineOperationError(selectedEmail.id)}</p>}</div>}
                   {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<InlineReply
                     draft={inlineDraft}
                     accounts={panelAccounts}
