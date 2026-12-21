@@ -62,7 +62,7 @@ fn local_sent_messages(
 ) -> Result<Vec<serde_json::Value>, String> {
     use mailparse::MailHeaderMap;
     let db = open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations o WHERE (?1 IS NULL OR o.operation_id=?1) AND NOT EXISTS(SELECT 1 FROM sent_links s JOIN headers h USING(account,folder,validity,uid) WHERE s.operation_id=o.operation_id) AND status IN ('queued','sending','uncertain','accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations o WHERE (?1 IS NULL OR o.operation_id=?1) AND status IN ('accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([operation_id], |r| {
             Ok((
@@ -86,21 +86,14 @@ fn local_sent_messages(
             continue;
         };
         let header = |name: &str| mail.headers.get_first_value(name).unwrap_or_default();
-        let body = if mail.subparts.is_empty() {
-            mail.get_body().unwrap_or_default()
-        } else {
-            mail.subparts
-                .iter()
-                .find(|p| p.ctype.mimetype == "text/plain")
-                .and_then(|p| p.get_body().ok())
-                .unwrap_or_default()
-        };
+        let body = mime_body(&mail,"text/plain").unwrap_or_default();
+        let html = mime_body(&mail,"text/html");
         let message_id = header("Message-ID");
         if message_id.is_empty() {
             continue;
         }
 
-        result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body}));
+        result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body,"html":html}));
     }
     Ok(result)
 }
@@ -341,6 +334,16 @@ async fn reconcile_sent_message(
     operation_id: String,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
+    let result=reconcile_sent_message_inner(operation_id.clone(),app_handle.clone()).await;
+    if let Err(ref error)=result {
+        if let Ok(db)=cache_path(&app_handle).and_then(|path|open_cache(&path)){
+            let _=db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,format!("IMAP: {error}")]);
+        }
+        let _=app_handle.emit("outgoing-operation-changed",&operation_id);
+    }
+    result
+}
+async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppHandle)->Result<String,String>{
     use mailparse::MailHeaderMap;
     let path = cache_path(&app_handle)?;
     let (key, raw, status): (String, Vec<u8>, String) = {
@@ -352,7 +355,7 @@ async fn reconcile_sent_message(
         )
         .map_err(|e| e.to_string())?
     };
-    if matches!(status.as_str(), "queued" | "sending" | "uncertain") {
+    if matches!(status.as_str(), "queued" | "sending" | "uncertain" | "failed") {
         return Ok(status);
     }
     if !matches!(status.as_str(), "accepted" | "synced" | "append_pending") {
@@ -439,6 +442,7 @@ async fn reconcile_sent_message(
                     db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1",params![operation_id,e.to_string()]).map_err(|e|e.to_string())?;
                     return Err(e.to_string());
                 }
+                let _=app_handle.emit("outgoing-operation-changed",&operation_id);
                 let _=session.logout().await;
                 return Ok::<_,String>(None);
             }
@@ -456,13 +460,15 @@ async fn reconcile_sent_message(
         )
         .map_err(|e| e.to_string())?;
         tx.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
-        tx.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id]).map_err(|e|e.to_string())?;
+        tx.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id]).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         local::publish(&db, &app_handle, account, &folder, v, u, "sent")?;
         let _ = app_handle.emit("outgoing-operation-changed", &operation_id);
         Ok("synced".into())
     } else {
         let db = open_cache(&path)?;
+        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if save_mode=="client" {"IMAP: копия пока не найдена; повторный APPEND заблокирован до подтверждения"} else {"IMAP: сервер пока не сохранил копию в папке отправленных; проверьте режим сохранения"}]).map_err(|e|e.to_string())?;
+        let _=app_handle.emit("outgoing-operation-changed",&operation_id);
         db.query_row(
             "SELECT status FROM outgoing_operations WHERE operation_id=?1",
             params![operation_id],
