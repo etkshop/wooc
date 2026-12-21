@@ -2249,6 +2249,13 @@ mod tests {
         db.execute("UPDATE organizations SET name=NULL,short_name=NULL WHERE id=?1",[o3.id]).unwrap();
         let by_name=org_list(&db,&OrgListFilter{sort:Some("name".into()),..Default::default()}).unwrap();
         assert_eq!(by_name.items.last().unwrap().id,o3.id);
+        let incomplete=org_list(&db,&OrgListFilter{incomplete:Some(true),..Default::default()}).unwrap();
+        assert!(incomplete.items.iter().any(|o|o.id==o3.id));
+        assert_eq!(incomplete.total,incomplete.items.len() as i64);
+        assert!(incomplete.items.iter().all(|o| {
+            (o.name.as_deref().unwrap_or("").trim().is_empty() && o.short_name.as_deref().unwrap_or("").trim().is_empty())
+                || o.region.as_deref().unwrap_or("").trim().is_empty() || o.manager_name.is_none()
+        }));
         archive_organization(&db, o3.id, true).unwrap();
         assert_eq!(org_list(&db, &OrgListFilter::default()).unwrap().total, 2);
         assert_eq!(org_list(&db, &OrgListFilter { archived: Some(true), ..Default::default() }).unwrap().total, 1);
