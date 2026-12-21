@@ -174,16 +174,19 @@ pub(super) fn resolve_clients(db:&Connection)->Result<Vec<String>,String>{
     // marker when new evidence arrives; explicit foreground requests bypass it.
     if super::mail_sync::background_yield() {return Ok(Vec::new());}
     let mut changed=Vec::new();
-    let mut stmt=db.prepare("SELECT m.id FROM mail_messages m WHERE NOT EXISTS(SELECT 1 FROM client_resolution_checked c WHERE c.message_id=m.id) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT 3").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT m.id FROM mail_messages m WHERE NOT EXISTS(SELECT 1 FROM client_resolution_checked c WHERE c.message_id=m.id AND c.checked_at>0) AND EXISTS(SELECT 1 FROM processing_jobs j WHERE j.message_id=m.id AND j.kind='mime' AND j.status='completed') AND NOT EXISTS(SELECT 1 FROM crm_verified_message_links om WHERE om.message_id=m.id) AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE l.message_id=m.id AND coalesce(json_extract(f.value,'$.mode'),'process')='process') ORDER BY m.rowid DESC LIMIT 3").map_err(|e|e.to_string())?;
     let ids=stmt.query_map([],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     drop(stmt);
     for id in ids {
         if super::mail_sync::background_yield() {break;}
         // Mark before resolving: a concurrent new extraction can safely
         // invalidate the marker even if it arrives during this attempt.
-        db.execute("INSERT OR REPLACE INTO client_resolution_checked(message_id,checked_at) VALUES(?1,unixepoch())",[&id]).map_err(|e|e.to_string())?;
+        db.execute("INSERT OR REPLACE INTO client_resolution_checked(message_id,checked_at) VALUES(?1,0)",[&id]).map_err(|e|e.to_string())?;
         match resolve_for_message(db,Some(&id)) {
-            Ok(addresses)=>changed.extend(addresses),
+            Ok(addresses)=>{
+                db.execute("UPDATE client_resolution_checked SET checked_at=unixepoch() WHERE message_id=?1 AND checked_at=0",[&id]).map_err(|e|e.to_string())?;
+                changed.extend(addresses);
+            },
             Err(error)=>{
                 db.execute("DELETE FROM client_resolution_checked WHERE message_id=?1",[&id]).map_err(|e|e.to_string())?;
                 return Err(error);
