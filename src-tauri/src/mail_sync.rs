@@ -150,11 +150,30 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(super) enum Lane {
     Action,
+    VisibleBody,
+    VisibleDocument,
     Inbox,
     Active,
     Archive,
     Maintenance,
 }
+// Foreground work has a lifetime, not a permanent pause while a mail is selected.
+// Background workers yield between jobs, never abandon a SQLite transaction.
+static FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) struct Foreground;
+pub(super) fn foreground() -> Foreground {
+    FOREGROUND.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Foreground
+}
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        FOREGROUND.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+pub(super) fn foreground_pending() -> bool {
+    FOREGROUND.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 // Reserve capacity for interactive work even when backfill is saturated.
 pub(super) async fn permit(account: &str, lane: Lane) -> Result<OwnedSemaphorePermit, String> {
     static LANES: LazyLock<Mutex<HashMap<(String, Lane), Arc<Semaphore>>>> =
