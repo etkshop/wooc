@@ -68,9 +68,49 @@ pub fn find_inns(text: &str) -> Vec<String> {
     found.into_iter().collect()
 }
 
+/// Automatic CRM attribution needs an explicit INN label, not just a
+/// checksum-valid substring of a telephone, account or product number.
+pub fn find_labeled_inns(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut found = BTreeSet::new();
+    for label in ["инн", "inn"] {
+        for (start, _) in lower.match_indices(label) {
+            if lower[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') { continue; }
+            let rest = &lower[start + label.len()..];
+            if rest.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') { continue; }
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '№' | '|' ));
+            let rest = if let Some(after) = rest.strip_prefix("/кпп") {
+                after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '|' ))
+            } else { rest };
+            let mut digits = String::new();
+            let mut chars = rest.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c.is_ascii_digit() { digits.push(c); }
+                else if matches!(c, ' ' | '\u{00a0}') && !digits.is_empty() && chars.peek().is_some_and(|n| n.is_ascii_digit()) { }
+                else {
+                    if c.is_alphanumeric() || c == '-' { digits.clear(); }
+                    break;
+                }
+                if digits.len() > 12 { break; }
+            }
+            if is_valid_inn(&digits) { found.insert(digits); }
+        }
+    }
+    found.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_label_is_required_for_automatic_attribution() {
+        assert!(is_valid_inn("9511106839"));
+        assert!(find_labeled_inns("Тел. +7 951 110 68 39; товар 7707083893").is_empty());
+        assert!(find_labeled_inns("ИНН: +7 951 110 68 39").is_empty());
+        assert_eq!(find_labeled_inns("ИНН\t7707083893\nКПП 773601001"), vec!["7707083893"]);
+        assert_eq!(find_labeled_inns("ИНН/КПП: 7707083893/773601001"), vec!["7707083893"]);
+        assert_eq!(find_labeled_inns("ИНН\n770 708 38 93"), vec!["7707083893"]);
+    }
     #[test]
     fn checks_legal_entity_and_individual_digits() {
         assert!(is_valid_inn("7707083893"));
