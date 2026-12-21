@@ -174,6 +174,50 @@ pub(super) fn foreground_pending() -> bool {
     FOREGROUND.load(std::sync::atomic::Ordering::Acquire) != 0
 }
 
+// Live arrivals wake the existing archive listener immediately. This is only
+// an in-memory priority hint: the durable headers/bodies still drive recovery.
+type RecentKey = (String, String, u32, u32);
+static RECENT_TEXT: LazyLock<Mutex<HashMap<RecentKey, std::time::Instant>>> = LazyLock::new(Default::default);
+type WakeKey = (String,String);
+static ARCHIVE_WAKE: LazyLock<Mutex<HashMap<WakeKey, std::sync::Weak<tokio::sync::Notify>>>> = LazyLock::new(Default::default);
+pub(super) fn archive_wake(account:&str,folder:&str)->Arc<tokio::sync::Notify>{
+    let mut slots=ARCHIVE_WAKE.lock().unwrap_or_else(|e|e.into_inner());
+    slots.retain(|_,slot|slot.strong_count()>0);
+    let key=(account.to_owned(),folder.to_owned());
+    if let Some(slot)=slots.get(&key).and_then(|slot|slot.upgrade()){return slot;}
+    let slot=Arc::new(tokio::sync::Notify::new());
+    slots.insert(key,Arc::downgrade(&slot));
+    slot
+}
+fn recent_text<R>(f:impl FnOnce(&mut HashMap<RecentKey,std::time::Instant>)->R)->R{
+    let mut pending=RECENT_TEXT.lock().unwrap_or_else(|e|e.into_inner());
+    // An offline/deleted message must never prevent archive work forever.
+    pending.retain(|_,at|at.elapsed()<std::time::Duration::from_secs(120));
+    f(&mut pending)
+}
+pub(super) fn note_arrival(account:&str,folder:&str,validity:u32,uid:u32){
+    recent_text(|pending|{pending.insert((account.into(),folder.into(),validity,uid),std::time::Instant::now());});
+    archive_wake(account,folder).notify_one();
+}
+pub(super) fn finish_recent_text(account:&str,folder:&str,validity:u32,uid:u32){
+    recent_text(|pending|{pending.remove(&(account.into(),folder.into(),validity,uid));});
+}
+pub(super) fn recent_for_folder(account:&str,folder:&str,validity:u32)->HashSet<u32>{
+    recent_text(|pending|pending.keys().filter(|(a,f,v,_)|a==account&&f==folder&&*v==validity).map(|(_,_,_,u)|*u).collect())
+}
+pub(super) fn recent_elsewhere(account:&str,folder:&str)->bool{
+    recent_text(|pending|{
+        pending.keys().any(|(a,_,_,_)|a==account)
+          && !pending.keys().any(|(a,f,_,_)|a==account&&f==folder)
+    })
+}
+pub(super) fn recent_pending()->bool{
+    recent_text(|pending|!pending.is_empty())
+}
+pub(super) fn background_yield()->bool{
+    foreground_pending() || recent_pending()
+}
+
 // Reserve capacity for interactive work even when backfill is saturated.
 pub(super) async fn permit(account: &str, lane: Lane) -> Result<OwnedSemaphorePermit, String> {
     static LANES: LazyLock<Mutex<HashMap<(String, Lane), Arc<Semaphore>>>> =
