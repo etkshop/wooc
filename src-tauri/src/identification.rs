@@ -239,6 +239,8 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         }else{continue;};
         let contact:Option<i64>=tx.query_row("SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL AND (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) ORDER BY c.id LIMIT 1",[&email],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
         let contact=match contact { Some(id)=>id, None=>{tx.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&email]).map_err(|e|e.to_string())?; let Some(id)=tx.query_row("SELECT id FROM contacts WHERE email=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[&email],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())? else {continue}; id} };
+        let excluded:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2)",params![contact,org],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if excluded {continue;}
         tx.execute("INSERT OR IGNORE INTO organization_contacts VALUES(?1,?2)",params![org,contact]).map_err(|e|e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO organization_messages VALUES(?1,?2)",params![org,id]).map_err(|e|e.to_string())?;
         tx.execute("INSERT OR IGNORE INTO crm_local_organizations(local_id,organization_id,source) SELECT lm.id,?1,'document' FROM local_mail lm JOIN mail_locations l USING(account,folder,validity,uid) WHERE l.message_id=?2",params![org,id]).map_err(|e|e.to_string())?;
