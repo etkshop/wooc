@@ -138,6 +138,8 @@ fn extract_pdf(bytes: &[u8]) -> Result<Extracted,String> {
 
 // Preserve historical duplicates (including referenced evidence), but prevent new ones.
 fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
+    let ready:bool=db.query_row("SELECT count(*)=3 FROM sqlite_master WHERE name IN ('document_extractions_no_duplicate','document_extractions_lookup','document_jobs')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if ready { return Ok(()); }
     db.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS document_extractions_no_duplicate
          BEFORE INSERT ON document_extractions
@@ -182,8 +184,8 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
                AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.doc')
                AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END)
                AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
-             GROUP BY d.id ORDER BY max(coalesce(lm.date_utc,0)) DESC,d.id LIMIT 2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION,message_id], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
+             GROUP BY d.id ORDER BY max(coalesce(lm.date_utc,0)) DESC,d.id LIMIT ?6").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION,message_id,if message_id.is_some(){2}else{1}], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
