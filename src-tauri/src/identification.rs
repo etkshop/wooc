@@ -182,23 +182,27 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
         if addresses.len()!=1 || addresses[0].eq_ignore_ascii_case(&account_login){continue;}
         let Some(email)=super::crm::normalize_email(&addresses[0]) else {continue};
-        let mut known=db.prepare("SELECT DISTINCT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)").map_err(|e|e.to_string())?;
+        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+        let mut known=tx.prepare("SELECT DISTINCT o.id FROM organizations o JOIN organization_contacts oc ON oc.organization_id=o.id JOIN contacts c ON c.id=oc.contact_id WHERE (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)").map_err(|e|e.to_string())?;
         let ids=known.query_map([&email],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        drop(known);
         let org=if ids.len()==1 {ids[0]} else if ids.is_empty(){
+            // Do not bind a sender from only the first of several unfinished documents.
+            let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND (lower(a.filename) LIKE '%.doc' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.xlsx') AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.status IN ('completed','failed')))",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            if pending {continue;}
             let mut hits=std::collections::BTreeSet::new();
             for (inn,_) in candidates(&raw)? {hits.insert(inn);}
-            let mut docs=db.prepare("SELECT b.text FROM document_blocks b JOIN document_extractions e ON e.id=b.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND b.kind IN ('page','paragraph') UNION ALL SELECT c.raw_text FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1").map_err(|e|e.to_string())?;
+            let mut docs=tx.prepare("SELECT b.text FROM document_blocks b JOIN document_extractions e ON e.id=b.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1 AND b.kind IN ('page','paragraph') UNION ALL SELECT c.raw_text FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id JOIN documents d ON d.id=e.document_id JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1").map_err(|e|e.to_string())?;
             let texts=docs.query_map([&id],|r|r.get::<_,Option<String>>(0)).map_err(|e|e.to_string())?;
             for t in texts {if let Some(t)=t.map_err(|e|e.to_string())? {hits.extend(find_inns(&t));}}
             let mut filtered=Vec::new();
             for inn in hits {let own:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM own_organizations x JOIN organizations o ON o.id=x.organization_id WHERE o.inn=?1)",[&inn],|r|r.get(0)).map_err(|e|e.to_string())?;if !own {filtered.push(inn);}}
             if filtered.len()!=1 {continue;}
             let inn=&filtered[0];
-            db.execute("INSERT OR IGNORE INTO organizations(inn,source) VALUES(?1,'extraction')",[inn]).map_err(|e|e.to_string())?;
-            let org=db.query_row("SELECT id FROM organizations WHERE inn=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[inn],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())?;
+            tx.execute("INSERT OR IGNORE INTO organizations(inn,source) VALUES(?1,'extraction')",[inn]).map_err(|e|e.to_string())?;
+            let org=tx.query_row("SELECT id FROM organizations WHERE inn=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[inn],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())?;
             let Some(org)=org else {continue}; org
         }else{continue;};
-        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
         let contact:Option<i64>=tx.query_row("SELECT c.id FROM contacts c WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL AND (lower(trim(c.email))=?1 OR EXISTS(SELECT 1 FROM crm_contact_emails ce WHERE ce.contact_id=c.id AND ce.normalized=?1)) ORDER BY c.id LIMIT 1",[&email],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
         let contact=match contact { Some(id)=>id, None=>{tx.execute("INSERT OR IGNORE INTO contacts(email) VALUES(?1)",[&email]).map_err(|e|e.to_string())?; let Some(id)=tx.query_row("SELECT id FROM contacts WHERE email=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[&email],|r|r.get::<_,i64>(0)).optional().map_err(|e|e.to_string())? else {continue}; id} };
         tx.execute("INSERT OR IGNORE INTO organization_contacts VALUES(?1,?2)",params![org,contact]).map_err(|e|e.to_string())?;
@@ -209,4 +213,32 @@ pub(super) fn resolve_for_message(db:&Connection, message_id: Option<&str>)->Res
         changed.push(email);
     }
     Ok(changed)
+}
+
+
+#[cfg(test)]
+#[test]
+fn selected_legacy_card_creates_crm_link_once_without_processing_archive() {
+    let mut db=super::open_cache(std::path::Path::new(":memory:")).unwrap();
+    let account="owner@example.test";
+    db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",
+        [serde_json::json!([{"account":account,"folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
+    for (id,uid) in [("older",1),("selected",2)] {
+        let raw=format!("From: client{uid}@example.test\r\nTo: owner@example.test\r\nSubject: Request\r\n\r\nPlease send a quote.");
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![id,account,raw.as_bytes()]).unwrap();
+        db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,?2,?3)",params![account,uid,id]).unwrap();
+        db.execute("INSERT INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,'INBOX',1,?2,'INBOX',1,?2)",params![account,uid]).unwrap();
+        db.execute("INSERT INTO processing_jobs(message_id,kind,version,status) VALUES(?1,'mime',1,'completed')", [id]).unwrap();
+        db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES(?1,'1','Реквизиты.doc','application/msword',?2)",params![id,super::docx_extraction::legacy_doc_fixture()]).unwrap();
+    }
+    assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
+    super::document_extraction::process_for_message(&mut db,Some("selected")).unwrap();
+    assert_eq!(resolve_for_message(&db,Some("selected")).unwrap(),vec!["client2@example.test".to_string()]);
+    assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
+    let count=|sql:&str|db.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM organizations WHERE inn='7707083893'"),1);
+    assert_eq!(count("SELECT count(*) FROM organization_contacts"),1);
+    assert_eq!(count("SELECT count(*) FROM organization_messages WHERE message_id='selected'"),1);
+    assert_eq!(count("SELECT count(*) FROM crm_local_organizations"),1);
+    assert_eq!(count("SELECT count(*) FROM document_extractions"),1);
 }
