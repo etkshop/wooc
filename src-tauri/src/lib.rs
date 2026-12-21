@@ -5478,6 +5478,30 @@ mod persistent_processing_tests {
     }
 
     #[test]
+    fn header_paperclip_is_available_before_body_or_attachment_download() {
+        let path=temp_path("header-paperclip");
+        {
+            let db=open_cache(&path).unwrap();
+            for uid in 1..=4 {
+                db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('account','INBOX',1,?1,'{}',0)",[uid]).unwrap();
+            }
+            db.execute("INSERT INTO remote_message_structure VALUES('account','INBOX',1,1,'indexed-v1'),('account','INBOX',1,2,'indexed-v1'),('account','INBOX',1,3,'indexed-v1')",[]).unwrap();
+            db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,disposition,is_attachment) VALUES('account','INBOX',1,1,'2','application/pdf','request.pdf','attachment',1),('account','INBOX',1,2,'2','image/png','logo.png','inline',1),('account','INBOX',1,3,'1','text/plain',NULL,NULL,0)",[]).unwrap();
+        }
+        let db=open_cache(&path).unwrap();
+        let flag=|uid:i64|db.query_row("SELECT json_extract(payload,'$.has_attachment') FROM local_headers WHERE account='account' AND folder='INBOX' AND uid=?1",[uid],|r|r.get::<_,Option<bool>>(0)).unwrap();
+        assert_eq!(flag(1),Some(true));
+        assert_eq!(flag(2),Some(false));
+        assert_eq!(flag(3),Some(false));
+        assert_eq!(flag(4),None);
+        for table in ["bodies","raw_messages","attachments"] {
+            assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        drop(db);
+        let _=std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn index_only_metadata_survives_reopen_without_binary_storage() {
         let path = std::env::temp_dir().join(format!(
             "barabachka-index-{}-{}.sqlite3",
