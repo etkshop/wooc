@@ -56,6 +56,7 @@ fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
     };
     // Persist backoff before fallible Keychain/config operations. No network yet.
     db.execute("UPDATE smtp_envelopes SET due=unixepoch()+min(900,2 << min(attempts,9)),attempts=attempts+1 WHERE operation_id=?",[&id]).map_err(err)?;
+    let prepared=(|| -> Result<_,String>{
     let config: String = db
         .query_row("SELECT payload FROM settings WHERE key=?", [&key], |r| {
             r.get(0)
@@ -76,18 +77,30 @@ fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
             .map_err(err)?,
     )
     .map_err(err)?;
+    Ok((transport,envelope))
+    })();
+    let (transport,envelope)=match prepared {
+        Ok(value)=>value,
+        Err(error)=>{
+            db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status='queued'",params![id,format!("SMTP (до отправки): {error}")]).map_err(err)?;
+            let _=app.emit("outgoing-operation-changed",&id);
+            return Err(error);
+        }
+    };
     if !claim(&db, &id)? {
         return Ok(true);
     }
+    let _=app.emit("outgoing-operation-changed",&id);
     local::trace(&id, "smtp_start");
-    let status = match transport.send_raw(&envelope, &raw) {
-        Ok(_) => "accepted",
-        Err(_) => "uncertain",
+    let (status,error) = match transport.send_raw(&envelope, &raw) {
+        Ok(_) => ("accepted",None),
+        // A transport error may occur after DATA; never automatically resend.
+        Err(e) => ("uncertain",Some(format!("SMTP: {e}"))),
     };
     local::trace(&id, status);
     db.execute(
-        "UPDATE outgoing_operations SET status=?2 WHERE operation_id=?1 AND status='sending'",
-        params![id, status],
+        "UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",
+        params![id, status,error],
     )
     .map_err(err)?;
     let _ = app.emit("outgoing-operation-changed", &id);
