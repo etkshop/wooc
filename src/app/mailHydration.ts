@@ -55,7 +55,8 @@ function previewFromHydration(data: HydratedMail): string | undefined {
 export function applyMailHydration(email: Email, data: HydratedMail): Email {
   if (data.body_cached) {
     const preview = previewFromHydration(data) || email.preview;
-    const attachment = data.attachments.length > 0;
+    // An incomplete hydration must not erase a positive server MIME indicator.
+    const attachment = data.attachments.length > 0 || email.attachment === true;
     const attachmentError = Boolean(data.attachment_error);
     if (
       email.body === data.text &&
@@ -82,7 +83,8 @@ export function applyMailHydration(email: Email, data: HydratedMail): Email {
     };
   }
   // A partial metadata response must never hide an already loaded message.
-  const attachment = data.attachments.length > 0;
+  // An incomplete hydration must not erase a positive server MIME indicator.
+    const attachment = data.attachments.length > 0 || email.attachment === true;
   const attachmentError = Boolean(data.attachment_error);
   const pending = email.bodyPending !== false;
   if (
