@@ -80,6 +80,11 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
 }
 
 const STAGE42_QUEUE_TRIGGERS: &str = r#"
+CREATE VIEW IF NOT EXISTS crm_suspect_organizations AS
+SELECT DISTINCT o.id FROM organizations o JOIN crm_organization_phones p ON p.organization_id=o.id
+WHERE o.source='extraction' AND p.source='extraction' AND length(o.inn)=10 AND length(p.normalized)=11 AND substr(p.normalized,2)=o.inn
+AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id);
+
 CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_insert AFTER INSERT ON bodies
 BEGIN
  UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
@@ -1127,7 +1132,7 @@ fn extract_phone_candidates(text: &str) -> Vec<ExtractedPhone> {
 
 fn extract_requisites_line(line: &str, out: &mut Extraction) {
     let lower = line.to_lowercase();
-    for inn in inn::find_inns(line) {
+    for inn in inn::find_labeled_inns(line) {
         push_unique(&mut out.inns, &inn);
     }
     if lower.contains("кпп") {
@@ -1331,7 +1336,7 @@ pub(super) fn extract_from_raw(
     }
 
     let mut parts = Vec::new();
-    collect_plain_text(&mail, &mut parts);
+    if out.participants.iter().any(|p| p.role == "sender" && !p.is_own && !p.is_system) { collect_plain_text(&mail, &mut parts); }
     for part in parts {
         extract_cached_text(&part, &mut out, &own, &own_lines, own_signatures);
     }
@@ -1364,6 +1369,7 @@ fn extract_cached_text(part: &str, out: &mut Extraction, own: &BTreeSet<String>,
                         out.phones.push(phone);
                     }
                 }
+                for inn in inn::find_labeled_inns(&lines) { push_unique(&mut out.inns, &inn); }
                 extract_text_details(&lines, out, own, own_lines, own_signatures);
             }
         }
@@ -1590,11 +1596,10 @@ fn organizations_by_domain(db: &Connection, domain: &str) -> Result<Vec<i64>, St
             "SELECT DISTINCT o.id FROM organizations o
              WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL
                AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id)
+               AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id)
                AND (
-                 EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.domain=?1)
-                 OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND instr(e.normalized,'@')>0 AND substr(e.normalized,instr(e.normalized,'@')+1)=?1)
-                 OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN contacts c ON c.id=oc.contact_id WHERE oc.organization_id=o.id AND c.archived_at IS NULL AND c.merged_into_id IS NULL AND instr(lower(trim(c.email)),'@')>0 AND substr(lower(trim(c.email)),instr(lower(trim(c.email)),'@')+1)=?1)
-                 OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,'@')>0 AND substr(ce.normalized,instr(ce.normalized,'@')+1)=?1)
+                 EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND d.domain=?1 AND d.source IN ('manual','dadata'))
+                 OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND e.source IN ('manual','dadata') AND instr(e.normalized,'@')>0 AND substr(e.normalized,instr(e.normalized,'@')+1)=?1)
                )
              ORDER BY o.id",
         )
@@ -1605,7 +1610,7 @@ fn organizations_by_domain(db: &Connection, domain: &str) -> Result<Vec<i64>, St
 
 fn organization_contacts_for_contact(db: &Connection, contact_id: i64) -> Result<Vec<i64>, String> {
     let mut stmt = db
-        .prepare("SELECT oc.organization_id FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL ORDER BY oc.organization_id")
+        .prepare("SELECT oc.organization_id FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) ORDER BY oc.organization_id")
         .map_err(err)?;
     let rows = stmt.query_map([contact_id], |r| r.get::<_, i64>(0)).map_err(err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(err)
@@ -1852,11 +1857,11 @@ fn process_extraction_in_tx(
         .iter()
         .filter(|p| !p.is_own && !p.is_system)
         .collect();
-    let primary = external
-        .iter()
-        .find(|p| p.role == "sender")
-        .copied()
-        .or_else(|| external.first().copied());
+    // Only the actual sender (or sole external recipient of outgoing mail) can
+    // inherit the organization identified for this message. Cc and Reply-To are not employees.
+    let senders: Vec<_> = external.iter().copied().filter(|p| p.role == "sender").collect();
+    let recipients: Vec<_> = external.iter().copied().filter(|p| p.role == "to" || p.role == "cc").collect();
+    let primary = if senders.len() == 1 { Some(senders[0]) } else if senders.is_empty() && recipients.len() == 1 && recipients[0].role == "to" { Some(recipients[0]) } else { None };
     let primary_email = primary.map(|p| p.normalized_email.as_str());
     let first_local = ctx.local_ids.first().copied();
 
@@ -1866,8 +1871,8 @@ fn process_extraction_in_tx(
     for p in &external {
         if let Some(contact_id) = find_contact_by_email(db, &p.normalized_email)? {
             matched_contacts.insert(p.normalized_email.clone(), contact_id);
-            for org_id in organization_contacts_for_contact(db, contact_id)? {
-                matched_orgs.insert(org_id);
+            if Some(p.normalized_email.as_str()) == primary_email {
+                for org_id in organization_contacts_for_contact(db, contact_id)? { matched_orgs.insert(org_id); }
             }
         }
     }
@@ -1938,14 +1943,14 @@ fn process_extraction_in_tx(
         .or_else(|| address_hint.and_then(region_from_address));
     let city_hint = extraction.cities.first().map(String::as_str);
     let website_hint = extraction.websites.first().map(String::as_str);
-    let domain_hint = extraction.domains.first().map(String::as_str);
+    let domain_hint = primary_domain.as_deref().filter(|d| extraction.domains.iter().any(|v| v == d));
     let phone_hint = first_phone.map(|p| p.raw.as_str());
 
     let mut unresolved_org_review = false;
     let mut review_inn = "";
     let mut review_kpp = "";
     let mut review_ogrn: Option<&str> = None;
-    if extraction.inns.len() == 1 {
+    if primary_email.is_some() && extraction.inns.len() == 1 {
         let inn = &extraction.inns[0];
         if inn::is_valid_inn(inn) {
             let own_org: bool = db
@@ -2080,7 +2085,7 @@ fn process_extraction_in_tx(
                         manager_id: None,
                         phones: phone_hint.map(|p| vec![p.to_string()]),
                         emails: primary_email.map(|e| vec![e.to_string()]),
-                        domains: domain_hint.map(|d| vec![d.to_string()]),
+                        domains: None,
                     };
                     // Respect an explicit earlier rejection of this organization proposal.
                     let proposal_status: Option<String> = db
@@ -2231,6 +2236,10 @@ fn process_extraction_in_tx(
         )?;
     }
 
+    if let Some(org_id)=reliable_org {
+        let suspect:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_suspect_organizations WHERE id=?1)",[org_id],|r|r.get(0)).map_err(err)?;
+        if suspect { reliable_org=None; }
+    }
     if let Some(org_id) = reliable_org {
         refresh_org_region_and_manager_hints(
             db,
@@ -2252,6 +2261,8 @@ fn process_extraction_in_tx(
         .cloned()
         .collect();
     for p in &external {
+        // Never reuse another participant's organization, signature, phone or company details.
+        if Some(p.normalized_email.as_str()) != primary_email { continue; }
         let existing_contact = matched_contacts.get(&p.normalized_email).copied();
         let confidence = if reliable_org.is_some() && !p.is_public {
             0.75
