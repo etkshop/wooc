@@ -47,10 +47,10 @@ const deferred = () => {
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-test("mail cache key tracks revision and remote location", () => {
+test("mail cache key ignores header revision but tracks remote location", () => {
   const email = makeEmail(5);
   assert.equal(mailCacheKey(email), mailCacheKey({ ...email, body: "other body" }));
-  assert.notEqual(mailCacheKey(email), mailCacheKey({ ...email, revision: 2 }));
+  assert.equal(mailCacheKey(email), mailCacheKey({ ...email, revision: 2, unread: false, starred: true }));
   assert.notEqual(mailCacheKey(email), mailCacheKey({ ...email, remote: { ...email.remote, uid: 99 } }));
   assert.notEqual(mailCacheKey(email), mailCacheKey({ ...email, remote: { ...email.remote, folder: "Sent" } }));
   assert.notEqual(mailCacheKey(email), mailCacheKey({ ...email, remote: null }));
@@ -325,4 +325,29 @@ test("selected mail overtakes queued archive hydration without cancelling an act
   gate.resolve(hydration());
   await Promise.all([first, queued, visible]);
   assert.deepEqual(started, [71, 73, 72]);
+});
+
+
+test("marking a selected mail read does not discard its in-flight body", async () => {
+  const cache = new MailHydrationCache(10, 100000, 1);
+  const gate = deferred();
+  const email = makeEmail(81);
+  let reads = 0;
+  const first = cache.load(email, () => { reads++; return gate.promise; });
+  const markedRead = { ...email, revision: 2, unread: false };
+  const second = cache.load(markedRead, async () => { reads++; return hydration(); });
+  gate.resolve(hydration({ text: "loaded body" }));
+  const [a,b] = await Promise.all([first,second]);
+  assert.equal(reads,1);
+  assert.equal(a.stale,false);
+  assert.equal(b.stale,false);
+  assert.equal(cache.get(markedRead).text,"loaded body");
+});
+
+test("partial attachment refresh never puts already displayed text back into loading", () => {
+  const email=applyMailHydration(makeEmail(82),hydration());
+  const partial=hydration({text:"",html:null,segments:[],body_cached:false});
+  const next=applyMailHydration(email,partial);
+  assert.equal(next.bodyPending,false);
+  assert.equal(next.body,email.body);
 });
