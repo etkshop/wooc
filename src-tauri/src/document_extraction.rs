@@ -171,11 +171,11 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
              JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account
                AND json_extract(f.value,'$.folder')=l.folder
              WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
-               AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx')
-               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 ELSE ?1 END)
-               AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
+               AND (lower(a.filename) LIKE '%.xlsx' OR lower(a.filename) LIKE '%.xls' OR lower(a.filename) LIKE '%.pdf' OR lower(a.filename) LIKE '%.docx' OR lower(a.filename) LIKE '%.doc')
+               AND NOT EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND e.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END)
+               AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN 'pdf' WHEN lower(a.filename) LIKE '%.docx' THEN 'docx' WHEN lower(a.filename) LIKE '%.doc' THEN 'doc' ELSE 'spreadsheet' END AND j.version=CASE WHEN lower(a.filename) LIKE '%.pdf' THEN ?2 WHEN lower(a.filename) LIKE '%.docx' THEN ?3 WHEN lower(a.filename) LIKE '%.doc' THEN ?4 ELSE ?1 END AND (j.status<>'pending' OR j.attempts>=3))
              ORDER BY d.id LIMIT 2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![VERSION,PDF_VERSION,super::docx_extraction::VERSION,super::docx_extraction::DOC_VERSION], |r| r.get::<_,i64>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?
     };
     for id in ids {
@@ -184,8 +184,9 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
         let pdf = name.to_ascii_lowercase().ends_with(".pdf");
         let docx = name.to_ascii_lowercase().ends_with(".docx");
-        let version = if pdf { PDF_VERSION } else if docx { super::docx_extraction::VERSION } else { VERSION };
-        let extractor = if pdf { "pdf" } else if docx { "docx" } else { "spreadsheet" };
+        let doc = name.to_ascii_lowercase().ends_with(".doc");
+        let version = if pdf { PDF_VERSION } else if docx { super::docx_extraction::VERSION } else if doc { super::docx_extraction::DOC_VERSION } else { VERSION };
+        let extractor = if pdf { "pdf" } else if docx { "docx" } else if doc { "doc" } else { "spreadsheet" };
         let claimed = db.execute(
             "INSERT INTO document_jobs(document_id,extractor,version,status,attempts)
              VALUES(?1,?2,?3,'running',1)
@@ -197,7 +198,7 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
         if claimed == 0 { continue; }
         let claim_attempt:i64 = db.query_row("SELECT attempts FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3",params![id,extractor,version],|r|r.get(0)).map_err(|e|e.to_string())?;
         let result = match bytes {
-            Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
+            Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else if doc { super::docx_extraction::extract_legacy_doc(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -338,6 +339,23 @@ mod tests {
             params![filename,content]
         ).unwrap();
         db
+    }
+
+    #[test]
+    fn legacy_doc_uses_existing_persistent_document_queue() {
+        let bytes = crate::docx_extraction::legacy_doc_fixture();
+        let mut db = document_db("Карточка предприятия.DOC", &bytes);
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders','[{\"account\":\"account\",\"folder\":\"INBOX\",\"mode\":\"process\"}]') ON CONFLICT(key) DO NOTHING", []).unwrap();
+        // The fixture uses the same folder setup as the DOCX persistence test.
+        let (account, folder): (String, String) = db.query_row("SELECT account,folder FROM mail_locations LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        db.execute("UPDATE settings SET payload=?1 WHERE key='processing-folders'", [serde_json::json!([{"account":account,"folder":folder,"mode":"process"}]).to_string()]).unwrap();
+        process_selected(&mut db).unwrap();
+        process_selected(&mut db).unwrap();
+        let (extractor,status): (String,String) = db.query_row("SELECT extractor,status FROM document_extractions", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!((extractor,status), ("doc".into(),"completed".into()));
+        let body: String = db.query_row("SELECT text FROM document_blocks WHERE kind='paragraph'", [], |r| r.get(0)).unwrap();
+        assert!(body.contains("7707083893"));
+        assert_eq!(db.query_row("SELECT count(*) FROM document_extractions", [], |r| r.get::<_,i64>(0)).unwrap(),1);
     }
 
     #[test]

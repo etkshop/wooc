@@ -67,6 +67,8 @@ dependencies = [
  "async-imap",
  "async-native-tls",
  "calamine",
+ "cfb",
+ "encoding_rs",
  "futures-util",
  "imap-proto",
  "lettre",
