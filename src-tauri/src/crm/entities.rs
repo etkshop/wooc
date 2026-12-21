@@ -1340,9 +1340,12 @@ fn save_contact_tx(tx: &Connection, id: Option<i64>, input: ContactInput) -> Res
             }
             clean.push(*org_id);
         }
+        let keep=serde_json::to_string(&clean).map_err(err)?;
+        tx.execute("INSERT OR IGNORE INTO crm_contact_org_exclusions(contact_id,organization_id) SELECT contact_id,organization_id FROM organization_contacts WHERE contact_id=?1 AND organization_id NOT IN (SELECT value FROM json_each(?2))",params![contact_id,keep]).map_err(err)?;
         tx.execute("DELETE FROM organization_contacts WHERE contact_id=?1", [contact_id])
             .map_err(err)?;
         for org_id in clean {
+            tx.execute("DELETE FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2",params![contact_id,org_id]).map_err(err)?;
             tx.execute(
                 "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
                 params![org_id, contact_id],
@@ -1454,21 +1457,20 @@ pub(crate) fn link_contact_organization(db: &Connection, contact_id: i64, organi
     if !c || !o {
         return Err("Контакт или организация не найдены".into());
     }
-    db.execute(
+    let tx=db.unchecked_transaction().map_err(err)?;
+    tx.execute("DELETE FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2",params![contact_id,organization_id]).map_err(err)?;
+    tx.execute(
         "INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(?1,?2)",
         params![organization_id, contact_id],
-    )
-    .map_err(err)?;
-    Ok(())
+    ).map_err(err)?;
+    tx.commit().map_err(err)
 }
 
 pub(crate) fn unlink_contact_organization(db: &Connection, contact_id: i64, organization_id: i64) -> Result<(), String> {
-    db.execute(
-        "DELETE FROM organization_contacts WHERE organization_id=?1 AND contact_id=?2",
-        params![organization_id, contact_id],
-    )
-    .map_err(err)?;
-    Ok(())
+    let tx=db.unchecked_transaction().map_err(err)?;
+    tx.execute("INSERT OR IGNORE INTO crm_contact_org_exclusions(contact_id,organization_id) VALUES(?1,?2)",params![contact_id,organization_id]).map_err(err)?;
+    tx.execute("DELETE FROM organization_contacts WHERE organization_id=?1 AND contact_id=?2",params![organization_id,contact_id]).map_err(err)?;
+    tx.commit().map_err(err)
 }
 
 pub(crate) fn duplicate_contacts_by_email(db: &Connection, address: &str) -> Result<Vec<i64>, String> {
