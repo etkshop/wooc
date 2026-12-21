@@ -1142,6 +1142,9 @@ struct Incoming {
     in_reply_to: String,
     #[serde(default)]
     preview: String,
+    // Projected from the persisted MIME index, not from downloaded attachment bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    has_attachment: Option<bool>,
     account: String,
     key: String,
     sender: String,
@@ -1226,7 +1229,7 @@ fn spawn_live_flags(
                         local::trace(&op,"fetch_start");
                         {
                             let lower=next;
-                            let mut stream=tokio::time::timeout(Duration::from_secs(30),session.uid_fetch(format!("{lower}:*"),"(UID ENVELOPE FLAGS)")).await.map_err(|_|"FETCH timeout")?.map_err(|e|e.to_string())?;
+                            let mut stream=tokio::time::timeout(Duration::from_secs(30),session.uid_fetch(format!("{lower}:*"),"(UID ENVELOPE FLAGS BODYSTRUCTURE)")).await.map_err(|_|"FETCH timeout")?.map_err(|e|e.to_string())?;
                             while let Some(item)=tokio::time::timeout(Duration::from_secs(30),stream.try_next()).await.map_err(|_|"FETCH response timeout")?.map_err(|e|e.to_string())? {
                                 let Some(uid)=item.uid.filter(|u|*u>=lower) else {continue;};
                                 next=next.max(uid.saturating_add(1));
@@ -1235,7 +1238,12 @@ fn spawn_live_flags(
                                 let decode=|v:Option<&[u8]>|v.map(decode_header).unwrap_or_default();
                                 let address=from.map(|a|format!("{}@{}",decode(a.mailbox.as_deref()),decode(a.host.as_deref()))).unwrap_or_default();
                                 let name=from.map(|a|decode(a.name.as_deref())).unwrap_or_default();
-                                let payload=Incoming{local_id:0,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                let payload=Incoming{local_id:0,has_attachment:None,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),thread_metadata_indexed:false,thread_metadata_version:0,references:String::new(),message_id:decode(env.message_id.as_deref()),in_reply_to:decode(env.in_reply_to.as_deref()),preview:String::new(),account:task_token.clone(),key:format!("{}:{}",validity,uid),sender:if name.is_empty(){address.clone()}else{name},address,subject:decode(env.subject.as_deref()),date:decode(env.date.as_deref()),unread:!item.flags().any(|f|f==async_imap::types::Flag::Seen),answered:item.flags().any(|f|f==async_imap::types::Flag::Answered),starred:item.flags().any(|f|f==async_imap::types::Flag::Flagged),folder:folder.clone(),uid,validity};
+                                // BODYSTRUCTURE is metadata only. Index it before publishing
+                                // the new header so the first visible row already has its paperclip.
+                                if let Some(structure)=item.bodystructure(){
+                                    save_remote_structure(&db_path,&account_key,&folder,validity,uid,structure)?;
+                                }
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
                                 if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;if !baseline{mail_sync::note_arrival(&account_key,&folder,validity,uid);}}
@@ -1516,7 +1524,7 @@ async fn start_listening(
                             let decode = |v: Option<&[u8]>| v.map(decode_header).unwrap_or_default();
                             let address = from.map(|a| format!("{}@{}", decode(a.mailbox.as_deref()), decode(a.host.as_deref()))).unwrap_or_default();
                             let name = from.map(|a| decode(a.name.as_deref())).unwrap_or_default();
-                            let payload = Incoming {local_id:0,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,
+                            let payload = Incoming {local_id:0,has_attachment:None,manager_name:None,revision:0,local_folder:None,sync_status:None,outgoing_id:None,trace_id:None,origin:None,
                                 to:Vec::new(),cc:Vec::new(),reply_to:Vec::new(),
                                 thread_metadata_indexed: false, thread_metadata_version: 0, references: String::new(), message_id: decode(env.message_id.as_deref()), in_reply_to: decode(env.in_reply_to.as_deref()),
                                 preview: String::new(), account: task_token.clone(), key: format!("{}:{}", validity, uid),
