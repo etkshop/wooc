@@ -123,6 +123,23 @@ CREATE VIEW IF NOT EXISTS crm_verified_message_links AS
  SELECT om.* FROM organization_messages om
  WHERE NOT EXISTS(SELECT 1 FROM crm_message_org_quarantine q WHERE q.message_id=om.message_id AND q.organization_id=om.organization_id)
  AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=om.organization_id);
+CREATE TABLE IF NOT EXISTS client_resolution_checked(
+ message_id TEXT PRIMARY KEY NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+ checked_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS crm_contact_email_folded ON contacts(lower(trim(email)));
+CREATE INDEX IF NOT EXISTS processing_jobs_queue ON processing_jobs(kind,version,status,attempts,message_id);
+CREATE INDEX IF NOT EXISTS org_messages_by_message ON organization_messages(message_id,organization_id);
+CREATE TRIGGER IF NOT EXISTS client_resolution_new_extraction AFTER INSERT ON document_extractions
+BEGIN
+ DELETE FROM client_resolution_checked WHERE message_id IN (
+ SELECT a.message_id FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=NEW.document_id);
+END;
+CREATE TRIGGER IF NOT EXISTS client_resolution_updated_extraction AFTER UPDATE ON document_extractions
+BEGIN
+ DELETE FROM client_resolution_checked WHERE message_id IN (
+ SELECT a.message_id FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=NEW.document_id);
+END;
 CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_insert AFTER INSERT ON bodies
 BEGIN
  UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
@@ -251,7 +268,8 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
     let base_done = setting_exists(&db, "crm-region-groups-seeded-v1")
         && setting_exists(&db, "crm-regions-backfilled-v1")
         && setting_exists(&db, "crm-role-addresses-auto-v1")
-        && setting_exists(&db, "crm-legacy-link-audit-v1");
+        && setting_exists(&db, "crm-legacy-link-audit-v1")
+        && setting_exists(&db, "mail-performance-schema-v1");
     if base_done {
         return Ok(db);
     }
@@ -268,6 +286,7 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
             audit_legacy_links(&db)?;
             set_setting(&db,"crm-legacy-link-audit-v1","true")?;
         }
+        set_setting(&db,"mail-performance-schema-v1","true")?;
         Ok(())
     })();
     match result {
@@ -3498,7 +3517,10 @@ pub(super) async fn extraction_worker(app: tauri::AppHandle) {
         let _ = tokio::task::spawn_blocking(move || {
             match open_cache(&path) {
                 Ok(mut db) => {
-                    if let Err(e) = process_batch(&mut db, 5, 5, 20) { log::debug!("CRM worker: {}", e); }
+                    {
+                        let Some(_batch)=mail_sync::try_background_analysis() else { return; };
+                        if let Err(e) = process_batch(&mut db, 2, 1, 10) { log::debug!("CRM worker: {}", e); }
+                    }
                     if mail_sync::background_yield() { return; }
                     if auto_dadata_tick(&db, &worker_app).is_err() { log::debug!("CRM DaData enrichment postponed"); }
                 }
