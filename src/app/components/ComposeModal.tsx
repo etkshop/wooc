@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { X, Save, Send, Paperclip, Maximize2, Minimize2, FilePlus2 } from "lucide-react";
 import HtmlEditor from "./HtmlEditor";
 import RecipientInput from "./RecipientInput";
@@ -75,9 +76,8 @@ export default function ComposeModal({
       const html = draft.html ?? textToHtml(draft.body);
       const submission=await invoke<{operation_id:string;status:string}>("send_smtp_message",{accountKey:"smtp:"+account,operationId:id,draftId:draft.id,draft:{to:split(draft.to),cc:split(draft.cc),bcc:split(draft.bcc),subject:draft.subject,body:draft.body,html,signature_id:draft.signatureId===undefined?null:draft.signatureId,in_reply_to:draft.inReplyTo??null,references:draft.references??null,attachments:draft.attachments??[]}});
       const status=submission.status;setOperation(submission.operation_id);
-      if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}
+      if(status==="accepted"||status==="append_pending"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}
       else if(status==="queued"||status==="sending"){setNotice("Письмо поставлено в очередь отправки. Повторно отправлять не нужно — проверьте статус.");}
-      else if(status==="append_pending"){setNotice("Письмо принято сервером, сохраняется копия в «Отправленных».");}
       else{setNotice("Отправка не подтверждена. Не отправляйте повторно — проверьте журнал отправки.");}
     }catch(e){
       try{
@@ -91,10 +91,29 @@ export default function ComposeModal({
   async function check(){
     if(!operation||lock.current)return;
     lock.current=true;setBusy(true);
-    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else if(status==="queued"||status==="sending")setNotice("Письмо ещё в очереди на отправке. Повторно отправлять не нужно.");else setNotice("Статус: "+status);}
+    try{const status=await invoke<string>("reconcile_sent_message",{operationId:operation});if(status==="accepted"||status==="append_pending"||status==="synced"){onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();}else if(status==="queued"||status==="sending")setNotice("Письмо ещё в очереди на отправке. Повторно отправлять не нужно.");else setNotice("Статус: "+status);}
     catch(e){setNotice(String(e));}finally{lock.current=false;setBusy(false);}
   }
   const [draft, setDraft] = useState(initialDraft);
+  // A queued submission completes asynchronously, independently of copying to Sent.
+  useEffect(()=>{
+    if(!open||!operation||busy)return;
+    let active=true;let off:(()=>void)|undefined;
+    const refresh=async()=>{
+      try{
+        const result=await invoke<{status:string;error?:string|null}>("outgoing_operation_status",{operationId:operation});
+        if(!active)return;
+        if(["accepted","append_pending","synced"].includes(result.status)){
+          active=false;onAccepted?.(draft);if(draft.id)onSubmitted(draft.id);onClose();
+        }else if(result.status==="queued"||result.status==="sending"){
+          setNotice((result.status==="queued"?"В очереди отправки.":"Отправляется.")+(result.error?" "+result.error:""));
+        }else setNotice("Отправка не подтверждена. Не отправляйте повторно. "+(result.error??"Проверьте журнал отправки."));
+      }catch(e){if(active)setNotice("Не удалось прочитать статус: "+String(e));}
+    };
+    void listen<string>("outgoing-operation-changed",({payload})=>{if(payload===operation&&active)void refresh();}).then(fn=>{if(active){off=fn;void refresh();}else fn();}).catch(console.error);
+    void refresh();
+    return()=>{active=false;off?.();};
+  },[open,operation,busy]);
   const [dirty,setDirty]=useState(false);
   const [saveStatus,setSaveStatus]=useState("");
   const saveQueue=useRef<Promise<void>>(Promise.resolve());
