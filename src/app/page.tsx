@@ -872,7 +872,7 @@ export default function MailPage() {
     const generation=cache.generationOf(email.id);
     const run=async()=>{
       try{
-        await invoke<{text:string;html:string|null}>("read_email",{...owner,...email.remote});
+        await invoke<{text:string;html:string|null}>("read_email",{...owner,...email.remote,retainOriginal:false});
         if(!cache.isCurrentGeneration(email.id,generation))return;
         const data=await invoke<HydratedMail>("hydrate_mail",{host:owner.host,port:owner.port,login:owner.login,...email.remote});
         if(!cache.isCurrentGeneration(email.id,generation))return;
@@ -1503,20 +1503,55 @@ export default function MailPage() {
 
   const ownAddresses=useMemo(()=>accounts.map(a=>a.login),[accounts]);
   const panelAccounts=useMemo(()=>savedAccounts.map(({host,port,login})=>({host,port,login})),[savedAccounts]);
-  const prepareClientDocuments=useCallback(async(emailId:number)=>{
+  const clientAnalysisInFlight=useRef(new Map<string,Promise<string>>());
+  const prepareClientDocuments=useCallback((emailId:number)=>{
     const email=emailsRef.current.find(e=>e.id===emailId);
-    if(!email?.remote)throw new Error("Письмо недоступно");
+    if(!email?.remote)return Promise.reject(new Error("Письмо недоступно"));
     const owner=savedAccounts.find(a=>a.login===email.account);
-    if(!owner)throw new Error("Почтовый аккаунт недоступен");
+    if(!owner)return Promise.reject(new Error("Почтовый аккаунт недоступен"));
     const args={host:owner.host,port:owner.port,login:owner.login,...email.remote};
-    let status=await invoke<string>("prepare_client_documents",args);
-    if(status==="download_required"){
-      await downloadMailBody(email,owner,mailCacheKey(email));
-      status=await invoke<string>("prepare_client_documents",args);
-      if(status==="download_required")throw new Error("Не удалось загрузить оригинал письма. Проверьте подключение и повторите.");
-    }
-    return status;
-  },[savedAccounts,downloadMailBody]);
+    const identity=JSON.stringify(args);
+    const existing=clientAnalysisInFlight.current.get(identity);
+    if(existing)return existing;
+    const run=async()=>{
+      // Body is displayed before this pipeline starts. INN from text is evaluated first.
+      await invoke("prioritize_mail_text",args);
+      if(!visibleMailIds.current.has(emailId))return "deferred";
+      if(!email.attachments?.some(a=>/\.(docx?|pdf|xlsx?)$/i.test(a.filename)))return "no_documents";
+      let status=await invoke<string>("prepare_client_documents",args);
+      if(status==="download_required"){
+        if(!visibleMailIds.current.has(emailId))return "deferred";
+        await invoke("read_email",{...owner,...email.remote,retainOriginal:true});
+        if(!visibleMailIds.current.has(emailId))return "deferred";
+        status=await invoke<string>("prepare_client_documents",args);
+        if(status==="download_required")throw new Error("Не удалось загрузить оригинал письма. Проверьте подключение и повторите.");
+      }
+      if(visibleMailIds.current.has(emailId)){
+        const key=mailCacheKey(email);
+        const data=await invoke<HydratedMail>("hydrate_mail",args);
+        hydrationCache.current?.updateIfCached(email,data,new Set(visibleMailIds.current));
+        applyHydratedMail(emailId,key,data);
+      }
+      return status;
+    };
+    const task=run();
+    clientAnalysisInFlight.current.set(identity,task);
+    const cleanup=()=>{if(clientAnalysisInFlight.current.get(identity)===task)clientAnalysisInFlight.current.delete(identity);};
+    void task.then(cleanup,cleanup);
+    return task;
+  },[savedAccounts,applyHydratedMail]);
+  const visibleAnalysisKey=selectedEmail?.remote&&selectedEmail.bodyPending===false?JSON.stringify([selectedEmail.id,selectedEmail.account,selectedEmail.remote.folder,selectedEmail.remote.validity,selectedEmail.remote.uid]):"";
+  const visibleAnalysisId=selectedEmail?.id;
+  useEffect(()=>{
+    if(!visibleAnalysisKey||visibleAnalysisId===undefined)return;
+    let active=true;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const run=()=>{void prepareClientDocuments(visibleAnalysisId).then(status=>{
+      if(active&&status==="pending")timer=setTimeout(run,2000);
+    }).catch(error=>{if(active)console.error("Visible mail analysis failed",error);});};
+    run();
+    return()=>{active=false;if(timer!==undefined)clearTimeout(timer);};
+  },[visibleAnalysisKey,visibleAnalysisId,prepareClientDocuments]);
   const convertContactHeader=useCallback((header:unknown,login:string)=>fromHeader(header as IncomingHeader,login,0),[]);
   const closeContact=useCallback(()=>toggleContact(false),[toggleContact]);
   const openContact=useCallback(()=>toggleContact(true),[toggleContact]);
