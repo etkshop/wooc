@@ -1739,7 +1739,7 @@ where
     T: futures_util::io::AsyncRead + futures_util::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let sections: Vec<(String, String)> = {
-        let db = open_cache(path)?;
+        let db = open_mail_read_cache(path)?;
         let mut stmt=db.prepare("SELECT section,mime_type FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=0 AND mime_type IN ('text/plain','text/html') ORDER BY length(section),section").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map(params![account, folder, validity, uid], |r| {
@@ -1887,10 +1887,17 @@ async fn read_email(
         }
     }
     let _slot = mail_sync::permit(
-        &serde_json::json!([host, port, login]).to_string(),
+        &account,
         if retain_original { mail_sync::Lane::VisibleDocument } else { mail_sync::Lane::VisibleBody },
     )
     .await?;
+    // A concurrent sync may have filled the cache while we were waiting for IMAP.
+    if !retain_original {
+        if let Some(body)=cached_body(&path,&account,&folder,validity,uid)? {
+            mail_sync::finish_recent_text(&account,&folder,validity,uid);
+            return Ok(body);
+        }
+    }
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -1907,8 +1914,13 @@ async fn read_email(
         return Err("UIDVALIDITY changed; reopen folder".into());
     }
     if !retain_original || !folder_keeps_content(&path, &account, &folder)? {
-        // Refresh metadata before fetching any text, including messages not yet indexed.
-        {
+        // BODYSTRUCTURE is immutable for a UID/UIDVALIDITY. Most new mail
+        // already has this index; avoid another IMAP round trip and SQLite write.
+        let indexed_locally:bool={
+            let db=open_mail_read_cache(&path)?;
+            db.query_row("SELECT EXISTS(SELECT 1 FROM remote_message_structure WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND structure='indexed-v1')",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())?
+        };
+        if !indexed_locally {
             let mut stream = session
                 .uid_fetch(uid.to_string(), "(UID BODYSTRUCTURE)")
                 .await
