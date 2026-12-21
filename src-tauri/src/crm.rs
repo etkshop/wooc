@@ -92,6 +92,37 @@ SELECT DISTINCT o.id FROM organizations o JOIN crm_organization_phones p ON p.or
 WHERE o.source='extraction' AND p.source='extraction' AND length(o.inn)=10 AND length(p.normalized)=11 AND substr(p.normalized,2)=o.inn
 AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id);
 
+CREATE TABLE IF NOT EXISTS crm_legacy_link_clusters(
+ organization_id INTEGER PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS crm_contact_org_quarantine(
+ contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+ organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+ PRIMARY KEY(contact_id,organization_id)
+);
+CREATE INDEX IF NOT EXISTS crm_contact_org_quarantine_org ON crm_contact_org_quarantine(organization_id,contact_id);
+CREATE TABLE IF NOT EXISTS crm_mail_org_quarantine(
+ local_id INTEGER NOT NULL REFERENCES local_mail(id) ON DELETE CASCADE,
+ organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+ PRIMARY KEY(local_id,organization_id)
+);
+CREATE TABLE IF NOT EXISTS crm_message_org_quarantine(
+ message_id TEXT NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+ organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+ PRIMARY KEY(message_id,organization_id)
+);
+CREATE VIEW IF NOT EXISTS crm_verified_contact_links AS
+ SELECT oc.* FROM organization_contacts oc
+ WHERE NOT EXISTS(SELECT 1 FROM crm_contact_org_quarantine q WHERE q.contact_id=oc.contact_id AND q.organization_id=oc.organization_id)
+ AND NOT EXISTS(SELECT 1 FROM crm_contact_org_exclusions q WHERE q.contact_id=oc.contact_id AND q.organization_id=oc.organization_id);
+CREATE VIEW IF NOT EXISTS crm_verified_mail_links AS
+ SELECT lo.* FROM crm_local_organizations lo
+ WHERE NOT EXISTS(SELECT 1 FROM crm_mail_org_quarantine q WHERE q.local_id=lo.local_id AND q.organization_id=lo.organization_id)
+ AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=lo.organization_id);
+CREATE VIEW IF NOT EXISTS crm_verified_message_links AS
+ SELECT om.* FROM organization_messages om
+ WHERE NOT EXISTS(SELECT 1 FROM crm_message_org_quarantine q WHERE q.message_id=om.message_id AND q.organization_id=om.organization_id)
+ AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=om.organization_id);
 CREATE TRIGGER IF NOT EXISTS crm_bodies_crm_insert AFTER INSERT ON bodies
 BEGIN
  UPDATE crm_header_queue SET fingerprint='',status='pending',error=NULL,updated_at=unixepoch()
@@ -173,11 +204,53 @@ fn promote_pending_role_addresses(db: &Connection) -> Result<(), String> {
 }
 
 /// Idempotent post-migration setup for existing v20 databases.
+// Older versions did not track link provenance. Keep the records intact but
+// require review for conspicuous clusters of unrelated, automatically linked contacts.
+fn audit_legacy_links(db:&Connection)->Result<(),String>{
+    db.execute_batch(r#"
+      INSERT OR IGNORE INTO crm_legacy_link_clusters(organization_id)
+      SELECT oc.organization_id FROM organization_contacts oc
+      JOIN contacts c ON c.id=oc.contact_id JOIN organizations o ON o.id=oc.organization_id
+      WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL AND o.archived_at IS NULL
+      AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)
+      GROUP BY oc.organization_id
+      HAVING count(*)>=10 AND count(DISTINCT CASE WHEN instr(c.email,'@')>0 THEN lower(substr(c.email,instr(c.email,'@')+1)) END)>=3;
+      INSERT OR IGNORE INTO crm_contact_org_quarantine(contact_id,organization_id)
+      SELECT c.id,oc.organization_id FROM organization_contacts oc
+      JOIN crm_legacy_link_clusters k ON k.organization_id=oc.organization_id
+      JOIN contacts c ON c.id=oc.contact_id
+      WHERE c.source<>'manual'
+      AND NOT EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=oc.organization_id AND e.source IN ('manual','dadata') AND e.normalized=lower(trim(c.email)))
+      AND NOT EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=oc.organization_id AND d.source IN ('manual','dadata') AND d.domain=lower(substr(c.email,instr(c.email,'@')+1)));
+      INSERT OR IGNORE INTO crm_mail_org_quarantine(local_id,organization_id)
+      SELECT lo.local_id,lo.organization_id FROM crm_local_organizations lo
+      JOIN crm_legacy_link_clusters k ON k.organization_id=lo.organization_id
+      WHERE lo.source<>'manual' AND NOT EXISTS(
+        SELECT 1 FROM local_headers h JOIN contacts c ON lower(trim(c.email))=lower(trim(json_extract(h.payload,'$.address')))
+        JOIN crm_verified_contact_links oc ON oc.contact_id=c.id AND oc.organization_id=lo.organization_id
+        WHERE h.id=lo.local_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL);
+      INSERT OR IGNORE INTO crm_message_org_quarantine(message_id,organization_id)
+      SELECT om.message_id,om.organization_id FROM organization_messages om
+      JOIN crm_legacy_link_clusters k ON k.organization_id=om.organization_id
+      WHERE NOT EXISTS(
+        SELECT 1 FROM mail_locations ml JOIN local_mail l USING(account,folder,validity,uid)
+        JOIN crm_verified_mail_links lo ON lo.local_id=l.id AND lo.organization_id=om.organization_id
+        WHERE ml.message_id=om.message_id);
+      INSERT OR IGNORE INTO crm_assignment_pending(local_mail_id)
+      SELECT local_id FROM crm_mail_org_quarantine
+      UNION SELECT local_mail_id FROM crm_assignment_state s WHERE EXISTS(
+        SELECT 1 FROM crm_legacy_link_clusters k WHERE k.organization_id=s.organization_id)
+        AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo WHERE lo.local_id=s.local_mail_id AND lo.organization_id=s.organization_id);
+    "#).map_err(err)?;
+    Ok(())
+}
+
 pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
     db.execute_batch(STAGE42_QUEUE_TRIGGERS).map_err(err)?;
     let base_done = setting_exists(&db, "crm-region-groups-seeded-v1")
         && setting_exists(&db, "crm-regions-backfilled-v1")
-        && setting_exists(&db, "crm-role-addresses-auto-v1");
+        && setting_exists(&db, "crm-role-addresses-auto-v1")
+        && setting_exists(&db, "crm-legacy-link-audit-v1");
     if base_done {
         return Ok(db);
     }
@@ -188,6 +261,10 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
         if !setting_exists(&db, "crm-role-addresses-auto-v1") {
             promote_pending_role_addresses(&db)?;
             set_setting(&db, "crm-role-addresses-auto-v1", "true")?;
+        }
+        if !setting_exists(&db,"crm-legacy-link-audit-v1") {
+            audit_legacy_links(&db)?;
+            set_setting(&db,"crm-legacy-link-audit-v1","true")?;
         }
         Ok(())
     })();
@@ -1193,6 +1270,7 @@ fn extract_text_details(text: &str, out: &mut Extraction, own: &BTreeSet<String>
 
         let lower = trimmed.to_lowercase();
         let cleaned = trimmed.trim_start_matches(['-', '–', '—', '*', '•']).trim();
+        let cleaned = if cleaned.to_lowercase().starts_with("компания ") { cleaned["компания ".len()..].trim_start() } else { cleaned };
         let cleaned_lower = cleaned.to_lowercase();
         let words_count = cleaned.split_whitespace().count();
         let looks_company = credible_company_name(cleaned);
@@ -1617,7 +1695,7 @@ fn organizations_by_domain(db: &Connection, domain: &str) -> Result<Vec<i64>, St
 
 fn organization_contacts_for_contact(db: &Connection, contact_id: i64) -> Result<Vec<i64>, String> {
     let mut stmt = db
-        .prepare("SELECT oc.organization_id FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) ORDER BY oc.organization_id")
+        .prepare("SELECT oc.organization_id FROM crm_verified_contact_links oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) ORDER BY oc.organization_id")
         .map_err(err)?;
     let rows = stmt.query_map([contact_id], |r| r.get::<_, i64>(0)).map_err(err)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(err)
@@ -2245,7 +2323,7 @@ fn process_extraction_in_tx(
 
     if let (Some(org_id),Some(email))=(reliable_org,primary_email) {
         if let Some(contact_id)=matched_contacts.get(email) {
-            let excluded:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2)",params![contact_id,org_id],|r|r.get(0)).map_err(err)?;
+            let excluded:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_contact_org_exclusions WHERE contact_id=?1 AND organization_id=?2 UNION ALL SELECT 1 FROM crm_contact_org_quarantine WHERE contact_id=?1 AND organization_id=?2)",params![contact_id,org_id],|r|r.get(0)).map_err(err)?;
             if excluded {reliable_org=None;}
         }
     }
