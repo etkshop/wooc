@@ -2230,6 +2230,9 @@ mod tests {
         let mut sorted_inns = inns.clone();
         sorted_inns.sort_unstable();
         assert_eq!(inns, sorted_inns);
+        db.execute("UPDATE organizations SET name=NULL,short_name=NULL WHERE id=?1",[o3.id]).unwrap();
+        let by_name=org_list(&db,&OrgListFilter{sort:Some("name".into()),..Default::default()}).unwrap();
+        assert_eq!(by_name.items.last().unwrap().id,o3.id);
         archive_organization(&db, o3.id, true).unwrap();
         assert_eq!(org_list(&db, &OrgListFilter::default()).unwrap().total, 2);
         assert_eq!(org_list(&db, &OrgListFilter { archived: Some(true), ..Default::default() }).unwrap().total, 1);
@@ -2319,6 +2322,17 @@ mod tests {
         let all_uids: Vec<u32> = contact_page1.items.iter().chain(contact_page2.items.iter()).map(|i| i.header.uid).collect();
         assert!(!all_uids.contains(&4), "unrelated message must not appear in contact history");
         assert_eq!(m1 > 0 && m3 > 0, true);
+
+        // A message represented by both CRM and raw-message links counts once.
+        db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'manual')",params![m1,org_id]).unwrap();
+        let summary=org_list(&db,&OrgListFilter{sort:Some("messages".into()),..Default::default()}).unwrap();
+        assert_eq!(summary.items[0].messages_count,3);
+        assert_eq!(summary.items[0].contacts_count,2);
+        // Quarantined mail links must not inflate the visible organization count.
+        db.execute("INSERT INTO crm_mail_org_quarantine(local_id,organization_id) VALUES(?1,?2)",params![m2,org_id]).unwrap();
+        let summary=org_list(&db,&OrgListFilter{sort:Some("contacts".into()),..Default::default()}).unwrap();
+        assert_eq!(summary.items[0].messages_count,2);
+        assert_eq!(summary.items[0].contacts_count,2);
     }
 
     #[test]
