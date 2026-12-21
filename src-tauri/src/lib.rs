@@ -885,6 +885,7 @@ pub fn run() {
                             if let Err(e) = document_extraction::process_selected(&mut db) {
                                 log::warn!("Document extraction: {}", e);
                             }
+                            if mail_sync::foreground_pending() { return; }
                             match identification::resolve_clients(&db) {
                                 Ok(addresses) if !addresses.is_empty() => { let _ = worker_app.emit("crm-client-resolved", addresses); }
                                 Ok(_) => {},
@@ -980,6 +981,7 @@ pub fn run() {
             list_folders,
             read_email,
             prepare_client_documents,
+            prioritize_mail_text,
             hydrate_mail,
             mark_read,
             mark_unread,
@@ -1373,6 +1375,7 @@ async fn start_listening(
         let mut retry_delay = 5u64;
         let mut last_progress: Option<(usize, usize)> = None;
         loop {
+            if mail_sync::foreground_pending() { tokio::time::sleep(Duration::from_millis(250)).await; continue; }
             let mut background_caught_up = false;
             let mut batches = 0;
             let Ok(_slot) = mail_sync::permit(&account_key, mail_sync::Lane::Archive).await else {
@@ -1451,6 +1454,7 @@ async fn start_listening(
                     pending.truncate(25);
                     let mut batch_count=0usize;
                     for uid in pending {
+                        if mail_sync::foreground_pending() { break; }
                         tokio::task::yield_now().await;
                         let need_raw = keep_content && (!has_raw(&db_path,&account_key,&folder,validity,uid)? || cached_body(&db_path,&account_key,&folder,validity,uid)?.is_none());
                         let query = if need_raw { "(UID ENVELOPE FLAGS BODYSTRUCTURE BODY.PEEK[])" } else { "(UID ENVELOPE FLAGS BODYSTRUCTURE)" };
@@ -1535,7 +1539,7 @@ async fn start_listening(
                     }
                     if batch_count%5!=0 && completed!=total { report(completed); }
 
-                    batches+=1; if backfill_remaining && batches<2 {continue;}
+                    batches+=1; if backfill_remaining && batches<2 && !mail_sync::foreground_pending() {continue;}
                     background_caught_up=completed==total;
                     // EXAMINE is read-only. Never CLOSE or expunge on a folder switch.
                     *pool.lock().await=Some(session);
@@ -1798,9 +1802,20 @@ fn folder_processes_documents(db: &Connection, account: &str, folder: &str) -> R
     db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2 AND coalesce(json_extract(f.value,'$.mode'),'process')='process')", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
 }
 
+#[tauri::command(async)]
+fn prioritize_mail_text(host:String,port:u16,login:String,folder:String,validity:u32,uid:u32,app_handle:tauri::AppHandle)->Result<(),String>{
+    let _priority=mail_sync::foreground();
+    let account=serde_json::json!([host,port,login]).to_string();
+    let mut db=open_cache(&cache_path(&app_handle)?)?;
+    let addresses=crm::process_visible_text(&mut db,&account,&folder,validity,uid)?;
+    if !addresses.is_empty(){let _=app_handle.emit("crm-client-resolved",addresses);}
+    Ok(())
+}
+
 #[tauri::command]
 async fn prepare_client_documents(host: String, port: u16, login: String, folder: String, validity: u32, uid: u32, app_handle: tauri::AppHandle) -> Result<String, String> {
     use rusqlite::OptionalExtension;
+    let priority = mail_sync::foreground();
     let path=cache_path(&app_handle)?;
     let account=serde_json::json!([host,port,login]).to_string();
     {
@@ -1811,6 +1826,7 @@ async fn prepare_client_documents(host: String, port: u16, login: String, folder
         return Ok("download_required".into());
     }
     tokio::task::spawn_blocking(move || {
+        let _priority = priority;
         let mut db=open_cache(&path)?;
         if !folder_processes_documents(&db,&account,&folder)? { return Ok("disabled".into()); }
         let id:Option<String>=db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
@@ -1836,18 +1852,21 @@ async fn read_email(
     uid: u32,
     validity: u32,
     app_handle: tauri::AppHandle,
+    retain_original: Option<bool>,
 ) -> Result<MailBody, String> {
+    let retain_original = retain_original.unwrap_or(true);
+    let _priority = mail_sync::foreground();
     let path = cache_path(&app_handle)?;
     let account = serde_json::json!([host, port, login]).to_string();
     if let Some(body) = cached_body(&path, &account, &folder, validity, uid)? {
         // A cached text body is not a retained original with attachments.
-        if !folder_keeps_content(&path, &account, &folder)? || has_raw(&path, &account, &folder, validity, uid)? {
+        if !retain_original || !folder_keeps_content(&path, &account, &folder)? || has_raw(&path, &account, &folder, validity, uid)? {
             return Ok(body);
         }
     }
     let _slot = mail_sync::permit(
         &serde_json::json!([host, port, login]).to_string(),
-        mail_sync::Lane::Action,
+        if retain_original { mail_sync::Lane::VisibleDocument } else { mail_sync::Lane::VisibleBody },
     )
     .await?;
     let tcp = TcpStream::connect((host.as_str(), port))
@@ -1865,7 +1884,7 @@ async fn read_email(
     if mailbox.uid_validity != Some(validity) {
         return Err("UIDVALIDITY changed; reopen folder".into());
     }
-    if !folder_keeps_content(&path, &account, &folder)? {
+    if !retain_original || !folder_keeps_content(&path, &account, &folder)? {
         // Refresh metadata before fetching any text, including messages not yet indexed.
         {
             let mut stream = session
@@ -2764,6 +2783,7 @@ fn hydrate_mail_at(
     uid: u32,
 ) -> Result<HydratedMail, String> {
     use rusqlite::OptionalExtension;
+    let _priority = mail_sync::foreground();
     let mut db = open_cache(path)?;
     let raw: Option<String> = db
         .query_row(
@@ -2785,7 +2805,7 @@ fn hydrate_mail_at(
         None => (String::new(), None, Vec::new()),
     };
     let (attachments, attachment_error) =
-        match list_attachments_at(&mut db, path, account, folder, validity, uid) {
+        match list_attachments_at(&mut db, path, account, folder, validity, uid, false) {
             Ok(items) => (items, false),
             Err(_) => (Vec::new(), true),
         };
@@ -4372,6 +4392,7 @@ fn folder_keeps_content(
 }
 
 fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
+    if mail_sync::foreground_pending() { return Ok(()); }
     // Yield background MIME processing while a user MOVE is waiting or executing.
     {
         let db = open_cache(path)?;
@@ -4382,7 +4403,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
     }
     let mut db = open_cache(path)?;
     let ids = {
-        let mut stmt = db.prepare("SELECT DISTINCT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) ORDER BY j.message_id LIMIT 20").map_err(|e|e.to_string())?;
+        let mut stmt = db.prepare("SELECT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id LEFT JOIN local_mail lm USING(account,folder,validity,uid) JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) GROUP BY j.message_id ORDER BY max(coalesce(lm.date_utc,0)) DESC,j.message_id LIMIT 5").map_err(|e|e.to_string())?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
@@ -4390,6 +4411,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
     for id in ids {
+        if mail_sync::foreground_pending() { return Ok(()); }
         if let Err(error) = process_mime(&mut db, &id) {
             db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
         }
@@ -4517,21 +4539,21 @@ fn list_attachments_at(
     folder: &str,
     validity: u32,
     uid: u32,
+    materialize: bool,
 ) -> Result<Vec<AttachmentInfo>, String> {
     use rusqlite::OptionalExtension;
     let id: Option<String> = db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if let Some(id) = id {
-        if folder_keeps_content(path, account, folder)? {
+        if materialize && folder_keeps_content(path, account, folder)? {
             process_mime(db, &id)?;
         }
-        let raw: Vec<u8> = db
-            .query_row("SELECT raw FROM mail_messages WHERE id=?1", [&id], |r| {
-                r.get(0)
-            })
-            .map_err(|e| e.to_string())?;
+        // Hydration only reads already indexed attachments. Avoid reparsing large raw
+        // messages just to list files; only images may require inline filtering.
         let mut inline_paths = HashSet::new();
-        if let Ok(parsed) = mailparse::parse_mail(&raw) {
-            inline_image_paths(&parsed, "1", &mut inline_paths);
+        let has_images: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id=?1 AND lower(mime_type) LIKE 'image/%')", [&id], |r|r.get(0)).map_err(|e|e.to_string())?;
+        if has_images {
+            let raw:Vec<u8>=db.query_row("SELECT raw FROM mail_messages WHERE id=?1",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            if let Ok(parsed)=mailparse::parse_mail(&raw) { inline_image_paths(&parsed,"1",&mut inline_paths); }
         }
         let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content),part_path FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
         let rows = stmt
@@ -4590,7 +4612,7 @@ fn list_attachments(
     let path = cache_path(&app_handle)?;
     let mut db = open_cache(&path)?;
     let account = serde_json::json!([host, port, login]).to_string();
-    list_attachments_at(&mut db, &path, &account, &folder, validity, uid)
+    list_attachments_at(&mut db, &path, &account, &folder, validity, uid, true)
 }
 
 // Quick Look reads a private temporary copy; never execute the attachment.
