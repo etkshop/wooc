@@ -80,6 +80,7 @@ function fromHeader(h:IncomingHeader,login:string,id:number):Email{
 }
 function mergeHeader(old:Email,h:IncomingHeader,login:string):Email{
  const updated=fromHeader(h,login,h.local_id);
+ if(mailCacheKey(old)!==mailCacheKey(updated))return updated;
  return {...old,...updated,body:old.body,preview:updated.preview||old.preview,bodyPending:old.bodyPending,attachments:old.attachments,segments:old.segments,html:old.html,attachmentError:old.attachmentError};
 }
 export default function MailPage() {
@@ -596,7 +597,9 @@ export default function MailPage() {
         if(oldest!==undefined)revisions.current.delete(oldest);
       }
       revisions.current.set(payload.local_id,payload.revision);
-      invalidateMailHydration(payload.local_id);
+      // A revision is usually a read/star/preview change, not new content.
+      const previousMail=emailsRef.current.find(e=>e.id===payload.local_id);
+      if(previousMail&&mailCacheKey(previousMail)!==mailCacheKey(fromHeader(payload,owner.login,payload.local_id)))invalidateMailHydration(payload.local_id);
       const name=payload.local_folder;
       const include=filtersActive?null:pageTarget?.kind==="all"?name.toUpperCase()==="INBOX":
         pageTarget?.owner.login===owner.login&&pageTarget?.name===name;
@@ -638,7 +641,7 @@ export default function MailPage() {
       listen<{account:string;folder:string;validity:number;changes:{uid:number;present:boolean}[]}>("mail-locations-changed",({payload})=>{
         const login=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===payload.account)?.login;
         const removed=new Set(payload.changes.filter(x=>!x.present).map(x=>x.uid));
-        const touched=new Set(payload.changes.map(x=>x.uid));
+        const touched=removed;
         for(const item of emailsRef.current){
           if(item.account===login&&item.remote&&item.remote.folder===payload.folder&&item.remote.validity===payload.validity&&touched.has(item.remote.uid))invalidateMailHydration(item.id);
         }
@@ -874,9 +877,17 @@ export default function MailPage() {
     const generation=cache.generationOf(email.id);
     const run=async()=>{
       try{
-        await invoke<{text:string;html:string|null}>("read_email",{...owner,...email.remote,retainOriginal:false});
+        const body=await invoke<{text:string;html:string|null}>("read_email",{...owner,...email.remote,retainOriginal:false});
         if(!cache.isCurrentGeneration(email.id,generation))return;
-        const data=await invoke<HydratedMail>("hydrate_mail",{host:owner.host,port:owner.port,login:owner.login,...email.remote});
+        // Render the returned text immediately. Attachments and segment metadata
+        // are refreshed separately, and cannot hold up the reader.
+        const current=emailsRef.current.find(item=>item.id===email.id&&mailCacheKey(item)===key);
+        if(!current)return;
+        const partial:HydratedMail={text:body.text,html:body.html,segments:body.text?[{kind:"body",text:body.text}]:[],attachments:current.attachments??[],body_cached:true,attachment_error:current.attachmentError};
+        cache.set(current,partial,new Set(visibleMailIds.current));
+        applyHydratedMail(email.id,key,partial);
+        const data=await invoke<HydratedMail>("hydrate_mail",{host:owner.host,port:owner.port,login:owner.login,...email.remote}).catch(error=>{console.warn("Mail metadata refresh failed",error);return null;});
+        if(!data)return;
         if(!cache.isCurrentGeneration(email.id,generation))return;
         const protectedIds=new Set(visibleMailIds.current);
         const cached=cache.updateIfCached(email,data,protectedIds);
@@ -889,7 +900,7 @@ export default function MailPage() {
           setEmails(previous=>{
             let changed=false;
             const next=previous.map(item=>{
-              if(item.id!==email.id||mailCacheKey(item)!==key)return item;
+              if(item.id!==email.id||mailCacheKey(item)!==key||item.bodyPending===false)return item;
               changed=true;
               return {...item,body:"Не удалось загрузить письмо. Откройте его повторно.",bodyPending:false};
             });
@@ -926,8 +937,19 @@ export default function MailPage() {
       if(!result.data.body_cached)void downloadMailBody(email,owner,key);
     }).catch(error=>{
       console.error("Mail hydration failed",error);
+      // A local read failure must not leave the UI in an eternal loading state.
+      setEmails(previous=>previous.map(item=>item.id===email.id&&mailCacheKey(item)===key&&item.bodyPending!==false?{...item,body:"Не удалось загрузить письмо. Откройте его повторно.",bodyPending:false}:item));
     });
   },[savedAccounts,applyHydratedMail,downloadMailBody]);
+
+  // If a real IMAP location changes while a selected message is loading, load
+  // the new location. Mere flag changes do not retrigger content reads.
+  const selectedLoadKey=selectedEmail?.remote?mailCacheKey(selectedEmail):"";
+  useEffect(()=>{
+    if(!selectedLoadKey)return;
+    const current=emailsRef.current.find(item=>mailCacheKey(item)===selectedLoadKey);
+    if(current)loadMail(current);
+  },[selectedLoadKey,loadMail]);
 
   const handleSelect = useCallback((email: Email) => {
     manualUnread.current=null;
