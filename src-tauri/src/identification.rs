@@ -267,14 +267,29 @@ fn selected_legacy_card_creates_crm_link_once_without_processing_archive() {
         db.execute("INSERT INTO processing_jobs(message_id,kind,version,status) VALUES(?1,'mime',1,'completed')", [id]).unwrap();
         db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES(?1,'1','Реквизиты.doc','application/msword',?2)",params![id,super::docx_extraction::legacy_doc_fixture()]).unwrap();
     }
+    // Simulate the legacy error: an actual phone happened to pass the INN checksum.
+    db.execute("INSERT INTO organizations(inn,name,source) VALUES('9511106839','Ошибочная карточка','extraction')",[]).unwrap();
+    let bad=db.last_insert_rowid();
+    db.execute("INSERT INTO crm_organization_phones(organization_id,phone,normalized,source) VALUES(?1,'+7 951 110 68 39','79511106839','extraction')",[bad]).unwrap();
+    db.execute("INSERT INTO contacts(email) VALUES('client2@example.test')",[]).unwrap();
+    let contact=db.last_insert_rowid();
+    db.execute("INSERT INTO organization_contacts VALUES(?1,?2)",params![bad,contact]).unwrap();
+    db.execute("INSERT INTO organization_messages VALUES(?1,'selected')",[bad]).unwrap();
+    let card=super::crm::entities::contact_card(&db,"client2@example.test").unwrap();
+    assert!(card.organizations.is_empty());
+    assert_eq!(card.suspect_organizations.len(),1);
     assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
     super::document_extraction::process_for_message(&mut db,Some("selected")).unwrap();
     assert_eq!(resolve_for_message(&db,Some("selected")).unwrap(),vec!["client2@example.test".to_string()]);
     assert!(resolve_for_message(&db,Some("selected")).unwrap().is_empty());
     let count=|sql:&str|db.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM organizations WHERE inn='7707083893'"),1);
-    assert_eq!(count("SELECT count(*) FROM organization_contacts"),1);
-    assert_eq!(count("SELECT count(*) FROM organization_messages WHERE message_id='selected'"),1);
+    assert_eq!(count("SELECT count(*) FROM organization_contacts"),2); // preserve the old link for manual review
+    assert_eq!(count("SELECT count(*) FROM organization_messages WHERE message_id='selected'"),2);
     assert_eq!(count("SELECT count(*) FROM crm_local_organizations"),1);
     assert_eq!(count("SELECT count(*) FROM document_extractions"),1);
+    let card=super::crm::entities::contact_card(&db,"client2@example.test").unwrap();
+    assert_eq!(card.organizations.len(),1);
+    assert_eq!(card.organizations[0].inn,"7707083893");
+    assert_eq!(card.suspect_organizations.len(),1);
 }
