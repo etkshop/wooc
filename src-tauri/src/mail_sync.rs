@@ -193,6 +193,15 @@ impl RecentWork {
         self.text.entry(key.clone()).or_insert(now);
         self.originals.entry(key).or_insert(now);
     }
+    fn finish_text(&mut self,key:&RecentKey) {
+        // Give original retention its own bounded priority window, once.
+        // Reopening an already indexed text does not extend it indefinitely.
+        if self.text.remove(key).is_some() {
+            if let Some(at)=self.originals.get_mut(key) {
+                *at=std::time::Instant::now();
+            }
+        }
+    }
     fn for_folder(&self,account:&str,folder:&str,validity:u32,original:bool)->HashSet<u32> {
         let pending=if original {&self.originals}else{&self.text};
         pending.keys().filter(|(a,f,v,_)|a==account&&f==folder&&*v==validity).map(|(_,_,_,u)|*u).collect()
@@ -227,7 +236,7 @@ pub(super) fn note_arrival(account:&str,folder:&str,validity:u32,uid:u32){
     archive_wake(account,folder).notify_one();
 }
 pub(super) fn finish_recent_text(account:&str,folder:&str,validity:u32,uid:u32){
-    recent_work(|pending|{pending.text.remove(&(account.into(),folder.into(),validity,uid));});
+    recent_work(|pending|pending.finish_text(&(account.into(),folder.into(),validity,uid)));
 }
 pub(super) fn finish_recent_original(account:&str,folder:&str,validity:u32,uid:u32){
     recent_work(|pending|{pending.originals.remove(&(account.into(),folder.into(),validity,uid));});
@@ -271,6 +280,20 @@ mod priority_tests {
         work.originals.remove(&a);
         work.originals.remove(&b);
         assert!(!work.elsewhere("account","Archive"));
+    }
+    #[test]
+    fn text_completion_renews_original_priority_once() {
+        let mut work=RecentWork::default();
+        let key=("account".to_string(),"INBOX".to_string(),1,7);
+        let earlier=std::time::Instant::now()-std::time::Duration::from_secs(110);
+        work.text.insert(key.clone(),earlier);
+        work.originals.insert(key.clone(),earlier);
+        work.finish_text(&key);
+        let renewed=work.originals[&key];
+        assert!(renewed>earlier);
+        assert!(!work.text.contains_key(&key));
+        work.finish_text(&key);
+        assert_eq!(work.originals[&key],renewed);
     }
     #[test]
     fn expired_hints_do_not_block_archive_and_epochs_are_isolated() {
