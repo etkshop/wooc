@@ -1280,7 +1280,7 @@ fn spawn_live_flags(
                                 }
                                 let db=open_cache(&db_path)?;
                                 let changed=db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6)",params![account_key,folder,validity,uid,serde_json::to_string(&payload).map_err(|e|e.to_string())?,mailparse::dateparse(&payload.date).unwrap_or(0)]).map_err(|e|e.to_string())?;
-                                if changed>0{local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;if !baseline{mail_sync::note_arrival(&account_key,&folder,validity,uid);}}
+                                if changed>0{mail_sync::note_arrival(&account_key,&folder,validity,uid);local::trace(&op,"sqlite_commit");local::publish_with_origin(&db,&app_handle,&account_key,&folder,validity,uid,&op,if baseline{Some("live-baseline")}else{Some("live-arrival")})?;}
                             }
                         }
                         local::trace(&op,"fetch_done");
@@ -1530,13 +1530,23 @@ async fn start_listening(
                     let full=snapshot.as_ref().is_none_or(|(v,t,_)|*v!=validity||t.elapsed()>=Duration::from_secs(600));
                     if full {
                        let ids=tokio::time::timeout(Duration::from_secs(30),session.uid_search("ALL")).await.map_err(|_|"UID SEARCH timeout")?.map_err(|e|e.to_string())?;
+                       if let Some((old_validity,_,old_ids))=&snapshot {
+                           if *old_validity==validity {
+                               let highest=old_ids.iter().max().copied().unwrap_or(0);
+                               for uid in ids.iter().copied().filter(|u|*u>highest) {
+                                   mail_sync::note_arrival(&account_key,&folder,validity,uid);
+                               }
+                           }
+                       }
                        snapshot=Some((validity,std::time::Instant::now(),ids));
                     }
                     let ids=&mut snapshot.as_mut().unwrap().2;
                     if !full{
                        let lower=ids.iter().max().copied().unwrap_or(0).saturating_add(1);
                        let delta=session.uid_search(format!("UID {lower}:*")).await.map_err(|e|e.to_string())?;
-                       ids.extend(delta.into_iter().filter(|u|*u>=lower));
+                       for uid in delta.into_iter().filter(|u|*u>=lower) {
+                           if ids.insert(uid) { mail_sync::note_arrival(&account_key,&folder,validity,uid); }
+                       }
                     }
                     if full {mail_sync::reconcile_flags(&mut session,&db_path,&account_key,&folder,validity,ids,&task_token,&app_handle).await?;}
                     // Only legacy document links still need original-byte reconciliation.
@@ -1559,7 +1569,16 @@ async fn start_listening(
                     // Newly arrived mail beats historical UID backfill, even on a different folder.
                     let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
                     for uid in &recent {if seen.contains(&(validity,*uid)){mail_sync::finish_recent_text(&account_key,&folder,validity,*uid);}}
-                    let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
+                    for uid in mail_sync::recent_originals_for_folder(&account_key,&folder,validity) {
+                        if !keep_content || seen.contains(&(validity,uid)) {
+                            mail_sync::finish_recent_original(&account_key,&folder,validity,uid);
+                        }
+                    }
+                    let recent_text=mail_sync::recent_for_folder(&account_key,&folder,validity);
+                    // Never let a recent original overtake a pending recent text.
+                    let recent=if recent_text.is_empty() {
+                        mail_sync::recent_originals_for_folder(&account_key,&folder,validity)
+                    }else{recent_text};
                     let mut completed=total-pending.len();
                     let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
@@ -1569,7 +1588,12 @@ async fn start_listening(
                     let mut retain_after_text=Vec::new();
                     for uid in pending {
                         if mail_sync::foreground_pending() || mail_sync::recent_elsewhere(&account_key,&folder) { break; }
-                        if !recent.contains(&uid) && !mail_sync::recent_for_folder(&account_key,&folder,validity).is_empty(){break;}
+                        let waiting_text=mail_sync::recent_for_folder(&account_key,&folder,validity);
+                        if !waiting_text.is_empty() && !waiting_text.contains(&uid) {break;}
+                        if waiting_text.is_empty() {
+                            let waiting_originals=mail_sync::recent_originals_for_folder(&account_key,&folder,validity);
+                            if !waiting_originals.is_empty() && !waiting_originals.contains(&uid) {break;}
+                        }
                         tokio::task::yield_now().await;
                         // Text and header indexing may already have completed in an earlier
                         // batch. Resume at original retention rather than downloading them again.
@@ -1577,8 +1601,9 @@ async fn start_listening(
                             mail_sync::finish_recent_text(&account_key,&folder,validity,uid);
                             if keep_content && !has_raw(&db_path,&account_key,&folder,validity,uid)? {
                                 retain_after_text.push(uid);
-                            } else if seen.insert((validity,uid)) {
-                                completed+=1;
+                            } else {
+                                mail_sync::finish_recent_original(&account_key,&folder,validity,uid);
+                                if seen.insert((validity,uid)) {completed+=1;}
                             }
                             batch_count+=1;
                             continue;
@@ -1650,6 +1675,7 @@ async fn start_listening(
                             if keep_content && !has_raw(&db_path,&account_key,&folder,validity,uid)? {
                                 retain_after_text.push(uid);
                             } else {
+                                mail_sync::finish_recent_original(&account_key,&folder,validity,uid);
                                 seen.insert((validity,uid));
                                 completed+=1;
                             }
@@ -1658,7 +1684,9 @@ async fn start_listening(
                         }
                     }
                     for uid in retain_after_text {
-                        if mail_sync::background_yield() { break; }
+                        if mail_sync::background_yield() || mail_sync::recent_elsewhere(&account_key,&folder) { break; }
+                        let waiting_originals=mail_sync::recent_originals_for_folder(&account_key,&folder,validity);
+                        if !waiting_originals.is_empty() && !waiting_originals.contains(&uid) { break; }
                         if !folder_keeps_content(&db_path,&account_key,&folder)? { break; }
                         if !has_raw(&db_path,&account_key,&folder,validity,uid)? {
                             let mut stream=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[])").await.map_err(|e|e.to_string())?;
@@ -1675,6 +1703,7 @@ async fn start_listening(
                             }
                             if !retained { continue; }
                         }
+                        mail_sync::finish_recent_original(&account_key,&folder,validity,uid);
                         seen.insert((validity,uid));
                         completed+=1;
                     }
@@ -5188,6 +5217,7 @@ fn save_raw(
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    mail_sync::finish_recent_original(account,folder,validity,uid);
     MIME_ANALYSIS_WAKE.notify_one();
     Ok(())
 }
