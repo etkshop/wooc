@@ -306,6 +306,9 @@ fn discard_outgoing_draft(id: String, app_handle: tauri::AppHandle) -> Result<()
 
 fn pending_outgoing_operations(app: &tauri::AppHandle) -> Result<Vec<String>, String> {
     let db = open_mail_read_cache(&cache_path(app)?)?;
+    pending_outgoing_operations_at(&db)
+}
+fn pending_outgoing_operations_at(db: &Connection) -> Result<Vec<String>, String> {
     let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.operation_id=o.operation_id AND (e.validity IS NULL OR e.validity=l.validity)))) AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
@@ -6372,6 +6375,30 @@ mod stage3_outgoing_tests {
         assert_eq!(error.matches("Проверка IMAP: ").count(),1);
         assert!(!claim_sent_append(&db,"uncertain-test").unwrap());
         assert_eq!(db.query_row("SELECT count(*) FROM sent_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn sent_reconciliation_queue_excludes_unconfirmed_and_respects_backoff() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        for (id,status) in [
+            ("queued","queued"), ("sending","sending"), ("uncertain","uncertain"),
+            ("accepted","accepted"), ("pending","append_pending"),
+            ("synced","synced"), ("deferred","accepted"),
+        ] {
+            db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES(?1,'smtp:test',x'00',?2,unixepoch()-120)",params![id,status]).unwrap();
+        }
+        db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES('deferred',unixepoch()+3600,1)",[]).unwrap();
+        let mut ids=pending_outgoing_operations_at(&db).unwrap();
+        ids.sort();
+        assert_eq!(ids,vec!["accepted","pending","synced"]);
+        db.execute("INSERT INTO sent_links VALUES('synced','test','Sent',1,7)",[]).unwrap();
+        let mut ids=pending_outgoing_operations_at(&db).unwrap();
+        ids.sort();
+        assert_eq!(ids,vec!["accepted","pending"]);
+        db.execute("INSERT INTO mailbox_epochs(account,folder,validity) VALUES('test','Sent',2)",[]).unwrap();
+        let mut ids=pending_outgoing_operations_at(&db).unwrap();
+        ids.sort();
+        assert_eq!(ids,vec!["accepted","pending","synced"]);
     }
 
     #[test]
