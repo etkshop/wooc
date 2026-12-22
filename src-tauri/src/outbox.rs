@@ -78,8 +78,14 @@ struct PendingAck {
     status: &'static str,
     error: Option<String>,
 }
-fn flush_ack(db:&Connection,app:&tauri::AppHandle,ack:&PendingAck)->Result<(),String>{
-    persist_result(db,&ack.id,ack.status,ack.error.as_deref())?;
+fn persist_pending_ack(db:&Connection,pending:&mut Option<PendingAck>)->Result<Option<PendingAck>,String>{
+    if let Some(ack)=pending.as_ref(){
+        persist_result(db,&ack.id,ack.status,ack.error.as_deref())?;
+    }
+    Ok(pending.take())
+}
+fn flush_ack(db:&Connection,app:&tauri::AppHandle,pending:&mut Option<PendingAck>)->Result<(),String>{
+    let Some(ack)=persist_pending_ack(db,pending)? else {return Ok(());};
     let _=app.emit("outgoing-operation-changed",&ack.id);
     if ack.status=="accepted" {
         let _=app.emit("smtp-accepted",&ack.id);
@@ -89,9 +95,8 @@ fn flush_ack(db:&Connection,app:&tauri::AppHandle,ack:&PendingAck)->Result<(),St
 }
 fn process(path: &Path, app: &tauri::AppHandle, pending:&mut Option<PendingAck>) -> Result<bool, String> {
     let db = open_cache(path)?;
-    if let Some(ack)=pending.as_ref() {
-        flush_ack(&db,app,ack)?;
-        *pending=None;
+    if pending.is_some() {
+        flush_ack(&db,app,pending)?;
         return Ok(true);
     }
     let row=db.query_row("SELECT operation_id,account_key,raw,sender,recipients FROM outgoing_operations JOIN smtp_envelopes USING(operation_id) WHERE status='queued' AND due<=unixepoch() ORDER BY created_at LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().map_err(err)?;
@@ -143,8 +148,7 @@ fn process(path: &Path, app: &tauri::AppHandle, pending:&mut Option<PendingAck>)
     };
     local::trace(&id, status);
     *pending=Some(PendingAck{id,status,error});
-    flush_ack(&db,app,pending.as_ref().unwrap())?;
-    *pending=None;
+    flush_ack(&db,app,pending)?;
     Ok(true)
 }
 
@@ -173,6 +177,21 @@ pub(super) fn startup(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_ack_survives_write_failure_and_never_reenters_smtp() {
+        let db=open_cache(Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('ack','smtp:test',x'00','sending')",[]).unwrap();
+        let mut pending=Some(PendingAck{id:"ack".into(),status:"accepted",error:None});
+        db.execute_batch("PRAGMA query_only=ON;").unwrap();
+        assert!(persist_pending_ack(&db,&mut pending).is_err());
+        assert!(pending.is_some());
+        db.execute_batch("PRAGMA query_only=OFF;").unwrap();
+        assert!(!claim(&db,"ack").unwrap());
+        assert!(persist_pending_ack(&db,&mut pending).unwrap().is_some());
+        assert!(pending.is_none());
+        assert_eq!(db.query_row("SELECT status FROM outgoing_operations WHERE operation_id='ack'",[],|r|r.get::<_,String>(0)).unwrap(),"accepted");
+        assert!(!claim(&db,"ack").unwrap());
+    }
     #[test]
     fn smtp_result_persistence_is_idempotent_and_cannot_requeue() {
         let db=open_cache(Path::new(":memory:")).unwrap();
