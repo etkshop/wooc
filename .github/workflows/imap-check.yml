@@ -3,6 +3,16 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
+  frontend-unit:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Mail state, hydration and pagination regression tests
+        run: node --experimental-strip-types --test tests/mail-hydration.test.mjs tests/mail-pages.test.mjs
+
   check:
     runs-on: macos-latest
     steps:
