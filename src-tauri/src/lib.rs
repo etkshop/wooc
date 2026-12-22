@@ -7,6 +7,7 @@ mod invoice_parser;
 mod local;
 mod mail_sync;
 mod outbox;
+mod performance;
 mod search;
 mod secrets;
 mod stage3;
@@ -930,6 +931,7 @@ pub fn run() {
                     let p = path.clone();
                     let active = tokio::task::spawn_blocking(move || {
                         let Some(_batch)=mail_sync::try_background_analysis() else { return true; };
+                        let _timing=performance::time("background_mime_pass");
                         match process_selected_folders(&p) {
                             Ok(changed)=>changed,
                             Err(e)=>{log::warn!("Background MIME: {}", e);true}
@@ -949,6 +951,7 @@ pub fn run() {
                     let worker_app = document_app.clone();
                     let active = tokio::task::spawn_blocking(move || {
                         let Some(_batch)=mail_sync::try_background_analysis() else { return true; };
+                        let _timing=performance::time("background_document_pass");
                         match open_cache(&p) {
                         Ok(mut db) => {
                             let before=db.total_changes();
@@ -1091,6 +1094,7 @@ pub fn run() {
             export_remote_attachment,
             storage_usage,
             storage_diagnostics,
+            performance::performance_snapshot,
             compact_storage,
             reclaim_storage,
             search::recipient_suggestions_cmd,
@@ -1963,6 +1967,7 @@ async fn prepare_client_documents(host: String, port: u16, login: String, folder
     }
     tokio::task::spawn_blocking(move || {
         let _priority = priority;
+        let _timing=performance::time("visible_documents");
         let mut db=open_cache(&path)?;
         if !folder_processes_documents(&db,&account,&folder)? { return Ok("disabled".into()); }
         let id:Option<String>=db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,validity,uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
@@ -1990,6 +1995,7 @@ async fn read_email(
     retain_original: Option<bool>,
 ) -> Result<MailBody, String> {
     let retain_original = retain_original.unwrap_or(true);
+    let _timing=performance::time(if retain_original {"mail_original_request"}else{"mail_body_request"});
     let _priority = mail_sync::foreground();
     let timeout = if retain_original { 120 } else { 35 };
     tokio::time::timeout(Duration::from_secs(timeout), async move {
@@ -2002,11 +2008,13 @@ async fn read_email(
             return Ok(body);
         }
     }
+    let wait=performance::time("mail_imap_wait");
     let _slot = mail_sync::permit(
         &account,
         if retain_original { mail_sync::Lane::VisibleDocument } else { mail_sync::Lane::VisibleBody },
     )
     .await?;
+    drop(wait);
     // A concurrent sync may have filled the cache while we were waiting for IMAP.
     if !retain_original {
         if let Some(body)=cached_body(&path,&account,&folder,validity,uid)? {
@@ -2014,6 +2022,7 @@ async fn read_email(
             return Ok(body);
         }
     }
+    let _network=performance::time("mail_imap_fetch");
     let tcp = TcpStream::connect((host.as_str(), port))
         .await
         .map_err(|e| e.to_string())?;
@@ -2858,6 +2867,7 @@ fn save_body(
     uid: u32,
     body: &MailBody,
 ) -> Result<(), String> {
+    let _timing=performance::time("mail_body_save");
     let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let mut db = open_cache(path)?;
     // A repeated fetch of immutable IMAP content must not rewrite FTS, enqueue
@@ -2873,9 +2883,12 @@ fn save_body(
     // Parse outside the write transaction so foreground reads and sync writes
     // do not have to wait for segmentation of a large message.
     let segments = serde_json::to_string(&split_mail_text(&body.text)).map_err(|e| e.to_string())?;
+    let wait=performance::time("body_write_wait");
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    drop(wait);
+    let _write=performance::time("body_write_transaction");
     tx.execute(
         "INSERT INTO bodies(account,folder,validity,uid,payload) VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(account,folder,validity,uid) DO UPDATE SET payload=excluded.payload
@@ -3006,6 +3019,7 @@ fn hydrate_mail(
     let path = cache_path(&app_handle)?;
     let account = serde_json::json!([host, port, login]).to_string();
     let _priority = mail_sync::foreground();
+    let _timing=performance::time("mail_local_read");
     let started = std::time::Instant::now();
     let result = hydrate_mail_at(&path, &account, &folder, validity, uid);
     log::debug!("mail_open local_read_ms={} cached={} ok={}",started.elapsed().as_millis(),result.as_ref().map(|m|m.body_cached).unwrap_or(false),result.is_ok());
@@ -4655,6 +4669,7 @@ fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
     let done: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
     if done { return Ok(()); }
 
+    let _timing=performance::time("mime_processing");
     // Originals are immutable per message ID. Do expensive reads, parsing and
     // normal-sized attachment decoding before acquiring the SQLite writer.
     let raw: Vec<u8> = db.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
@@ -4671,7 +4686,10 @@ fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
         Some(items)
     }else{None};
 
+    let wait=performance::time("mime_write_wait");
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    drop(wait);
+    let _write=performance::time("mime_write_transaction");
     // A concurrent foreground/background worker may have finished while we parsed.
     let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
     if done {return Ok(());}
