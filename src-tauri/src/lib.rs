@@ -4613,48 +4613,76 @@ fn process_selected_folders(path: &std::path::Path) -> Result<bool, String> {
     Ok(db.total_changes()!=before)
 }
 
-fn collect_attachments(
-    part: &mailparse::ParsedMail<'_>,
-    path: &str,
-    tx: &rusqlite::Transaction<'_>,
-    id: &str,
-) -> Result<(), String> {
+// Keep the extra decoded buffers bounded for ordinary messages. Very large
+// messages retain the old sequential decoder to avoid doubling peak RAM.
+const MIME_PREDECODE_MAX_RAW: usize = 16 * 1024 * 1024;
+
+struct DecodedAttachment {
+    path: String,
+    filename: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+}
+fn visit_attachment_parts<F>(
+    part: &mailparse::ParsedMail<'_>, path: &str, visitor: &mut F,
+) -> Result<(), String>
+where F: FnMut(&mailparse::ParsedMail<'_>, &str, &str) -> Result<(), String> {
     let disposition = part.get_content_disposition();
-    let filename = disposition
-        .params
-        .get("filename")
-        .or_else(|| part.ctype.params.get("name"));
+    let filename = disposition.params.get("filename").or_else(|| part.ctype.params.get("name"));
     if filename.is_some() || disposition.disposition == mailparse::DispositionType::Attachment {
-        let bytes = part.get_body_raw().map_err(|e| e.to_string())?;
-        tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
-            params![id,path,decode_filename(filename.map(String::as_str).unwrap_or("attachment")),part.ctype.mimetype,bytes]).map_err(|e| e.to_string())?;
+        visitor(part,path,filename.map(String::as_str).unwrap_or("attachment"))?;
         return Ok(());
     }
     for (index, child) in part.subparts.iter().enumerate() {
-        collect_attachments(child, &format!("{path}.{}", index + 1), tx, id)?;
+        visit_attachment_parts(child, &format!("{path}.{}", index + 1), visitor)?;
     }
     Ok(())
 }
-
+fn decode_attachment(part:&mailparse::ParsedMail<'_>,path:&str,filename:&str)->Result<DecodedAttachment,String>{
+    Ok(DecodedAttachment{
+        path:path.to_owned(),
+        filename:decode_filename(filename),
+        mime_type:part.ctype.mimetype.clone(),
+        bytes:part.get_body_raw().map_err(|e|e.to_string())?,
+    })
+}
+fn insert_attachment(tx:&rusqlite::Transaction<'_>,id:&str,attachment:&DecodedAttachment)->Result<(),String>{
+    tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
+        params![id,attachment.path,attachment.filename,attachment.mime_type,attachment.bytes]).map_err(|e|e.to_string())?;
+    Ok(())
+}
 fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
     let done: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
-    if done {
-        return Ok(());
-    }
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    if done { return Ok(()); }
+
+    // Originals are immutable per message ID. Do expensive reads, parsing and
+    // normal-sized attachment decoding before acquiring the SQLite writer.
+    let raw: Vec<u8> = db.query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
+    let parsed = mailparse::parse_mail(&raw).map_err(|e|e.to_string())?;
+    let mut inline_paths=HashSet::new();
+    inline_image_paths(&parsed,"1",&mut inline_paths);
+    let inline_json=serde_json::to_string(&inline_paths).map_err(|e|e.to_string())?;
+    let prepared=if raw.len()<=MIME_PREDECODE_MAX_RAW {
+        let mut items=Vec::new();
+        visit_attachment_parts(&parsed,"1",&mut |part,path,filename|{
+            items.push(decode_attachment(part,path,filename)?);
+            Ok(())
+        })?;
+        Some(items)
+    }else{None};
+
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    // A concurrent foreground/background worker may have finished while we parsed.
     let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE message_id=?1 AND kind='mime' AND version=1 AND status='completed')", [id], |r|r.get(0)).map_err(|e|e.to_string())?;
-    if done {
-        return Ok(());
+    if done {return Ok(());}
+    if let Some(items)=prepared {
+        for item in &items {insert_attachment(&tx,id,item)?;}
+    }else{
+        visit_attachment_parts(&parsed,"1",&mut |part,path,filename|{
+            insert_attachment(&tx,id,&decode_attachment(part,path,filename)?)
+        })?;
     }
-    let raw: Vec<u8> = tx
-        .query_row("SELECT raw FROM mail_messages WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
-        .map_err(|e| e.to_string())?;
-    let parsed = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
-    collect_attachments(&parsed, "1", &tx, id)?;
+    tx.execute("INSERT OR REPLACE INTO mail_mime_display_index(message_id,inline_image_paths) VALUES(?1,?2)",params![id,inline_json]).map_err(|e|e.to_string())?;
     tx.execute("UPDATE processing_jobs SET status='completed',error=NULL,attempts=attempts+1 WHERE message_id=?1 AND kind='mime' AND version=1", [id]).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     DOCUMENT_ANALYSIS_WAKE.notify_one();
@@ -4729,13 +4757,25 @@ fn list_attachments_at(
         if materialize && folder_keeps_content(path, account, folder)? {
             process_mime(db, &id)?;
         }
-        // Hydration only reads already indexed attachments. Avoid reparsing large raw
-        // messages just to list files; only images may require inline filtering.
+        // New MIME jobs persist inline paths atomically with attachments.
+        // Old messages use the previous fallback, and writable reads repair
+        // their metadata lazily without touching the original or job status.
         let mut inline_paths = HashSet::new();
         let has_images: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id=?1 AND lower(mime_type) LIKE 'image/%')", [&id], |r|r.get(0)).map_err(|e|e.to_string())?;
         if has_images {
-            let raw:Vec<u8>=db.query_row("SELECT raw FROM mail_messages WHERE id=?1",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
-            if let Ok(parsed)=mailparse::parse_mail(&raw) { inline_image_paths(&parsed,"1",&mut inline_paths); }
+            let cached:Option<String>=db.query_row("SELECT inline_image_paths FROM mail_mime_display_index WHERE message_id=?1",[&id],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+            if let Some(paths)=cached.and_then(|json|serde_json::from_str::<HashSet<String>>(&json).ok()) {
+                inline_paths=paths;
+            }else{
+                let raw:Vec<u8>=db.query_row("SELECT raw FROM mail_messages WHERE id=?1",[&id],|r|r.get(0)).map_err(|e|e.to_string())?;
+                if let Ok(parsed)=mailparse::parse_mail(&raw) {
+                    inline_image_paths(&parsed,"1",&mut inline_paths);
+                    if materialize {
+                        let json=serde_json::to_string(&inline_paths).map_err(|e|e.to_string())?;
+                        db.execute("INSERT OR REPLACE INTO mail_mime_display_index(message_id,inline_image_paths) VALUES(?1,?2)",params![id,json]).map_err(|e|e.to_string())?;
+                    }
+                }
+            }
         }
         let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content),part_path FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
         let rows = stmt
@@ -4781,7 +4821,7 @@ fn list_attachments_at(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_attachments(
     host: String,
     port: u16,
@@ -6397,6 +6437,40 @@ mod hydration_tests {
         let _=std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn inline_image_index_preserves_files_and_repairs_legacy_metadata() {
+        let path=temp_path("mime-display-index");
+        let account="local-test";
+        let raw=b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: image/png; name=logo.png\r\nContent-Disposition: inline; filename=logo.png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj\r\n--x\r\nContent-Type: image/png; name=photo.png\r\nContent-Disposition: attachment; filename=photo.png\r\nContent-Transfer-Encoding: base64\r\n\r\nZGVm\r\n--x--\r\n";
+        save_raw(&path,account,"INBOX",1,7,raw).unwrap();
+        let mut db=open_cache(&path).unwrap();
+        let id:String=db.query_row("SELECT id FROM mail_messages",[],|r|r.get(0)).unwrap();
+        process_mime(&mut db,&id).unwrap();
+        process_mime(&mut db,&id).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM attachments",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        assert_eq!(db.query_row("SELECT content FROM attachments WHERE filename='photo.png'",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),b"def");
+        let metadata=|db:&Connection|db.query_row("SELECT inline_image_paths FROM mail_mime_display_index WHERE message_id=?1",[&id],|r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(serde_json::from_str::<HashSet<String>>(&metadata(&db)).unwrap(),HashSet::from(["1.1".to_string()]));
+        let first=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
+        assert_eq!(first.attachments.len(),1);
+        assert_eq!(first.attachments[0].filename,"photo.png");
+        // Simulate an existing archive before this additive migration.
+        db.execute_batch("DROP TABLE mail_mime_display_index; DELETE FROM settings WHERE key='mail-mime-display-index-v1';").unwrap();
+        drop(db);
+        let mut db=open_cache(&path).unwrap();
+        let old=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
+        assert_eq!(old.attachments.len(),1);
+        assert_eq!(old.attachments[0].filename,"photo.png");
+        assert_eq!(db.query_row("SELECT count(*) FROM mail_mime_display_index",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let repaired=list_attachments_at(&mut db,&path,account,"INBOX",1,7,true).unwrap();
+        assert_eq!(repaired.len(),1);
+        assert_eq!(repaired[0].filename,"photo.png");
+        assert_eq!(serde_json::from_str::<HashSet<String>>(&metadata(&db)).unwrap(),HashSet::from(["1.1".to_string()]));
+        assert_eq!(db.query_row("SELECT attempts FROM processing_jobs WHERE kind='mime'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        drop(db);
+        let _=std::fs::remove_file(&path);
+    }
 
     #[test]
     fn analysis_backoff_only_grows_on_empty_passes_and_is_bounded() {
