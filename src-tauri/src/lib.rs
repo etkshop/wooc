@@ -5483,7 +5483,14 @@ mod persistent_processing_tests {
 
     #[test]
     fn header_paperclip_is_available_before_body_or_attachment_download() {
-        let path=temp_path("header-paperclip");
+        let path = std::env::temp_dir().join(format!(
+            "barabachka-header-paperclip-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         {
             let db=open_cache(&path).unwrap();
             for uid in 1..=4 {
