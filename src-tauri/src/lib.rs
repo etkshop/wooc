@@ -1346,6 +1346,29 @@ fn clear_priority_mail_folder(state: State<'_, Listener>) -> Result<(), String> 
     }
     Ok(())
 }
+// Select only the bounded batch, not a fully sorted copy of the archive.
+fn select_archive_batch(pending:&mut Vec<u32>,recent:&HashSet<u32>){
+    let limit=if recent.is_empty(){3}else{8};
+    if !recent.is_empty(){pending.retain(|uid|recent.contains(uid));}
+    let key=|uid:&u32|std::cmp::Reverse(*uid);
+    if pending.len()>limit {
+        pending.select_nth_unstable_by_key(limit,key);
+        pending.truncate(limit);
+    }
+    pending.sort_unstable_by_key(key);
+}
+
+fn archive_text_ready(path:&std::path::Path,account:&str,folder:&str,validity:u32,uid:u32)->Result<bool,String>{
+    let db=open_mail_read_cache(path)?;
+    db.query_row("SELECT EXISTS(SELECT 1 FROM headers h
+        JOIN remote_message_structure r USING(account,folder,validity,uid)
+        JOIN bodies b USING(account,folder,validity,uid)
+        WHERE h.account=?1 AND h.folder=?2 AND h.validity=?3 AND h.uid=?4
+        AND r.structure='indexed-v1'
+        AND coalesce(json_extract(h.payload,'$.thread_metadata_version'),0)>=3)",
+        params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
+}
+
 #[tauri::command]
 async fn start_listening(
     host: String,
@@ -1507,12 +1530,10 @@ async fn start_listening(
                     let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
                     for uid in &recent {if seen.contains(&(validity,*uid)){mail_sync::finish_recent_text(&account_key,&folder,validity,*uid);}}
                     let recent=mail_sync::recent_for_folder(&account_key,&folder,validity);
-                    pending.sort_unstable_by_key(|uid|(!recent.contains(uid),std::cmp::Reverse(*uid)));
                     let mut completed=total-pending.len();
                     let mut report=|completed:usize| { if last_progress==Some((total,completed)){return;} last_progress=Some((total,completed)); let payload=serde_json::json!({"account":login,"folder":folder,"total":total,"completed":completed,"status":if completed==total {"ready"}else{"syncing"}}); if completed==total || completed%25==0 { if let Ok(db)=open_cache(&db_path) { let _=db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES (?1,?2)",params![format!("mail-sync:{}",serde_json::json!([account_key,folder])),payload.to_string()]); } } let _=app_handle.emit("mail-sync-progress",payload); };
                     report(completed);
-                    if !recent.is_empty(){pending.retain(|uid|recent.contains(uid));}
-                    pending.truncate(if recent.is_empty(){3}else{8});
+                    select_archive_batch(&mut pending,&recent);
                     let mut batch_count=0usize;
                     // Newest text first in this batch. Original MIME is retained in a second pass.
                     let mut retain_after_text=Vec::new();
@@ -1520,6 +1541,18 @@ async fn start_listening(
                         if mail_sync::foreground_pending() || mail_sync::recent_elsewhere(&account_key,&folder) { break; }
                         if !recent.contains(&uid) && !mail_sync::recent_for_folder(&account_key,&folder,validity).is_empty(){break;}
                         tokio::task::yield_now().await;
+                        // Text and header indexing may already have completed in an earlier
+                        // batch. Resume at original retention rather than downloading them again.
+                        if archive_text_ready(&db_path,&account_key,&folder,validity,uid)? {
+                            mail_sync::finish_recent_text(&account_key,&folder,validity,uid);
+                            if keep_content && !has_raw(&db_path,&account_key,&folder,validity,uid)? {
+                                retain_after_text.push(uid);
+                            } else if seen.insert((validity,uid)) {
+                                completed+=1;
+                            }
+                            batch_count+=1;
+                            continue;
+                        }
                         let mut stream = session.uid_fetch(uid.to_string(), "(UID ENVELOPE FLAGS BODYSTRUCTURE)").await.map_err(|e| e.to_string())?;
                         let mut indexed_payload = None;
                         while let Some(item) = stream.try_next().await.map_err(|e| e.to_string())? {
@@ -4497,7 +4530,7 @@ fn folder_keeps_content(
     account: &str,
     folder: &str,
 ) -> Result<bool, String> {
-    let db = open_cache(path)?;
+    let db = open_mail_read_cache(path)?;
     db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2 AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
 }
 
@@ -5183,7 +5216,7 @@ fn has_raw(
     validity: u32,
     uid: u32,
 ) -> Result<bool, String> {
-    let db = open_cache(path)?;
+    let db = open_mail_read_cache(path)?;
     db.query_row("SELECT EXISTS(SELECT 1 FROM mail_locations l JOIN mail_messages m ON m.id=l.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND m.account=l.account)",params![account,folder,validity,uid],|r|r.get(0)).map_err(|e|e.to_string())
 }
 
@@ -6325,6 +6358,38 @@ mod hydration_tests {
         let _=std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn archive_batch_selects_newest_and_prioritizes_live_arrivals() {
+        let mut pending:Vec<u32>=(1..=20_000).rev().collect();
+        select_archive_batch(&mut pending,&HashSet::new());
+        assert_eq!(pending,vec![20_000,19_999,19_998]);
+        let mut pending:Vec<u32>=(1..=20_000).collect();
+        let recent=HashSet::from([5,12,16,19,23,30,35,42,45]);
+        select_archive_batch(&mut pending,&recent);
+        assert_eq!(pending,vec![45,42,35,30,23,19,16,12]);
+        let mut pending=vec![5,7];
+        select_archive_batch(&mut pending,&HashSet::new());
+        assert_eq!(pending,vec![7,5]);
+    }
+
+    #[test]
+    fn archive_resume_skips_indexed_text_but_not_incomplete_or_other_epoch() {
+        let path=temp_path("archive-resume");
+        let account="local-test";
+        let db=open_cache(&path).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',1,7,?2,0)",params![account,r#"{"thread_metadata_version":3}"#]).unwrap();
+        db.execute("INSERT INTO remote_message_structure(account,folder,validity,uid,structure) VALUES(?1,'INBOX',1,7,'indexed-v1')",[account]).unwrap();
+        assert!(!archive_text_ready(&path,account,"INBOX",1,7).unwrap());
+        save_body(&path,account,"INBOX",1,7,&MailBody{text:"Already cached".into(),html:None}).unwrap();
+        assert!(archive_text_ready(&path,account,"INBOX",1,7).unwrap());
+        assert!(!has_raw(&path,account,"INBOX",1,7).unwrap());
+        assert!(!archive_text_ready(&path,account,"INBOX",2,7).unwrap());
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.thread_metadata_version',0) WHERE account=?1",[account]).unwrap();
+        assert!(!archive_text_ready(&path,account,"INBOX",1,7).unwrap());
+        drop(db);
+        let _=std::fs::remove_file(&path);
+    }
 
     #[test]
     fn cached_mail_opens_while_background_writer_holds_transaction() {
