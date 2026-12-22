@@ -206,6 +206,41 @@ mod tests {
         assert_eq!(db.query_row("SELECT status FROM outgoing_operations WHERE operation_id='ack'",[],|r|r.get::<_,String>(0)).unwrap(),"accepted");
     }
     #[test]
+    fn restart_preserves_queued_and_terminal_operations() {
+        let db = open_cache(Path::new(":memory:")).unwrap();
+        for (id, status) in [
+            ("queued", "queued"),
+            ("inflight", "sending"),
+            ("accepted", "accepted"),
+            ("uncertain", "uncertain"),
+        ] {
+            db.execute(
+                "INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES(?1,'smtp:test',x'00',?2)",
+                params![id, status],
+            ).unwrap();
+        }
+        recover(&db).unwrap();
+        recover(&db).unwrap();
+        for (id, expected) in [
+            ("queued", "queued"),
+            ("inflight", "uncertain"),
+            ("accepted", "accepted"),
+            ("uncertain", "uncertain"),
+        ] {
+            let status: String = db.query_row(
+                "SELECT status FROM outgoing_operations WHERE operation_id=?",
+                [id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(status, expected, "operation {id}");
+        }
+        assert!(!claim(&db, "inflight").unwrap());
+        assert!(!claim(&db, "accepted").unwrap());
+        assert!(!claim(&db, "uncertain").unwrap());
+        assert!(claim(&db, "queued").unwrap());
+        assert!(!claim(&db, "queued").unwrap());
+    }
+
+    #[test]
     fn restart_never_replays_uncertain_smtp() {
         let db = open_cache(Path::new(":memory:")).unwrap();
         let draft = OutgoingDraft {
