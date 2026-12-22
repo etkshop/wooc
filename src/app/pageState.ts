@@ -41,3 +41,10 @@ export function isFreshArrival(
     payload.revision > context.previousRevision
   );
 }
+
+
+/** Preserve React state identity when a refreshed counter snapshot is unchanged. */
+export function retainEqualCounters(previous:Record<string,number>, next:Record<string,number>):Record<string,number>{
+  const keys=Object.keys(next);
+  return Object.keys(previous).length===keys.length&&keys.every(key=>Object.hasOwn(previous,key)&&previous[key]===next[key])?previous:next;
+}
