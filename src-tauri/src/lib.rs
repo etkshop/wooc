@@ -97,7 +97,16 @@ fn local_sent_messages_at(db:&Connection,operation_id:Option<String>)->Result<Ve
             continue;
         }
 
-        result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body,"html":html}));
+        // List metadata from the retained SMTP original without decoding attachment bytes.
+        let mut attachments = Vec::new();
+        visit_attachment_parts(&mail,"1",&mut |part,path,filename| {
+            attachments.push(serde_json::json!({
+                "partPath":path,"filename":decode_filename(filename),"mimeType":part.ctype.mimetype
+            }));
+            Ok(())
+        })?;
+        let has_attachment = !attachments.is_empty();
+        result.push(serde_json::json!({"id":id,"login":login,"date":date,"status":status,"messageId":message_id,"inReplyTo":header("In-Reply-To"),"references":header("References"),"subject":header("Subject"),"recipient":header("To"),"body":body,"html":html,"hasAttachment":has_attachment,"attachments":attachments}));
     }
     Ok(result)
 }
@@ -6460,6 +6469,40 @@ mod stage3_outgoing_tests {
         assert_eq!(copies[0]["status"],"accepted");
         db.execute("UPDATE outgoing_operations SET status='synced' WHERE operation_id='send-test'",[]).unwrap();
         assert_eq!(local_sent_messages_at(&db,None).unwrap()[0]["status"],"synced");
+    }
+
+    #[test]
+    fn local_sent_attachment_metadata_and_original_survive_imap_link() {
+        let mut db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        let mut d=draft(Some("<p>Test body</p>"));
+        let bytes=vec![0,1,2,255];
+        d.attachments.push(OutgoingAttachment{name:"fixture.bin".into(),mime:"application/octet-stream".into(),bytes:bytes.clone()});
+        let message=build_outgoing("alex@example.test",d).unwrap();
+        let raw=message.formatted();
+        let account=r#"["imap.example.test",993,"alex@example.test"]"#;
+        outbox::save(&db,"attachment-test",&format!("smtp:{account}"),&message,&raw).unwrap();
+        db.execute("UPDATE outgoing_operations SET status='accepted' WHERE operation_id='attachment-test'",[]).unwrap();
+        let before=local_sent_messages_at(&db,Some("attachment-test".into())).unwrap();
+        assert_eq!(before[0]["hasAttachment"],true);
+        assert_eq!(before[0]["attachments"][0]["filename"],"fixture.bin");
+        {
+            let tx=db.transaction().unwrap();
+            link_verified_sent(&tx,"attachment-test",account,"Sent",1,7).unwrap();
+            tx.commit().unwrap();
+        }
+        let after=local_sent_messages_at(&db,Some("attachment-test".into())).unwrap();
+        assert_eq!(after[0]["status"],"synced");
+        assert_eq!(before[0]["attachments"],after[0]["attachments"]);
+        let retained:Vec<u8>=db.query_row("SELECT raw FROM outgoing_operations WHERE operation_id='attachment-test'",[],|r|r.get(0)).unwrap();
+        assert_eq!(retained,raw);
+        let parsed=mailparse::parse_mail(&retained).unwrap();
+        let mut decoded=Vec::new();
+        visit_attachment_parts(&parsed,"1",&mut |part,path,filename| {
+            decoded.push(decode_attachment(part,path,filename)?);
+            Ok(())
+        }).unwrap();
+        assert_eq!(decoded.len(),1);
+        assert_eq!(decoded[0].bytes,bytes);
     }
 
     #[test]
