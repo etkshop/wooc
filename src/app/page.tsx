@@ -798,7 +798,7 @@ export default function MailPage() {
     return ()=>{cancelled=true;disposed=true;scheduler.cancel();window.clearInterval(timer);document.removeEventListener("visibilitychange",onVisibility);window.removeEventListener("online",onOnline);window.removeEventListener("focus",onFocus);unlisteners.forEach(off=>off());};
   },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
   const threadEmails=useMemo(()=>{
-    if(threadResult?.seed!==selectedId)return undefined;
+    if(!threadResult||threadResult.seed!==selectedId)return undefined;
     const threadLocations=emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid])));
     const linkedIds=new Set(threadLocations.map(e=>e.id));
     const messageIds=new Set(threadLocations.map(e=>e.messageId).filter(Boolean));
