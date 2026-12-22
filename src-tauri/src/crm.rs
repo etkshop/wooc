@@ -3853,12 +3853,25 @@ mod tests {
         assert_eq!(linked, 1);
         let msg_linked: i64 = db.query_row("SELECT count(*) FROM organization_messages WHERE organization_id=?1 AND message_id='m1'", [org.id], |r| r.get(0)).unwrap();
         assert_eq!(msg_linked, 1);
+        // The newer header (uid 2, date_utc 102) now takes priority over uid 1.
+        // Raw MIME for uid 1 is processed independently in the same batch.
+        let header_status = |id: i64| db.query_row(
+            "SELECT status FROM crm_header_queue WHERE local_id=?1", [id], |r| r.get::<_, String>(0)
+        ).unwrap();
+        assert_eq!(header_status(local2), "done", "newest header must be processed first");
+        assert_eq!(header_status(local1), "pending", "older header must wait for the next batch");
         let ivan_samples: i64 = db.query_row("SELECT samples FROM crm_extract_proposals WHERE kind='contact' AND normalized_email='ivan@client.ru'", [], |r| r.get(0)).unwrap();
-        assert_eq!(ivan_samples, 2, "header and signature extraction aggregate into one proposal");
+        assert_eq!(ivan_samples, 1, "only the raw signature has been processed for Ivan");
 
         let second = process_batch(&mut db, 1, 1, 10).unwrap();
         assert_eq!((second.headers, second.messages), (1, 0));
         assert_eq!(extraction_status(&db).unwrap().pending_local, 0);
+        let (ivan_proposals, ivan_samples): (i64, i64) = db.query_row(
+            "SELECT count(*),coalesce(sum(samples),0) FROM crm_extract_proposals WHERE kind='contact' AND normalized_email='ivan@client.ru'",
+            [], |r| Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        assert_eq!(ivan_proposals, 1, "header and signature must not create duplicate proposals");
+        assert_eq!(ivan_samples, 2, "header and signature extraction aggregate into one proposal");
         let counts = |db: &Connection| -> (i64, i64, i64, i64) {
             (
                 db.query_row("SELECT count(*) FROM crm_extract_proposals", [], |r| r.get(0)).unwrap(),
