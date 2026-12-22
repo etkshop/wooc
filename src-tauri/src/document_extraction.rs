@@ -212,6 +212,23 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
             Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else if doc { super::docx_extraction::extract_legacy_doc(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
         };
+        // Prepare invoice parsing and sender validation outside the writer.
+        // The original mail and extracted bytes are immutable; the claim and
+        // folder policy are revalidated before committing any extracted data.
+        let mut invoice_result = None;
+        if let Ok(Extracted::Pages(pages)) = &result {
+            let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
+            if text.contains("Счет на оплату №") {
+                let invoice=super::invoice_parser::parse(&text);
+                let outgoing=if invoice.is_some() {
+                    let (account,raw):(String,Vec<u8>)=db.query_row("SELECT m.account,m.raw FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+                    use mailparse::MailHeaderMap;
+                    let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
+                    mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account_login))).unwrap_or(false)
+                }else{false};
+                invoice_result=Some((invoice,outgoing));
+            }
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let owns_claim:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3 AND status='running' AND attempts=?4)",params![id,extractor,version,claim_attempt],|r|r.get(0)).map_err(|e|e.to_string())?;
         if !owns_claim { continue; }
@@ -248,21 +265,16 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
                     params![extraction,page,if empty {"ocr-required"} else {"page"},text,locator]).map_err(|e| e.to_string())?;
             }
         }
-        if let Ok(Extracted::Pages(pages)) = &result {
-            let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
-            if text.contains("Счет на оплату №") {
-                let outcome = if let Some(invoice)=super::invoice_parser::parse(&text) {
-                    let (account,raw):(String,Vec<u8>)=tx.query_row("SELECT m.account,m.raw FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
-                    use mailparse::MailHeaderMap;
-                    let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
-                    let outgoing=mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account_login))).unwrap_or(false);
-                    if outgoing {
-                        super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
-                        serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len()})
-                    } else { serde_json::json!({"status":"incoming_invoice"}) }
-                } else { serde_json::json!({"status":"validation_failed"}) };
-                tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-1,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
-            }
+        if let Some((invoice,outgoing))=invoice_result {
+            let outcome=match invoice {
+                Some(invoice) if outgoing=>{
+                    super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
+                    serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len()})
+                },
+                Some(_)=>serde_json::json!({"status":"incoming_invoice"}),
+                None=>serde_json::json!({"status":"validation_failed"}),
+            };
+            tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-1,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
         }
         if let Ok(Extracted::Word(word)) = &result {
             for (index, paragraph) in word.paragraphs.iter().enumerate() {
