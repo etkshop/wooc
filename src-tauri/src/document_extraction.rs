@@ -208,6 +208,7 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
         ).map_err(|e| e.to_string())?;
         if claimed == 0 { continue; }
         let claim_attempt:i64 = db.query_row("SELECT attempts FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3",params![id,extractor,version],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let parse_timing=super::performance::time("document_parse");
         let result = match bytes {
             Some(bytes) => std::panic::catch_unwind(|| if pdf { extract_pdf(&bytes) } else if docx { super::docx_extraction::extract(&bytes).map(Extracted::Word) } else if doc { super::docx_extraction::extract_legacy_doc(&bytes).map(Extracted::Word) } else { extract(&name,bytes).map(Extracted::Sheets) }).unwrap_or_else(|_| Err("Document parser panicked".into())),
             None => Err("Document size limit exceeded".into()),
@@ -229,7 +230,11 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
                 invoice_result=Some((invoice,outgoing));
             }
         }
+        drop(parse_timing);
+        let wait=super::performance::time("document_write_wait");
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        drop(wait);
+        let _write=super::performance::time("document_write_transaction");
         let owns_claim:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM document_jobs WHERE document_id=?1 AND extractor=?2 AND version=?3 AND status='running' AND attempts=?4)",params![id,extractor,version,claim_attempt],|r|r.get(0)).map_err(|e|e.to_string())?;
         if !owns_claim { continue; }
         let eligible: bool = tx.query_row(
