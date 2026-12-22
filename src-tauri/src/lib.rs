@@ -377,8 +377,10 @@ fn link_verified_sent(db:&Connection,id:&str,account:&str,folder:&str,v:u32,u:u3
     };
     if current_epoch.is_some_and(|epoch|epoch!=v) {return Err("UIDVALIDITY changed; retry Sent reconciliation".into());}
     db.execute("UPDATE local_mail SET revision=revision+1 WHERE (account,folder,validity,uid) IN (SELECT account,folder,validity,uid FROM sent_links WHERE operation_id=?1 AND (account,folder,validity,uid)<>(?2,?3,?4,?5))",params![id,account,folder,v,u]).map_err(|e|e.to_string())?;
-    db.execute("INSERT INTO sent_links VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO UPDATE SET account=excluded.account,folder=excluded.folder,validity=excluded.validity,uid=excluded.uid WHERE (sent_links.account,sent_links.folder,sent_links.validity,sent_links.uid)<>(excluded.account,excluded.folder,excluded.validity,excluded.uid)",params![id,account,folder,v,u]).map_err(|e|e.to_string())?;
+    let changed = db.execute("INSERT INTO sent_links VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO UPDATE SET account=excluded.account,folder=excluded.folder,validity=excluded.validity,uid=excluded.uid WHERE (sent_links.account,sent_links.folder,sent_links.validity,sent_links.uid)<>(excluded.account,excluded.folder,excluded.validity,excluded.uid)",params![id,account,folder,v,u]).map_err(|e|e.to_string())?;
+    if changed != 0 {
     db.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
+    }
     db.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced')",[id]).map_err(|e|e.to_string())?;
     Ok(())
 }
@@ -6360,6 +6362,33 @@ mod stage3_outgoing_tests {
         let link:(u32,u32)=db.query_row("SELECT validity,uid FROM sent_links WHERE operation_id='a'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(link,(2,8));
         assert_eq!(db.query_row("SELECT uid FROM sent_links WHERE operation_id='b'",[],|r|r.get::<_,u32>(0)).unwrap(),9);
+    }
+
+    #[test]
+    fn repeated_sent_link_does_not_invalidate_local_message_revision() {
+        let mut db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        let account="test";
+        let payload=serde_json::json!({"account":account,"folder":"Sent","validity":1,"uid":7,"key":"1:7","sender":"test","address":"x@example.test","subject":"fixture","date":"","message_id":"<sent@example.test>","unread":false,"starred":false});
+        db.execute("INSERT INTO headers VALUES(?1,'Sent',1,7,?2,100)",params![account,payload.to_string()]).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('repeat','smtp:test',x'00','accepted')",[]).unwrap();
+        let revision=|db:&Connection| -> i64 {
+            db.query_row("SELECT revision FROM local_mail WHERE account='test' AND folder='Sent' AND validity=1 AND uid=7",[],|r|r.get(0)).unwrap()
+        };
+        let before=revision(&db);
+        {
+            let tx=db.transaction().unwrap();
+            link_verified_sent(&tx,"repeat",account,"Sent",1,7).unwrap();
+            tx.commit().unwrap();
+        }
+        let linked=revision(&db);
+        assert_eq!(linked,before+1);
+        {
+            let tx=db.transaction().unwrap();
+            link_verified_sent(&tx,"repeat",account,"Sent",1,7).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(revision(&db),linked);
+        assert_eq!(db.query_row("SELECT count(*) FROM sent_links WHERE operation_id='repeat'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
 
     #[test]
