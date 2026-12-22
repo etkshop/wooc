@@ -33,7 +33,7 @@ pub(super) fn save(
 }
 fn claim(db: &Connection, id: &str) -> Result<bool, String> {
     db.execute(
-        "UPDATE outgoing_operations SET status='sending' WHERE operation_id=? AND status='queued'",
+        "UPDATE outgoing_operations SET status='sending',error=NULL WHERE operation_id=? AND status='queued'",
         [id],
     )
     .map(|n| n == 1)
@@ -41,11 +41,33 @@ fn claim(db: &Connection, id: &str) -> Result<bool, String> {
 }
 fn recover(db: &Connection) -> Result<(), String> {
     db.execute(
-        "UPDATE outgoing_operations SET status='uncertain' WHERE status='sending'",
+        "UPDATE outgoing_operations SET status='uncertain',error='SMTP: приложение завершилось до сохранения результата отправки. Повторная отправка заблокирована.' WHERE status='sending'",
         [],
     )
     .map_err(err)?;
     Ok(())
+}
+
+// Retrying a local acknowledgement write is safe; retrying send_raw is not.
+// Keep the original result in memory while SQLite is temporarily busy.
+fn persist_result(db:&Connection,id:&str,status:&str,error:Option<&str>)->Result<(),String>{
+    for attempt in 0..3 {
+        match db.execute(
+            "UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",
+            params![id,status,error],
+        ) {
+            Ok(1)=>return Ok(()),
+            Ok(_)=>{
+                let saved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_operations WHERE operation_id=?1 AND status=?2)",params![id,status],|r|r.get(0)).map_err(err)?;
+                return if saved {Ok(())}else{Err("Outgoing operation no longer in sending state".into())};
+            },
+            Err(e) if attempt<2 && matches!(e.sqlite_error_code(),Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked))=>{
+                std::thread::sleep(std::time::Duration::from_millis(100*(attempt+1) as u64));
+            },
+            Err(e)=>return Err(err(e)),
+        }
+    }
+    Err("Could not persist SMTP result".into())
 }
 
 fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
@@ -98,11 +120,7 @@ fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
         Err(e) => ("uncertain",Some(format!("SMTP: {e}"))),
     };
     local::trace(&id, status);
-    db.execute(
-        "UPDATE outgoing_operations SET status=?2,error=?3 WHERE operation_id=?1 AND status='sending'",
-        params![id, status,error],
-    )
-    .map_err(err)?;
+    persist_result(&db,&id,status,error.as_deref())?;
     let _ = app.emit("outgoing-operation-changed", &id);
     if status == "accepted" {
         let _ = app.emit("smtp-accepted", id);
@@ -130,6 +148,19 @@ pub(super) fn startup(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smtp_result_persistence_is_idempotent_and_cannot_requeue() {
+        let db=open_cache(Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,error) VALUES('ack','smtp:test',x'00','queued','old preparation error')",[]).unwrap();
+        assert!(claim(&db,"ack").unwrap());
+        assert_eq!(db.query_row("SELECT error FROM outgoing_operations WHERE operation_id='ack'",[],|r|r.get::<_,Option<String>>(0)).unwrap(),None);
+        persist_result(&db,"ack","accepted",None).unwrap();
+        persist_result(&db,"ack","accepted",None).unwrap();
+        assert!(persist_result(&db,"ack","uncertain",Some("late error")).is_err());
+        recover(&db).unwrap();
+        assert!(!claim(&db,"ack").unwrap());
+        assert_eq!(db.query_row("SELECT status FROM outgoing_operations WHERE operation_id='ack'",[],|r|r.get::<_,String>(0)).unwrap(),"accepted");
+    }
     #[test]
     fn restart_never_replays_uncertain_smtp() {
         let db = open_cache(Path::new(":memory:")).unwrap();
