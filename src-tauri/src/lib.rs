@@ -885,6 +885,26 @@ async fn test_imap_connection(
     }
 }
 
+// Empty archive passes are increasingly expensive as the database grows.
+ // Keep the normal 10-second throttle under load; back off only after an empty pass.
+static MIME_ANALYSIS_WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+static DOCUMENT_ANALYSIS_WAKE: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+fn next_analysis_delay(previous:u64,work_or_deferred:bool)->u64 {
+    if work_or_deferred {10} else {previous.saturating_mul(2).clamp(10,60)}
+}
+
+async fn wait_analysis(delay:u64,wake:&tokio::sync::Notify){
+    // Even bursts of new originals must not cause unbounded CPU loops.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    if delay>10 {
+        tokio::select! {
+            _=wake.notified()=>{},
+            _=tokio::time::sleep(Duration::from_secs(delay-10))=>{}
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -905,44 +925,50 @@ pub fn run() {
             tauri::async_runtime::spawn(stage3::rules_worker(app.handle().clone()));
             tauri::async_runtime::spawn(crm::extraction_worker(app.handle().clone()));
             tauri::async_runtime::spawn(async move {
+                let mut delay=10;
                 loop {
                     let p = path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let Some(_batch)=mail_sync::try_background_analysis() else { return; };
-                        if let Err(e) = process_selected_folders(&p) {
-                            log::warn!("Background MIME: {}", e);
+                    let active = tokio::task::spawn_blocking(move || {
+                        let Some(_batch)=mail_sync::try_background_analysis() else { return true; };
+                        match process_selected_folders(&p) {
+                            Ok(changed)=>changed,
+                            Err(e)=>{log::warn!("Background MIME: {}", e);true}
                         }
-                    })
-                    .await;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    }).await.unwrap_or(true);
+                    delay=next_analysis_delay(delay,active);
+                    wait_analysis(delay,&MIME_ANALYSIS_WAKE).await;
                 }
             });
             // Separate single-worker document extraction from the MIME/IMAP work loop.
             // CPU-heavy document parsers must not stall processing newly synchronized messages.
             let document_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut delay=10;
                 loop {
                     let p = document_path.clone();
                     let worker_app = document_app.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let Some(_batch)=mail_sync::try_background_analysis() else { return; };
+                    let active = tokio::task::spawn_blocking(move || {
+                        let Some(_batch)=mail_sync::try_background_analysis() else { return true; };
                         match open_cache(&p) {
                         Ok(mut db) => {
+                            let before=db.total_changes();
                             if let Err(e) = document_extraction::process_selected(&mut db) {
                                 log::warn!("Document extraction: {}", e);
+                                return true;
                             }
-                            if mail_sync::background_yield() { return; }
+                            if mail_sync::background_yield() { return true; }
                             match identification::resolve_clients(&db) {
                                 Ok(addresses) if !addresses.is_empty() => { let _ = worker_app.emit("crm-client-resolved", addresses); }
                                 Ok(_) => {},
-                                Err(e) => log::warn!("Client resolution: {}", e),
+                                Err(e) => {log::warn!("Client resolution: {}", e);return true;}
                             }
+                            db.total_changes()!=before
                         }
-                        Err(e) => log::warn!("Document cache: {}", e),
+                        Err(e) => {log::warn!("Document cache: {}", e);true}
                         }
-                    })
-                    .await;
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    }).await.unwrap_or(true);
+                    delay=next_analysis_delay(delay,active);
+                    wait_analysis(delay,&DOCUMENT_ANALYSIS_WAKE).await;
                 }
             });
             let enrich_path = cache_path(app.handle()).map_err(std::io::Error::other)?;
@@ -3766,6 +3792,10 @@ fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> R
         params![key, payload],
     )
     .map_err(|e| e.to_string())?;
+    if key=="processing-folders" {
+        MIME_ANALYSIS_WAKE.notify_one();
+        DOCUMENT_ANALYSIS_WAKE.notify_one();
+    }
     Ok(())
 }
 #[tauri::command(async)]
@@ -3906,7 +3936,7 @@ fn cached_mail_counts(
     login: String,
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<MailFolderCount>, String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
+    let db = open_mail_read_cache(&cache_path(&app_handle)?)?;
     let account = serde_json::json!([host, port, login]).to_string();
     let mut stmt=db.prepare("SELECT local_folder,COUNT(*),SUM(l.unread) FROM local_mail l LEFT JOIN missing_mail_locations m USING(account,folder,validity,uid) LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.account=?1 AND (l.id IN (SELECT mail_id FROM move_jobs) OR (m.uid IS NULL AND (e.validity IS NULL OR e.validity=l.validity))) GROUP BY local_folder").map_err(|e|e.to_string())?;
     let rows = stmt
@@ -4543,17 +4573,13 @@ fn folder_keeps_content(
     db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2 AND coalesce(json_extract(f.value,'$.mode'),'process') IN ('store','process'))", params![account,folder], |r|r.get(0)).map_err(|e|e.to_string())
 }
 
-fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
-    if mail_sync::background_yield() { return Ok(()); }
+fn process_selected_folders(path: &std::path::Path) -> Result<bool, String> {
+    if mail_sync::background_yield() { return Ok(true); }
     // Yield background MIME processing while a user MOVE is waiting or executing.
-    {
-        let db = open_cache(path)?;
-        let busy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key LIKE 'move-queue:%' OR key LIKE 'move-running:%')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if busy {
-            return Ok(());
-        }
-    }
     let mut db = open_cache(path)?;
+    let busy:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key LIKE 'move-queue:%' OR key LIKE 'move-running:%')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if busy { return Ok(true); }
+    let before=db.total_changes();
     let ids = {
         let mut stmt = db.prepare("SELECT j.message_id FROM processing_jobs j JOIN mail_locations l ON l.message_id=j.message_id LEFT JOIN local_mail lm USING(account,folder,validity,uid) JOIN settings s ON s.key='processing-folders' JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process' AND j.kind='mime' AND j.version=1 AND (j.status='pending' OR (j.status='failed' AND j.attempts<3)) GROUP BY j.message_id ORDER BY max(coalesce(lm.date_utc,0)) DESC,j.message_id LIMIT 2").map_err(|e|e.to_string())?;
         let rows = stmt
@@ -4563,7 +4589,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
     for id in ids {
-        if mail_sync::background_yield() { return Ok(()); }
+        if mail_sync::background_yield() { return Ok(true); }
         if let Err(error) = process_mime(&mut db, &id) {
             db.execute("UPDATE processing_jobs SET status='failed',attempts=attempts+1,error=?2 WHERE message_id=?1 AND kind='mime' AND version=1 AND status!='completed'",params![id,error]).map_err(|e|e.to_string())?;
         }
@@ -4584,7 +4610,7 @@ fn process_selected_folders(path: &std::path::Path) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     identification::process_selected(&mut db)?;
-    Ok(())
+    Ok(db.total_changes()!=before)
 }
 
 fn collect_attachments(
@@ -4630,7 +4656,9 @@ fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
     let parsed = mailparse::parse_mail(&raw).map_err(|e| e.to_string())?;
     collect_attachments(&parsed, "1", &tx, id)?;
     tx.execute("UPDATE processing_jobs SET status='completed',error=NULL,attempts=attempts+1 WHERE message_id=?1 AND kind='mime' AND version=1", [id]).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    DOCUMENT_ANALYSIS_WAKE.notify_one();
+    Ok(())
 }
 
 // Presentation-only filtering: preserve all original MIME parts in storage.
@@ -5101,7 +5129,9 @@ fn save_raw(
         [id],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    MIME_ANALYSIS_WAKE.notify_one();
+    Ok(())
 }
 #[tauri::command]
 async fn mark_star(
@@ -6367,6 +6397,17 @@ mod hydration_tests {
         let _=std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn analysis_backoff_only_grows_on_empty_passes_and_is_bounded() {
+        let mut delay=10;
+        for expected in [20,40,60,60] {
+            delay=next_analysis_delay(delay,false);
+            assert_eq!(delay,expected);
+        }
+        assert_eq!(next_analysis_delay(delay,true),10);
+        assert_eq!(next_analysis_delay(10,true),10);
+    }
 
     #[test]
     fn unchanged_body_does_not_requeue_crm_or_write_during_active_writer() {
