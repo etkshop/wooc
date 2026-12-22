@@ -229,6 +229,42 @@ fn perf_bench_stage310() {
     let total = 20_000i64;
     println!("BENCH setup_20k_ms={setup_ms:.1}");
 
+    // Same deterministic 20k UID set, identical output, old full sort vs bounded selection.
+    let pending:Vec<u32>=(0..20_000).map(|i|(i*7919)%20_000+1).collect();
+    let recent=HashSet::new();
+    let mut full_sort_us=Vec::new();
+    let mut bounded_us=Vec::new();
+    for _ in 0..50 {
+        let mut old=pending.clone();
+        let start=Instant::now();
+        old.sort_unstable_by_key(|uid|(!recent.contains(uid),std::cmp::Reverse(*uid)));
+        old.truncate(3);
+        full_sort_us.push(start.elapsed().as_secs_f64()*1_000_000.0);
+        let mut new=pending.clone();
+        let start=Instant::now();
+        select_archive_batch(&mut new,&recent);
+        bounded_us.push(start.elapsed().as_secs_f64()*1_000_000.0);
+        assert_eq!(old,new);
+        std::hint::black_box(new);
+    }
+    full_sort_us.sort_by(f64::total_cmp);
+    bounded_us.sort_by(f64::total_cmp);
+    println!("BENCH archive_batch_20k_full_sort_p50_us={:.2} bounded_p50_us={:.2}",full_sort_us[25],bounded_us[25]);
+
+    // Individual cold connection reads; report percentiles, not just batch averages.
+    let mut opens_ms=Vec::new();
+    for uid in (total-199)..=total {
+        let start=Instant::now();
+        let hydrated=hydrate_mail_at(&path,&account,"INBOX",1,uid as u32).unwrap();
+        assert!(hydrated.body_cached);
+        assert!(!hydrated.attachment_error);
+        std::hint::black_box(serde_json::to_string(&hydrated).unwrap());
+        opens_ms.push(start.elapsed().as_secs_f64()*1000.0);
+    }
+    opens_ms.sort_by(f64::total_cmp);
+    println!("BENCH cached_open_20k_samples={} p50_ms={:.3} p95_ms={:.3} max_ms={:.3}",opens_ms.len(),opens_ms[99],opens_ms[189],opens_ms[199]);
+
+
     for size in [10usize, 30, 100] {
         let start_uid = total - size as i64 + 1;
         let iterations = if size == 100 { 5 } else { 20 };
