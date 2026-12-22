@@ -367,6 +367,16 @@ fn claim_sent_append(db:&Connection,operation_id:&str)->Result<bool,String>{
     db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",[operation_id])
         .map(|n|n==1).map_err(|e|e.to_string())
 }
+// Keep the original SMTP diagnostic and replace only the last IMAP evidence.
+fn record_uncertain_sent_check(db:&Connection,id:&str,found:bool)->Result<(),String>{
+    let note=if found {
+        "Совпадающая копия найдена. Это не подтверждает приём SMTP; повторная отправка и APPEND заблокированы."
+    } else {
+        "Совпадающая копия не найдена. Это не доказывает, что письмо не отправлено; повторная отправка заблокирована."
+    };
+    db.execute("UPDATE outgoing_operations SET error=rtrim(CASE WHEN instr(coalesce(error,''),char(10)||'Проверка IMAP: ')>0 THEN substr(error,1,instr(error,char(10)||'Проверка IMAP: ')-1) ELSE coalesce(error,'SMTP: результат отправки неизвестен') END)||char(10)||'Проверка IMAP: '||?2 WHERE operation_id=?1 AND status='uncertain'",params![id,note]).map_err(|e|e.to_string())?;
+    Ok(())
+}
 async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppHandle,allow_append:bool)->Result<String,String>{
     use mailparse::MailHeaderMap;
     let path = cache_path(&app_handle)?;
@@ -379,10 +389,13 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         )
         .map_err(|e| e.to_string())?
     };
-    if matches!(status.as_str(), "queued" | "sending" | "uncertain" | "failed") {
+    if matches!(status.as_str(), "queued" | "sending" | "failed") {
         return Ok(status);
     }
-    if !matches!(status.as_str(), "accepted" | "synced" | "append_pending") {
+    // A manually requested lookup can provide evidence for an ambiguous SMTP
+    // attempt, but a Sent copy alone is not proof of SMTP acceptance.
+    if status=="uncertain" && allow_append { return Ok(status); }
+    if !matches!(status.as_str(), "accepted" | "synced" | "append_pending" | "uncertain") {
         return Err("Operation cannot be reconciled".into());
     }
     let (host, port, login): (String, u16, String) =
@@ -440,7 +453,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         }
         if sent.is_empty() && sent_folder.is_none() && fallback_sent.len()==1 {sent=fallback_sent;}
         if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
-        let validity=session.select(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
+        let validity=session.examine(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
         let (original,_)=mailparse::parse_headers(&raw).map_err(|e|e.to_string())?;
         // Verify again on the same connection immediately after a successful APPEND.
         // A second pass is search-only, even if the server has not indexed the copy yet.
@@ -464,7 +477,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
             }
             if !inspected {return Err("Не удалось проверить найденную серверную копию; APPEND не выполнялся".into());}
         }
-        if exact.is_none() && conflicting_id {
+        if conflicting_id {
             return Err("Найдено письмо с тем же Message-ID, но отличающимися заголовками; APPEND заблокирован до проверки".into());
         }
         if exact.is_none() && !appended && status=="accepted" && (save_mode=="client" || allow_append) {
@@ -488,6 +501,12 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         let _=session.logout().await;
         Ok::<_,String>(exact.map(|u|(sent[0].clone(),validity,u)))
     }).await.map_err(|_|"IMAP reconciliation timed out".to_string())??;
+    if status=="uncertain" {
+        let db=open_cache(&path)?;
+        record_uncertain_sent_check(&db,&operation_id,found.is_some())?;
+        let _=app_handle.emit("outgoing-operation-changed",&operation_id);
+        return Ok(status);
+    }
     if let Some((folder, v, u)) = found {
         let mut db = open_cache(&path)?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
@@ -6302,6 +6321,21 @@ mod stage3_outgoing_tests {
         append_signature(&mut unchanged, "", "");
         assert_eq!(unchanged.html.as_deref(), Some("<p>Hi</p>"));
         assert_eq!(unchanged.body, "Привет");
+    }
+
+    #[test]
+    fn uncertain_sent_evidence_never_confirms_or_requeues_smtp() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,error) VALUES('uncertain-test','smtp:test',x'00','uncertain','SMTP: connection lost')",[]).unwrap();
+        record_uncertain_sent_check(&db,"uncertain-test",false).unwrap();
+        record_uncertain_sent_check(&db,"uncertain-test",true).unwrap();
+        let (status,error):(String,String)=db.query_row("SELECT status,error FROM outgoing_operations WHERE operation_id='uncertain-test'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(status,"uncertain");
+        assert!(error.starts_with("SMTP: connection lost"));
+        assert!(error.contains("Совпадающая копия найдена"));
+        assert_eq!(error.matches("Проверка IMAP: ").count(),1);
+        assert!(!claim_sent_append(&db,"uncertain-test").unwrap());
+        assert_eq!(db.query_row("SELECT count(*) FROM sent_links",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 
     #[test]
