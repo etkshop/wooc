@@ -41,18 +41,24 @@ fn candidates(raw: &[u8]) -> Result<Vec<(String, String)>, String> {
 }
 
 pub(super) fn process(db: &mut Connection, id: &str) -> Result<(), String> {
+    let state: Option<String> = db.query_row(
+        "SELECT status FROM processing_jobs WHERE message_id=?1 AND kind=?2 AND version=?3",
+        params![id, KIND, VERSION], |r| r.get(0)
+    ).optional().map_err(|e| e.to_string())?;
+    if state.as_deref() != Some("pending") && state.as_deref() != Some("failed") { return Ok(()); }
+
+    // Parsing the immutable original and extracting INNs is CPU work, not a
+    // write. Keep it outside the writer transaction.
+    let raw: Vec<u8> = db.query_row(
+        "SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)
+    ).map_err(|e| e.to_string())?;
+    let hits = candidates(&raw)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let state: Option<String> = tx.query_row(
         "SELECT status FROM processing_jobs WHERE message_id=?1 AND kind=?2 AND version=?3",
         params![id, KIND, VERSION], |r| r.get(0)
     ).optional().map_err(|e| e.to_string())?;
-    if state.as_deref() == Some("completed") { return Ok(()); }
     if state.as_deref() != Some("pending") && state.as_deref() != Some("failed") { return Ok(()); }
-
-    let raw: Vec<u8> = tx.query_row(
-        "SELECT raw FROM mail_messages WHERE id=?1", [id], |r| r.get(0)
-    ).map_err(|e| e.to_string())?;
-    let hits = candidates(&raw)?;
     for (inn, excerpt) in hits {
         // In-house organizations must never become client candidates.
         let own: bool = tx.query_row(
