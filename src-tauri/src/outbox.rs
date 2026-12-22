@@ -70,8 +70,30 @@ fn persist_result(db:&Connection,id:&str,status:&str,error:Option<&str>)->Result
     Err("Could not persist SMTP result".into())
 }
 
-fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
+// A failed local acknowledgement must not be discarded while the process
+// is alive. The SMTP outcome is kept separately from the durable send queue.
+#[derive(Clone)]
+struct PendingAck {
+    id: String,
+    status: &'static str,
+    error: Option<String>,
+}
+fn flush_ack(db:&Connection,app:&tauri::AppHandle,ack:&PendingAck)->Result<(),String>{
+    persist_result(db,&ack.id,ack.status,ack.error.as_deref())?;
+    let _=app.emit("outgoing-operation-changed",&ack.id);
+    if ack.status=="accepted" {
+        let _=app.emit("smtp-accepted",&ack.id);
+        SENT.notify_one();
+    }
+    Ok(())
+}
+fn process(path: &Path, app: &tauri::AppHandle, pending:&mut Option<PendingAck>) -> Result<bool, String> {
     let db = open_cache(path)?;
+    if let Some(ack)=pending.as_ref() {
+        flush_ack(&db,app,ack)?;
+        *pending=None;
+        return Ok(true);
+    }
     let row=db.query_row("SELECT operation_id,account_key,raw,sender,recipients FROM outgoing_operations JOIN smtp_envelopes USING(operation_id) WHERE status='queued' AND due<=unixepoch() ORDER BY created_at LIMIT 1",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().map_err(err)?;
     let Some((id, key, raw, from, to)) = row else {
         return Ok(false);
@@ -120,22 +142,25 @@ fn process(path: &Path, app: &tauri::AppHandle) -> Result<bool, String> {
         Err(e) => ("uncertain",Some(format!("SMTP: {e}"))),
     };
     local::trace(&id, status);
-    persist_result(&db,&id,status,error.as_deref())?;
-    let _ = app.emit("outgoing-operation-changed", &id);
-    if status == "accepted" {
-        let _ = app.emit("smtp-accepted", id);
-        SENT.notify_one();
-    }
+    *pending=Some(PendingAck{id,status,error});
+    flush_ack(&db,app,pending.as_ref().unwrap())?;
+    *pending=None;
     Ok(true)
 }
 
 pub(super) async fn worker(app: tauri::AppHandle) {
     let Ok(path) = cache_path(&app) else { return };
+    // The blocking worker owns the pending acknowledgement across retries.
+    // No new SMTP operation starts until the previous outcome is persisted.
+    let pending=std::sync::Arc::new(std::sync::Mutex::new(None));
     loop {
-        let (p, a) = (path.clone(), app.clone());
-        match tokio::task::spawn_blocking(move || process(&p, &a)).await {
+        let (p, a, ack) = (path.clone(), app.clone(),pending.clone());
+        match tokio::task::spawn_blocking(move || {
+            let mut pending=ack.lock().unwrap_or_else(|e|e.into_inner());
+            process(&p,&a,&mut pending)
+        }).await {
             Ok(Ok(true)) => continue,
-            Ok(Err(_)) => log::warn!("SMTP preparation deferred"),
+            Ok(Err(_)) => log::warn!("SMTP preparation or local acknowledgement deferred"),
             _ => {}
         }
         tokio::select! {_=READY.notified()=>{},_=tokio::time::sleep(Duration::from_secs(5))=>{}}
