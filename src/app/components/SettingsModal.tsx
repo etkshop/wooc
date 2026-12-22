@@ -23,6 +23,7 @@ import {
   Check,
 } from "lucide-react";
 import SmtpSettings from "./SmtpSettings";
+import PerformanceDiagnostics from "./PerformanceDiagnostics";
 import SignatureSettings from "./SignatureSettings";
 import { TemplatesPanel } from "./TemplatesModal";
 import { RulesPanel } from "./RulesModal";
@@ -462,6 +463,7 @@ export default function SettingsModal({
        <p className="mt-2 text-xs text-[var(--muted)]">Аккаунтов: {accounts.length} · подключено: {active.length} · папок в синхронизации: {syncProgress.filter(p=>p.status==="syncing").length}</p>
        {onOpenJournal&&<button type="button" onClick={()=>{onClose();onOpenJournal();}} className={primary+" mt-3"}>Открыть журнал отправки</button>}
       </div>
+      <PerformanceDiagnostics/>
       {syncProgress.filter(p=>p.status==="error").length>0&&<div className="mb-4 rounded-[var(--radius-md)] border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Ошибки синхронизации: {syncProgress.filter(p=>p.status==="error").map(p=>`${p.account} / ${folderDisplayName(p.folder)}`).join("; ")}</div>}
       <div className="mb-4 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
        <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-medium">Проверка базы данных</h4><button type="button" disabled={diagnosticsLoading} onClick={()=>void refreshDiagnostics()} className={primary}>{diagnosticsLoading?"Проверка…":"Проверить базу"}</button></div>
