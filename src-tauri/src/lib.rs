@@ -2565,7 +2565,7 @@ fn save_header(
         item.starred = previous.starred;
         item.answered = previous.answered;
     }
-    tx.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,folder,validity,uid) DO UPDATE SET payload=excluded.payload,date_utc=excluded.date_utc", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(account,folder,validity,uid) DO UPDATE SET payload=excluded.payload,date_utc=excluded.date_utc WHERE headers.payload IS NOT excluded.payload OR headers.date_utc IS NOT excluded.date_utc", params![account,item.folder,item.validity,item.uid,serde_json::to_string(&item).map_err(|e| e.to_string())?,mailparse::dateparse(&item.date).unwrap_or(0)]).map_err(|e| e.to_string())?;
     index_thread_keys(&tx, account, &item)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok((item.unread, item.starred))
@@ -2832,27 +2832,36 @@ fn save_body(
     uid: u32,
     body: &MailBody,
 ) -> Result<(), String> {
+    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let mut db = open_cache(path)?;
+    // A repeated fetch of immutable IMAP content must not rewrite FTS, enqueue
+    // CRM extraction again, or take an exclusive writer slot unnecessarily.
+    let unchanged:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bodies b JOIN mail_body_segments s USING(account,folder,validity,uid)
+         WHERE b.account=?1 AND b.folder=?2 AND b.validity=?3 AND b.uid=?4 AND b.payload=?5 AND s.parser_version=3)",
+        params![account,folder,validity,uid,payload],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if unchanged {
+        mail_sync::finish_recent_text(account,folder,validity,uid);
+        return Ok(());
+    }
+    // Parse outside the write transaction so foreground reads and sync writes
+    // do not have to wait for segmentation of a large message.
+    let segments = serde_json::to_string(&split_mail_text(&body.text)).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT OR REPLACE INTO bodies VALUES (?1,?2,?3,?4,?5)",
-        params![
-            account,
-            folder,
-            validity,
-            uid,
-            serde_json::to_string(body).map_err(|e| e.to_string())?
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    let payload = serde_json::to_string(&split_mail_text(&body.text)).map_err(|e| e.to_string())?;
+        "INSERT INTO bodies(account,folder,validity,uid,payload) VALUES (?1,?2,?3,?4,?5)
+         ON CONFLICT(account,folder,validity,uid) DO UPDATE SET payload=excluded.payload
+         WHERE bodies.payload IS NOT excluded.payload",
+        params![account,folder,validity,uid,payload],
+    ).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
-        params![account, folder, validity, uid, payload],
-    )
-    .map_err(|e| e.to_string())?;
+        "INSERT INTO mail_body_segments(account,folder,validity,uid,parser_version,payload) VALUES(?1,?2,?3,?4,3,?5)
+         ON CONFLICT(account,folder,validity,uid) DO UPDATE SET parser_version=excluded.parser_version,payload=excluded.payload
+         WHERE mail_body_segments.parser_version IS NOT excluded.parser_version OR mail_body_segments.payload IS NOT excluded.payload",
+        params![account, folder, validity, uid, segments],
+    ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     mail_sync::finish_recent_text(account,folder,validity,uid);
     Ok(())
@@ -6358,6 +6367,36 @@ mod hydration_tests {
         let _=std::fs::remove_file(&path);
     }
 
+
+    #[test]
+    fn unchanged_body_does_not_requeue_crm_or_write_during_active_writer() {
+        let path=temp_path("body-noop");
+        let account="local-test";
+        let db=open_cache(&path).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',1,7,'{}',0)",[account]).unwrap();
+        let body=MailBody{text:"uniqueoldword".into(),html:None};
+        save_body(&path,account,"INBOX",1,7,&body).unwrap();
+        db.execute("UPDATE crm_header_queue SET status='done',fingerprint='already-checked'",[]).unwrap();
+        // An unchanged save needs no SQLite writer lock.
+        db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        save_body(&path,account,"INBOX",1,7,&body).unwrap();
+        db.execute_batch("ROLLBACK;").unwrap();
+        let status=||db.query_row("SELECT status FROM crm_header_queue",[],|r|r.get::<_,String>(0)).unwrap();
+        assert_eq!(status(),"done");
+        // Missing segments are repaired without requeuing an unchanged body.
+        db.execute("DELETE FROM mail_body_segments",[]).unwrap();
+        save_body(&path,account,"INBOX",1,7,&body).unwrap();
+        assert_eq!(status(),"done");
+        assert!(cached_segments(&db,account,"INBOX",1,7).unwrap().is_some());
+        // Genuine content changes must still update search and CRM.
+        save_body(&path,account,"INBOX",1,7,&MailBody{text:"uniquenewword".into(),html:None}).unwrap();
+        assert_eq!(status(),"pending");
+        let hits=|term:&str|db.query_row("SELECT count(*) FROM mail_search WHERE mail_search MATCH ?1",[term],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(hits("uniqueoldword"),0);
+        assert_eq!(hits("uniquenewword"),1);
+        drop(db);
+        let _=std::fs::remove_file(&path);
+    }
 
     #[test]
     fn archive_batch_selects_newest_and_prioritizes_live_arrivals() {
