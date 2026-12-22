@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {isFreshArrival,mergePage,patchRow} from "../src/app/pageState.ts";
+import {isFreshArrival,mergePage,patchRow,retainEqualCounters} from "../src/app/pageState.ts";
 import {MAX_SEARCH_HISTORY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "../src/app/searchHistory.ts";
 import {computeMailStatus} from "../src/app/mailStatus.ts";
 import {
@@ -152,4 +152,15 @@ test("only visible live arrivals with a newer stable revision are highlighted",(
   assert.equal(isFreshArrival({origin:"live-baseline",local_id:7,revision:3},{previousRevision:2,visible:true}),false);
   assert.equal(isFreshArrival({origin:"live-arrival",local_id:7,revision:3},{previousRevision:2,visible:false}),false);
   assert.equal(isFreshArrival({local_id:7,revision:3},{previousRevision:2,visible:true}),false);
+});
+
+
+test("unchanged folder counts retain identity regardless of property order",()=>{
+  const counts={"INBOX":7,"Orders":2};
+  assert.equal(retainEqualCounters(counts,{"Orders":2,"INBOX":7}),counts);
+  assert.notEqual(retainEqualCounters(counts,{"INBOX":8,"Orders":2}),counts);
+  assert.notEqual(retainEqualCounters(counts,{"INBOX":7}),counts);
+  assert.notEqual(retainEqualCounters(counts,{"INBOX":7,"Sent":2}),counts);
+  const empty={};
+  assert.equal(retainEqualCounters(empty,{}),empty);
 });
