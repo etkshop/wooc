@@ -29,6 +29,10 @@ jobs:
         working-directory: src-tauri
       - run: cargo test --lib --locked
         working-directory: src-tauri
+      - name: Synthetic mail performance benchmark (20k messages)
+        working-directory: src-tauri
+        timeout-minutes: 10
+        run: cargo test --lib --locked perf_bench_stage310 -- --ignored --nocapture
       - name: Production frontend build
         run: npm run build
       - name: Compile macOS desktop executable
