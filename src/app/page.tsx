@@ -1,5 +1,5 @@
 "use client";
-import {patchRow,isFreshArrival} from "./pageState";
+import {patchRow,isFreshArrival,retainEqualCounters} from "./pageState";
 import {computeMailStatus} from "./mailStatus";
 import {SEARCH_HISTORY_SETTING_KEY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "./searchHistory";
 import OutgoingJournal from "./components/OutgoingJournal";
@@ -707,12 +707,14 @@ export default function MailPage() {
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
   const labelIdsSig = useMemo(()=>[...new Set([...visibleEmails.filter(e=>e.id>0).map(e=>e.id),...(selectedId&&selectedId>0?[selectedId]:[])])].join(","),[visibleEmails,selectedId]);
   useEffect(()=>{
-    if(!labelIdsSig){setMailLabels({});return;}
+    if(!labelIdsSig){setMailLabels(old=>Object.keys(old).length?{}:old);return;}
     let active=true;
     let loading=false;
+    let dirty=false;
     const ids=labelIdsSig.split(",").map(Number);
     const refresh=async()=>{
-      if(!active||loading)return;
+      if(!active)return;
+      if(loading){dirty=true;return;}
       loading=true;
       try{
         const rows: {mail_id:number;labels:Label[];manager_name?:string|null}[]=[];
@@ -726,14 +728,16 @@ export default function MailPage() {
           rememberMailManagers(ids.map(mail_id=>({mail_id,manager_name:names.get(mail_id)??null})));
         }
       }catch{/* preserve existing metadata on transient errors */}
-      finally{loading=false;}
+      finally{loading=false;if(active&&dirty){dirty=false;scheduler.schedule();}}
     };
+    const scheduler=createRefreshScheduler(()=>void refresh(),250);
+    const onFocus=()=>scheduler.schedule();
     void refresh();
-    const timer=window.setInterval(()=>{if(document.visibilityState==="visible")void refresh();},30000);
-    window.addEventListener("focus",refresh);
+    const timer=window.setInterval(()=>{if(document.visibilityState==="visible")scheduler.schedule();},30000);
+    window.addEventListener("focus",onFocus);
     let unlisten:(()=>void)|undefined;
-    void listen("crm-client-resolved",()=>void refresh()).then(off=>{if(active)unlisten=off;else off();}).catch(console.error);
-    return ()=>{active=false;unlisten?.();window.clearInterval(timer);window.removeEventListener("focus",refresh);};
+    void listen("crm-client-resolved",()=>scheduler.schedule()).then(off=>{if(active)unlisten=off;else off();}).catch(console.error);
+    return ()=>{active=false;scheduler.cancel();unlisten?.();window.clearInterval(timer);window.removeEventListener("focus",onFocus);};
   },[labelIdsSig, labelsVersion, crmOpen, rememberMailManagers]);
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
@@ -793,7 +797,13 @@ export default function MailPage() {
     const timer=window.setInterval(onVisibility,300000);
     return ()=>{cancelled=true;disposed=true;scheduler.cancel();window.clearInterval(timer);document.removeEventListener("visibilitychange",onVisibility);window.removeEventListener("online",onOnline);window.removeEventListener("focus",onFocus);unlisteners.forEach(off=>off());};
   },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
-  const threadEmails=threadResult?.seed===selectedId?emails.filter(e=>e.account===threadAccount&&((e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid])))||(e.folder==="local-sent"&&emails.some(m=>m.account===threadAccount&&m.remote&&threadResult.keys.has(JSON.stringify([m.remote.folder,m.remote.validity,m.remote.uid]))&&m.messageId&&m.messageId===e.inReplyTo)))):undefined;
+  const threadEmails=useMemo(()=>{
+    if(threadResult?.seed!==selectedId)return undefined;
+    const threadLocations=emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid])));
+    const linkedIds=new Set(threadLocations.map(e=>e.id));
+    const messageIds=new Set(threadLocations.map(e=>e.messageId).filter(Boolean));
+    return emails.filter(e=>e.account===threadAccount&&(linkedIds.has(e.id)||(e.folder==="local-sent"&&!!e.inReplyTo&&messageIds.has(e.inReplyTo))));
+  },[threadResult,selectedId,emails,threadAccount]);
 
   // SQLite owns the archive. Keep a small recent metadata cache plus active UI records.
   useEffect(()=>{
@@ -819,7 +829,6 @@ export default function MailPage() {
     let active=true;
     let running=false;
     let dirty=false;
-    let pending:number|undefined;
     const unlisteners:(()=>void)[]=[];
     setCachedUnread(null);
     const refresh=async()=>{
@@ -828,7 +837,7 @@ export default function MailPage() {
       running=true;
       try{
         const counts=await fetchFolderCounts(savedAccounts);
-        if(active)setFolderCounts(Object.fromEntries(counts.flatMap(a=>a.folders.map(f=>[JSON.stringify([a.login,f.folder]),f.unread]))));
+        if(active){const next=Object.fromEntries(counts.flatMap(a=>a.folders.map(f=>[JSON.stringify([a.login,f.folder]),f.unread])));setFolderCounts(old=>retainEqualCounters(old,next));}
         if(active)setCachedUnread(counts.reduce((sum,account)=>sum+account.folders.reduce((n,f)=>n+(f.folder.toUpperCase()==="INBOX"?f.unread:0),0),0));
       }catch(error){
         if(active)console.error("Folder counts unavailable",error);
@@ -837,17 +846,20 @@ export default function MailPage() {
         if(active&&dirty){dirty=false;schedule();}
       }
     };
-    const schedule=()=>{
-      if(!active||pending!==undefined)return;
-      pending=window.requestAnimationFrame(()=>{pending=undefined;void refresh();});
-    };
+    // Aggregate flag and arrival bursts across animation frames, not once per frame.
+    // The existing scheduler has a fixed deadline, so continuous archive events cannot starve the count.
+    const scheduler=createRefreshScheduler(()=>void refresh(),350);
+    const schedule=()=>{if(active)scheduler.schedule();};
+    const reconcile=()=>{if(document.visibilityState==="visible")schedule();};
     scheduleCounts.current=schedule;
     void refresh();
     for(const event of ["new-email","mail-flags","imap-cache-reset","mail-locations-changed"]){
       void listen(event,schedule).then(off=>{if(active)unlisteners.push(off);else off();}).catch(console.error);
     }
-    const timer=window.setInterval(()=>void refresh(),60000);
-    return()=>{active=false;scheduleCounts.current=()=>{};window.clearInterval(timer);if(pending!==undefined)window.cancelAnimationFrame(pending);unlisteners.forEach(off=>off());};
+    const timer=window.setInterval(reconcile,60000);
+    window.addEventListener("focus",reconcile);
+    document.addEventListener("visibilitychange",reconcile);
+    return()=>{active=false;scheduleCounts.current=()=>{};scheduler.cancel();window.clearInterval(timer);window.removeEventListener("focus",reconcile);document.removeEventListener("visibilitychange",reconcile);unlisteners.forEach(off=>off());};
   },[savedAccounts]);
   useEffect(()=>{scheduleCounts.current();},[unreadSignature]);
   const unreadCount = cachedUnread ?? emails.filter(
