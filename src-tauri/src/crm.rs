@@ -3601,6 +3601,7 @@ pub(super) async fn extraction_worker(app: tauri::AppHandle) {
                 Ok(mut db) => {
                     {
                         let Some(_batch)=mail_sync::try_background_analysis() else { return; };
+                        let _timing=super::performance::time("background_crm_pass");
                         if let Err(e) = process_batch(&mut db, 2, 1, 10) { log::debug!("CRM worker: {}", e); }
                     }
                     if mail_sync::background_yield() { return; }
