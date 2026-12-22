@@ -305,8 +305,8 @@ fn discard_outgoing_draft(id: String, app_handle: tauri::AppHandle) -> Result<()
 }
 
 fn pending_outgoing_operations(app: &tauri::AppHandle) -> Result<Vec<String>, String> {
-    let db = open_cache(&cache_path(app)?)?;
-    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l WHERE l.operation_id=o.operation_id))) AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
+    let db = open_mail_read_cache(&cache_path(app)?)?;
+    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.operation_id=o.operation_id AND (e.validity IS NULL OR e.validity=l.validity)))) AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -362,6 +362,22 @@ async fn reconcile_sent_message_with_policy(operation_id:String,app_handle:tauri
         let _=app_handle.emit("outgoing-operation-changed",&operation_id);
     }
     result
+}
+// A verified location may change after a server resets UIDVALIDITY. Replace
+// the old link atomically, but never take a location owned by another operation.
+fn link_verified_sent(db:&Connection,id:&str,account:&str,folder:&str,v:u32,u:u32)->Result<(),String>{
+    let allowed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM outgoing_operations WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced'))",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if !allowed {return Err("SMTP acceptance is not confirmed".into());}
+    let current_epoch:Option<u32>={
+        use rusqlite::OptionalExtension;
+        db.query_row("SELECT validity FROM mailbox_epochs WHERE account=?1 AND folder=?2",params![account,folder],|r|r.get(0)).optional().map_err(|e|e.to_string())?
+    };
+    if current_epoch.is_some_and(|epoch|epoch!=v) {return Err("UIDVALIDITY changed; retry Sent reconciliation".into());}
+    db.execute("UPDATE local_mail SET revision=revision+1 WHERE (account,folder,validity,uid) IN (SELECT account,folder,validity,uid FROM sent_links WHERE operation_id=?1 AND (account,folder,validity,uid)<>(?2,?3,?4,?5))",params![id,account,folder,v,u]).map_err(|e|e.to_string())?;
+    db.execute("INSERT INTO sent_links VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO UPDATE SET account=excluded.account,folder=excluded.folder,validity=excluded.validity,uid=excluded.uid WHERE (sent_links.account,sent_links.folder,sent_links.validity,sent_links.uid)<>(excluded.account,excluded.folder,excluded.validity,excluded.uid)",params![id,account,folder,v,u]).map_err(|e|e.to_string())?;
+    db.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
+    db.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced')",[id]).map_err(|e|e.to_string())?;
+    Ok(())
 }
 fn claim_sent_append(db:&Connection,operation_id:&str)->Result<bool,String>{
     db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",[operation_id])
@@ -511,13 +527,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         let mut db = open_cache(&path)?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
         let account = key.strip_prefix("smtp:").ok_or("Invalid account")?;
-        tx.execute(
-            "INSERT INTO sent_links VALUES(?1,?2,?3,?4,?5) ON CONFLICT(operation_id) DO NOTHING",
-            params![operation_id, account, folder, v, u],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
-        tx.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id]).map_err(|e|e.to_string())?;
+        link_verified_sent(&tx,&operation_id,account,&folder,v,u)?;
         tx.commit().map_err(|e| e.to_string())?;
         local::publish(&db, &app_handle, account, &folder, v, u, "sent")?;
         let _ = app_handle.emit("outgoing-operation-changed", &operation_id);
@@ -6321,6 +6331,32 @@ mod stage3_outgoing_tests {
         append_signature(&mut unchanged, "", "");
         assert_eq!(unchanged.html.as_deref(), Some("<p>Hi</p>"));
         assert_eq!(unchanged.body, "Привет");
+    }
+
+    #[test]
+    fn sent_link_recovery_replaces_stale_epoch_but_never_steals_another_link() {
+        let mut db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('a','smtp:test',x'00','accepted'),('b','smtp:test',x'00','accepted')",[]).unwrap();
+        {
+            let tx=db.transaction().unwrap();
+            link_verified_sent(&tx,"a","test","Sent",1,7).unwrap();
+            link_verified_sent(&tx,"b","test","Sent",2,9).unwrap();
+            tx.commit().unwrap();
+        }
+        db.execute("INSERT INTO mailbox_epochs(account,folder,validity) VALUES('test','Sent',2)",[]).unwrap();
+        {
+            let tx=db.transaction().unwrap();
+            assert!(link_verified_sent(&tx,"a","test","Sent",1,8).is_err());
+            assert!(link_verified_sent(&tx,"a","test","Sent",2,9).is_err());
+        }
+        {
+            let tx=db.transaction().unwrap();
+            link_verified_sent(&tx,"a","test","Sent",2,8).unwrap();
+            tx.commit().unwrap();
+        }
+        let link:(u32,u32)=db.query_row("SELECT validity,uid FROM sent_links WHERE operation_id='a'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(link,(2,8));
+        assert_eq!(db.query_row("SELECT uid FROM sent_links WHERE operation_id='b'",[],|r|r.get::<_,u32>(0)).unwrap(),9);
     }
 
     #[test]
