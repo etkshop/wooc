@@ -177,7 +177,34 @@ pub(super) fn foreground_pending() -> bool {
 // Live arrivals wake the existing archive listener immediately. This is only
 // an in-memory priority hint: the durable headers/bodies still drive recovery.
 type RecentKey = (String, String, u32, u32);
-static RECENT_TEXT: LazyLock<Mutex<HashMap<RecentKey, std::time::Instant>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct RecentWork {
+    text: HashMap<RecentKey, std::time::Instant>,
+    originals: HashMap<RecentKey, std::time::Instant>,
+}
+impl RecentWork {
+    fn prune(&mut self) {
+        let ttl=std::time::Duration::from_secs(120);
+        self.text.retain(|_,at|at.elapsed()<ttl);
+        self.originals.retain(|_,at|at.elapsed()<ttl);
+    }
+    fn arrival(&mut self,key:RecentKey) {
+        let now=std::time::Instant::now();
+        self.text.entry(key.clone()).or_insert(now);
+        self.originals.entry(key).or_insert(now);
+    }
+    fn for_folder(&self,account:&str,folder:&str,validity:u32,original:bool)->HashSet<u32> {
+        let pending=if original {&self.originals}else{&self.text};
+        pending.keys().filter(|(a,f,v,_)|a==account&&f==folder&&*v==validity).map(|(_,_,_,u)|*u).collect()
+    }
+    fn elsewhere(&self,account:&str,folder:&str)->bool {
+        // Text always wins over original retention for the same account.
+        let pending=if self.text.keys().any(|(a,_,_,_)|a==account){&self.text}else{&self.originals};
+        pending.keys().any(|(a,_,_,_)|a==account)
+          && !pending.keys().any(|(a,f,_,_)|a==account&&f==folder)
+    }
+}
+static RECENT_WORK: LazyLock<Mutex<RecentWork>> = LazyLock::new(Default::default);
 type WakeKey = (String,String);
 static ARCHIVE_WAKE: LazyLock<Mutex<HashMap<WakeKey, std::sync::Weak<tokio::sync::Notify>>>> = LazyLock::new(Default::default);
 pub(super) fn archive_wake(account:&str,folder:&str)->Arc<tokio::sync::Notify>{
@@ -189,33 +216,73 @@ pub(super) fn archive_wake(account:&str,folder:&str)->Arc<tokio::sync::Notify>{
     slots.insert(key,Arc::downgrade(&slot));
     slot
 }
-fn recent_text<R>(f:impl FnOnce(&mut HashMap<RecentKey,std::time::Instant>)->R)->R{
-    let mut pending=RECENT_TEXT.lock().unwrap_or_else(|e|e.into_inner());
-    // An offline/deleted message must never prevent archive work forever.
-    pending.retain(|_,at|at.elapsed()<std::time::Duration::from_secs(120));
+fn recent_work<R>(f:impl FnOnce(&mut RecentWork)->R)->R{
+    let mut pending=RECENT_WORK.lock().unwrap_or_else(|e|e.into_inner());
+    // Offline/deleted messages never prevent archive work forever.
+    pending.prune();
     f(&mut pending)
 }
 pub(super) fn note_arrival(account:&str,folder:&str,validity:u32,uid:u32){
-    recent_text(|pending|{pending.insert((account.into(),folder.into(),validity,uid),std::time::Instant::now());});
+    recent_work(|pending|pending.arrival((account.into(),folder.into(),validity,uid)));
     archive_wake(account,folder).notify_one();
 }
 pub(super) fn finish_recent_text(account:&str,folder:&str,validity:u32,uid:u32){
-    recent_text(|pending|{pending.remove(&(account.into(),folder.into(),validity,uid));});
+    recent_work(|pending|{pending.text.remove(&(account.into(),folder.into(),validity,uid));});
+}
+pub(super) fn finish_recent_original(account:&str,folder:&str,validity:u32,uid:u32){
+    recent_work(|pending|{pending.originals.remove(&(account.into(),folder.into(),validity,uid));});
 }
 pub(super) fn recent_for_folder(account:&str,folder:&str,validity:u32)->HashSet<u32>{
-    recent_text(|pending|pending.keys().filter(|(a,f,v,_)|a==account&&f==folder&&*v==validity).map(|(_,_,_,u)|*u).collect())
+    recent_work(|pending|pending.for_folder(account,folder,validity,false))
+}
+pub(super) fn recent_originals_for_folder(account:&str,folder:&str,validity:u32)->HashSet<u32>{
+    recent_work(|pending|pending.for_folder(account,folder,validity,true))
 }
 pub(super) fn recent_elsewhere(account:&str,folder:&str)->bool{
-    recent_text(|pending|{
-        pending.keys().any(|(a,_,_,_)|a==account)
-          && !pending.keys().any(|(a,f,_,_)|a==account&&f==folder)
-    })
+    recent_work(|pending|pending.elsewhere(account,folder))
 }
 pub(super) fn recent_pending()->bool{
-    recent_text(|pending|!pending.is_empty())
+    recent_work(|pending|!pending.text.is_empty())
 }
 pub(super) fn background_yield()->bool{
+    // Do not block MIME/CRM processing behind original retention: those workers
+    // are needed to analyze originals that have already arrived.
     foreground_pending() || recent_pending()
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    #[test]
+    fn new_text_precedes_originals_and_originals_precede_other_archive_folders() {
+        let mut work=RecentWork::default();
+        let a=("account".to_string(),"INBOX".to_string(),1,7);
+        let b=("account".to_string(),"Orders".to_string(),1,8);
+        work.arrival(a.clone());
+        work.arrival(b.clone());
+        assert_eq!(work.for_folder("account","INBOX",1,false),HashSet::from([7]));
+        work.text.remove(&a);
+        assert!(work.elsewhere("account","INBOX"));
+        assert!(!work.elsewhere("account","Orders"));
+        work.text.remove(&b);
+        assert_eq!(work.for_folder("account","INBOX",1,true),HashSet::from([7]));
+        assert!(work.elsewhere("account","Archive"));
+        assert!(!work.elsewhere("other","Archive"));
+        work.originals.remove(&a);
+        work.originals.remove(&b);
+        assert!(!work.elsewhere("account","Archive"));
+    }
+    #[test]
+    fn expired_hints_do_not_block_archive_and_epochs_are_isolated() {
+        let mut work=RecentWork::default();
+        let key=("account".to_string(),"INBOX".to_string(),1,7);
+        let old=std::time::Instant::now()-std::time::Duration::from_secs(121);
+        work.text.insert(key.clone(),old);
+        work.originals.insert(key,old);
+        assert!(work.for_folder("account","INBOX",2,false).is_empty());
+        work.prune();
+        assert!(work.text.is_empty()&&work.originals.is_empty());
+    }
 }
 
 // Only one expensive background analysis batch across the application.
