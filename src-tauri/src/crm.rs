@@ -273,7 +273,7 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
         && setting_exists(&db, "crm-region-alias-repair-v2")
         && setting_exists(&db, "mail-attachment-projection-v1");
     if base_done {
-        return Ok(db);
+        return ensure_mime_display_index(db);
     }
     db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
     let result = (|| -> Result<(), String> {
@@ -326,13 +326,27 @@ pub(super) fn ensure_stage41(db: Connection) -> Result<Connection, String> {
     match result {
         Ok(()) => {
             db.execute_batch("COMMIT;").map_err(err)?;
-            Ok(db)
+            ensure_mime_display_index(db)
         }
         Err(e) => {
             let _ = db.execute_batch("ROLLBACK;");
             Err(e)
         }
     }
+}
+
+// Additive, lazy metadata cache: existing MIME jobs stay completed and no
+// original message is loaded or modified during the migration.
+fn ensure_mime_display_index(db: Connection) -> Result<Connection,String> {
+    if setting_exists(&db,"mail-mime-display-index-v1") {return Ok(db);}
+    db.execute_batch("BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS mail_mime_display_index(
+            message_id TEXT PRIMARY KEY NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+            inline_image_paths TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO settings(key,payload) VALUES('mail-mime-display-index-v1','true');
+        COMMIT;").map_err(err)?;
+    Ok(db)
 }
 
 // ---------------------------------------------------------------------------
