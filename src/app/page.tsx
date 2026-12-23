@@ -200,12 +200,12 @@ export default function MailPage() {
     try{
       const request=++sentRequest.current;
       latestSent.current.set(operationId??"*",request);
-      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string;html?:string|null;hasAttachment?:boolean;attachments?:{partPath:string;filename:string;mimeType:string}[]}[]>("local_sent_messages",{operationId:operationId??null});
+      const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string;html?:string|null;hasAttachment?:boolean;attachments?:{partPath:string;filename:string;mimeType:string;size?:number}[]}[]>("local_sent_messages",{operationId:operationId??null});
       if(latestSent.current.get(operationId??"*")!==request)return;
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
-        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body,html:row.html,bodyPending:false,attachment:row.hasAttachment,attachments:row.attachments?.map(file=>({id:null,filename:file.filename,mime_type:file.mimeType,size:-1,section:file.partPath,stored:true}))};
+        return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body,html:row.html,bodyPending:false,attachment:row.hasAttachment,attachments:row.attachments?.map(file=>({id:null,filename:file.filename,mime_type:file.mimeType,size:file.size??-1,section:file.partPath,stored:true}))};
       });
       const latest=new Map(latestSent.current);
       const replace=(id:string)=>operationId?id===operationId:(latest.get(id)??0)<=request;
