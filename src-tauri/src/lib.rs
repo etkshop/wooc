@@ -20,6 +20,7 @@ mod search;
 mod secrets;
 use secrets::SecretStore;
 mod stage3;
+mod storage_backup;
 #[cfg(test)]
 mod perf_bench;
 use local::mail_move_worker;
@@ -1019,6 +1020,13 @@ pub fn run() {
         .manage(Listener::default())
         .setup(|app| {
             let path = cache_path(app.handle()).map_err(std::io::Error::other)?;
+            let profile = storage_backup::ProfileState::acquire(&path).map_err(std::io::Error::other)?;
+            if let Err(error) = storage_backup::apply_pending(&path) {
+                log::warn!("Restore not applied: {}", error);
+                if !path.is_file() { return Err(std::io::Error::other(error).into()); }
+                profile.set_restore_error(Some(error));
+            }
+            app.manage(profile);
             let document_path = path.clone();
             if let Ok(db) = open_cache(&path) {
                 if let Err(e) = secrets::migrate_dadata_token(&db, &secrets::KeychainStore) {
@@ -1249,6 +1257,9 @@ pub fn run() {
             forget_password,
             cache_flags,
             backup_cache,
+            storage_backup::storage_backup_status,
+            storage_backup::storage_prepare_restore,
+            storage_backup::storage_cancel_restore,
             search_cache,
             search_cache_page,
             contact_history_page,
@@ -4097,6 +4108,7 @@ async fn storage_diagnostics(app_handle: tauri::AppHandle) -> Result<StorageDiag
 async fn compact_storage(app_handle: tauri::AppHandle) -> Result<(), String> {
     let path = cache_path(&app_handle)?;
     tokio::task::spawn_blocking(move || {
+        let _guard = storage_backup::maintenance_guard()?;
         let db = open_cache(&path)?;
         let (busy, _, _): (i64, i64, i64) = db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -4587,23 +4599,11 @@ fn cache_flags(
     tx.commit().map_err(|e| e.to_string())?;
     local::publish(&db, &app_handle, &account, &folder, validity, uid, "flags")
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn backup_cache(app_handle: tauri::AppHandle) -> Result<String, String> {
+    let _guard = storage_backup::maintenance_guard()?;
     let path = cache_path(&app_handle)?;
-    let dir = path
-        .parent()
-        .ok_or("Missing cache directory")?
-        .join("backups");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis();
-    let target = dir.join(format!("mail-{stamp}.sqlite3"));
-    let db = open_cache(&path)?;
-    db.execute("VACUUM INTO ?1", params![target.to_string_lossy().as_ref()])
-        .map_err(|e| e.to_string())?;
-    Ok(target.to_string_lossy().into_owned())
+    storage_backup::create_backup_at(&path).map(|p| p.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
