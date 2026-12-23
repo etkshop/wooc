@@ -384,15 +384,19 @@ function EmailViewImpl({
   useEffect(()=>setLocalPreview(null),[viewIdentity]);
   const [ocrState,setOcrState]=useState<{attachmentId:number;filename:string;loading:boolean;error:string;saving:number|null;runs:OcrRunState[];pages:OcrPageState[]}|null>(null);
   const [docIntelState,setDocIntelState]=useState<{attachmentId:number;filename:string;loading:boolean;error:string;data:DocumentIntelState|null}|null>(null);
-  const [aiAnalysis,setAiAnalysis]=useState<{loading:boolean;error:string;data:Record<string,unknown>|null}|null>(null);
-  useEffect(()=>{setOcrState(null);setDocIntelState(null);setAiAnalysis(null);},[viewIdentity]);
-  const runAiAnalysis=async()=>{
-    if(!email)return;
-    setAiAnalysis({loading:true,error:"",data:null});
+  const [aiAnalysisState,setAiAnalysis]=useState<{identity:string|null;loading:boolean;error:string;data:Record<string,unknown>|null}|null>(null);
+  const aiAnalysis=aiAnalysisState?.identity===viewIdentity?aiAnalysisState:null;
+  const aiRequest=useRef(0);
+  useEffect(()=>{aiRequest.current++;setOcrState(null);setDocIntelState(null);setAiAnalysis(null);return()=>{aiRequest.current++;};},[viewIdentity]);
+  const runAiAnalysis=async(force=false)=>{
+    if(!email||aiAnalysis?.loading)return;
+    const request=++aiRequest.current;
+    const identity=viewIdentity;
+    setAiAnalysis({identity,loading:true,error:"",data:null});
     try{
-      const data=await invoke<Record<string,unknown>>("ai_analyze_mail",{mailId:email.id,style:null,force:false});
-      setAiAnalysis({loading:false,error:"",data});
-    }catch(error){setAiAnalysis({loading:false,error:String(error),data:null});}
+      const data=await invoke<Record<string,unknown>>("ai_analyze_mail",{mailId:email.id,style:null,force});
+      if(request===aiRequest.current)setAiAnalysis({identity,loading:false,error:"",data});
+    }catch(error){if(request===aiRequest.current)setAiAnalysis({identity,loading:false,error:String(error),data:null});}
   };
   const openDocIntel=async(file:NonNullable<Email["attachments"]>[number])=>{
     if(file.id===null)return;
@@ -764,7 +768,7 @@ function EmailViewImpl({
         <button title="Ответить (R)" aria-label="Ответить" className={iconButton} onClick={() => onReply(email, "reply")}><Reply size={17}/></button>
         <button title="Ответить всем (A)" aria-label="Ответить всем" className={iconButton} onClick={() => onReply(email, "all")}><ReplyAll size={17}/></button>
         <button title="Переслать (F)" aria-label="Переслать" className={iconButton} onClick={() => onReply(email, "forward")}><Forward size={17}/></button>
-        {aiEnabled&&<button title="AI-анализ письма" aria-label="AI-анализ письма" className={iconButton} onClick={()=>void runAiAnalysis()}><Sparkles size={17}/></button>}
+        {aiEnabled&&<button title="AI-анализ письма" aria-label="AI-анализ письма" className={iconButton} disabled={aiAnalysis?.loading} onClick={()=>void runAiAnalysis()}><Sparkles size={17}/></button>}
         <div className="mx-1 h-5 w-px bg-[var(--border)]" />
         <div className="relative" data-mail-menu>
           <button title="Переместить в папку" aria-label="Переместить в папку" aria-expanded={moveOpen} disabled={!email.remote} className={iconButton+" disabled:opacity-40"} onClick={()=>{setMoveOpen(v=>!v);setLabelsOpen(false);setMoreOpen(false);}}><FolderInput size={17}/></button>
@@ -806,12 +810,12 @@ function EmailViewImpl({
           </h1>
           {aiAnalysis&&<div className="mb-3 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" aria-label="AI-анализ письма">
             {aiAnalysis.loading&&<p role="status" className="text-[var(--muted)]">AI-анализ…</p>}
-            {aiAnalysis.error&&<p role="alert" className="text-[var(--error)]">{aiAnalysis.error}</p>}
+            {aiAnalysis.error&&<div role="alert"><p className="font-medium">Не удалось завершить AI-анализ</p><p className="mt-1 text-[var(--muted)]">{aiAnalysis.error}</p><div className="mt-2 flex gap-3"><button type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void runAiAnalysis(true)}>Повторить анализ</button><button type="button" className="text-[var(--muted)]" onClick={()=>setAiAnalysis(null)}>Скрыть</button></div></div>}
             {aiAnalysis.data&&<>
               <div className="mb-1 flex flex-wrap items-center gap-2"><span className="font-medium">AI-анализ</span><span className="text-[var(--muted)]">{String(aiAnalysis.data.provider??"")} · {String(aiAnalysis.data.model??"")}{aiAnalysis.data.cached?" · из кеша":""}{aiAnalysis.data.paidModelUsed?" · аналитическая модель":""}</span><button type="button" className="ml-auto rounded px-2 py-0.5 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setAiAnalysis(null)}>Скрыть</button></div>
               <p className="mb-1 break-words">{String(aiAnalysis.data.summary??"")}</p>
-              <p className="mb-1 text-[var(--muted)]">Потребность: {aiAnalysis.data.needDetected?"обнаружена":"не обнаружена"}{typeof aiAnalysis.data.needConfidence==="number"?` (${Math.round(aiAnalysis.data.needConfidence*100)}%)`:""}{aiAnalysis.data.needReason?` · ${String(aiAnalysis.data.needReason)}`:""}</p>
-              {Array.isArray(aiAnalysis.data.keyPoints)&&(aiAnalysis.data.keyPoints as unknown[]).length>0&&<ul className="mb-1 list-disc pl-4 text-[var(--muted)]">{(aiAnalysis.data.keyPoints as unknown[]).slice(0,4).map((point,index)=><li key={index}>{String(point)}</li>)}</ul>}
+              <p className="mb-1 text-[var(--muted)]">Потребность: {aiAnalysis.data.needDetected===true?"обнаружена":aiAnalysis.data.needDetected===false?"не обнаружена":"не определена"}{typeof aiAnalysis.data.needConfidence==="number"?` (${Math.round(aiAnalysis.data.needConfidence*100)}%)`:""}{aiAnalysis.data.needReason?` · ${String(aiAnalysis.data.needReason)}`:""}</p>
+              {Array.isArray(aiAnalysis.data.keyPoints)&&(aiAnalysis.data.keyPoints as unknown[]).length>0&&<ul className="mb-1 list-disc pl-4 text-[var(--muted)]">{(aiAnalysis.data.keyPoints as unknown[]).slice(0,8).map((point,index)=><li key={index}>{String(point)}</li>)}</ul>}
               {!!aiAnalysis.data.suggestedAction&&<p className="mb-1">Следующий шаг: {String(aiAnalysis.data.suggestedAction)}</p>}
               <p className="text-[11px] text-[var(--muted)]">Требует проверки; письмо не отправляется автоматически.</p>
             </>}
