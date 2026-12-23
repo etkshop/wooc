@@ -120,12 +120,31 @@ pub(super) fn sha256_hex(input: &[u8]) -> String {
     h.iter().map(|w| format!("{w:08x}")).collect()
 }
 
-fn tool_paths(name: &str, env_key: &str, extra: &[&str]) -> Option<PathBuf> {
+fn resource_tool(resource_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let dir = resource_dir?;
+    let names: Vec<String> = if cfg!(target_os = "windows") {
+        vec![name.to_string(), format!("{name}.exe")]
+    } else {
+        vec![name.to_string()]
+    };
+    for sub in ["bin", "", "ocr/bin", "ocr", "resources/ocr/bin", "resources/ocr", "resources/bin", "resources"] {
+        for file in &names {
+            let candidate = if sub.is_empty() { dir.join(file) } else { dir.join(sub).join(file) };
+            if candidate.is_file() { return Some(candidate); }
+        }
+    }
+    None
+}
+
+fn tool_paths(resource_dir: Option<&Path>, name: &str, env_key: &str, extra: &[&str]) -> Option<PathBuf> {
     if let Some(value) = std::env::var_os(env_key) {
         let path = PathBuf::from(value);
         if path.is_file() {
             return Some(path);
         }
+    }
+    if let Some(path) = resource_tool(resource_dir, name) {
+        return Some(path);
     }
     for candidate in extra {
         let path = PathBuf::from(candidate);
@@ -135,23 +154,24 @@ fn tool_paths(name: &str, env_key: &str, extra: &[&str]) -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let direct = dir.join(name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let exe = dir.join(format!("{name}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+        let names: Vec<String> = if cfg!(target_os = "windows") {
+            vec![name.to_string(), format!("{name}.exe")]
+        } else {
+            vec![name.to_string()]
+        };
+        for file in names {
+            let direct = dir.join(file);
+            if direct.is_file() {
+                return Some(direct);
             }
         }
     }
     None
 }
 
-fn tesseract_path() -> Option<PathBuf> {
+fn tesseract_path(resource_dir: Option<&Path>) -> Option<PathBuf> {
     tool_paths(
+        resource_dir,
         "tesseract",
         "BARABACHKA_TESSERACT",
         &[
@@ -163,8 +183,9 @@ fn tesseract_path() -> Option<PathBuf> {
     )
 }
 
-fn pdftoppm_path() -> Option<PathBuf> {
+fn pdftoppm_path(resource_dir: Option<&Path>) -> Option<PathBuf> {
     tool_paths(
+        resource_dir,
         "pdftoppm",
         "BARABACHKA_PDFTOPPM",
         &[
@@ -174,6 +195,18 @@ fn pdftoppm_path() -> Option<PathBuf> {
             "C:\\Program Files\\poppler\\Library\\bin\\pdftoppm.exe",
         ],
     )
+}
+
+fn powershell_path(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    tool_paths(
+        resource_dir,
+        "powershell",
+        "BARABACHKA_POWERSHELL",
+        &[
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+        ],
+    ).or_else(|| tool_paths(resource_dir, "pwsh", "BARABACHKA_PWSH", &["/usr/local/bin/pwsh", "/usr/bin/pwsh"]))
 }
 
 fn read_limited<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
@@ -309,32 +342,69 @@ fn parse_osd_rotation(stderr: &str) -> Option<i32> {
     None
 }
 
-fn rotate_tool_path() -> Option<PathBuf> {
+fn rotate_tool_path(resource_dir: Option<&Path>) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sips").is_file() {
             return Some(PathBuf::from("/usr/bin/sips"));
         }
     }
-    tool_paths("magick", "BARABACHKA_MAGICK", &["/opt/homebrew/bin/magick", "/usr/local/bin/magick"])
-        .or_else(|| tool_paths("convert", "BARABACHKA_CONVERT", &["/opt/homebrew/bin/convert", "/usr/local/bin/convert", "/usr/bin/convert"]))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(powershell) = powershell_path(resource_dir) {
+            return Some(powershell);
+        }
+    }
+    tool_paths(resource_dir, "magick", "BARABACHKA_MAGICK", &["/opt/homebrew/bin/magick", "/usr/local/bin/magick"])
+        .or_else(|| tool_paths(resource_dir, "convert", "BARABACHKA_CONVERT", &["/opt/homebrew/bin/convert", "/usr/local/bin/convert", "/usr/bin/convert"]))
+        .or_else(|| powershell_path(resource_dir))
+}
+
+fn rotation_args(tool: &Path, input: &Path, degrees: i32, output: &Path) -> Vec<String> {
+    let name = tool.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if name.contains("sips") {
+        return vec!["-r".into(), degrees.to_string(), input.to_string_lossy().to_string(), "--out".into(), output.to_string_lossy().to_string()];
+    }
+    if name.contains("powershell") || name == "pwsh" || name == "pwsh.exe" {
+        let escape = |path: &Path| path.to_string_lossy().replace('\'', "''");
+        let flip = match degrees {
+            90 => "Rotate90FlipNone",
+            180 => "Rotate180FlipNone",
+            270 => "Rotate270FlipNone",
+            _ => "RotateNoneFlipNone",
+        };
+        let script = format!(
+            "Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{}'); try {{ $img.RotateFlip([System.Drawing.RotateFlipType]::{}); $img.Save('{}'); }} finally {{ $img.Dispose(); }}",
+            escape(input), flip, escape(output)
+        );
+        return vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+    }
+    vec![input.to_string_lossy().to_string(), "-rotate".into(), degrees.to_string(), output.to_string_lossy().to_string()]
 }
 
 struct LocalEngine {
     tesseract: PathBuf,
     pdftoppm: Option<PathBuf>,
     tessdata: Option<PathBuf>,
+    resource_dir: Option<PathBuf>,
+    ambient_ocr_dir: Option<PathBuf>,
 }
 
 impl LocalEngine {
-    fn discover() -> Result<Self, String> {
-        let tesseract = tesseract_path().ok_or_else(|| {
+    fn discover(resource_dir: Option<&Path>) -> Result<Self, String> {
+        let tesseract = tesseract_path(resource_dir).ok_or_else(|| {
             "OCR недоступен: не найден локальный Tesseract 5 (установите зависимость приложения)".to_string()
         })?;
+        let ambient = std::env::var_os("BARABACHKA_OCR_DIR").map(PathBuf::from);
         let tessdata = std::env::var_os("BARABACHKA_TESSDATA")
             .map(PathBuf::from)
-            .filter(|p| p.is_dir());
-        Ok(Self { tesseract, pdftoppm: pdftoppm_path(), tessdata })
+            .filter(|p| p.is_dir())
+            .or_else(|| ambient.as_ref().map(|d| d.join("tessdata")).filter(|p| p.is_dir()))
+            .or_else(|| resource_dir.map(|d| d.join("tessdata")).filter(|p| p.is_dir()))
+            .or_else(|| resource_dir.map(|d| d.join("ocr").join("tessdata")).filter(|p| p.is_dir()))
+            .or_else(|| resource_dir.map(|d| d.join("resources").join("ocr").join("tessdata")).filter(|p| p.is_dir()))
+            .or_else(|| resource_dir.map(|d| d.join("resources").join("tessdata")).filter(|p| p.is_dir()));
+        Ok(Self { tesseract, pdftoppm: pdftoppm_path(resource_dir), tessdata, resource_dir: resource_dir.map(Path::to_path_buf), ambient_ocr_dir: ambient })
     }
 
     fn tesseract_pages(&self, path: &Path) -> Result<Vec<OcrPageResult>, String> {
@@ -378,14 +448,10 @@ impl LocalEngine {
     }
 
     fn rotate_image(&self, path: &Path, degrees: i32, dir: &Path) -> Option<PathBuf> {
-        let tool = rotate_tool_path()?;
+        let tool = rotate_tool_path(self.ambient_ocr_dir.as_deref().or(self.resource_dir.as_deref()))?;
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
         let output = dir.join(format!("rotated-{degrees}.{extension}"));
-        let args: Vec<String> = if tool.ends_with("sips") {
-            vec!["-r".into(), degrees.to_string(), path.to_string_lossy().to_string(), "--out".into(), output.to_string_lossy().to_string()]
-        } else {
-            vec![path.to_string_lossy().to_string(), "-rotate".into(), degrees.to_string(), output.to_string_lossy().to_string()]
-        };
+        let args = rotation_args(&tool, path, degrees, &output);
         let result = run_bounded(&tool, &args, Duration::from_secs(20)).ok()?;
         (result.status.success() && output.is_file()).then_some(output)
     }
@@ -658,7 +724,15 @@ pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
     if super::mail_sync::background_yield() {
         return Ok(());
     }
-    let engine = match LocalEngine::discover() {
+    let resource_dir = db
+        .query_row("SELECT payload FROM settings WHERE key='ocr-resource-dir'", [], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .map(PathBuf::from);
+    let ambient_dir = std::env::var_os("BARABACHKA_OCR_DIR").map(PathBuf::from);
+    let search_dir = ambient_dir.as_deref().or(resource_dir.as_deref());
+    let engine = match LocalEngine::discover(search_dir) {
         Ok(engine) => engine,
         Err(error) => {
             // Mark nothing running; user diagnostics can see why OCR is unavailable.
@@ -904,6 +978,33 @@ mod tests {
         assert_eq!(parse_osd_rotation("Orientation in degrees: 270\nRotate: 90\n"), Some(90));
         assert_eq!(parse_osd_rotation("Rotate: 0\n"), None);
         assert_eq!(parse_osd_rotation("Rotate: 180\n"), Some(180));
+    }
+
+    #[test]
+    fn bundled_resources_and_platform_rotation_arguments_are_resolved() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("barabachka-ocr-resource-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ocr/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("ocr/tessdata")).unwrap();
+        let tool_name = if cfg!(target_os = "windows") { "tesseract.exe" } else { "tesseract" };
+        let fake = dir.join("ocr/bin").join(tool_name);
+        std::fs::write(&fake, b"fake").unwrap();
+        let resolved = tesseract_path(Some(&dir)).unwrap();
+        assert_eq!(resolved, fake, "bundled resource directory must win over system PATH");
+        assert!(resource_tool(Some(&dir), "tesseract").is_some());
+
+        let input = Path::new("/tmp/a.png");
+        let output = Path::new("/tmp/b.png");
+        let sips = rotation_args(Path::new("/usr/bin/sips"), input, 90, output);
+        assert_eq!(sips[0], "-r");
+        assert_eq!(sips[1], "90");
+        let magick = rotation_args(Path::new("/usr/local/bin/magick"), input, 270, output);
+        assert_eq!(magick[1], "-rotate");
+        assert_eq!(magick[2], "270");
+        let powershell = rotation_args(Path::new("powershell.exe"), input, 180, output);
+        assert!(powershell.iter().any(|arg| arg.contains("Rotate180FlipNone")));
+        assert!(powershell.iter().any(|arg| arg.contains("System.Drawing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

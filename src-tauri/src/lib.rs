@@ -940,6 +940,12 @@ pub fn run() {
                 if let Err(e) = secrets::migrate_dadata_token(&db, &secrets::KeychainStore) {
                     log::warn!("DaData Keychain migration: {}", e);
                 }
+                if let Ok(resource_dir) = app.path().resource_dir() {
+                    let _ = db.execute(
+                        "INSERT OR REPLACE INTO settings(key,payload) VALUES('ocr-resource-dir',?1)",
+                        [resource_dir.to_string_lossy().to_string()],
+                    );
+                }
             }
             outbox::startup(&path).map_err(std::io::Error::other)?;
             tauri::async_runtime::spawn(outbox::worker(app.handle().clone()));
