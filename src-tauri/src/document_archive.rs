@@ -1,0 +1,453 @@
+//! Permanent, deduplicated offline archive of important commercial documents.
+//! Only folders explicitly configured with mode=commercial are scanned; no
+//! background download happens by default and no real account is used in tests.
+use crate::ocr::sha256_hex;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+
+pub(super) const VERSION: &str = "1";
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FETCH_BATCH: usize = 2;
+const MAX_FILE_LINKS: usize = 200_000;
+
+pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if version >= 23 { return Ok(db); }
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        db.execute_batch(include_str!("../migrations/0023_document_archive.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(23)", []).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=23;").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => { db.execute_batch("COMMIT;").map_err(|e| e.to_string())?; Ok(db) }
+        Err(error) => { let _ = db.execute_batch("ROLLBACK;"); Err(error) }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ArchiveJob {
+    pub id: i64,
+    pub account: String,
+    pub folder: String,
+    pub validity: u32,
+    pub uid: u32,
+    pub section: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub encoding: String,
+    pub message_id: String,
+    pub attempts: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ArchiveStats {
+    pub archives: i64,
+    pub total_bytes: i64,
+    pub available: i64,
+    pub missing: i64,
+    pub links: i64,
+    pub pending_jobs: i64,
+    pub failed_jobs: i64,
+    pub configured_folders: i64,
+}
+
+fn is_commercial_attachment(filename: &str, mime: &str) -> bool {
+    let name = filename.to_ascii_lowercase();
+    let mime = mime.to_ascii_lowercase();
+    let extensions = [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".odt", ".ods", ".rtf", ".txt", ".csv", ".png", ".jpg", ".jpeg", ".tif", ".tiff"];
+    extensions.iter().any(|ext| name.ends_with(ext))
+        || mime.starts_with("application/pdf")
+        || mime.starts_with("application/msword")
+        || mime.starts_with("application/vnd.ms-excel")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument")
+        || mime.starts_with("text/csv")
+        || mime.starts_with("image/")
+}
+
+fn configured_folders(db: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = db
+        .prepare("SELECT DISTINCT json_extract(f.value,'$.account'),json_extract(f.value,'$.folder') FROM settings s JOIN json_each(s.payload) f WHERE s.key='document-archive-folders' AND json_extract(f.value,'$.mode')='commercial' AND length(trim(coalesce(json_extract(f.value,'$.account'),'')))>0 AND length(trim(coalesce(json_extract(f.value,'$.folder'),'')))>0")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn store_archive(
+    db: &Connection,
+    filename: &str,
+    mime_type: &str,
+    content: &[u8],
+    link: &ArchiveLink,
+) -> Result<i64, String> {
+    if content.len() > MAX_BYTES { return Err("Документ превышает лимит офлайн-архива 16 МиБ".into()); }
+    let hash = sha256_hex(content);
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,content,status,last_verified_at) VALUES(?1,?2,?3,?4,?5,'available',unixepoch())",
+        params![hash, filename, mime_type, content.len() as i64, content],
+    ).map_err(|e| e.to_string())?;
+    let archive_id: i64 = tx
+        .query_row("SELECT id FROM document_archive WHERE sha256=?1", [&hash], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE document_archive SET status='available',last_verified_at=unixepoch() WHERE id=?1",
+        [archive_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO document_archive_links(archive_id,message_id,attachment_id,document_id,original_filename,source_account,source_folder,source_validity,source_uid) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![archive_id, link.message_id, link.attachment_id, link.document_id, filename, link.account, link.folder, link.validity, link.uid],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(archive_id)
+}
+
+struct ArchiveLink {
+    message_id: String,
+    attachment_id: Option<i64>,
+    document_id: Option<i64>,
+    account: String,
+    folder: String,
+    validity: Option<u32>,
+    uid: Option<u32>,
+}
+
+/// Archive already-local commercial attachments and queue remote ones in opted-in folders.
+pub(super) fn scan_and_archive_local(db: &Connection) -> Result<usize, String> {
+    let folders = configured_folders(db)?;
+    if folders.is_empty() { return Ok(0); }
+    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap_or(0);
+    let mut archived = 0usize;
+    for (account, folder) in &folders {
+        // Local attachments of this folder (independent of later MOVE).
+        let local: Vec<(i64, i64, String, String, Vec<u8>, String, u32, u32)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT a.id,d.id,a.filename,a.mime_type,a.content,l.message_id,l.validity,l.uid
+                     FROM attachments a JOIN documents d ON d.attachment_id=a.id
+                     JOIN mail_locations l ON l.message_id=a.message_id
+                     JOIN settings s ON s.key='processing-folders'
+                     JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2
+                     WHERE l.account=?1 AND l.folder=?2 AND length(a.content)<=?3
+                     ORDER BY a.id LIMIT ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account, folder, MAX_BYTES as i64, MAX_FILE_LINKS as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?, r.get::<_, u32>(6)?, r.get::<_, u32>(7)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (attachment_id, document_id, filename, mime, content, message_id, validity, uid) =
+                    row.map_err(|e| e.to_string())?;
+                if is_commercial_attachment(&filename, &mime) {
+                    out.push((attachment_id, document_id, filename, mime, content, message_id, validity, uid));
+                }
+            }
+            out
+        };
+        for (attachment_id, document_id, filename, mime, content, message_id, validity, uid) in local {
+            let already: Option<i64> = db
+                .query_row(
+                    "SELECT l.archive_id FROM document_archive_links l JOIN document_archive a ON a.id=l.archive_id WHERE l.message_id=?1 AND l.original_filename=?2 AND a.status='available' LIMIT 1",
+                    params![&message_id, &filename], |r| r.get(0),
+                ).optional().map_err(|e| e.to_string())?;
+            if already.is_some() { continue; }
+            store_archive(db, &filename, &mime, &content, &ArchiveLink {
+                message_id: message_id.clone(), attachment_id: Some(attachment_id), document_id: Some(document_id),
+                account: account.clone(), folder: folder.clone(), validity: Some(validity), uid: Some(uid),
+            })?;
+            archived += 1;
+        }
+        // Queue remote attachments for this explicitly opted-in folder, deduplicated.
+        let remote: Vec<(u32, u32, String, String, String, String, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT rp.validity,rp.uid,rp.section,coalesce(rp.filename,'attachment-'||rp.section),rp.mime_type,coalesce(rp.transfer_encoding,'base64'),coalesce(l.message_id,json_extract(h.payload,'$.message_id'),'')
+                     FROM remote_mime_parts rp
+                     LEFT JOIN mail_locations l ON l.account=rp.account AND l.folder=rp.folder AND l.validity=rp.validity AND l.uid=rp.uid
+                     LEFT JOIN headers h ON h.account=rp.account AND h.folder=rp.folder AND h.validity=rp.validity AND h.uid=rp.uid
+                     WHERE rp.account=?1 AND rp.folder=?2 AND rp.is_attachment=1 AND NOT (lower(coalesce(rp.disposition,''))='inline' AND lower(rp.mime_type) LIKE 'image/%')
+                       AND coalesce(rp.encoded_size,0)<=?3
+                     ORDER BY rp.uid,rp.section LIMIT 5000",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account, folder, MAX_BYTES as i64], |r| {
+                    Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (validity, uid, section, filename, mime, encoding, message_id) = row.map_err(|e| e.to_string())?;
+                if is_commercial_attachment(&filename, &mime) {
+                    out.push((validity, uid, section, filename, mime, encoding, message_id));
+                }
+            }
+            out
+        };
+        for (validity, uid, section, filename, mime, encoding, message_id) in remote {
+            let local_exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments a JOIN mail_locations l ON l.message_id=a.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND a.filename=?5)",
+                    params![account, folder, validity, uid, &filename], |r| r.get(0),
+                ).map_err(|e| e.to_string())?;
+            if local_exists { continue; }
+            let archived_exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM document_archive_links WHERE source_account=?1 AND source_folder=?2 AND source_validity=?3 AND source_uid=?4 AND original_filename=?5)",
+                    params![account, folder, validity, uid, &filename], |r| r.get(0),
+                ).map_err(|e| e.to_string())?;
+            if archived_exists { continue; }
+            db.execute(
+                "INSERT OR IGNORE INTO document_archive_jobs(account,folder,validity,uid,section,filename,mime_type,encoding,message_id,status,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',unixepoch())",
+                params![account, folder, validity, uid, section, filename, mime, encoding, message_id],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    // Periodic verification marks missing content; never deletes archive entries.
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM document_archive WHERE last_verified_at<unixepoch()-86400)", [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
+        db.execute("UPDATE document_archive SET status=CASE WHEN length(content)=size AND length(content)>0 THEN 'available' ELSE 'missing' END,last_verified_at=unixepoch()", []).map_err(|e| e.to_string())?;
+    }
+    let _ = now;
+    Ok(archived)
+}
+
+pub(super) fn pending_remote_jobs(db: &Connection, limit: usize) -> Result<Vec<ArchiveJob>, String> {
+    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap_or(0);
+    let mut stmt = db
+        .prepare(
+            "SELECT id,account,folder,validity,uid,section,filename,mime_type,encoding,message_id,attempts
+             FROM document_archive_jobs WHERE status IN ('pending','failed') AND attempts<3 AND next_attempt_at<=?1
+             ORDER BY updated_at,id LIMIT ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![now, limit.min(MAX_FETCH_BATCH) as i64], |r| {
+            Ok(ArchiveJob {
+                id: r.get(0)?, account: r.get(1)?, folder: r.get(2)?, validity: r.get(3)?, uid: r.get(4)?,
+                section: r.get(5)?, filename: r.get(6)?, mime_type: r.get(7)?, encoding: r.get(8)?,
+                message_id: r.get(9)?, attempts: r.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub(super) fn claim_job(db: &Connection, job_id: i64) -> Result<bool, String> {
+    let changed = db
+        .execute(
+            "UPDATE document_archive_jobs SET status='running',attempts=attempts+1,error=NULL,updated_at=unixepoch() WHERE id=?1 AND status IN ('pending','failed') AND attempts<3",
+            [job_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+pub(super) fn complete_job(db: &mut Connection, job: &ArchiveJob, content: &[u8]) -> Result<i64, String> {
+    if content.len() > MAX_BYTES {
+        fail_job(db, job.id, "Документ превышает лимит офлайн-архива")?;
+        return Err("Документ превышает лимит офлайн-архива 16 МиБ".into());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let owns: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM document_archive_jobs WHERE id=?1 AND status='running')", [job.id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if !owns { return Ok(0); }
+    let link = ArchiveLink {
+        message_id: job.message_id.clone(), attachment_id: None, document_id: None,
+        account: job.account.clone(), folder: job.folder.clone(), validity: Some(job.validity), uid: Some(job.uid),
+    };
+    let hash = sha256_hex(content);
+    tx.execute(
+        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,content,status,last_verified_at) VALUES(?1,?2,?3,?4,?5,'available',unixepoch())",
+        params![hash, job.filename, job.mime_type, content.len() as i64, content],
+    ).map_err(|e| e.to_string())?;
+    let archive_id: i64 = tx.query_row("SELECT id FROM document_archive WHERE sha256=?1", [&hash], |r| r.get(0)).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO document_archive_links(archive_id,message_id,original_filename,source_account,source_folder,source_validity,source_uid) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![archive_id, link.message_id, job.filename, link.account, link.folder, link.validity, link.uid],
+    ).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE document_archive_jobs SET status='completed',error=NULL,updated_at=unixepoch() WHERE id=?1", [job.id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(archive_id)
+}
+
+pub(super) fn fail_job(db: &Connection, job_id: i64, error: &str) -> Result<(), String> {
+    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap_or(0);
+    let attempts: i64 = db.query_row("SELECT attempts FROM document_archive_jobs WHERE id=?1", [job_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?.unwrap_or(3);
+    let delay = 60i64.saturating_mul(attempts.max(1)).min(1800);
+    db.execute(
+        "UPDATE document_archive_jobs SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'pending' END,error=?2,next_attempt_at=?3,updated_at=unixepoch() WHERE id=?1",
+        params![job_id, error.chars().take(300).collect::<String>(), now + delay],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Process local attachments/queue remote jobs. When `fetcher` is provided, pending
+/// jobs are fetched in a bounded batch; `None` keeps them resumable for the background IMAP worker.
+pub(super) fn process_with_fetcher<F>(db: &mut Connection, mut fetcher: F) -> Result<(usize, usize), String>
+where
+    F: FnMut(&ArchiveJob) -> Result<Vec<u8>, String>,
+{
+    let archived = scan_and_archive_local(db)?;
+    let jobs = pending_remote_jobs(db, MAX_FETCH_BATCH)?;
+    let mut fetched = 0usize;
+    for job in jobs {
+        if !claim_job(db, job.id)? { continue; }
+        let mut claimed = job.clone();
+        claimed.attempts += 1;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetcher(&claimed)))
+            .unwrap_or_else(|_| Err("Archive fetcher panicked".into()));
+        match result {
+            Ok(bytes) => match complete_job(db, &claimed, &bytes) {
+                Ok(_) => fetched += 1,
+                Err(error) => { fail_job(db, claimed.id, &error)?; }
+            },
+            Err(error) => fail_job(db, claimed.id, &error)?,
+        }
+    }
+    Ok((archived, fetched))
+}
+
+pub(super) fn status(db: &Connection) -> Result<ArchiveStats, String> {
+    let count = |sql: &str| -> Result<i64, String> {
+        db.query_row(sql, [], |r| r.get(0)).map_err(|e| e.to_string())
+    };
+    Ok(ArchiveStats {
+        archives: count("SELECT count(*) FROM document_archive")?,
+        total_bytes: count("SELECT coalesce(sum(size),0) FROM document_archive")?,
+        available: count("SELECT count(*) FROM document_archive WHERE status='available' AND length(content)=size AND size>0")?,
+        missing: count("SELECT count(*) FROM document_archive WHERE status='missing' OR length(content)<>size OR size=0")?,
+        links: count("SELECT count(*) FROM document_archive_links")?,
+        pending_jobs: count("SELECT count(*) FROM document_archive_jobs WHERE status IN ('pending','running')")?,
+        failed_jobs: count("SELECT count(*) FROM document_archive_jobs WHERE status='failed'")?,
+        configured_folders: configured_folders(db)?.len() as i64,
+    })
+}
+
+pub(super) fn archive_content(db: &Connection, archive_id: i64) -> Result<(String, String, Vec<u8>), String> {
+    let (filename, mime, size): (String, String, i64) = db
+        .query_row("SELECT filename,mime_type,size FROM document_archive WHERE id=?1 AND status='available'", [archive_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Документ не найден в офлайн-архиве".to_string())?;
+    let content: Vec<u8> = db.query_row("SELECT content FROM document_archive WHERE id=?1", [archive_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if content.len() as i64 != size || content.is_empty() {
+        return Err("Содержимое офлайн-архива повреждено".into());
+    }
+    Ok((filename, mime, content))
+}
+
+pub(super) fn list_links_for_message(db: &Connection, message_id: &str) -> Result<Vec<serde_json::Value>, String> {
+    let mut stmt = db
+        .prepare(
+            "SELECT a.id,a.filename,a.mime_type,a.size,a.status,a.created_at,l.original_filename,l.source_folder FROM document_archive_links l JOIN document_archive a ON a.id=l.archive_id WHERE l.message_id=?1 ORDER BY l.id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([message_id], |r| {
+            Ok(serde_json::json!({
+                "archiveId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?,
+                "size": r.get::<_,i64>(3)?, "status": r.get::<_,String>(4)?, "createdAt": r.get::<_,i64>(5)?,
+                "originalFilename": r.get::<_,String>(6)?, "sourceFolder": r.get::<_,String>(7)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub(super) fn document_archive_status(app_handle: tauri::AppHandle) -> Result<ArchiveStats, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    status(&db)
+}
+
+#[tauri::command(async)]
+pub(super) fn document_archive_for_message(message_id: String, app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    list_links_for_message(&db, &message_id)
+}
+
+#[tauri::command(async)]
+pub(super) fn document_archive_read(archive_id: i64, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let (filename, mime_type, content) = archive_content(&db, archive_id)?;
+    Ok(serde_json::json!({"archiveId": archive_id, "filename": filename, "mimeType": mime_type, "size": content.len(), "content": content}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_with_folder(mode: &str) -> Connection {
+        let db = super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)", [serde_json::json!([{"account":"a","folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
+        db.execute("INSERT INTO settings(key,payload) VALUES('document-archive-folders',?1)", [serde_json::json!([{"account":"a","folder":"INBOX","mode":mode}]).to_string()]).unwrap();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m1','a',x'00')", []).unwrap();
+        db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES('a','INBOX',1,1,'m1')", []).unwrap();
+        db
+    }
+
+    #[test]
+    fn local_commercial_documents_are_archived_deduped_and_survive_move() {
+        let mut db = db_with_folder("commercial");
+        for (path, filename, content) in [
+            ("1", "invoice.pdf", b"PDF-CONTENT".to_vec()),
+            ("2", "invoice-copy.pdf", b"PDF-CONTENT".to_vec()),
+            ("3", "notes.txt", b"text".to_vec()),
+        ] {
+            db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m1',?1,?2,?3,?4)", params![path, filename, if filename.ends_with(".pdf") { "application/pdf" } else { "text/plain" }, content]).unwrap();
+        }
+        let (archived, fetched) = process_with_fetcher(&mut db, |_| Ok(Vec::new())).unwrap();
+        assert_eq!((archived, fetched), (3, 0));
+        let stats = status(&db).unwrap();
+        assert_eq!(stats.archives, 2, "identical PDF content must be stored once");
+        assert_eq!(stats.links, 3, "each document keeps its own link/provenance");
+        assert_eq!(stats.available, 2);
+        assert_eq!(stats.missing, 0);
+        assert_eq!(stats.total_bytes, (b"PDF-CONTENT".len() + 4) as i64);
+        let first_archive: i64 = db.query_row("SELECT archive_id FROM document_archive_links WHERE original_filename='invoice.pdf'", [], |r| r.get(0)).unwrap();
+        // A MOVE changes location metadata only; the archive remains available by stable message id.
+        db.execute("UPDATE mail_locations SET folder='Archive' WHERE message_id='m1'", []).unwrap();
+        db.execute("DELETE FROM documents WHERE attachment_id IN (SELECT id FROM attachments WHERE filename='invoice.pdf')", []).unwrap();
+        db.execute("DELETE FROM attachments WHERE filename='invoice.pdf'", []).unwrap();
+        let links = list_links_for_message(&db, "m1").unwrap();
+        assert_eq!(links.len(), 3);
+        let (filename, mime, bytes) = archive_content(&db, first_archive).unwrap();
+        assert_eq!((filename.as_str(), mime.as_str(), bytes.as_slice()), ("invoice.pdf", "application/pdf", b"PDF-CONTENT".as_slice()));
+        assert_eq!(db.query_row("SELECT filename FROM attachments WHERE filename='notes.txt'", [], |r| r.get::<_, String>(0)).ok().as_deref(), Some("notes.txt"));
+    }
+
+    #[test]
+    fn default_mode_is_off_and_remote_jobs_resume_after_failure_with_backoff() {
+        let mut db = db_with_folder("off");
+        // Configure only archive setting off; add remote attachment metadata.
+        db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,transfer_encoding,encoded_size,is_attachment) VALUES('a','INBOX',1,1,'2','application/pdf','scan.pdf','base64',10,1)", []).unwrap();
+        assert_eq!(process_with_fetcher(&mut db, |_| panic!("no network in off mode")).unwrap(), (0, 0));
+        assert_eq!(status(&db).unwrap().pending_jobs, 0);
+
+        db.execute("UPDATE settings SET payload=?1 WHERE key='document-archive-folders'", [serde_json::json!([{"account":"a","folder":"INBOX","mode":"commercial"}]).to_string()]).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,?1,0)", [serde_json::json!({"message_id":"<scan@example.test>"}).to_string()]).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (_, fetched) = process_with_fetcher(&mut db, |_| { calls.set(calls.get() + 1); Err("temporary IMAP failure".into()) }).unwrap();
+        assert_eq!((calls.get(), fetched), (1, 0));
+        let (job_status, attempts, next_attempt): (String, i64, i64) = db.query_row("SELECT status,attempts,next_attempt_at FROM document_archive_jobs", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((job_status.as_str(), attempts), ("pending", 1));
+        assert!(next_attempt > 0);
+        // Resumable after restart: clear backoff and deliver content once.
+        db.execute("UPDATE document_archive_jobs SET next_attempt_at=0", []).unwrap();
+        let (_, fetched) = process_with_fetcher(&mut db, |job| { assert_eq!(job.filename, "scan.pdf"); Ok(b"REMOTE-PDF".to_vec()) }).unwrap();
+        assert_eq!(fetched, 1);
+        assert_eq!(status(&db).unwrap().pending_jobs, 0);
+        assert_eq!(status(&db).unwrap().archives, 1);
+        let links = list_links_for_message(&db, "m1").unwrap();
+        assert_eq!(links[0]["filename"], "scan.pdf");
+        assert_eq!(links[0]["status"], "available");
+    }
+}

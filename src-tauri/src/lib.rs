@@ -1,6 +1,7 @@
 mod ai;
 mod crm;
 mod document_intel;
+mod document_archive;
 mod document_extraction;
 mod docx_extraction;
 mod identification;
@@ -990,6 +991,11 @@ pub fn run() {
                                     log::warn!("Document intelligence: {}", e);
                                 }
                             }
+                            if !mail_sync::background_yield() {
+                                if let Err(e) = document_archive::scan_and_archive_local(&db) {
+                                    log::warn!("Document archive: {}", e);
+                                }
+                            }
                             if mail_sync::background_yield() { return true; }
                             match identification::resolve_clients(&db) {
                                 Ok(addresses) if !addresses.is_empty() => { let _ = worker_app.emit("crm-client-resolved", addresses); }
@@ -1003,6 +1009,41 @@ pub fn run() {
                     }).await.unwrap_or(true);
                     delay=next_analysis_delay(delay,active);
                     wait_analysis(delay,&DOCUMENT_ANALYSIS_WAKE).await;
+                }
+            });
+            // Opt-in offline archive: only folders explicitly set to commercial mode are scanned;
+            // remote jobs are fetched with bounded batch/backoff using stored account passwords.
+            let archive_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    if mail_sync::background_yield() { continue; }
+                    let Ok(path) = cache_path(&archive_app) else { continue; };
+                    let jobs = match open_cache(&path) {
+                        Ok(mut db) => {
+                            let _ = document_archive::scan_and_archive_local(&db);
+                            match document_archive::pending_remote_jobs(&db, 1) {
+                                Ok(jobs) => jobs,
+                                Err(_) => Vec::new(),
+                            }
+                        }
+                        Err(_) => continue,
+                    };
+                    for job in jobs {
+                        let Ok(account) = serde_json::from_str::<serde_json::Value>(&job.account) else { continue; };
+                        let host = account.get(0).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let port = account.get(1).and_then(|v| v.as_u64()).unwrap_or(993) as u16;
+                        let login = account.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let password = load_password(login.clone()).ok().flatten().unwrap_or_default();
+                        if host.is_empty() || login.is_empty() || password.is_empty() { continue; }
+                        let content = fetch_remote_attachment_bytes(&host, port, &login, &password, &job.folder, job.validity, job.uid, &job.section, &job.encoding).await;
+                        if let Ok(mut db) = open_cache(&path) {
+                            match content {
+                                Ok(bytes) => { let _ = document_archive::complete_job(&mut db, &job, &bytes); }
+                                Err(error) => { let _ = document_archive::fail_job(&db, job.id, &error); }
+                            }
+                        }
+                    }
                 }
             });
             Ok(())
@@ -1123,6 +1164,9 @@ pub fn run() {
             ocr::ocr_document_pages,
             ocr::ocr_attachment_state,
             document_intel::document_intel_get,
+            document_archive::document_archive_status,
+            document_archive::document_archive_for_message,
+            document_archive::document_archive_read,
             ocr::ocr_review_page,
             stage3::list_labels,
             stage3::save_label,
@@ -2330,19 +2374,25 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 23 {
+        return crm::ensure_stage41(db);
+    }
     if version == 22 {
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
         let db = ocr::migrate(db)?;
         let db = document_intel::migrate(db)?;
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 22 {
+    if version > 23 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2350,19 +2400,25 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 23 {
+        return crm::ensure_stage41(db);
+    }
     if version == 22 {
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
         let db = ocr::migrate(db)?;
         let db = document_intel::migrate(db)?;
+        let db = document_archive::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 22 {
+    if version > 23 {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -5072,6 +5128,36 @@ fn save_exported_file(
     Ok(true)
 }
 
+
+async fn fetch_remote_attachment_bytes(host:&str,port:u16,login:&str,password:&str,folder:&str,validity:u32,uid:u32,section:&str,encoding:&str)->Result<Vec<u8>,String>{
+    if !["7bit","8bit","binary","base64","quoted-printable"].contains(&encoding) { return Err("Unsupported transfer encoding".into()); }
+    let parts:Vec<u32>=section.split('.').map(|s|s.parse::<u32>().ok().filter(|n|*n>0).ok_or("Invalid MIME section")).collect::<Result<Vec<_>,_>>()?;
+    let section_path=parts.iter().map(u32::to_string).collect::<Vec<_>>().join(".");
+    let account=serde_json::json!([host,port,login]).to_string();
+    let _slot=mail_sync::permit(&account,mail_sync::Lane::Maintenance).await?;
+    let tcp=tokio::time::timeout(Duration::from_secs(30),TcpStream::connect((host,port))).await.map_err(|_|"IMAP connect timeout".to_string())?.map_err(|e|e.to_string())?;
+    let tls=tokio::time::timeout(Duration::from_secs(30),TlsConnector::new().connect(host,tcp.compat())).await.map_err(|_|"IMAP TLS timeout".to_string())?.map_err(|e|e.to_string())?;
+    let mut session=tokio::time::timeout(Duration::from_secs(30),Client::new(tls).login(login,password)).await.map_err(|_|"IMAP login timeout".to_string())?.map_err(|(e,_)|e.to_string())?;
+    let result:Result<Vec<u8>,String>=async {
+        let mailbox=session.examine(folder).await.map_err(|e|e.to_string())?;
+        if mailbox.uid_validity!=Some(validity){return Err("UIDVALIDITY changed".into());}
+        let mut stream=session.uid_fetch(uid.to_string(),format!("(UID BODY.PEEK[{section_path}])")).await.map_err(|e|e.to_string())?;
+        let path=imap_proto::SectionPath::Part(parts,None);
+        let mut data=None;
+        while let Some(item)=stream.try_next().await.map_err(|e|e.to_string())? {
+            if item.uid==Some(uid) { if let Some(bytes)=item.section(&path){data=Some(bytes.to_vec());} }
+        }
+        let bytes=data.ok_or("Attachment not found")?;
+        if encoding=="base64"||encoding=="quoted-printable" {
+            let mut mime=format!("Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n").into_bytes();
+            mime.extend_from_slice(&bytes);
+            mailparse::parse_mail(&mime).map_err(|e|e.to_string())?.get_body_raw().map_err(|e|e.to_string())
+        } else { Ok(bytes) }
+    }.await;
+    let _=session.logout().await;
+    result
+}
+
 #[tauri::command]
 async fn export_remote_attachment(
     host: String,
@@ -5927,7 +6013,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 22),
+                ("storage_migrations", 23),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -5943,7 +6029,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                22
+                23
             );
             assert_eq!(
                 db.query_row(
@@ -6183,7 +6269,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 22);
+        assert_eq!(count("storage_migrations"), 23);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -6994,10 +7080,11 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 22);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 23);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=23", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         let (name, legal, source, created): (Option<String>, Option<String>, String, i64) = db.query_row("SELECT name,legal_address,source,created_at FROM organizations WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!(name.as_deref(), Some("ООО Ромашка"));
         assert_eq!(legal.as_deref(), Some("Москва, ул. Тестовая, 1"));
@@ -7043,7 +7130,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            22
+            23
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
