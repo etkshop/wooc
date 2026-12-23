@@ -377,7 +377,7 @@ function EmailViewImpl({
     const key=String(file.id ?? file.section);
     setExporting(key);setExportError("");setExportErrorKey("");
     try {
-      const local= email && !email.remote && email.outgoingId && file.section ? {operationId:email.outgoingId,partPath:file.section}:null;
+      const local= email?.outgoingId && file.section && (!email.remote || file.section.startsWith("local-sent:")) ? {operationId:email.outgoingId,partPath:file.section.replace(/^local-sent:/,"")}:null;
       if(local && email){
         if(preview && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())){
           const bytes=await invoke<number[]>("preview_local_sent_attachment",local);
