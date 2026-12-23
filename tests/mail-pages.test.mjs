@@ -164,3 +164,58 @@ test("unchanged folder counts retain identity regardless of property order",()=>
   const empty={};
   assert.equal(retainEqualCounters(empty,{}),empty);
 });
+
+test("sent copy refresh rejects stale full/targeted responses and preserves newer results", async()=>{
+  const {beginSentRefresh,canApplySentResponse,sentCopyReplacePredicate,mergeSentCopies}=await import("../src/app/sentState.ts");
+  const latest=new Map();
+  const base=(id,outgoingId,extra={})=>({id,folder:"local-sent",outgoingId,body:id,preview:"",attachments:[],...extra});
+  // Targeted request starts first, newer full refresh starts after it.
+  beginSentRefresh(latest,"opA",1);
+  beginSentRefresh(latest,undefined,2);
+  assert.equal(canApplySentResponse(latest,"opA",1),false,"older targeted response must not override newer full refresh");
+  assert.equal(canApplySentResponse(latest,undefined,2),true);
+  const all=mergeSentCopies([base(1,"opA"),base(2,"opB")],[base(11,"opA",{body:"newA"}),base(12,"opB",{body:"newB"})],sentCopyReplacePredicate(latest,undefined,2));
+  assert.deepEqual(all.map(e=>[e.id,e.body]),[[11,"newA"],[12,"newB"]]);
+
+  // Full request starts first, newer targeted refresh for opA starts after it.
+  latest.clear();
+  beginSentRefresh(latest,undefined,3);
+  beginSentRefresh(latest,"opA",4);
+  assert.equal(canApplySentResponse(latest,undefined,3),true);
+  const partial=mergeSentCopies(
+    [base(21,"opA",{body:"oldA"}),base(22,"opB",{body:"oldB"})],
+    [base(31,"opA",{body:"staleA"}),base(32,"opB",{body:"freshB"})],
+    sentCopyReplacePredicate(latest,undefined,3),
+  );
+  assert.deepEqual(partial.map(e=>[e.id,e.body]),[[21,"oldA"],[32,"freshB"]],"newer targeted copy is kept");
+  assert.equal(canApplySentResponse(latest,"opA",4),true);
+  const targeted=mergeSentCopies(partial,[base(41,"opA",{body:"freshA",attachments:[{section:"2",size:10}]})],sentCopyReplacePredicate(latest,"opA",4));
+  assert.deepEqual(targeted.map(e=>[e.id,e.body]),[[32,"freshB"],[41,"freshA"]]);
+  // A full refresh does not duplicate an already linked server message.
+  const linked=[{id:5,folder:"mailbox:[\"u\",\"Sent\"]",outgoingId:"opA",remote:{folder:"Sent",uid:9,validity:1},body:"server",preview:"",attachments:[]},base(6,"opB",{body:"localB"})];
+  const merged=mergeSentCopies(linked,[base(51,"opA"),base(52,"opB",{body:"refreshedB"})],sentCopyReplacePredicate(new Map(),undefined,9));
+  assert.deepEqual(merged.map(e=>e.id),[5,52]);
+  assert.equal(merged[0].body,"server");
+});
+
+test("sent handoff keeps offline body, preview and attachments and updates selection", async()=>{
+  const {handoffLocalSentCopy,handoffSelectedId,preserveSentAttachmentSizes}=await import("../src/app/sentState.ts");
+  const local={id:7,folder:"local-sent",outgoingId:"op1",body:"offline body",html:"<p>offline body</p>",preview:"offline",bodyPending:false,attachment:true,attachments:[{id:null,filename:"a.pdf",mime_type:"application/pdf",size:123,section:"2",stored:true}],sender:"u@example.test",address:"u@example.test",subject:"S",date:"",group:"Ранее",avatar:"U",color:"#4568a8",unread:false,starred:false};
+  const linked={id:42,folder:"mailbox:[\"u@example.test\",\"Sent\"]",outgoingId:"op1",remote:{folder:"Sent",uid:9,validity:1},body:"",html:null,preview:"server",bodyPending:true,attachment:false,attachments:[],sender:"u@example.test",address:"u@example.test",subject:"S",date:"",group:"Ранее",avatar:"U",color:"#4568a8",unread:false,starred:false};
+  const merged=handoffLocalSentCopy(linked,local);
+  assert.equal(merged.id,42);
+  assert.equal(merged.body,"offline body");
+  assert.equal(merged.html,"<p>offline body</p>");
+  assert.equal(merged.preview,"offline");
+  assert.equal(merged.bodyPending,false);
+  assert.equal(merged.attachment,true);
+  assert.equal(merged.attachments[0].section,"local-sent:2");
+  assert.equal(merged.attachments[0].size,123);
+  assert.equal(handoffLocalSentCopy(linked,undefined),linked);
+  assert.equal(handoffSelectedId(7,7,42),42);
+  assert.equal(handoffSelectedId(3,7,42),3);
+  assert.equal(handoffSelectedId(null,7,42),null);
+  const withoutSize={...merged,attachments:merged.attachments.map(a=>({...a,size:-1}))};
+  const preserved=preserveSentAttachmentSizes({attachments:merged.attachments},withoutSize);
+  assert.equal(preserved.attachments[0].size,123);
+});

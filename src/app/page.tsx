@@ -8,6 +8,7 @@ import type { FolderCursor, InboxCursor } from "./mailPages";
 import { useMailPages } from "./useMailPages";
 import { useWorkspace } from "./useWorkspace";
 import { MailHydrationCache, applyMailHydration, createRefreshScheduler, mailCacheKey } from "./mailHydration";
+import { beginSentRefresh, canApplySentResponse, sentCopyReplacePredicate, mergeSentCopies, handoffLocalSentCopy, handoffSelectedId } from "./sentState";
 import type { HydratedMail } from "./mailHydration";
 
 import {
@@ -199,29 +200,15 @@ export default function MailPage() {
   const refreshLocalSent=useCallback(async(operationId?:string)=>{
     try{
       const request=++sentRequest.current;
-      latestSent.current.set(operationId??"*",request);
+      beginSentRefresh(latestSent.current,operationId,request);
       const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string;html?:string|null;hasAttachment?:boolean;attachments?:{partPath:string;filename:string;mimeType:string;size?:number}[]}[]>("local_sent_messages",{operationId:operationId??null});
-      if(latestSent.current.get(operationId??"*")!==request)return;
-      // A newer full refresh supersedes earlier per-operation responses too.
-      if(operationId && (latestSent.current.get("*")??0)>request)return;
+      if(!canApplySentResponse(latestSent.current,operationId,request))return;
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
         return {id,account:row.login,folder:"local-sent",sender:row.login,address:row.login,to:[row.recipient],subject:row.subject,syncStatus:row.status,outgoingId:row.id,traceId:row.id,date:new Date(row.date*1000).toLocaleString("ru-RU"),timestamp:row.date*1000,group:"Ранее",avatar:row.login.slice(0,2).toUpperCase(),color:"#4568a8",unread:false,starred:false,messageId:row.messageId,inReplyTo:row.inReplyTo,references:row.references,preview:row.body.slice(0,160),body:row.body,html:row.html,bodyPending:false,attachment:row.hasAttachment,attachments:row.attachments?.map(file=>({id:null,filename:file.filename,mime_type:file.mimeType,size:file.size??-1,section:file.partPath,stored:true}))};
       });
-      const latest=new Map(latestSent.current);
-      const replace=(id:string)=>operationId?id===operationId:(latest.get(id)??0)<=request;
-      setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"||!replace(e.outgoingId!)),
-        ...copies.filter(c=>replace(c.outgoingId!)&&!old.some(e=>e.remote&&e.outgoingId===c.outgoingId)).map(c=>{
-          // Bulk responses intentionally omit sizes; do not erase a measured size
-          // from a previous targeted refresh of the same immutable MIME part.
-          const previous=old.find(e=>e.folder==="local-sent"&&e.outgoingId===c.outgoingId);
-          if(!previous?.attachments||!c.attachments)return c;
-          return {...c,attachments:c.attachments.map(file=>{
-            const saved=previous.attachments?.find(a=>a.section===file.section);
-            return file.size<0&&saved&&saved.size>=0?{...file,size:saved.size}:file;
-          })};
-        })]);
+      setEmails(old=>mergeSentCopies(old,copies,sentCopyReplacePredicate(latestSent.current,operationId,request)));
     }catch(error){console.error("Local sent copies",error);}
   },[]);
   useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;void listen<string>("outgoing-operation-changed",({payload})=>{if(!disposed){void refreshLocalSent(payload);void loadOutbox();}}).then(unlisten=>{if(disposed)unlisten();else{stop=unlisten;void refreshLocalSent();void loadOutbox();}}).catch(console.error);void refreshLocalSent();return ()=>{disposed=true;stop?.();};},[refreshLocalSent,loadOutbox]);
@@ -625,11 +612,10 @@ export default function MailPage() {
           setEmails(old=>{
             const copy=old.find(e=>e.id===previous && e.outgoingId===payload.outgoing_id);
             if(!copy)return old;
-            const linked=fromHeader(payload,owner.login,payload.local_id);
-            const attachments=copy.attachments?.map(file=>({...file,section:file.section ? "local-sent:"+file.section : null}));
-            return [...old.filter(e=>e.id!==previous&&e.id!==linked.id),{...linked,body:copy.body,html:copy.html,preview:copy.preview,bodyPending:false,attachment:copy.attachment??linked.attachment,attachments}];
+            const linked=handoffLocalSentCopy(fromHeader(payload,owner.login,payload.local_id),copy);
+            return [...old.filter(e=>e.id!==previous&&e.id!==linked.id),linked];
           });
-          setSelectedId(id=>id===previous?payload.local_id:id);
+          setSelectedId(id=>handoffSelectedId(id,previous,payload.local_id));
         }
       }
       patch(rows=>patchRow(rows,row,x=>String(x.header.local_id),x=>x.header.revision,include));
@@ -682,7 +668,7 @@ export default function MailPage() {
     for(const {header:h} of pages.items){
       if(!h.outgoing_id)continue;
       const previous=localSentIds.current.get(h.outgoing_id);
-      if(previous!==undefined)setSelectedId(id=>id===previous?h.local_id:id);
+      if(previous!==undefined)setSelectedId(id=>handoffSelectedId(id,previous,h.local_id));
     }
     setEmails(old=>{
       const pending=new Map(pages.items.map(r=>[r.header.local_id,r]));
@@ -701,9 +687,7 @@ export default function MailPage() {
       for(const {header,login} of pending.values()){
         const linked=fromHeader(header,login,header.local_id);
         const copy=header.outgoing_id?old.find(e=>!e.remote&&e.outgoingId===header.outgoing_id):undefined;
-        if(!copy){next.push(linked);continue;}
-        const attachments=copy.attachments?.map(file=>({...file,section:file.section ? "local-sent:"+file.section : null}));
-        next.push({...linked,body:copy.body,html:copy.html,preview:copy.preview,bodyPending:false,attachment:copy.attachment??linked.attachment,attachments});
+        next.push(handoffLocalSentCopy(linked,copy));
       }
       return changed||pending.size?next:old;
     });
