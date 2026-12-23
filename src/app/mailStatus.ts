@@ -8,7 +8,15 @@ export type SyncProgressEntry = {
   status: "ready" | "syncing" | "error";
 };
 
-export type OutboxEntry = { status: string; error?: string | null };
+export type OutboxEntry = { status: string; error?: string | null; warning_dismissed?: boolean };
+
+export function isSentCopyPending(o: OutboxEntry): boolean {
+  return o.status === "accepted" || o.status === "append_pending";
+}
+
+export function requiresOutgoingAttention(o: OutboxEntry): boolean {
+  return o.status !== "synced" && !(isSentCopyPending(o) && o.warning_dismissed);
+}
 export type MoveJobEntry = { phase: string };
 
 export type MailStatusInput = {
@@ -37,15 +45,19 @@ export function computeMailStatus(input: MailStatusInput): MailStatus {
   }
 
   const syncErrors = syncProgress.filter(p => p.status === "error");
-  const failedOutbox = outbox.filter(o => o.status === "failed" || !!o.error);
+  const failedOutbox = outbox.filter(o => !isSentCopyPending(o) && o.status !== "synced" && o.status !== "uncertain" && (o.status === "failed" || !!o.error));
   const uncertainOutbox = outbox.filter(o => o.status === "uncertain");
+  const copyWarnings = outbox.filter(o => isSentCopyPending(o) && requiresOutgoingAttention(o) && !!o.error);
+  const pendingCopies = outbox.filter(o => isSentCopyPending(o) && requiresOutgoingAttention(o));
+  const dismissedCopies = outbox.filter(o => isSentCopyPending(o) && o.warning_dismissed).length;
   const reviewMoves = moveJobs.filter(j => j.phase === "review");
-  if (syncErrors.length || failedOutbox.length || uncertainOutbox.length || reviewMoves.length) {
+  if (syncErrors.length || failedOutbox.length || uncertainOutbox.length || reviewMoves.length || copyWarnings.length) {
     const parts: string[] = [];
     if (syncErrors.length) {
       parts.push(`Ошибки синхронизации: ${syncErrors.map(p => `${p.account} / ${p.folder}`).join("; ")}.`);
     }
     if (failedOutbox.length) parts.push(`Ошибки отправки: ${failedOutbox.length}. Откройте журнал отправки.`);
+    if (copyWarnings.length) parts.push(`Серверные копии не подтверждены: ${copyWarnings.length}. Откройте журнал отправки.`);
     if (uncertainOutbox.length) parts.push("Есть неподтверждённые исходящие операции. Откройте журнал отправки.");
     if (reviewMoves.length) parts.push(`Перемещения требуют проверки: ${reviewMoves.length}.`);
     return status("attention", "Требуется внимание", parts.join(" "));
@@ -58,12 +70,13 @@ export function computeMailStatus(input: MailStatusInput): MailStatus {
 
   const activeMoves = moveJobs.filter(j => ["queued", "dispatch", "verify"].includes(j.phase));
   const syncing = syncProgress.filter(p => p.status === "syncing");
-  if (syncing.length || activeMoves.length) {
+  if (syncing.length || activeMoves.length || pendingCopies.length) {
     const detail = [
       syncing.length ? `Получение писем с сервера: ${syncing.length} папк(и).` : "",
       activeMoves.length ? `Перемещения в обработке: ${activeMoves.length}.` : "",
+      pendingCopies.length ? `Проверка серверных копий: ${pendingCopies.length}.` : "",
     ].filter(Boolean).join(" ");
-    return status("syncing", syncing.length ? "Синхронизация…" : "Перемещение…", detail);
+    return status("syncing", syncing.length || pendingCopies.length ? "Синхронизация…" : "Перемещение…", detail);
   }
 
   if (!input.online) {
@@ -113,7 +126,7 @@ export function computeMailStatus(input: MailStatusInput): MailStatus {
     );
   }
   if (ready === total) {
-    return status("synced", "Синхронизировано", "Все папки всех подключённых аккаунтов сообщили о завершении синхронизации.");
+    return status("synced", "Синхронизировано", "Все папки всех подключённых аккаунтов сообщили о завершении синхронизации." + (dismissedCopies ? ` Закрытые предупреждения о серверных копиях: ${dismissedCopies}. История доступна в журнале.` : ""));
   }
   return status(
     "unknown",
