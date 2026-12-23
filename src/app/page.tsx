@@ -609,7 +609,17 @@ export default function MailPage() {
       const row={login:owner.login,header:payload};
       if(payload.outgoing_id){
         const previous=localSentIds.current.get(payload.outgoing_id);
-        if(previous!==undefined)setSelectedId(id=>id===previous?payload.local_id:id);
+        // Keep the selected local copy until the linked header is actually available.
+        if(previous!==undefined && include!==true){
+          setEmails(old=>{
+            const copy=old.find(e=>e.id===previous && e.outgoingId===payload.outgoing_id);
+            if(!copy)return old;
+            const linked=fromHeader(payload,owner.login,payload.local_id);
+            const attachments=copy.attachments?.map(file=>({...file,section:file.section ? "local-sent:"+file.section : null}));
+            return [...old.filter(e=>e.id!==previous&&e.id!==linked.id),{...linked,body:copy.body,html:copy.html,preview:copy.preview,bodyPending:false,attachment:copy.attachment??linked.attachment,attachments}];
+          });
+          setSelectedId(id=>id===previous?payload.local_id:id);
+        }
       }
       patch(rows=>patchRow(rows,row,x=>String(x.header.local_id),x=>x.header.revision,include));
       if(freshArrival)markFresh(payload.local_id);
@@ -658,6 +668,11 @@ export default function MailPage() {
     for(const {header:h} of pages.items){
       if((revisions.current.get(h.local_id)??0)<h.revision)revisions.current.set(h.local_id,h.revision);
     }
+    for(const {header:h} of pages.items){
+      if(!h.outgoing_id)continue;
+      const previous=localSentIds.current.get(h.outgoing_id);
+      if(previous!==undefined)setSelectedId(id=>id===previous?h.local_id:id);
+    }
     setEmails(old=>{
       const pending=new Map(pages.items.map(r=>[r.header.local_id,r]));
       const linked=new Set(pages.items.map(r=>r.header.outgoing_id).filter(Boolean));
@@ -672,7 +687,13 @@ export default function MailPage() {
           next.push(mergeHeader(e,row.header,row.login));
         }else next.push(e);
       }
-      for(const {header,login} of pending.values())next.push(fromHeader(header,login,header.local_id));
+      for(const {header,login} of pending.values()){
+        const linked=fromHeader(header,login,header.local_id);
+        const copy=header.outgoing_id?old.find(e=>!e.remote&&e.outgoingId===header.outgoing_id):undefined;
+        if(!copy){next.push(linked);continue;}
+        const attachments=copy.attachments?.map(file=>({...file,section:file.section ? "local-sent:"+file.section : null}));
+        next.push({...linked,body:copy.body,html:copy.html,preview:copy.preview,bodyPending:false,attachment:copy.attachment??linked.attachment,attachments});
+      }
       return changed||pending.size?next:old;
     });
   },[pages.items]);
