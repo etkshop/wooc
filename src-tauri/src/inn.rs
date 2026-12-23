@@ -27,6 +27,7 @@ pub fn is_valid_inn(value: &str) -> bool {
 
 /// Find validated candidates with digit boundaries, including formatted INNs
 /// such as "77 123 456 78". Avoid joining digits over arbitrary prose.
+#[cfg(test)]
 pub fn find_inns(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut found = BTreeSet::new();

@@ -7,7 +7,22 @@ pub(super) struct Item {
 #[derive(Debug, PartialEq)]
 pub(super) struct Invoice {
     pub number: String, pub date: String, pub buyer: String,
+    pub supplier: Option<String>, pub buyer_kpp: Option<String>, pub supplier_kpp: Option<String>,
+    pub currency: Option<String>,
     pub total: i64, pub vat: i64, pub items: Vec<Item>,
+}
+
+fn labeled_inn(block: &str) -> Option<String> {
+    block.match_indices("ИНН").find_map(|(pos, _)| {
+        let digits = block[pos + "ИНН".len()..].trim_start_matches(|c: char| c.is_whitespace() || c == ':').split(|c: char| !c.is_ascii_digit()).next()?;
+        crate::inn::is_valid_inn(digits).then(|| digits.to_string())
+    })
+}
+fn labeled_kpp(block: &str) -> Option<String> {
+    block.match_indices("КПП").find_map(|(pos, _)| {
+        let digits: String = block[pos + "КПП".len()..].trim_start_matches(|c: char| c.is_whitespace() || c == ':').chars().take_while(|c| c.is_ascii_digit()).collect();
+        (digits.len() == 9 && crate::crm::is_valid_kpp(&digits)).then_some(digits)
+    })
 }
 fn money(s: &str) -> Option<i64> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -40,22 +55,29 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) || number.is_empty() { return None; }
     let header=body.split("Товары (работы, услуги)").next()?;
     let buyer_block=header.split_once("Покупатель")?.1;
-    let buyer=buyer_block.match_indices("ИНН").find_map(|(pos,_)| {
-        let digits=buyer_block[pos+"ИНН".len()..].trim_start_matches(|c:char|c.is_whitespace()||c==':').split(|c:char|!c.is_ascii_digit()).next()?;
-        crate::inn::is_valid_inn(digits).then(||digits.to_string())
-    })?;
+    let buyer=labeled_inn(buyer_block)?;
+    let supplier_block=header.split_once("Поставщик")?.1;
+    let supplier_block=supplier_block.split("Покупатель").next().unwrap_or(supplier_block);
+    let supplier=labeled_inn(supplier_block);
+    if supplier.as_deref() == Some(buyer.as_str()) { return None; }
+    let buyer_kpp=labeled_kpp(buyer_block);
+    let supplier_kpp=labeled_kpp(supplier_block);
     let mut items=Vec::new();
     let mut prefix=String::new();
     let mut in_table=false;
     let mut total=None;
     let mut vat=None;
     let mut count=None;
+    let mut currency=None;
     for line in body.lines() {
         let t=line.trim();
         if t.contains("Товары (работы, услуги)") { in_table=true; continue; }
         if let Some(s)=t.strip_prefix("Итого с НДС:") { total=money(s); }
         if t.starts_with("В т.ч. НДС") { vat=money(t.split_once(':')?.1); }
-        if let Some(s)=t.strip_prefix("Всего наименований ") { count=s.split_once(',')?.0.parse::<usize>().ok(); }
+        if let Some(s)=t.strip_prefix("Всего наименований ") {
+            count=s.split_once(',')?.0.parse::<usize>().ok();
+            currency=s.split_whitespace().last().filter(|token| token.len()==3 && token.chars().all(|c| c.is_ascii_alphabetic())).map(|token| token.to_ascii_uppercase());
+        }
         if t.starts_with("Итого:") { in_table=false; }
         if !in_table || t.is_empty() || t=="НДС" || t=="Ставка" { continue; }
         let cols=columns(line);
@@ -76,7 +98,7 @@ pub(super) fn parse(text: &str) -> Option<Invoice> {
     let total=total?;
     let vat=vat?;
     if items.is_empty() || !prefix.is_empty() || count?!=items.len() || items.iter().try_fold(0i64,|a,i|a.checked_add(i.total))?!=total || items.iter().try_fold(0i64,|a,i|a.checked_add(i.vat))?!=vat { return None; }
-    Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),buyer,total,vat,items})
+    Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),buyer,supplier,buyer_kpp,supplier_kpp,currency,total,vat,items})
 }
 // Persist outgoing invoices in a single internal catalog namespace.
 pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice) -> rusqlite::Result<()> {
@@ -103,7 +125,8 @@ pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice
     let id:i64=db.query_row("SELECT id FROM invoices WHERE supplier_id=?1 AND number=?2",params![supplier,invoice.number],|r|r.get(0))?;
     // Canonical structured content, not filename or message identity, defines a revision.
     let fingerprint=serde_json::json!([invoice.date,invoice.buyer,invoice.total,invoice.vat,invoice.items.iter().map(|i|serde_json::json!([i.code,i.name,i.quantity,i.unit,i.price,i.vat_rate,i.vat,i.total])).collect::<Vec<_>>()]).to_string();
-    db.execute("INSERT OR IGNORE INTO invoice_revisions(invoice_id,buyer_id,invoice_date,content_fingerprint,currency,total_minor,vat_minor) VALUES(?1,?2,?3,?4,'RUB',?5,?6)",params![id,buyer,invoice.date,fingerprint,invoice.total,invoice.vat])?;
+    let currency=invoice.currency.as_deref().unwrap_or("UNKNOWN");
+    db.execute("INSERT OR IGNORE INTO invoice_revisions(invoice_id,buyer_id,buyer_kpp,supplier_kpp,invoice_date,content_fingerprint,currency,total_minor,vat_minor,supplier_inn) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,buyer,invoice.buyer_kpp,invoice.supplier_kpp,invoice.date,fingerprint,currency,invoice.total,invoice.vat,invoice.supplier])?;
     let revision:i64=db.query_row("SELECT id FROM invoice_revisions WHERE invoice_id=?1 AND content_fingerprint=?2",params![id,fingerprint],|r|r.get(0))?;
     for (n,i) in invoice.items.iter().enumerate() {
         db.execute("INSERT OR IGNORE INTO products(supplier_id,code,name) VALUES(?1,?2,?3)",params![supplier,i.code,i.name])?;
@@ -125,11 +148,12 @@ mod tests {
         db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
         db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).unwrap();
         db.execute_batch(include_str!("../migrations/0004_organizations_invoices.sql")).unwrap();
+        db.execute_batch("ALTER TABLE invoice_revisions ADD COLUMN supplier_inn TEXT;").unwrap();
         db.execute_batch("INSERT INTO mail_messages(id,account,raw) VALUES('m','a',x'00');
             INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m','1','test.pdf','application/pdf',x'00');
             INSERT INTO document_extractions(document_id,extractor,version,status) SELECT id,'pdf','2','completed' FROM documents;").unwrap();
         let extraction:i64=db.query_row("SELECT id FROM document_extractions",[],|r|r.get(0)).unwrap();
-        let mut invoice=Invoice{number:"T-1".into(),date:"2026-03-12".into(),buyer:"500100732259".into(),total:184000,vat:33180,items:vec![Item{code:"00001".into(),name:"Деталь".into(),quantity:"2".into(),unit:"шт".into(),price:92000,vat_rate:"22%".into(),vat:33180,total:184000}]};
+        let mut invoice=Invoice{number:"T-1".into(),date:"2026-03-12".into(),buyer:"500100732259".into(),supplier:Some("7707083893".into()),buyer_kpp:Some("500101001".into()),supplier_kpp:Some("773601001".into()),currency:Some("RUB".into()),total:184000,vat:33180,items:vec![Item{code:"00001".into(),name:"Деталь".into(),quantity:"2".into(),unit:"шт".into(),price:92000,vat_rate:"22%".into(),vat:33180,total:184000}]};
         let count=|table:&str|db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap();
         save(&db,extraction,&invoice).unwrap();
         assert_eq!(count("invoices"),1);
@@ -144,10 +168,22 @@ mod tests {
     }
     #[test]
     fn one_item_and_reject_wrong_total() {
-        let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nПоставщик ИНН 7707083893\nПокупатель ИНН 500100732259\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
+        let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nПоставщик ИНН 7707083893 КПП 773601001\nПокупатель ИНН 500100732259 КПП 500101001\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
         let i=parse(s).unwrap();
         assert_eq!(i.items[0].code,"00001");
         assert_eq!(i.total,184000);
+        assert_eq!(i.currency.as_deref(), Some("RUB"));
+        assert_eq!(i.supplier.as_deref(), Some("7707083893"));
+        assert_eq!(i.buyer.as_str(), "500100732259");
+        assert_eq!(i.buyer_kpp.as_deref(), Some("500101001"));
+        assert_eq!(i.supplier_kpp.as_deref(), Some("773601001"));
         assert!(parse(&s.replace("Итого с НДС: 1 840,00","Итого с НДС: 1 841,00")).is_none());
+        // Role ambiguity: buyer INN equal to supplier cannot be confirmed.
+        assert!(parse(&s.replace("Поставщик ИНН 7707083893", "Поставщик ИНН 500100732259")).is_none());
+        // Different explicit currency is preserved, missing currency is not guessed.
+        let usd=parse(&s.replace("RUB", "USD")).unwrap();
+        assert_eq!(usd.currency.as_deref(), Some("USD"));
+        let missing=parse(&s.replace(" RUB", "")).unwrap();
+        assert_eq!(missing.currency, None);
     }
 }

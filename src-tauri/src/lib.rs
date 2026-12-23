@@ -1,4 +1,5 @@
 mod ai;
+mod commercial;
 mod crm;
 mod document_intel;
 mod document_archive;
@@ -1106,7 +1107,8 @@ pub fn run() {
                     if mail_sync::background_yield() { continue; }
                     let Ok(path) = cache_path(&archive_app) else { continue; };
                     let jobs = match open_cache(&path) {
-                        Ok(mut db) => {
+                        Ok(db) => {
+                            let _ = document_archive::recover_stale_running_jobs(&db);
                             let _ = document_archive::scan_and_archive_local(&db);
                             match document_archive::pending_remote_jobs(&db, 1) {
                                 Ok(jobs) => jobs,
@@ -1280,6 +1282,9 @@ pub fn run() {
             document_intel::document_intel_get,
             document_intel::document_intel_review,
             document_intel::document_intel_reanalyze,
+            document_archive::document_archive_verify,
+            commercial::commercial_read_model,
+            commercial::commercial_coverage,
             document_archive::document_archive_status,
             document_archive::document_archive_for_message,
             document_archive::document_archive_read,
@@ -2490,22 +2495,37 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 27 {
+        return crm::ensure_stage41(db);
+    }
+    if version == 26 {
+        let db = commercial::migrate(db)?;
+        return crm::ensure_stage41(db);
+    }
     if version == 25 {
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 24 {
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
@@ -2513,6 +2533,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
@@ -2521,9 +2543,11 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 25 {
+    if version > 27 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2531,22 +2555,37 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 27 {
+        return crm::ensure_stage41(db);
+    }
+    if version == 26 {
+        let db = commercial::migrate(db)?;
+        return crm::ensure_stage41(db);
+    }
     if version == 25 {
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 24 {
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
@@ -2554,6 +2593,8 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
@@ -2562,9 +2603,11 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
+        let db = document_archive::migrate_identity(db)?;
+        let db = commercial::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 25 {
+    if version > 27 {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -6165,7 +6208,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 25),
+                ("storage_migrations", 27),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -6181,7 +6224,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                    25
+                    27
                 );
             assert_eq!(
                 db.query_row(
@@ -6421,7 +6464,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 25);
+        assert_eq!(count("storage_migrations"), 27);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -7280,13 +7323,15 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 25);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 27);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=23", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=24", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=25", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=26", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=27", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         let (name, legal, source, created): (Option<String>, Option<String>, String, i64) = db.query_row("SELECT name,legal_address,source,created_at FROM organizations WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!(name.as_deref(), Some("ООО Ромашка"));
         assert_eq!(legal.as_deref(), Some("Москва, ул. Тестовая, 1"));
@@ -7332,7 +7377,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            25
+            27
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r

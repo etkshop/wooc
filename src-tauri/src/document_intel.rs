@@ -979,7 +979,7 @@ pub(super) fn apply_manual_edit(db: &mut Connection, attachment_id: i64, edit: &
         let Some(existing) = existing else { return Err("Document item not found".into()); };
         let mut next = existing.clone();
         let mut fields_changed: Vec<String> = Vec::new();
-        let mut apply_opt = |name: &str, value: &Option<String>, target: &mut Option<String>, changed_fields: &mut Vec<String>| -> Result<(), String> {
+        let apply_opt = |name: &str, value: &Option<String>, target: &mut Option<String>, changed_fields: &mut Vec<String>| -> Result<(), String> {
             if let Some(raw) = value {
                 let cleaned: String = raw.trim().chars().take(300).collect();
                 let updated = if cleaned.is_empty() { None } else { Some(cleaned) };
