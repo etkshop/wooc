@@ -186,13 +186,16 @@ fn dismiss_sent_warnings_at(db: &Connection, ids: &[String]) -> Result<usize,Str
 fn dismiss_sent_warnings(operation_ids:Vec<String>,app_handle:tauri::AppHandle)->Result<usize,String>{
     if operation_ids.len()>500 {return Err("Выберите не более 500 операций".into());}
     let db=open_cache(&cache_path(&app_handle)?)?;
-    dismiss_sent_warnings_at(&db,&operation_ids)
+    let count=dismiss_sent_warnings_at(&db,&operation_ids)?;
+    if count>0 {let _=app_handle.emit("outgoing-warning-changed",());}
+    Ok(count)
 }
 
 #[tauri::command(async)]
 fn restore_sent_warning(operation_id:String,app_handle:tauri::AppHandle)->Result<(),String>{
     let db=open_cache(&cache_path(&app_handle)?)?;
-    db.execute("DELETE FROM settings WHERE key=?1",[format!("sent-warning-dismissed:{operation_id}")]).map_err(|e|e.to_string())?;
+    let changed=db.execute("DELETE FROM settings WHERE key=?1",[format!("sent-warning-dismissed:{operation_id}")]).map_err(|e|e.to_string())?;
+    if changed>0 {let _=app_handle.emit("outgoing-warning-changed",());}
     Ok(())
 }
 
