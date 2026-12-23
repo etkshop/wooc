@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {isFreshArrival,mergePage,patchRow,retainEqualCounters} from "../src/app/pageState.ts";
 import {MAX_SEARCH_HISTORY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "../src/app/searchHistory.ts";
-import {computeMailStatus} from "../src/app/mailStatus.ts";
+import {computeMailStatus,requiresOutgoingAttention} from "../src/app/mailStatus.ts";
 import {
   applyTemplateVariables,
   appendSignatureText,
@@ -231,4 +231,26 @@ test("search document sources format provenance and match message location", asy
   assert.equal(searchSourceEmail(base,emails,[{login:"alex",key:base.accountKey}])?.id,1);
   assert.equal(searchSourceEmail(base,emails,[{login:"other",key:base.accountKey}]),undefined);
   assert.equal(searchSourceEmail({...base,kind:"ocr",locator:{page:1}}, [{id:3,account:"other",remote:{folder:"Sent",validity:5,uid:7}}], [{login:"alex",key:base.accountKey}]),undefined);
+});
+
+test("dismissed Sent copy warnings agree with the global status without masking SMTP failures",()=>{
+ const base={savedAccounts:[{login:"a"}],activeLogins:["a"],syncProgress:[{account:"a",folder:"INBOX",status:"ready"}],remoteFolders:[{account:"a",name:"INBOX",attributes:[]}],outbox:[],moveJobs:[],inlinePending:0,online:true};
+ const copy={status:"append_pending",error:"IMAP: copy not verified"};
+ const warning=computeMailStatus({...base,outbox:[copy]});
+ assert.equal(warning.state,"attention");
+ assert.match(warning.detail,/Серверные копии не подтверждены: 1/);
+ assert.doesNotMatch(warning.detail,/Ошибки отправки/);
+ assert.equal(computeMailStatus({...base,outbox:[{status:"accepted"}]}).state,"syncing");
+ const dismissed={...copy,warning_dismissed:true};
+ assert.equal(requiresOutgoingAttention(dismissed),false);
+ const acknowledged=computeMailStatus({...base,outbox:[dismissed]});
+ assert.equal(acknowledged.state,"synced");
+ assert.match(acknowledged.detail,/Закрытые предупреждения/);
+ for(const status of ["failed","uncertain","queued"]){
+   const smtp={status,error:"SMTP: failure",warning_dismissed:true};
+   assert.equal(requiresOutgoingAttention(smtp),true);
+   assert.equal(computeMailStatus({...base,outbox:[dismissed,smtp]}).state,"attention");
+ }
+ assert.equal(computeMailStatus({...base,outbox:[dismissed],moveJobs:[{phase:"review"}]}).state,"attention");
+ assert.equal(computeMailStatus({...base,outbox:[dismissed],syncProgress:[{account:"a",folder:"INBOX",status:"error"}]}).state,"attention");
 });
