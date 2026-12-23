@@ -1074,42 +1074,203 @@ pub(super) struct AiSearchResponse {
     pub facts: Vec<String>,
     pub hypotheses: Vec<String>,
     pub caveats: Vec<String>,
+    pub answer: String,
+    pub history_id: Option<i64>,
     pub provider: String,
     pub model: String,
     pub prompt_version: String,
+    pub cached: bool,
+    pub paid_model_used: bool,
+    pub usage: serde_json::Value,
 }
 
-fn ai_search(
+
+const SEARCH_FILTER_SYSTEM_PROMPT: &str = "Ты преобразуешь естественно-языковой поисковый запрос в строгий JSON типизированных фильтров локального поиска. Не пиши SQL и не придумывай поля. Допустимы только ключи: query (строка для полнотекстового поиска), subject, sender, recipient, body, attachmentName, attachmentType, hasAttachment (bool), dateFrom (unix seconds), dateTo (unix seconds), unread (bool), starred (bool), folder (строка), explanation (краткое пояснение). Если фильтр не следует из запроса, не добавляй его. Верни только JSON объект.";
+const SEARCH_ANSWER_SYSTEM_PROMPT: &str = "Ты аналитический помощник по локальной почте и документам. Используй только переданные источники S1..Sn и локальные факты. Не выдумывай цены, наличие, условия, сроки и статус оплаты; если данных нет, так и скажи. Каждый вывод сопровождай ссылкой на источник в виде [S1]. Верни строго JSON {\"answer\":\"...\"} без SQL и без пояснений вне JSON.";
+
+fn search_semantic_hints(query: &str) -> Vec<String> {
+    let lower = query.to_lowercase();
+    let groups: &[(&[&str], &str)] = &[
+        (&["счет", "счёт", "invoice"], "счёт / invoice"),
+        (&["оплат", "платёж", "платеж", "payment"], "оплата / payment"),
+        (&["кп", "коммерческое предложение", "оффер", "offer"], "коммерческое предложение / offer"),
+        (&["договор", "контракт", "contract"], "договор / contract"),
+        (&["заявк", "запрос", "request"], "заявка / запрос"),
+        (&["доставк", "поставк", "отгрузк"], "доставка / поставка"),
+    ];
+    let mut hints = Vec::new();
+    for (terms, label) in groups {
+        if terms.iter().any(|term| lower.contains(term)) {
+            hints.push(format!("Локальное семантическое расширение: {label}"));
+        }
+    }
+    hints
+}
+
+fn clean_filter_text(value: Option<&serde_json::Value>, max: usize) -> String {
+    value.and_then(|v| v.as_str()).unwrap_or("").chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_string()
+}
+
+fn sanitize_model_interpretation(value: &serde_json::Value, original_query: &str, now: i64) -> SearchInterpretation {
+    let mut filters = SearchFilters::default();
+    filters.query = clean_filter_text(value.get("query"), 500);
+    filters.subject = clean_filter_text(value.get("subject"), 200);
+    filters.sender = clean_filter_text(value.get("sender"), 200);
+    filters.recipient = clean_filter_text(value.get("recipient"), 200);
+    filters.body = clean_filter_text(value.get("body"), 200);
+    filters.attachment_name = clean_filter_text(value.get("attachmentName"), 200);
+    filters.attachment_type = clean_filter_text(value.get("attachmentType"), 100);
+    filters.folder = clean_filter_text(value.get("folder"), 200);
+    filters.has_attachment = value.get("hasAttachment").and_then(|v| v.as_bool());
+    filters.unread = value.get("unread").and_then(|v| v.as_bool());
+    filters.starred = value.get("starred").and_then(|v| v.as_bool());
+    let date = |key: &str| -> Option<i64> {
+        value.get(key).and_then(|v| v.as_i64()).filter(|v| *v > 0 && *v <= now + 86_400)
+    };
+    let mut from = date("dateFrom");
+    let mut to = date("dateTo");
+    if from.is_some() && to.is_some() && from > to { std::mem::swap(&mut from, &mut to); }
+    filters.date_from = from;
+    filters.date_to = to;
+    // System-controlled safety: model can never inject label IDs, SQL or unknown fields.
+    filters.labels.clear();
+    if filters.query.is_empty() && filters.subject.is_empty() && filters.sender.is_empty() && filters.recipient.is_empty()
+        && filters.body.is_empty() && filters.attachment_name.is_empty() && filters.attachment_type.is_empty()
+        && filters.folder.is_empty() && filters.has_attachment.is_none() && filters.unread.is_none()
+        && filters.starred.is_none() && filters.date_from.is_none() && filters.date_to.is_none() {
+        let mut fallback = interpret_search_query(original_query, now);
+        fallback.explanation.push("Модель не выделила типизированные фильтры; использован локальный разбор".into());
+        return fallback;
+    }
+    let mut explanation = Vec::new();
+    if !filters.query.is_empty() { explanation.push(format!("Полнотекстовый запрос: {}", truncate_chars(&filters.query, 120))); }
+    if filters.date_from.is_some() || filters.date_to.is_some() { explanation.push("Период: по датам".into()); }
+    if filters.unread == Some(true) { explanation.push("Фильтр: непрочитанные".into()); }
+    if filters.has_attachment == Some(true) { explanation.push("Фильтр: с вложениями".into()); }
+    if filters.starred == Some(true) { explanation.push("Фильтр: важные".into()); }
+    if !filters.sender.is_empty() { explanation.push(format!("Отправитель: {}", filters.sender)); }
+    if !filters.folder.is_empty() { explanation.push(format!("Папка: {}", filters.folder)); }
+    if !filters.attachment_name.is_empty() { explanation.push(format!("Имя вложения: {}", filters.attachment_name)); }
+    let mut caveats = Vec::new();
+    let lower_original = original_query.to_lowercase();
+    if lower_original.contains("оплат") || lower_original.contains("оплачен") || lower_original.contains("задолжен") || lower_original.contains("долг") {
+        caveats.push("Достоверных данных об оплате в локальной базе нет: статус оплаты не выводится из текста писем и требует проверки.".into());
+    }
+    SearchInterpretation { query: clean_filter_text(value.get("query"), 500), filters, explanation, caveats }
+}
+
+fn build_search_source_refs(page: &search::SearchPage) -> Vec<serde_json::Value> {
+    let mut refs = Vec::new();
+    let mut index = 1usize;
+    for item in page.items.iter().take(8) {
+        let header = &item.header;
+        refs.push(serde_json::json!({
+            "ref": format!("S{index}"), "kind": "mail", "messageId": header.message_id,
+            "localId": header.local_id, "subject": truncate_chars(&header.subject, 160),
+            "sender": truncate_chars(&header.sender, 120), "date": truncate_chars(&header.date, 80),
+            "excerpt": truncate_chars(&header.preview, 240),
+        }));
+        index += 1;
+    }
+    for source in page.sources.iter().take(12) {
+        refs.push(serde_json::json!({
+            "ref": format!("S{index}"), "kind": "document", "filename": source.filename,
+            "sourceKind": source.kind, "locator": source.locator, "excerpt": truncate_chars(&source.excerpt, 400),
+        }));
+        index += 1;
+    }
+    for org in page.crm_organizations.iter().take(4) {
+        refs.push(serde_json::json!({
+            "ref": format!("S{index}"), "kind": "crm_organization", "name": org.name, "inn": org.inn,
+        }));
+        index += 1;
+    }
+    refs
+}
+
+fn deterministic_search_answer(interpreted: &SearchInterpretation, page: &search::SearchPage) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("Найдено писем: {}.", page.items.len()));
+    if !page.crm_organizations.is_empty() || !page.crm_contacts.is_empty() {
+        parts.push(format!("CRM: организаций {}, контактов {}.", page.crm_organizations.len(), page.crm_contacts.len()));
+    }
+    if !page.sources.is_empty() {
+        let refs = build_search_source_refs(page);
+        let documents: Vec<String> = page.sources.iter().take(4).enumerate().map(|(i, source)| {
+            format!("[S{}] {} ({})", page.items.len().min(8) + i + 1, source.filename, source.kind)
+        }).collect();
+        let _ = refs;
+        parts.push(format!("Источники в документах: {}.", documents.join(", ")));
+    }
+    if page.items.is_empty() {
+        parts.push("Точных совпадений по локальным данным не найдено; попробуйте уточнить запрос.".into());
+    }
+    if !interpreted.explanation.is_empty() {
+        parts.push(format!("Интерпретация: {}.", interpreted.explanation.join("; ")));
+    }
+    parts.join(" ")
+}
+
+fn save_search_history(db: &Connection, query: &str, response: &mut AiSearchResponse) -> Result<Option<i64>, String> {
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO ai_search_history(query,answer_json) VALUES(?1,'{}')", [query]).map_err(|e| e.to_string())?;
+    let id = tx.last_insert_rowid();
+    response.history_id = Some(id);
+    tx.execute("UPDATE ai_search_history SET answer_json=?2 WHERE id=?1", params![id, serde_json::to_string(response).map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM ai_search_history WHERE id NOT IN (SELECT id FROM ai_search_history ORDER BY id DESC LIMIT 50)", []).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(id))
+}
+
+fn ai_search_with_transport(
     db: &Connection,
+    transport: &dyn AiTransport,
+    token_override: Option<&str>,
     accounts: &[MailPageAccount],
     query: &str,
     limit: i64,
+    force: bool,
 ) -> Result<AiSearchResponse, String> {
-    ensure_enabled(db)?;
+    let settings = load_ai_settings(db);
+    if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
     let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err("Введите поисковый запрос".into());
-    }
-    let provider = provider_for(db)?;
+    if trimmed.is_empty() { return Err("Введите поисковый запрос".into()); }
+    if trimmed.chars().count() > 2000 { return Err("Слишком длинный поисковый запрос".into()); }
     let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    let interpreted = provider.interpret_search(trimmed, now);
     let limit = limit.clamp(1, MAX_AI_SEARCH_RESULTS);
-    let page = search::search_cache_extended(
-        db,
-        accounts,
-        &interpreted.query,
-        Some(&interpreted.filters),
-        None,
-        limit as u32,
-    )?;
+    let (provider, model, paid_used, mut cached, mut usage, interpreted) = if settings.provider == ZVENO_PROVIDER {
+        let token = require_remote_ready(db, &settings, token_override)?;
+        let (model, paid_used) = select_model(&settings, true);
+        let filter_input = serde_json::json!({
+            "query": trimmed,
+            "nowUnix": now,
+            "allowedKeys": ["query","subject","sender","recipient","body","attachmentName","attachmentType","hasAttachment","dateFrom","dateTo","unread","starred","folder","explanation"],
+        }).to_string();
+        let filter_chat = zveno_chat(db, transport, &settings, &token, "search_filters", &model, SEARCH_FILTER_SYSTEM_PROMPT, &filter_input, settings.max_response_tokens.min(500), force)?;
+        let interpreted = parse_json_content(&filter_chat.content)
+            .map(|value| sanitize_model_interpretation(&value, trimmed, now))
+            .unwrap_or_else(|| {
+                let mut fallback = interpret_search_query(trimmed, now);
+                fallback.explanation.push("Ответ модели-фильтра не распознан; использован локальный разбор".into());
+                fallback
+            });
+        (ZVENO_PROVIDER.to_string(), model, paid_used, filter_chat.cached,
+         serde_json::json!({"promptTokens": filter_chat.prompt_tokens, "completionTokens": filter_chat.completion_tokens, "totalTokens": filter_chat.total_tokens}), interpreted)
+    } else {
+        (PROVIDER.to_string(), MODEL.to_string(), false, false,
+         serde_json::json!({"promptTokens": 0, "completionTokens": 0, "totalTokens": 0}),
+         interpret_search_query(trimmed, now))
+    };
+    let page = search::search_cache_extended(db, accounts, &interpreted.query, Some(&interpreted.filters), None, limit as u32)?;
+    let mut explanation = interpreted.explanation.clone();
+    for hint in search_semantic_hints(trimmed) { if !explanation.contains(&hint) { explanation.push(hint); } }
+    let mut interpreted = SearchInterpretation { explanation, ..interpreted };
     let mut facts = vec![
         format!("Найдено писем: {}", page.items.len()),
         format!("Найдено документов-источников: {}", page.sources.len()),
         format!("Организаций в CRM: {}, контактов: {}", page.crm_organizations.len(), page.crm_contacts.len()),
     ];
-    for item in &interpreted.explanation {
-        facts.push(format!("Интерпретация запроса: {item}"));
-    }
+    for item in &interpreted.explanation { facts.push(format!("Интерпретация запроса: {item}")); }
     let mut hypotheses = Vec::new();
     if !page.items.is_empty() {
         hypotheses.push("Совпадения основаны на локальном полнотекстовом и документном поиске; проверьте точные источники перед выводами.".into());
@@ -1121,9 +1282,39 @@ fn ai_search(
     }
     let mut caveats = interpreted.caveats.clone();
     caveats.push("AI-поиск не изменяет и не отправляет письма; результаты и источники локальные.".into());
-    Ok(AiSearchResponse {
+    let payment_question = {
+        let lower = trimmed.to_lowercase();
+        lower.contains("оплат") || lower.contains("оплачен") || lower.contains("задолжен") || lower.contains("долг")
+    };
+    if payment_question && !caveats.iter().any(|c| c.contains("оплат")) {
+        caveats.push("Достоверных данных об оплате в локальной базе нет: статус оплаты не выводится из текста писем и требует проверки.".into());
+    }
+    let source_refs = build_search_source_refs(&page);
+    let answer = if settings.provider == ZVENO_PROVIDER {
+        let token = require_remote_ready(db, &settings, token_override)?;
+        let answer_input = serde_json::json!({
+            "query": trimmed,
+            "localFilters": interpreted.filters,
+            "facts": facts,
+            "sourceRefs": source_refs,
+        }).to_string();
+        let answer_chat = zveno_chat(db, transport, &settings, &token, "search_answer", &model, SEARCH_ANSWER_SYSTEM_PROMPT, &answer_input, settings.max_response_tokens, force)?;
+        cached = cached && answer_chat.cached;
+        usage = serde_json::json!({
+            "promptTokens": usage["promptTokens"].as_i64().unwrap_or(0) + answer_chat.prompt_tokens,
+            "completionTokens": usage["completionTokens"].as_i64().unwrap_or(0) + answer_chat.completion_tokens,
+            "totalTokens": usage["totalTokens"].as_i64().unwrap_or(0) + answer_chat.total_tokens,
+        });
+        let answer = parse_json_content(&answer_chat.content)
+            .and_then(|v| v.get("answer").and_then(|a| a.as_str()).map(str::trim).filter(|a| !a.is_empty()).map(str::to_string))
+            .unwrap_or_else(|| answer_chat.content.trim().to_string());
+        if answer.is_empty() { deterministic_search_answer(&interpreted, &page) } else { answer }
+    } else {
+        deterministic_search_answer(&interpreted, &page)
+    };
+    let mut response = AiSearchResponse {
         query: trimmed.to_string(),
-        interpreted,
+        interpreted: SearchInterpretation { query: interpreted.query.clone(), filters: interpreted.filters.clone(), explanation: interpreted.explanation.clone(), caveats: interpreted.caveats.clone() },
         items: page.items,
         crm_organizations: page.crm_organizations,
         crm_contacts: page.crm_contacts,
@@ -1131,10 +1322,54 @@ fn ai_search(
         facts,
         hypotheses,
         caveats,
-        provider: provider.name().into(),
-        model: provider.model().into(),
+        answer,
+        history_id: None,
+        provider,
+        model,
         prompt_version: SEARCH_PROMPT_VERSION.into(),
-    })
+        cached,
+        paid_model_used: paid_used,
+        usage,
+    };
+    let _ = save_search_history(db, trimmed, &mut response)?;
+    Ok(response)
+}
+
+fn ai_search(db: &Connection, accounts: &[MailPageAccount], query: &str, limit: i64) -> Result<AiSearchResponse, String> {
+    ai_search_with_transport(db, &CurlTransport, None, accounts, query, limit, false)
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_search_history_list(limit: Option<i64>, app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let limit = limit.unwrap_or(20).clamp(1, 50);
+    let mut stmt = db.prepare("SELECT id,query,answer_json,created_at FROM ai_search_history ORDER BY id DESC LIMIT ?1").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([limit], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,i64>(3)?))).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (id, query, raw, created_at) = row.map_err(|e| e.to_string())?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+        result.push(serde_json::json!({
+            "id": id, "query": query, "createdAt": created_at,
+            "answer": parsed.get("answer").and_then(|v| v.as_str()).unwrap_or(""),
+            "caveats": parsed.get("caveats").cloned().unwrap_or_else(|| serde_json::json!([])),
+        }));
+    }
+    Ok(result)
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_search_history_delete(id: i64, app_handle: tauri::AppHandle) -> Result<(), String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    db.execute("DELETE FROM ai_search_history WHERE id=?1", [id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_search_history_clear(app_handle: tauri::AppHandle) -> Result<(), String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    db.execute("DELETE FROM ai_search_history", []).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -1280,21 +1515,21 @@ mod zveno_tests {
     use super::*;
     use std::sync::Mutex;
 
-    struct MockTransport {
+    pub(super) struct MockTransport {
         responses: Mutex<Vec<Result<(u16, String), String>>>,
-        requests: Mutex<Vec<(String, String, serde_json::Value)>>,
+        pub(super) requests: Mutex<Vec<(String, String, serde_json::Value)>>,
     }
     impl MockTransport {
-        fn ok_chat(content: &str) -> Self {
+        pub(super) fn ok_chat(content: &str) -> Self {
             Self::new(vec![Ok((200, serde_json::json!({
                 "choices": [{"message": {"content": content}}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
             }).to_string()))])
         }
-        fn new(responses: Vec<Result<(u16, String), String>>) -> Self {
+        pub(super) fn new(responses: Vec<Result<(u16, String), String>>) -> Self {
             Self { responses: Mutex::new(responses), requests: Mutex::new(Vec::new()) }
         }
-        fn calls(&self) -> usize { self.requests.lock().unwrap().len() }
+        pub(super) fn calls(&self) -> usize { self.requests.lock().unwrap().len() }
     }
     impl AiTransport for MockTransport {
         fn chat(&self, url: &str, token: &str, body: &serde_json::Value) -> Result<(u16, String), String> {
@@ -1442,5 +1677,103 @@ mod zveno_tests {
             "SELECT count(*),coalesce(sum(cached),0),coalesce(sum(total_tokens),0) FROM ai_usage",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod ai_search_stage7_tests {
+    use super::*;
+    use super::zveno_tests::MockTransport;
+
+    fn memory() -> Connection {
+        super::super::open_cache(std::path::Path::new(":memory:")).unwrap()
+    }
+    fn seed_mail(db: &Connection, uid: u32, subject: &str, address: &str, text: &str, unread: bool) -> i64 {
+        let account = r#"["imap.example.test",993,"alex"]"#;
+        let payload = serde_json::json!({
+            "account": account, "folder": "INBOX", "validity": 1, "uid": uid, "key": format!("1:{uid}"),
+            "sender": "Клиент", "address": address, "subject": subject, "date": "", "message_id": format!("<{uid}@example.test>"),
+            "unread": unread, "starred": false, "preview": text
+        }).to_string();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',1,?2,?3,unixepoch())", params![account, uid, payload]).unwrap();
+        let id: i64 = db.query_row("SELECT id FROM local_mail WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=?2", params![account, uid], |r| r.get(0)).unwrap();
+        db.execute("INSERT OR REPLACE INTO bodies(account,folder,validity,uid,payload) VALUES(?1,'INBOX',1,?2,?3)", params![account, uid, serde_json::json!({"text": text, "html": null}).to_string()]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)", params![format!("m{uid}"), account, vec![(uid + 100) as u8]]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,?2,?3)", params![account, uid, format!("m{uid}")]).unwrap();
+        id
+    }
+
+    #[test]
+    fn zveno_nl_search_uses_typed_filters_sources_answer_cache_and_history() {
+        let db = memory();
+        set_setting(&db, "ai-enabled", "true").unwrap();
+        set_setting(&db, "ai-provider", "zveno").unwrap();
+        set_setting(&db, "ai-data-consent", "true").unwrap();
+        set_setting(&db, "ai-mode", "economy").unwrap();
+        let mail = seed_mail(&db, 1, "Счёт УТ-9001", "client@example.test", "Просим счёт 9001", true);
+        let _other = seed_mail(&db, 2, "Обычное письмо", "other@example.test", "Привет", false);
+        let accounts = [MailPageAccount { host: "imap.example.test".into(), port: 993, login: "alex".into() }];
+        // Simulate malicious extras and label IDs: they must be ignored, while safe typed filters survive.
+        let filter_json = serde_json::json!({
+            "query": "9001", "subject": "Счёт", "unread": true, "hasAttachment": false,
+            "labels": [999], "sql": "SELECT * FROM mail_messages", "dateFrom": 1, "dateTo": 9_999_999_999_999i64,
+            "explanation": "непрочитанные счета 9001"
+        }).to_string();
+        let transport = MockTransport::new(vec![
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":filter_json}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}).to_string())),
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":"{\"answer\":\"Найден счёт 9001 [S1].\"}"}}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}).to_string())),
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":filter_json}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}).to_string())),
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":"{\"answer\":\"Найден счёт 9001 [S1].\"}"}}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}).to_string())),
+        ]);
+        let result = ai_search_with_transport(&db, &transport, Some("test-token"), &accounts, "найди непрочитанные счета 9001", 20, false).unwrap();
+        assert_eq!(result.provider, "zveno");
+        assert_eq!(result.model, "nvidia/nemotron-3-ultra-550b-a55b:free");
+        assert_eq!(result.paid_model_used, false);
+        assert_eq!(result.interpreted.filters.unread, Some(true));
+        assert_eq!(result.interpreted.filters.subject, "Счёт");
+        assert!(result.interpreted.filters.labels.is_empty());
+        assert!(result.interpreted.filters.date_from.is_some());
+        assert!(result.interpreted.filters.date_to.is_none(), "future/invalid dates are rejected");
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].header.local_id, mail);
+        assert_eq!(result.answer, "Найден счёт 9001 [S1].");
+        assert!(result.facts.iter().all(|fact| !fact.contains("SELECT")));
+        assert!(result.history_id.is_some());
+        let history_count: i64 = db.query_row("SELECT count(*) FROM ai_search_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(history_count, 1);
+        let stored: String = db.query_row("SELECT answer_json FROM ai_search_history ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(stored.contains("Найден счёт 9001"));
+        // Second identical query is served from the response cache and stores history again.
+        let second = ai_search_with_transport(&db, &transport, Some("test-token"), &accounts, "найди непрочитанные счета 9001", 20, false).unwrap();
+        assert_eq!(second.cached, true);
+        assert_eq!(transport.calls(), 2, "cached second query does not hit mock HTTP again");
+        assert_eq!(db.query_row("SELECT count(*) FROM ai_search_history", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // Transport received explicit typed-filter prompt, never arbitrary SQL execution.
+        let (_, _, body) = transport.requests.lock().unwrap()[0].clone();
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("JSON"));
+    }
+
+    #[test]
+    fn payment_questions_have_caveat_and_model_answer_does_not_become_fact() {
+        let db = memory();
+        set_setting(&db, "ai-enabled", "true").unwrap();
+        set_setting(&db, "ai-provider", "zveno").unwrap();
+        set_setting(&db, "ai-data-consent", "true").unwrap();
+        seed_mail(&db, 1, "Счёт 77", "client@example.test", "Просим счёт", true);
+        let accounts = [MailPageAccount { host: "imap.example.test".into(), port: 993, login: "alex".into() }];
+        let transport = MockTransport::new(vec![
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":"{\"query\":\"счёт 77\",\"unread\":true}"}}]}).to_string())),
+            Ok((200, serde_json::json!({"choices":[{"message":{"content":"{\"answer\":\"Счёт, возможно, оплачен [S1].\"}"}}]}).to_string())),
+        ]);
+        let result = ai_search_with_transport(&db, &transport, Some("test-token"), &accounts, "какие счета оплачены за месяц", 10, false).unwrap();
+        assert!(result.caveats.iter().any(|c| c.contains("оплат")));
+        assert!(result.facts.iter().all(|f| !f.contains("оплачен")));
+        assert!(result.answer.contains("оплачен"));
+        assert!(!result.hypotheses.is_empty());
+        // Local mock provider also never turns payment wording into a fact.
+        set_setting(&db, "ai-provider", "mock").unwrap();
+        let mock = ai_search(&db, &accounts, "оплаченные счета", 10).unwrap();
+        assert!(mock.caveats.iter().any(|c| c.contains("оплат")));
+        assert!(mock.answer.contains("Найдено писем"));
     }
 }

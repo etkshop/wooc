@@ -198,6 +198,8 @@ interface EmailListProps {
   onOpenRules?: () => void;
   onUrgent?: (email: Email) => void;
   searchHistory?: string[];
+  aiEnabled?: boolean;
+  onOpenAiSearch?: () => void;
   onSearchSubmit?: (query: string) => void;
   onHistorySelect?: (query: string) => void;
   onHistoryRemove?: (query: string) => void;
@@ -407,6 +409,8 @@ export default function EmailList({
   onOpenRules,
   onUrgent,
   searchHistory = [],
+  aiEnabled = false,
+  onOpenAiSearch,
   onSearchSubmit,
   onHistorySelect,
   onHistoryRemove,
@@ -541,6 +545,7 @@ export default function EmailList({
               className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
             />
 
+            {aiEnabled && onOpenAiSearch && <button type="button" onClick={onOpenAiSearch} title="AI-поиск по почте и документам" aria-label="Открыть AI-поиск" className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--hover)]">AI</button>}
             <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
               /
             </kbd>

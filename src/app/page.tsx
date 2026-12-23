@@ -3,6 +3,7 @@ import {patchRow,isFreshArrival,retainEqualCounters} from "./pageState";
 import {computeMailStatus} from "./mailStatus";
 import {SEARCH_HISTORY_SETTING_KEY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "./searchHistory";
 import OutgoingJournal from "./components/OutgoingJournal";
+import AiSearchPanel from "./components/AiSearchPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
 import { useMailPages } from "./useMailPages";
@@ -97,6 +98,7 @@ export default function MailPage() {
   const [containerWidth, setContainerWidth] = useState(1920);
 
   const [journalOpen,setJournalOpen]=useState(false);
+  const [aiSearchOpen,setAiSearchOpen]=useState(false);
   const [connected, setConnected] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [initializing, setInitializing] = useState(true);
@@ -989,6 +991,12 @@ export default function MailPage() {
     if(current)loadMail(current);
   },[selectedLoadKey,loadMail]);
 
+  const openAiSearchEmail = useCallback((login: string, header: unknown) => {
+    const converted = fromHeader(header as IncomingHeader, login, ((header as IncomingHeader).local_id ?? 0));
+    setEmails(old => old.some(item => item.id === converted.id) ? old : [converted, ...old]);
+    setSelectedId(converted.id);
+    setAiSearchOpen(false);
+  }, []);
   const handleSelect = useCallback((email: Email) => {
     manualUnread.current=null;
     if(email.localDraft){setInitialDraft(email.localDraft);setComposeOpen(true);}
@@ -1812,6 +1820,8 @@ export default function MailPage() {
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
+                  aiEnabled={aiEnabled}
+                  onOpenAiSearch={()=>setAiSearchOpen(true)}
                   crmHits={filtersActive?crmHits:undefined}
                   documentSources={filtersActive?searchSources:undefined}
                   onOpenCrm={openCrm}
@@ -1909,6 +1919,7 @@ export default function MailPage() {
       </div>
 
       {journalOpen&&<OutgoingJournal onClose={()=>setJournalOpen(false)}/>}
+      <AiSearchPanel open={aiSearchOpen} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onClose={()=>setAiSearchOpen(false)} onOpenEmail={openAiSearchEmail}/>
       <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} workspaceWidth={contactWidth} workspacePinned={contactPinned} onWorkspaceSettings={applyWorkspaceSettings} onWorkspaceReset={resetPanelLayout} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onDeleteLabel={deleteLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
       <ConnectModal
         open={connectOpen}
