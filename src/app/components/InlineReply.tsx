@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useEffect } from "react";
-import { Paperclip, Send, X, Save, Maximize2, Type, Settings2, LoaderCircle } from "lucide-react";
+import { Paperclip, Send, X, Save, Maximize2, Type, Settings2, LoaderCircle, Sparkles } from "lucide-react";
 import HtmlEditor from "./HtmlEditor";
 import RecipientInput from "./RecipientInput";
 import TemplatePicker from "./TemplatePicker";
@@ -30,6 +30,9 @@ interface InlineReplyProps {
   onSignatureChange: (signatureId: string) => void;
   onTemplate: (template: MailTemplate, html: string, text: string, subject: string) => void;
   onManageTemplates: () => void;
+  aiEnabled?: boolean;
+  aiBusy?: boolean;
+  onAiDraft?: () => void;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveAttachment: (index: number) => void;
 }
@@ -58,6 +61,9 @@ export default function InlineReply({
   onSignatureChange,
   onTemplate,
   onManageTemplates,
+  aiEnabled = false,
+  aiBusy = false,
+  onAiDraft,
   onAddFiles,
   onRemoveAttachment,
 }: InlineReplyProps) {
@@ -220,6 +226,9 @@ export default function InlineReply({
         <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className={actionClass} title="Прикрепить файл" aria-label="Прикрепить файл">
           <Paperclip size={17} />
         </button>
+        {aiEnabled && onAiDraft && <button type="button" disabled={busy || aiBusy} onClick={onAiDraft} className={actionClass} title="AI-черновик (локальный mock, требует проверки)" aria-label="AI-черновик">
+          <Sparkles size={17} className={aiBusy ? "animate-pulse" : ""} />
+        </button>}
         <TemplatePicker
           templates={templates}
           disabled={busy}

@@ -179,6 +179,9 @@ export default function MailPage() {
   useEffect(()=>{emailsRef.current=emails;},[emails]);
   const accountsRef=useRef<ImapConfig[]>([]);
   useEffect(()=>{accountsRef.current=accounts;},[accounts]);
+  const [aiEnabled,setAiEnabled]=useState(false);
+  const [aiBusy,setAiBusy]=useState(false);
+  useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"ai-enabled"}).then(v=>{if(active)setAiEnabled(v==="true");}).catch(()=>{});return()=>{active=false;};},[settingsOpen]);
   const hydrationCache=useRef<MailHydrationCache|null>(null);
   if(!hydrationCache.current)hydrationCache.current=new MailHydrationCache(120,8_000_000,2);
   const bodyInFlight=useRef(new Map<string,Promise<void>>());
@@ -1377,6 +1380,16 @@ export default function MailPage() {
   function hasInlineContent(draft:Draft){
     return Boolean(draft.body.trim()||sanitizeHtml(draft.html??"").replace(/<[^>]*>/g,"").trim()||(draft.attachments??[]).length);
   }
+  async function insertInlineAiDraft(email:Email){
+    const current=inlineReplies[email.id];if(!current||aiBusy)return;
+    if(hasInlineContent(current)&&!await dialogs.confirm({title:"Заменить текст AI-черновиком?",message:"Текущий текст черновика будет заменён локальным проектом ответа. Проверьте его перед отправкой.",confirmLabel:"Заменить"}))return;
+    setAiBusy(true);
+    try{
+      const result=await invoke<{body:string;html?:string|null}>("ai_draft_reply",{mailId:email.id,mode:"reply",style:""});
+      setInlineReplies(old=>{const draft=old[email.id];if(!draft)return old;return {...old,[email.id]:{...draft,body:result.body,html:result.html??textToHtml(result.body)}};});
+    }catch(e){void dialogs.alert({title:"AI-черновик недоступен",message:String(e),tone:"warning"});}
+    finally{setAiBusy(false);}
+  }
   function persistInline(draft:Draft){
     if(!draft.id||(!hasInlineContent(draft)&&!inlineSaved.current.has(draft.id)))return Promise.resolve();
     const id=draft.id, snapshot=JSON.stringify(draft), seq=++inlineStatusSeq.current;
@@ -1857,6 +1870,9 @@ export default function MailPage() {
                     onSignatureChange={value=>changeInlineSignature(selectedEmail.id,value)}
                     onTemplate={(template,html,text,subject)=>void insertInlineTemplate(selectedEmail.id,template,html,text,subject)}
                     onManageTemplates={()=>openSettings("templates")}
+                    aiEnabled={aiEnabled}
+                    aiBusy={aiBusy}
+                    onAiDraft={()=>void insertInlineAiDraft(selectedEmail)}
                     onAddFiles={files=>void addInlineFiles(selectedEmail.id,files)}
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}

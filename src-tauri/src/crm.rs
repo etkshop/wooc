@@ -71,7 +71,8 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     match result {
         Ok(()) => {
             db.execute_batch("COMMIT;").map_err(err)?;
-            ensure_stage41(db)
+            let db = ensure_stage41(db)?;
+            crate::ocr::migrate(db)
         }
         Err(e) => {
             let _ = db.execute_batch("ROLLBACK;");

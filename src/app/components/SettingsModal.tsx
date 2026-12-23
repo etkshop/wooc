@@ -137,13 +137,15 @@ export default function SettingsModal({
  const [keySaving,setKeySaving]=useState(false);
  const [autoEnrich,setAutoEnrich]=useState<boolean|null>(null);
  const [autoSaving,setAutoSaving]=useState(false);
+ const [aiEnabled,setAiEnabled]=useState<boolean>(false);
+ const [aiSaving,setAiSaving]=useState(false);
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
  useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
  const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
  useEffect(()=>{if(!open)return;setToken("");setCrmNotice("");void refreshKeyStatus();},[open]);
- useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});return()=>{active=false;};},[open]);
+ useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});void invoke<string|null>("load_setting",{key:"ai-enabled"}).then(v=>{if(active)setAiEnabled(v==="true");}).catch(()=>{if(active)setAiEnabled(false);});return()=>{active=false;};},[open]);
  const [viewError,setViewError]=useState("");
  const [viewSaving,setViewSaving]=useState(false);
  const [usage,setUsage]=useState<StorageUsage|null>(null);
@@ -421,6 +423,10 @@ export default function SettingsModal({
        <input type="checkbox" className="mt-0.5" checked={autoEnrich===true} disabled={autoSaving||!keyConfigured} onChange={async e=>{const next=e.target.checked;setAutoSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"crm-dadata-auto-enabled",payload:String(next)});setAutoEnrich(next);setCrmNotice(next?"Автоматическое обогащение включено":"Автоматическое обогащение выключено");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAutoSaving(false);}}}/>
        <span>Автоматически уточнять реквизиты организаций по ИНН<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только ИНН и КПП. Ручные поля, фактические адреса и связи сохраняются; письма и документы не отправляются. Работает в фоне с ограничением частоты запросов.</small></span>
       </label>}
+      <label className="mt-4 flex items-start gap-2 border-t border-[var(--border)] pt-4 text-sm">
+       <input type="checkbox" className="mt-0.5" checked={aiEnabled} disabled={aiSaving} onChange={async e=>{const next=e.target.checked;setAiSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"ai-enabled",payload:String(next)});setAiEnabled(next);setCrmNotice(next?"AI-функции включены (локальный mock)":"AI-функции отключены");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAiSaving(false);}}}/>
+       <span>AI-черновики и умный поиск<small className="mt-1 block text-xs text-[var(--muted)]">Явное согласие. Сейчас используется только локальный mock-провайдер без сети: черновик никогда не отправляется автоматически, поиск показывает источники и отделяет факты от предположений. Реальные AI API не подключены.</small></span>
+      </label>
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
      </div>}
 

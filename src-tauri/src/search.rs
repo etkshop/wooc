@@ -236,11 +236,11 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
 }
 
 /// Exact match condition over extracted document content and structured invoice data.
-/// Five `?` placeholders are always emitted (block text, cell text, invoice number,
-/// buyer INN, buyer KPP).
+/// Six `?` placeholders are always emitted (block text, cell text, invoice number,
+/// buyer INN, buyer KPP, OCR page text).
 fn document_match_condition(alias: &str, q_numeric: bool) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM mail_locations ml \
+        "(EXISTS(SELECT 1 FROM mail_locations ml \
          JOIN attachments a ON a.message_id=ml.message_id \
          JOIN documents d ON d.attachment_id=a.id \
          JOIN document_extractions e ON e.document_id=d.id AND e.status='completed' \
@@ -252,12 +252,17 @@ fn document_match_condition(alias: &str, q_numeric: bool) -> String {
              JOIN invoices i ON i.id=r.invoice_id \
              JOIN organizations o ON o.id=r.buyer_id \
              WHERE s.message_id=ml.message_id AND s.attachment_id=a.id AND ({number} OR {inn} OR {kpp}))\
-         ))",
+         )) OR EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id \
+         JOIN documents d ON d.attachment_id=a.id \
+         JOIN ocr_runs orun ON orun.document_id=d.id AND orun.status='completed' \
+         JOIN ocr_pages p ON p.run_id=orun.id AND p.status<>'rejected' \
+         WHERE ml.account={alias}.account AND ml.folder={alias}.folder AND ml.validity={alias}.validity AND ml.uid={alias}.uid AND {ocr}))",
         block = query_token_match("b.text", q_numeric),
         cell = query_token_match("coalesce(c.raw_text,'')", q_numeric),
         number = query_token_match("i.number", q_numeric),
         inn = query_token_match("coalesce(o.inn,'')", q_numeric),
         kpp = query_token_match("coalesce(r.buyer_kpp,'')", q_numeric),
+        ocr = query_token_match("coalesce(p.text,'')", q_numeric),
     )
 }
 
@@ -373,6 +378,36 @@ fn document_sources_for_message(
             });
         }
     }
+    {
+        let sql = format!(
+            "SELECT a.id,a.filename,d.id,min(orun.id),orun.engine,p.id,p.page_number,p.rotation,p.confidence,p.status,p.text \
+             FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id \
+             JOIN documents d ON d.attachment_id=a.id \
+             JOIN ocr_runs orun ON orun.document_id=d.id AND orun.status='completed' \
+             JOIN ocr_pages p ON p.run_id=orun.id AND p.status<>'rejected' \
+             WHERE ml.account=?1 AND ml.folder=?2 AND ml.validity=?3 AND ml.uid=?4 AND {} \
+             GROUP BY p.id ORDER BY max(orun.id) DESC,p.page_number LIMIT 4",
+            query_token_match("coalesce(p.text,'')", q_numeric)
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, folder, validity, uid, block_value], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, Option<f64>>(8)?,
+                r.get::<_, String>(9)?, r.get::<_, String>(10)?,
+            ))
+        }).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (attachment_id, filename, document_id, extraction_id, extractor, page_id, page_number, rotation, confidence, status, text) = row.map_err(|e| e.to_string())?;
+            push(SearchDocumentSource {
+                account_key: account.into(), folder: folder.into(), validity, uid, message_id: message_id.into(),
+                attachment_id, filename, document_id, extraction_id, extractor, kind: "ocr".into(),
+                locator: serde_json::json!({"page": page_number, "rotation": rotation, "confidence": confidence, "status": status, "page_id": page_id}),
+                excerpt: text.chars().take(240).collect(),
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -471,7 +506,7 @@ pub(super) fn search_cache_extended(
                 values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
             }
             sql.push_str(&format!(" OR {}", document_match_condition("h", q_numeric)));
-            for _ in 0..5 {
+            for _ in 0..6 {
                 values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
             }
             sql.push_str(")");
@@ -587,7 +622,7 @@ pub(super) fn search_cache_extended(
             rank_values.push(Value::Text(body_phrase));
         }
         parts.push(format!("CASE WHEN {} THEN 900 ELSE 0 END", document_match_condition("inner_src", q_numeric)));
-        for _ in 0..5 {
+        for _ in 0..6 {
             rank_values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
         }
         rank_sql = parts.join("+");
@@ -1276,13 +1311,28 @@ mod tests {
         assert_eq!(source.locator["column"], 3);
         assert_eq!(source.locator["table"]["sheet"], "Лист1");
         // Structured invoice number and buyer INN are searchable with invoice source.
-        let invoice = run(&db, "9001", None, None, 20);
-        assert_eq!(ids(&invoice), vec![a]);
-        assert!(invoice.sources.iter().any(|s| s.kind == "invoice" && s.locator["invoice_number"] == "УТ-9001"));
-        let by_inn = run(&db, "500100732259", None, None, 20);
-        assert_eq!(ids(&by_inn), vec![a]);
-        assert!(by_inn.sources.iter().any(|s| s.kind == "invoice" && s.locator["buyer_inn"] == "500100732259"));
+        let invoice_hit = run(&db, "9001", None, None, 20);
+        assert_eq!(ids(&invoice_hit), vec![a]);
+        assert!(invoice_hit.sources.iter().any(|s| s.kind == "invoice" && s.locator["invoice_number"] == "УТ-9001"));
+        let by_inn_hit = run(&db, "500100732259", None, None, 20);
+        assert_eq!(ids(&by_inn_hit), vec![a]);
+        assert!(by_inn_hit.sources.iter().any(|s| s.kind == "invoice" && s.locator["buyer_inn"] == "500100732259"));
         assert!(run(&db, "неттакого", None, None, 20).items.is_empty());
+        // OCR page text is searchable with page/confidence provenance; rejected pages are excluded.
+        db.execute("INSERT INTO ocr_runs(document_id,image_hash,engine,version,language,status) VALUES(?1,'hash-1','tesseract','1','rus+eng','completed')", [document]).unwrap();
+        let run_id: i64 = db.query_row("SELECT id FROM ocr_runs WHERE document_id=?1", [document], |r| r.get(0)).unwrap();
+        db.execute("INSERT INTO ocr_pages(run_id,page_number,rotation,confidence,status,text) VALUES(?1,1,90,91.5,'auto','Скан документа 998877')", [run_id]).unwrap();
+        let ocr_hit = run(&db, "998877", None, None, 20);
+        assert_eq!(ids(&ocr_hit), vec![a]);
+        let ocr_source = ocr_hit.sources.iter().find(|s| s.kind == "ocr").expect("ocr source");
+        assert_eq!(ocr_source.locator["page"], 1);
+        assert_eq!(ocr_source.locator["rotation"], 90);
+        let page_id: i64 = db.query_row("SELECT id FROM ocr_pages WHERE run_id=?1", [run_id], |r| r.get(0)).unwrap();
+        crate::ocr::review_page(&db, page_id, None, "rejected").unwrap();
+        assert!(run(&db, "998877", None, None, 20).items.is_empty());
+        crate::ocr::review_page(&db, page_id, Some("Проверенный текст 998877"), "verified").unwrap();
+        assert_eq!(ids(&run(&db, "998877", None, None, 20)), vec![a]);
+
         // Extractors that are not completed must not leak unverified text.
         db.execute("UPDATE document_extractions SET status='failed' WHERE id=?1", [extraction]).unwrap();
         assert!(run(&db, "4471", None, None, 20).items.is_empty());
