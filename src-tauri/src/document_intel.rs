@@ -197,8 +197,14 @@ fn expected_kind(text_lower: &str) -> Vec<(&'static str, f64, &'static str)> {
     if has("заявка") || has("заявку") || has("просим ") || has("запрос ") || has("требуется ") || has("необходимо ") || has("заказать") {
         scores.push(("request", 0.85, "найдены признаки заявки/запроса"));
     }
+    if has("заказ №") || has("заказ на поставку") || has("заказ на выполнение") {
+        scores.push(("request", 0.82, "найден заказ/заявка"));
+    }
     if has("подшипник") || has("артикул") && has("количество") && (has("шт") || has("ед")) {
         scores.push(("request", 0.6, "найдена таблица товарных позиций"));
+    }
+    if has("карточка предприятия") || has("банковские реквизиты") || (has("реквизиты") && has("инн")) {
+        scores.push(("unknown", 0.55, "найдены реквизиты организации (вне 5 основных типов)"));
     }
     scores
 }
@@ -443,6 +449,24 @@ fn analyze(blocks: &[BlockRef], cells: &[CellRef], ocr_pages: &[(i64, String, St
         } else { None }
     }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     if !ogrns.is_empty() { push_field("ogrn", Some(ogrns.join(",")), lines.iter().find(|l| l.to_lowercase().contains("огрн")).map(|e| (*e, find_block("огрн")))); }
+    let mut field_from_labels = |field: &str, labels: &[&str]| -> Option<String> {
+        for line in &lines {
+            if let Some(value) = after_label(line, labels) {
+                if let Some(clean) = clean_value(value) {
+                    if clean.chars().any(|c| c.is_alphanumeric()) {
+                        return push_field(field, Some(clean), Some((line, find_block(&line.to_lowercase()))));
+                    }
+                }
+            }
+        }
+        None
+    };
+    field_from_labels("address", &["юридический адрес", "фактический адрес", "адрес"]);
+    field_from_labels("payment_terms", &["условия оплаты", "порядок оплаты", "оплата в течение", "предоплата", "отсрочка платежа"]);
+    field_from_labels("delivery_terms", &["условия поставки", "условия доставки", "самовывоз", "отгрузка"]);
+    field_from_labels("offer_validity", &["предложение действительно до", "действительно до", "срок действия предложения"]);
+    field_from_labels("contract_subject", &["предмет договора", "предмет контракта"]);
+    field_from_labels("currency", &["валюта"]);
 
     let mut items = parse_items_from_cells(cells);
     if items.is_empty() {
@@ -807,5 +831,36 @@ mod tests {
         assert_eq!(ocr_detail["items"][0]["quantity"], "10");
         assert_eq!(ocr_detail["items"][0]["unit"], "м");
         assert_eq!(ocr_detail["items"][0]["evidence"][0]["blockId"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn commercial_fields_conditions_and_legacy_doc_are_extracted() {
+        // Offer with explicit delivery/payment terms and validity date.
+        let (mut db, document) = db_with_doc("offer.pdf", b"pdf");
+        add_extraction(&db, document, "Коммерческое предложение № КП-9\nЗаказчик: ООО Вектор, ИНН 7707083893\nУсловия оплаты: предоплата 50%\nУсловия поставки: самовывоз\nПредложение действительно до 20.03.2026\nАдрес: г. Москва, ул. Тестовая, 1");
+        assert_eq!(process_selected(&mut db).unwrap(), 1);
+        let detail = document_detail(&db, 1).unwrap();
+        assert_eq!(detail["classification"]["kind"], "commercial_offer");
+        let fields = detail["classification"]["fields"].as_array().unwrap();
+        let value = |name: &str| fields.iter().find(|f| f["field"] == name).and_then(|f| f["value"].as_str()).unwrap_or("");
+        assert_eq!(value("payment_terms"), "предоплата 50%");
+        assert_eq!(value("delivery_terms"), "самовывоз");
+        assert_eq!(value("offer_validity"), "20.03.2026");
+        assert!(value("address").contains("Москва"));
+
+        // Legacy Word 97-2003 .doc goes through the real extraction and classification pipeline.
+        let (mut doc_db, doc_document) = db_with_doc("Карточка предприятия.doc", &crate::docx_extraction::legacy_doc_fixture());
+        doc_db.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind,version,status) VALUES('m1','mime',1,'completed')", []).unwrap();
+        crate::document_extraction::process_for_message(&mut doc_db, Some("m1")).unwrap();
+        assert_eq!(process_selected(&mut doc_db).unwrap(), 1);
+        let doc_detail = document_detail(&doc_db, 1).unwrap();
+        assert_eq!(doc_detail["documentId"], doc_document);
+        assert_eq!(doc_detail["classification"]["kind"], "unknown");
+        assert!(doc_detail["classification"]["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap_or("").contains("реквизиты")));
+        let doc_fields = doc_detail["classification"]["fields"].as_array().unwrap();
+        assert!(doc_fields.iter().any(|f| f["field"] == "inn" && f["value"] == "7707083893"));
+        assert!(doc_fields.iter().any(|f| f["field"] == "kpp" && f["value"] == "773601001"));
+        let paragraph: String = doc_db.query_row("SELECT text FROM document_blocks WHERE kind='paragraph' LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(paragraph.contains("Карточка предприятия"));
     }
 }
