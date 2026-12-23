@@ -1115,6 +1115,7 @@ pub fn run() {
             ai::ai_draft_reply,
             ai::ai_search_mail,
             ocr::ocr_document_pages,
+            ocr::ocr_attachment_state,
             ocr::ocr_review_page,
             stage3::list_labels,
             stage3::save_label,

@@ -224,10 +224,11 @@ fn run_bounded(program: &Path, args: &[String], timeout: Duration) -> Result<std
     Ok(std::process::Output { status, stdout, stderr })
 }
 
-/// Parse Tesseract TSV into lines with union bounding boxes and confidence.
-pub(super) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
+/// Parse Tesseract TSV grouped by page. The level-1 row supplies image size;
+/// multi-page TIFF files are returned as separate pages with their bbox lines.
+pub(super) fn parse_tesseract_pages(tsv: &str) -> Vec<OcrPageResult> {
     use std::collections::BTreeMap;
-    let mut lines: BTreeMap<(u32, u32, u32, u32), (Vec<String>, f64, usize, [i32; 4])> = BTreeMap::new();
+    let mut pages: BTreeMap<u32, (Option<i32>, Option<i32>, BTreeMap<(u32, u32, u32, u32), (Vec<String>, f64, usize, [i32; 4])>)> = BTreeMap::new();
     for (index, row) in tsv.lines().enumerate() {
         if index == 0 || row.trim().is_empty() {
             continue;
@@ -237,6 +238,13 @@ pub(super) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
             continue;
         }
         let level: u32 = cols[0].parse().unwrap_or(0);
+        let page_num: u32 = cols[1].parse().unwrap_or(1).max(1);
+        let entry = pages.entry(page_num).or_insert((None, None, BTreeMap::new()));
+        if level == 1 {
+            entry.0 = cols[8].parse::<i32>().ok().filter(|v| *v > 0);
+            entry.1 = cols[9].parse::<i32>().ok().filter(|v| *v > 0);
+            continue;
+        }
         if level != 5 {
             continue;
         }
@@ -244,7 +252,6 @@ pub(super) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
         if text.is_empty() {
             continue;
         }
-        let page: u32 = cols[1].parse().unwrap_or(1);
         let block: u32 = cols[2].parse().unwrap_or(0);
         let par: u32 = cols[3].parse().unwrap_or(0);
         let line: u32 = cols[4].parse().unwrap_or(0);
@@ -253,24 +260,64 @@ pub(super) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
         let width: i32 = cols[8].parse().unwrap_or(0);
         let height: i32 = cols[9].parse().unwrap_or(0);
         let confidence: f64 = cols[10].parse::<f64>().unwrap_or(-1.0).clamp(0.0, 100.0);
-        let entry = lines.entry((page, block, par, line)).or_insert((Vec::new(), 0.0, 0, [left, top, left + width, top + height]));
-        entry.0.push(text.chars().take(200).collect());
-        entry.1 += confidence;
-        entry.2 += 1;
-        entry.3[0] = entry.3[0].min(left);
-        entry.3[1] = entry.3[1].min(top);
-        entry.3[2] = entry.3[2].max(left + width);
-        entry.3[3] = entry.3[3].max(top + height);
+        let line_entry = entry.2.entry((block, par, line, 0)).or_insert((Vec::new(), 0.0, 0, [left, top, left + width, top + height]));
+        line_entry.0.push(text.chars().take(200).collect());
+        line_entry.1 += confidence;
+        line_entry.2 += 1;
+        line_entry.3[0] = line_entry.3[0].min(left);
+        line_entry.3[1] = line_entry.3[1].min(top);
+        line_entry.3[2] = line_entry.3[2].max(left + width);
+        line_entry.3[3] = line_entry.3[3].max(top + height);
     }
-    lines
-        .into_values()
-        .take(MAX_LINES_PER_PAGE)
-        .map(|(words, sum, count, bbox)| OcrLine {
-            text: words.join(" ").chars().take(MAX_LINE_CHARS).collect(),
-            confidence: if count == 0 { 0.0 } else { (sum / count as f64 * 10.0).round() / 10.0 },
-            bbox,
+    pages
+        .into_iter()
+        .map(|(page, (width, height, lines))| OcrPageResult {
+            page,
+            rotation: 0,
+            width,
+            height,
+            lines: lines
+                .into_values()
+                .take(MAX_LINES_PER_PAGE)
+                .map(|(words, sum, count, bbox)| OcrLine {
+                    text: words.join(" ").chars().take(MAX_LINE_CHARS).collect(),
+                    confidence: if count == 0 { 0.0 } else { (sum / count as f64 * 10.0).round() / 10.0 },
+                    bbox,
+                })
+                .collect(),
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn parse_tesseract_tsv(tsv: &str) -> Vec<OcrLine> {
+    parse_tesseract_pages(tsv).into_iter().flat_map(|page| page.lines).collect()
+}
+
+fn parse_osd_rotation(stderr: &str) -> Option<i32> {
+    for line in stderr.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Rotate:") {
+            if let Ok(degrees) = value.trim().parse::<i32>() {
+                let normalized = ((degrees % 360) + 360) % 360;
+                if normalized != 0 {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rotate_tool_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/bin/sips").is_file() {
+            return Some(PathBuf::from("/usr/bin/sips"));
+        }
+    }
+    tool_paths("magick", "BARABACHKA_MAGICK", &["/opt/homebrew/bin/magick", "/usr/local/bin/magick"])
+        .or_else(|| tool_paths("convert", "BARABACHKA_CONVERT", &["/opt/homebrew/bin/convert", "/usr/local/bin/convert", "/usr/bin/convert"]))
 }
 
 struct LocalEngine {
@@ -290,7 +337,7 @@ impl LocalEngine {
         Ok(Self { tesseract, pdftoppm: pdftoppm_path(), tessdata })
     }
 
-    fn recognize_image(&self, path: &Path) -> Result<Vec<OcrLine>, String> {
+    fn tesseract_pages(&self, path: &Path) -> Result<Vec<OcrPageResult>, String> {
         let mut args = vec![
             path.to_string_lossy().to_string(),
             "stdout".to_string(),
@@ -309,7 +356,59 @@ impl LocalEngine {
             let error = String::from_utf8_lossy(&output.stderr).trim().chars().take(200).collect::<String>();
             return Err(format!("Ошибка Tesseract: {error}"));
         }
-        Ok(parse_tesseract_tsv(&String::from_utf8_lossy(&output.stdout)))
+        Ok(parse_tesseract_pages(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    fn detect_rotation(&self, path: &Path) -> Option<i32> {
+        let mut args = vec![
+            path.to_string_lossy().to_string(),
+            "stdout".to_string(),
+            "--psm".to_string(),
+            "0".to_string(),
+            "-l".to_string(),
+            "osd".to_string(),
+        ];
+        if let Some(dir) = &self.tessdata {
+            args.push("--tessdata-dir".into());
+            args.push(dir.to_string_lossy().to_string());
+        }
+        let output = run_bounded(&self.tesseract, &args, Duration::from_secs(15)).ok()?;
+        parse_osd_rotation(&String::from_utf8_lossy(&output.stderr))
+            .or_else(|| parse_osd_rotation(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    fn rotate_image(&self, path: &Path, degrees: i32, dir: &Path) -> Option<PathBuf> {
+        let tool = rotate_tool_path()?;
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+        let output = dir.join(format!("rotated-{degrees}.{extension}"));
+        let args: Vec<String> = if tool.ends_with("sips") {
+            vec!["-r".into(), degrees.to_string(), path.to_string_lossy().to_string(), "--out".into(), output.to_string_lossy().to_string()]
+        } else {
+            vec![path.to_string_lossy().to_string(), "-rotate".into(), degrees.to_string(), output.to_string_lossy().to_string()]
+        };
+        let result = run_bounded(&tool, &args, Duration::from_secs(20)).ok()?;
+        (result.status.success() && output.is_file()).then_some(output)
+    }
+
+    fn recognize_image_pages(&self, path: &Path, dir: &Path) -> Result<Vec<OcrPageResult>, String> {
+        let detected_rotation = self.detect_rotation(path).unwrap_or(0);
+        let (source, corrected) = if detected_rotation != 0 {
+            match self.rotate_image(path, detected_rotation, dir) {
+                Some(rotated) => (rotated, true),
+                None => (path.to_path_buf(), false),
+            }
+        } else {
+            (path.to_path_buf(), false)
+        };
+        let mut pages = self.tesseract_pages(&source)?;
+        if pages.is_empty() {
+            pages.push(OcrPageResult { page: 1, rotation: 0, width: None, height: None, lines: Vec::new() });
+        }
+        let _ = corrected;
+        for page in &mut pages {
+            page.rotation = detected_rotation;
+        }
+        Ok(pages)
     }
 }
 
@@ -368,25 +467,18 @@ impl OcrEngine for LocalEngine {
                 files.truncate(MAX_PAGES);
                 let mut pages = Vec::new();
                 for (index, file) in files.iter().enumerate() {
-                    if bytes.len() > MAX_IMAGE_BYTES * 4 {
-                        return Err("PDF для OCR превышает разумный лимит".into());
+                    let mut recognized = self.recognize_image_pages(file, &dir)?;
+                    if let Some(first) = recognized.first_mut() {
+                        first.page = (index + 1) as u32;
                     }
-                    let lines = self.recognize_image(file)?;
-                    pages.push(OcrPageResult {
-                        page: (index + 1) as u32,
-                        rotation: 0,
-                        width: None,
-                        height: None,
-                        lines,
-                    });
+                    pages.extend(recognized.into_iter().take(1));
                 }
                 Ok(pages)
             } else {
                 let extension = lower.rsplit('.').next().filter(|e| ["png", "jpg", "jpeg", "tif", "tiff"].contains(e)).unwrap_or("png");
                 let image = dir.join(format!("input.{extension}"));
                 std::fs::write(&image, bytes).map_err(|e| e.to_string())?;
-                let lines = self.recognize_image(&image)?;
-                Ok(vec![OcrPageResult { page: 1, rotation: 0, width: None, height: None, lines }])
+                self.recognize_image_pages(&image, &dir)
             }
         })();
         let _ = std::fs::remove_dir_all(&dir);
@@ -679,6 +771,51 @@ pub(super) fn document_pages(db: &Connection, document_id: i64) -> Result<Vec<se
     ids.into_iter().map(|id| page_detail(db, id)).collect()
 }
 
+pub(super) fn document_runs(db: &Connection, document_id: i64) -> Result<Vec<serde_json::Value>, String> {
+    let mut stmt = db
+        .prepare("SELECT id,image_hash,engine,version,language,status,attempts,coalesce(error,''),created_at,updated_at FROM ocr_runs WHERE document_id=?1 ORDER BY id DESC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([document_id], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_,i64>(0)?,
+                "imageHash": r.get::<_,String>(1)?,
+                "engine": r.get::<_,String>(2)?,
+                "version": r.get::<_,String>(3)?,
+                "language": r.get::<_,String>(4)?,
+                "status": r.get::<_,String>(5)?,
+                "attempts": r.get::<_,i64>(6)?,
+                "error": r.get::<_,String>(7)?,
+                "createdAt": r.get::<_,i64>(8)?,
+                "updatedAt": r.get::<_,i64>(9)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub(super) fn attachment_state(db: &Connection, attachment_id: i64) -> Result<serde_json::Value, String> {
+    let document_id: Option<i64> = db
+        .query_row("SELECT id FROM documents WHERE attachment_id=?1", [attachment_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(document_id) = document_id else {
+        return Ok(serde_json::json!({"attachmentId": attachment_id, "documentId": null, "runs": [], "pages": []}));
+    };
+    Ok(serde_json::json!({
+        "attachmentId": attachment_id,
+        "documentId": document_id,
+        "runs": document_runs(db, document_id)?,
+        "pages": document_pages(db, document_id)?,
+    }))
+}
+
+#[tauri::command(async)]
+pub(super) fn ocr_attachment_state(attachment_id: i64, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    attachment_state(&db, attachment_id)
+}
+
 #[tauri::command(async)]
 pub(super) fn ocr_document_pages(document_id: i64, app_handle: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
@@ -753,6 +890,35 @@ mod tests {
         assert_eq!(lines[0].text, "Счёт 5521");
         assert_eq!(lines[0].confidence, 85.0);
         assert_eq!(lines[0].bbox, [10, 9, 90, 23]);
+    }
+
+    #[test]
+    fn multipage_tiff_tsv_and_osd_rotation_are_preserved() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n1\t1\t0\t0\t0\t0\t0\t0\t800\t600\t-1\t\n1\t2\t0\t0\t0\t0\t0\t0\t600\t800\t-1\t\n5\t1\t1\t1\t1\t1\t10\t10\t30\t12\t90\tПервая\n5\t2\t1\t1\t1\t1\t20\t20\t40\t14\t80\tВторая\n";
+        let pages = parse_tesseract_pages(tsv);
+        assert_eq!(pages.len(), 2);
+        assert_eq!((pages[0].page, pages[0].width, pages[0].height), (1, Some(800), Some(600)));
+        assert_eq!((pages[1].page, pages[1].width, pages[1].height), (2, Some(600), Some(800)));
+        assert_eq!(pages[0].lines[0].text, "Первая");
+        assert_eq!(pages[1].lines[0].text, "Вторая");
+        assert_eq!(parse_osd_rotation("Orientation in degrees: 270\nRotate: 90\n"), Some(90));
+        assert_eq!(parse_osd_rotation("Rotate: 0\n"), None);
+        assert_eq!(parse_osd_rotation("Rotate: 180\n"), Some(180));
+    }
+
+    #[test]
+    fn attachment_state_returns_runs_and_pages_for_ui_review() {
+        let mut db = db_with_image("png", "image/png", b"PNGDATA");
+        let engine = FixtureEngine { calls: std::cell::Cell::new(0), fail: false, pages: vec![page()] };
+        process_selected_with_engine(&mut db, &engine, 1).unwrap();
+        let attachment: i64 = db.query_row("SELECT id FROM attachments WHERE message_id='m1'", [], |r| r.get(0)).unwrap();
+        let state = attachment_state(&db, attachment).unwrap();
+        assert_eq!(state["documentId"].as_i64(), Some(1));
+        assert_eq!(state["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(state["runs"][0]["status"], "completed");
+        assert_eq!(state["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(state["pages"][0]["status"], "auto");
+        assert_eq!(state["pages"][0]["rotation"], 90);
     }
 
     #[test]

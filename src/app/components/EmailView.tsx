@@ -1,6 +1,9 @@
 "use client";
 import type { Label } from "./workspaceTypes";
 import { isUrgentLabel } from "./workspaceTypes";
+type OcrPageState = {id:number;pageNumber:number;rotation:number;confidence:number|null;status:string;text:string;blocks?:{id:number;index:number;text:string;confidence:number|null;bbox:number[]}[]};
+type OcrRunState = {id:number;engine:string;version:string;language:string;status:string;attempts:number;error:string};
+
 import {
   MailOpen,
   Mail,
@@ -374,6 +377,28 @@ function EmailViewImpl({
   const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;viewIdentity:string|null;attachmentId:number|null;operationId?:string;partPath?:string}|null>(null);
   useEffect(()=>()=>{if(localPreview)URL.revokeObjectURL(localPreview.url);},[localPreview]);
   useEffect(()=>setLocalPreview(null),[viewIdentity]);
+  const [ocrState,setOcrState]=useState<{attachmentId:number;filename:string;loading:boolean;error:string;saving:number|null;runs:OcrRunState[];pages:OcrPageState[]}|null>(null);
+  useEffect(()=>setOcrState(null),[viewIdentity]);
+  const openOcr=async(file:NonNullable<Email["attachments"]>[number])=>{
+    if(file.id===null)return;
+    setOcrState({attachmentId:file.id,filename:file.filename,loading:true,error:"",saving:null,runs:[],pages:[]});
+    try{
+      const state=await invoke<{runs:OcrRunState[];pages:OcrPageState[]}>("ocr_attachment_state",{attachmentId:file.id});
+      setOcrState(old=>old&&old.attachmentId===file.id?{...old,loading:false,runs:state.runs??[],pages:state.pages??[]}:old);
+    }catch(error){
+      setOcrState(old=>old&&old.attachmentId===file.id?{...old,loading:false,error:String(error)}:old);
+    }
+  };
+  const updateOcrText=(pageId:number,text:string)=>setOcrState(old=>old?{...old,pages:old.pages.map(page=>page.id===pageId?{...page,text}:page)}:old);
+  const saveOcrPage=async(pageId:number,text:string,status:string)=>{
+    setOcrState(old=>old?{...old,saving:pageId,error:""}:old);
+    try{
+      const updated=await invoke<OcrPageState>("ocr_review_page",{pageId,text,status});
+      setOcrState(old=>old?{...old,saving:null,pages:old.pages.map(page=>page.id===pageId?updated:page)}:old);
+    }catch(error){
+      setOcrState(old=>old?{...old,saving:null,error:String(error)}:old);
+    }
+  };
   const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
     const key=String(file.id ?? file.section);
     setExporting(key);setExportError("");setExportErrorKey("");
@@ -539,7 +564,19 @@ function EmailViewImpl({
       <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] p-3"><button onClick={()=>setDocumentsOnly(false)} className="rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">← К письму</button><span className="text-sm font-semibold">Документы ({email.attachments.length})</span></header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4"><p className="mb-4 break-words text-sm text-[var(--muted)]">{email.subject}</p>
       {exportError&&<p role="alert" className="mb-3 text-sm text-[var(--error)]">{exportError}</p>}
-      <div className="divide-y divide-[var(--border)] rounded-md border border-[var(--border)]">{email.attachments.map((file,index)=>{const {Icon,cls}=attachmentGlyph(file);const key=String(file.id ?? file.section);const busy=exporting===key;return <article key={file.id??file.section??index} className="flex min-w-0 items-center gap-2 px-2 py-1.5 hover:bg-[var(--hover)]"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[var(--surface)]"><Icon size={17} className={cls}/></span><div className="min-w-0 flex-1"><h3 title={file.filename} className="truncate text-sm font-medium">{file.filename}</h3><p className="truncate text-[11px] text-[var(--muted)]">{formatSize(file.size)} · {busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локальный файл":"На сервере"}</p></div><button title="Открыть" aria-label={"Открыть "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file,true)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50">{busy?<LoaderCircle size={16} className="animate-spin"/>:<Eye size={16}/>}</button><button title="Сохранить" aria-label={"Сохранить "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50"><Download size={16}/></button></article>;})}</div></div>
+      <div className="divide-y divide-[var(--border)] rounded-md border border-[var(--border)]">{email.attachments.map((file,index)=>{const {Icon,cls}=attachmentGlyph(file);const key=String(file.id ?? file.section);const busy=exporting===key;return <article key={file.id??file.section??index} className="flex min-w-0 items-center gap-2 px-2 py-1.5 hover:bg-[var(--hover)]"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[var(--surface)]"><Icon size={17} className={cls}/></span><div className="min-w-0 flex-1"><h3 title={file.filename} className="truncate text-sm font-medium">{file.filename}</h3><p className="truncate text-[11px] text-[var(--muted)]">{formatSize(file.size)} · {busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локальный файл":"На сервере"}</p></div><button title="Открыть" aria-label={"Открыть "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file,true)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50">{busy?<LoaderCircle size={16} className="animate-spin"/>:<Eye size={16}/>}</button><button title="Сохранить" aria-label={"Сохранить "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50"><Download size={16}/></button>{file.id!==null&&/\.(pdf|png|jpe?g|tiff?)$/i.test(file.filename)&&<button title="Проверка OCR" aria-label={"Проверка OCR "+file.filename} disabled={ocrState?.loading} onClick={()=>void openOcr(file)} className="shrink-0 rounded px-2 py-1.5 text-[11px] hover:bg-[var(--selected)] disabled:opacity-50">OCR</button>}</article>;})}</div>
+      {ocrState&&<section className="mt-4 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" aria-label="Проверка OCR">
+        <div className="mb-2 flex items-center justify-between gap-2"><h3 className="min-w-0 truncate text-sm font-medium">OCR · {ocrState.filename}</h3><button type="button" onClick={()=>setOcrState(null)} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="Закрыть проверку OCR">Закрыть</button></div>
+        {ocrState.loading&&<p role="status" className="text-[var(--muted)]">Загрузка страниц OCR…</p>}
+        {ocrState.error&&<p role="alert" className="mb-2 text-[var(--error)]">{ocrState.error}</p>}
+        {!ocrState.loading&&<div className="mb-2 space-y-1">{ocrState.runs.map(run=><p key={run.id} className="text-[var(--muted)]">{run.engine} {run.version} · {run.language} · {run.status==="completed"?"готово":run.status==="failed"?"ошибка (попыток: "+run.attempts+")":run.status}{run.error?" · "+run.error:""}</p>)}{ocrState.runs.length===0&&<p className="text-[var(--muted)]">OCR ещё не запускался для этого вложения (нужна папка с режимом обработки и локальный Tesseract).</p>}</div>}
+        {ocrState.pages.map(page=><article key={page.id} className="mb-3 rounded border border-[var(--border)] p-2">
+          <div className="mb-1 flex flex-wrap items-center gap-2"><span className="font-medium">Страница {page.pageNumber}</span><span className="text-[var(--muted)]">{page.confidence!==null?"уверенность "+Math.round(page.confidence)+"%":"нет текста"}{page.rotation?` · поворот ${page.rotation}°`:""}</span><span className={page.status==="verified"?"text-[var(--success)]":page.status==="rejected"?"text-[var(--error)]":"text-[var(--muted)]"}>{page.status==="verified"?"подтверждено":page.status==="rejected"?"отклонено":"авто"}</span></div>
+          <textarea aria-label={`Текст OCR страницы ${page.pageNumber}`} className="min-h-28 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2 text-xs text-[var(--text)]" value={page.text} disabled={ocrState.saving===page.id} onChange={event=>updateOcrText(page.id,event.target.value)}/>
+        <div className="mt-2 flex flex-wrap gap-2"><button type="button" disabled={ocrState.saving===page.id} onClick={()=>void saveOcrPage(page.id,page.text,"verified")} className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)] disabled:opacity-50">{ocrState.saving===page.id?"Сохранение…":"Сохранить и подтвердить"}</button><button type="button" disabled={ocrState.saving===page.id} onClick={()=>void saveOcrPage(page.id,page.text,"rejected")} className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)] disabled:opacity-50">Отклонить</button><button type="button" disabled={ocrState.saving===page.id} onClick={()=>void saveOcrPage(page.id,page.text,"auto")} className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)] disabled:opacity-50">Вернуть в авто</button></div>
+        </article>)}
+      </section>}
+      </div>
     </section>;
   }
   if(email && mode==="dialog"){
