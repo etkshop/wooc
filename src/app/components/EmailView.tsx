@@ -370,13 +370,21 @@ function EmailViewImpl({
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
   const [exportErrorKey,setExportErrorKey]=useState("");
-  const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;attachmentId:number}|null>(null);
+  const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;attachmentId:number|null;operationId?:string;partPath?:string}|null>(null);
   useEffect(()=>()=>{if(localPreview)URL.revokeObjectURL(localPreview.url);},[localPreview]);
   useEffect(()=>setLocalPreview(null),[email?.id]);
   const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
     const key=String(file.id ?? file.section);
     setExporting(key);setExportError("");setExportErrorKey("");
-    try { if(preview && email && file.id!==null && file.size<=16777216 && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())) {
+    try {
+      const local= email && !email.remote && email.outgoingId && file.section ? {operationId:email.outgoingId,partPath:file.section}:null;
+      if(local && email){
+        if(preview && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())){
+          const bytes=await invoke<number[]>("preview_local_sent_attachment",local);
+          const mime=file.mime_type.toLowerCase();
+          setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,attachmentId:null,...local});
+        }else await invoke<boolean>("export_local_sent_attachment",{...local,preview});
+      } else if(preview && email && file.id!==null && file.size<=16777216 && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())) {
       const bytes=await invoke<number[]>("preview_attachment_bytes",{id:file.id});
       const mime=file.mime_type.toLowerCase();
       setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,attachmentId:file.id});
@@ -516,11 +524,11 @@ function EmailViewImpl({
     if(name.endsWith(".zip")||name.endsWith(".rar")||name.endsWith(".7z")||name.endsWith(".gz"))return {Icon:FileArchive,cls:"text-[var(--warning)]"};
     return {Icon:File,cls:"text-[var(--muted)]"};
   }
-  function formatSize(size:number){return size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
+  function formatSize(size:number){return size<0?"Размер не определён":size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
 
   if(email && localPreview?.emailId===email.id){
     return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]">
-      <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-2"><button onClick={()=>setLocalPreview(null)} className={iconButton} title="Назад" aria-label="Назад"><X size={18}/></button><span className="min-w-0 flex-1 truncate text-sm font-medium" title={localPreview.name}>{localPreview.name}</span><button className={iconButton} title="Открыть системным просмотрщиком" onClick={()=>{void invoke("export_attachment",{id:localPreview.attachmentId,preview:true}).catch(()=>setExportError("Не удалось открыть файл"));}}><Eye size={16}/></button></header>
+      <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-2"><button onClick={()=>setLocalPreview(null)} className={iconButton} title="Назад" aria-label="Назад"><X size={18}/></button><span className="min-w-0 flex-1 truncate text-sm font-medium" title={localPreview.name}>{localPreview.name}</span><button className={iconButton} title="Открыть системным просмотрщиком" onClick={()=>{void (localPreview.operationId && localPreview.partPath ? invoke("export_local_sent_attachment",{operationId:localPreview.operationId,partPath:localPreview.partPath,preview:true}) : invoke("export_attachment",{id:localPreview.attachmentId,preview:true})).catch(()=>setExportError("Не удалось открыть файл"));}}><Eye size={16}/></button></header>
       {exportError&&<p role="alert" className="p-2 text-xs text-[var(--error)]">{exportError}</p>}
       <div className="min-h-0 flex-1 overflow-auto">{localPreview.mime==="application/pdf"?<iframe title={localPreview.name} src={localPreview.url} className="h-full w-full border-0" sandbox=""/>:<img src={localPreview.url} alt={localPreview.name} className="mx-auto max-w-full object-contain"/>}</div>
     </section>;
