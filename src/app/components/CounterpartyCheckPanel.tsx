@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { createLatestRequestGuard } from "../customerProfileRequests";
 
 type Source = { id: string; kind: string; title: string; url: string | null; fetchedAt: number; expiresAt: number; stale: boolean; citationConfirmed: boolean; excerpt?: string | null };
 type FinanceRow = { year: number | null; revenue: number | null; profit: number | null; expense: number | null; assets: number | null; employees: number | null; currency?: string; origin?: string; sourceIds?: string[] };
@@ -77,35 +78,51 @@ export default function CounterpartyCheckPanel({ orgId, onError }: { orgId: numb
   const [error, setError] = useState("");
   const [cachedNotice, setCachedNotice] = useState("");
 
+  const guard = useRef(createLatestRequestGuard());
+  const pending = useRef(false);
+  const errorRef = useRef(onError);
+  useEffect(() => { errorRef.current = onError; }, [onError]);
+
   const load = useCallback(async (reportId?: number | null) => {
+    const request = guard.current.begin();
     setLoading(true);
     setError("");
     try {
       const response = await invoke<Response>("counterparty_get_report", { organizationId: orgId, reportId: reportId ?? null });
-      setData(response);
+      if (guard.current.isCurrent(request)) setData(response);
     } catch (cause) {
+      if (!guard.current.isCurrent(request)) return;
       const message = String(cause);
       setError(message);
-      onError(message);
-    } finally { setLoading(false); }
-  }, [orgId, onError]);
+      errorRef.current(message);
+    } finally { if (guard.current.isCurrent(request)) setLoading(false); }
+  }, [orgId]);
 
-  useEffect(() => { setCachedNotice(""); void load(null); }, [load]);
+  useEffect(() => {
+    setData({ report: null, history: [] });
+    setCachedNotice("");
+    void load(null);
+    return () => guard.current.cancel();
+  }, [load]);
 
   const runCheck = async (force: boolean) => {
-    if (checking) return;
+    if (pending.current || loading) return;
+    pending.current = true;
+    const request = guard.current.begin();
     setChecking(true);
     setError("");
     setCachedNotice("");
     try {
       const response = await invoke<Response>("counterparty_check", { organizationId: orgId, force });
+      if (!guard.current.isCurrent(request)) return;
       setData(response);
       if (response.cachedReport) setCachedNotice("Возвращён сохранённый актуальный отчёт без нового сетевого запроса.");
     } catch (cause) {
+      if (!guard.current.isCurrent(request)) return;
       const message = String(cause);
       setError(message);
-      onError(message);
-    } finally { setChecking(false); }
+      errorRef.current(message);
+    } finally { pending.current = false; setChecking(false); }
   };
 
   const report = data.report;
