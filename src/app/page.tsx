@@ -108,7 +108,7 @@ export default function MailPage() {
   const [accounts,setAccounts] = useState<ImapConfig[]>([]);
   const [savedAccounts,setSavedAccounts] = useState<ImapConfig[]>([]);
   const [syncProgress,setSyncProgress]=useState<{account:string;folder:string;total?:number;completed?:number;status:"ready"|"syncing"|"error"}[]>([]);
-  const [outboxOperations,setOutboxOperations]=useState<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string}[]>([]);
+  const [outboxOperations,setOutboxOperations]=useState<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string;warning_dismissed?:boolean}[]>([]);
   const [moveJobs,setMoveJobs]=useState<{id:number;mailId:number;phase:string;attempts:number}[]>([]);
   const [online,setOnline]=useState(true);
   useEffect(()=>{
@@ -122,8 +122,9 @@ export default function MailPage() {
   const outboxRequest=useRef(0);
   const loadOutbox=useCallback(async()=>{
     const request=++outboxRequest.current;
-    try{const rows=await invoke<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string}[]>("list_outgoing_operations");if(request===outboxRequest.current)setOutboxOperations(rows);}catch(error){console.error(error);}
+    try{const rows=await invoke<{operation_id:string;account_key:string;status:string;created_at:number;error?:string|null;subject?:string;recipient?:string;warning_dismissed?:boolean}[]>("list_outgoing_operations");if(request===outboxRequest.current)setOutboxOperations(rows);}catch(error){console.error(error);}
   },[]);
+  useEffect(()=>{let disposed=false;let off:(()=>void)|undefined;void listen("outgoing-warning-changed",()=>{if(!disposed)void loadOutbox();}).then(fn=>{if(disposed)fn();else{off=fn;void loadOutbox();}}).catch(console.error);return()=>{disposed=true;off?.();};},[loadOutbox]);
   const loadMoveJobs=useCallback(async()=>{
     try{setMoveJobs(await invoke<{id:number;mailId:number;phase:string;attempts:number}[]>("mail_move_recovery_status"));}catch(error){console.error(error);}
   },[]);
