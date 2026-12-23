@@ -4,6 +4,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub(crate) const DADATA_SERVICE: &str = "Barabachka.DaData";
 pub(crate) const DADATA_ACCOUNT: &str = "dadata-token";
 pub(crate) const DADATA_SETTING_KEY: &str = "dadata-token";
+pub(crate) const ZVENO_SERVICE: &str = "Barabachka.ZvenoAI";
+pub(crate) const ZVENO_ACCOUNT: &str = "api-key";
+pub(crate) const ZVENO_SETTING_KEY: &str = "zveno-api-key";
 
 pub(crate) trait SecretStore {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
@@ -250,6 +253,21 @@ pub(crate) fn validate_dadata_token(token: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub(crate) fn read_zveno_token(store: &dyn SecretStore) -> Result<Option<String>, String> {
+    Ok(store.get(ZVENO_SERVICE, ZVENO_ACCOUNT)?.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+pub(crate) fn validate_zveno_token(token: &str) -> Result<String, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Введите API-ключ Zveno.ai".into());
+    }
+    if trimmed.len() > 512 || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("Некорректный API-ключ Zveno.ai".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +401,19 @@ mod tests {
         assert!(validate_dadata_token("   ").is_err());
         assert!(validate_dadata_token("abc\r\nX-Test: 1").is_err());
         assert_eq!(validate_dadata_token(" abc123 ").unwrap(), "abc123");
+    }
+
+    #[test]
+    fn zveno_token_uses_secret_store_and_validates_input() {
+        let store = MockStore::new();
+        assert_eq!(read_zveno_token(&store).unwrap(), None);
+        let token = validate_zveno_token(" sk-zveno-test_123 ").unwrap();
+        store.set(ZVENO_SERVICE, ZVENO_ACCOUNT, &token).unwrap();
+        assert_eq!(read_zveno_token(&store).unwrap().as_deref(), Some("sk-zveno-test_123"));
+        store.delete(ZVENO_SERVICE, ZVENO_ACCOUNT).unwrap();
+        assert_eq!(read_zveno_token(&store).unwrap(), None);
+        assert!(validate_zveno_token("  ").is_err());
+        assert!(validate_zveno_token("bad\r\nHeader: x").is_err());
+        assert!(validate_zveno_token("ключ").is_err());
     }
 }

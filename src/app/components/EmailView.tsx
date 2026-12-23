@@ -32,6 +32,7 @@ import {
   File,
   LoaderCircle,
   AlertCircle,
+  Sparkles,
 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -79,6 +80,7 @@ function buildThread(email: Email | null, resolvedThread: Email[] | undefined, a
 
 interface EmailViewProps {
   onContact?:()=>void;
+  aiEnabled?: boolean;
   compact?:boolean;
   mode?:"mail"|"dialog";
   onMode?:(mode:"mail"|"dialog")=>void;
@@ -344,6 +346,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
 
 function EmailViewImpl({
   email,onContact,
+  aiEnabled=false,
   compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
   onClose,
   isSpam,
@@ -381,7 +384,16 @@ function EmailViewImpl({
   useEffect(()=>setLocalPreview(null),[viewIdentity]);
   const [ocrState,setOcrState]=useState<{attachmentId:number;filename:string;loading:boolean;error:string;saving:number|null;runs:OcrRunState[];pages:OcrPageState[]}|null>(null);
   const [docIntelState,setDocIntelState]=useState<{attachmentId:number;filename:string;loading:boolean;error:string;data:DocumentIntelState|null}|null>(null);
-  useEffect(()=>{setOcrState(null);setDocIntelState(null);},[viewIdentity]);
+  const [aiAnalysis,setAiAnalysis]=useState<{loading:boolean;error:string;data:Record<string,unknown>|null}|null>(null);
+  useEffect(()=>{setOcrState(null);setDocIntelState(null);setAiAnalysis(null);},[viewIdentity]);
+  const runAiAnalysis=async()=>{
+    if(!email)return;
+    setAiAnalysis({loading:true,error:"",data:null});
+    try{
+      const data=await invoke<Record<string,unknown>>("ai_analyze_mail",{mailId:email.id,style:null,force:false});
+      setAiAnalysis({loading:false,error:"",data});
+    }catch(error){setAiAnalysis({loading:false,error:String(error),data:null});}
+  };
   const openDocIntel=async(file:NonNullable<Email["attachments"]>[number])=>{
     if(file.id===null)return;
     setDocIntelState({attachmentId:file.id,filename:file.filename,loading:true,error:"",data:null});
@@ -752,6 +764,7 @@ function EmailViewImpl({
         <button title="Ответить (R)" aria-label="Ответить" className={iconButton} onClick={() => onReply(email, "reply")}><Reply size={17}/></button>
         <button title="Ответить всем (A)" aria-label="Ответить всем" className={iconButton} onClick={() => onReply(email, "all")}><ReplyAll size={17}/></button>
         <button title="Переслать (F)" aria-label="Переслать" className={iconButton} onClick={() => onReply(email, "forward")}><Forward size={17}/></button>
+        {aiEnabled&&<button title="AI-анализ письма" aria-label="AI-анализ письма" className={iconButton} onClick={()=>void runAiAnalysis()}><Sparkles size={17}/></button>}
         <div className="mx-1 h-5 w-px bg-[var(--border)]" />
         <div className="relative" data-mail-menu>
           <button title="Переместить в папку" aria-label="Переместить в папку" aria-expanded={moveOpen} disabled={!email.remote} className={iconButton+" disabled:opacity-40"} onClick={()=>{setMoveOpen(v=>!v);setLabelsOpen(false);setMoreOpen(false);}}><FolderInput size={17}/></button>
@@ -791,6 +804,18 @@ function EmailViewImpl({
           <h1 className="mb-1.5 [overflow-wrap:anywhere] text-base font-semibold leading-relaxed tracking-tight text-[var(--text)]">
             {email.subject}
           </h1>
+          {aiAnalysis&&<div className="mb-3 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" aria-label="AI-анализ письма">
+            {aiAnalysis.loading&&<p role="status" className="text-[var(--muted)]">AI-анализ…</p>}
+            {aiAnalysis.error&&<p role="alert" className="text-[var(--error)]">{aiAnalysis.error}</p>}
+            {aiAnalysis.data&&<>
+              <div className="mb-1 flex flex-wrap items-center gap-2"><span className="font-medium">AI-анализ</span><span className="text-[var(--muted)]">{String(aiAnalysis.data.provider??"")} · {String(aiAnalysis.data.model??"")}{aiAnalysis.data.cached?" · из кеша":""}{aiAnalysis.data.paidModelUsed?" · аналитическая модель":""}</span><button type="button" className="ml-auto rounded px-2 py-0.5 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setAiAnalysis(null)}>Скрыть</button></div>
+              <p className="mb-1 break-words">{String(aiAnalysis.data.summary??"")}</p>
+              <p className="mb-1 text-[var(--muted)]">Потребность: {aiAnalysis.data.needDetected?"обнаружена":"не обнаружена"}{typeof aiAnalysis.data.needConfidence==="number"?` (${Math.round(aiAnalysis.data.needConfidence*100)}%)`:""}{aiAnalysis.data.needReason?` · ${String(aiAnalysis.data.needReason)}`:""}</p>
+              {Array.isArray(aiAnalysis.data.keyPoints)&&(aiAnalysis.data.keyPoints as unknown[]).length>0&&<ul className="mb-1 list-disc pl-4 text-[var(--muted)]">{(aiAnalysis.data.keyPoints as unknown[]).slice(0,4).map((point,index)=><li key={index}>{String(point)}</li>)}</ul>}
+              {!!aiAnalysis.data.suggestedAction&&<p className="mb-1">Следующий шаг: {String(aiAnalysis.data.suggestedAction)}</p>}
+              <p className="text-[11px] text-[var(--muted)]">Требует проверки; письмо не отправляется автоматически.</p>
+            </>}
+          </div>}
           {(mailManagers[email.id]||mailLabels.some(l=>!isManagerLabel(l)))&&<div className="mb-2 flex flex-wrap gap-1">{mailManagers[email.id]&&<span className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:managerAvatarColor(mailManagers[email.id],managerColors)}}>Ответственный: {mailManagers[email.id]}</span>}{mailLabels.filter(l=>!isManagerLabel(l)).map(l=><span key={l.id} className="rounded-full px-2 py-0.5 text-[11px] font-medium text-white" style={{background:l.color}}>{l.name}</span>)}</div>}
 
           <div className="border-b border-[var(--border)] pb-3">

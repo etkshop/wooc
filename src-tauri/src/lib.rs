@@ -1249,6 +1249,12 @@ pub fn run() {
             ai::ai_status,
             ai::ai_draft_reply,
             ai::ai_search_mail,
+            ai::ai_analyze_mail,
+            ai::ai_edit_draft,
+            ai::ai_usage_summary,
+            ai::zveno_key_status,
+            ai::save_zveno_key,
+            ai::clear_zveno_key,
             ocr::ocr_document_pages,
             ocr::ocr_attachment_state,
             document_intel::document_intel_get,
@@ -2464,22 +2470,29 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 25 {
+        return crm::ensure_stage41(db);
+    }
     if version == 24 {
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
@@ -2487,9 +2500,10 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate(db)?;
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 24 {
+    if version > 25 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2497,22 +2511,29 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 25 {
+        return crm::ensure_stage41(db);
+    }
     if version == 24 {
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
     if version == 20 {
@@ -2520,9 +2541,10 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate(db)?;
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
+        let db = ai::migrate(db)?;
         return crm::ensure_stage41(db);
     }
-    if version > 24 {
+    if version > 25 {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -3314,8 +3336,8 @@ fn save_layout(
 
 #[tauri::command(async)]
 fn load_setting(key: String, app_handle: tauri::AppHandle) -> Result<Option<String>, String> {
-    if key == secrets::DADATA_SETTING_KEY {
-        // Secrets are never returned from SQLite; use dadata_key_status instead.
+    if key == secrets::DADATA_SETTING_KEY || key == secrets::ZVENO_SETTING_KEY {
+        // Secrets are never returned from SQLite; use *_key_status instead.
         return Ok(None);
     }
     use rusqlite::OptionalExtension;
@@ -4030,8 +4052,8 @@ async fn storage_usage(app_handle: tauri::AppHandle) -> Result<StorageUsage, Str
 
 #[tauri::command]
 fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
-    if key == secrets::DADATA_SETTING_KEY {
-        return Err("Ключ DaData хранится в macOS Keychain и не сохраняется в SQLite".into());
+    if key == secrets::DADATA_SETTING_KEY || key == secrets::ZVENO_SETTING_KEY {
+        return Err("API-ключ хранится в системном хранилище секретов и не сохраняется в SQLite".into());
     }
     let db = open_cache(&cache_path(&app_handle)?)?;
     db.execute(
@@ -6123,7 +6145,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 24),
+                ("storage_migrations", 25),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -6139,8 +6161,8 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                24
-            );
+                    25
+                );
             assert_eq!(
                 db.query_row(
                     "SELECT count(*) FROM pragma_table_info('headers') WHERE name='date_utc'",
@@ -6379,7 +6401,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 24);
+        assert_eq!(count("storage_migrations"), 25);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -7238,12 +7260,13 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 24);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 25);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=23", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=24", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=25", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         let (name, legal, source, created): (Option<String>, Option<String>, String, i64) = db.query_row("SELECT name,legal_address,source,created_at FROM organizations WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
         assert_eq!(name.as_deref(), Some("ООО Ромашка"));
         assert_eq!(legal.as_deref(), Some("Москва, ул. Тестовая, 1"));
@@ -7289,7 +7312,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            24
+            25
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r

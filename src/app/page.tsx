@@ -1395,6 +1395,18 @@ export default function MailPage() {
     }catch(e){void dialogs.alert({title:"AI-черновик недоступен",message:String(e),tone:"warning"});}
     finally{setAiBusy(false);}
   }
+
+  async function editInlineAiDraft(email:Email,instruction:string){
+    const current=inlineReplies[email.id];if(!current||aiBusy||!instruction.trim())return;
+    if(hasInlineContent(current)&&!await dialogs.confirm({title:"Заменить текст AI-редактированием?",message:"Текущий текст черновика будет заменён результатом редактирования. Проверьте его перед отправкой.",confirmLabel:"Заменить"}))return;
+    setAiBusy(true);
+    try{
+      const result=await invoke<{body:string;html?:string|null;note?:string|null}>("ai_edit_draft",{mailId:email.id,text:current.body||current.html||"",instruction:instruction.trim(),style:null});
+      setInlineReplies(old=>{const draft=old[email.id];if(!draft)return old;return {...old,[email.id]:{...draft,body:result.body,html:result.html??textToHtml(result.body)}};});
+      setInlineSaveStatus(result.note?String(result.note):"Текст отредактирован AI; проверьте перед отправкой");
+    }catch(e){void dialogs.alert({title:"AI-редактирование недоступно",message:String(e),tone:"warning"});}
+    finally{setAiBusy(false);}
+  }
   function persistInline(draft:Draft){
     if(!draft.id||(!hasInlineContent(draft)&&!inlineSaved.current.has(draft.id)))return Promise.resolve();
     const id=draft.id, snapshot=JSON.stringify(draft), seq=++inlineStatusSeq.current;
@@ -1835,6 +1847,7 @@ export default function MailPage() {
               >
                 <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button><button title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Вернуть панели":"Фокус"}</button><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
                 <EmailView
+                  aiEnabled={aiEnabled}
                   onContact={openContact}
                   mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   email={selectedEmail}
@@ -1879,6 +1892,7 @@ export default function MailPage() {
                     aiEnabled={aiEnabled}
                     aiBusy={aiBusy}
                     onAiDraft={()=>void insertInlineAiDraft(selectedEmail)}
+                    onAiEdit={instruction=>void editInlineAiDraft(selectedEmail,instruction)}
                     onAddFiles={files=>void addInlineFiles(selectedEmail.id,files)}
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}

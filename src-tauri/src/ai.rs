@@ -2,6 +2,7 @@
 //! shipped; no request leaves the device and nothing is ever sent automatically.
 use crate::search::{self, SearchDocumentSource, SearchFilters};
 use crate::{MailPageAccount, UnifiedMailItem};
+use crate::secrets;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,285 @@ const PROVIDER: &str = "mock";
 const MODEL: &str = "local-mock-v1";
 const DRAFT_PROMPT_VERSION: &str = "draft-v1";
 const SEARCH_PROMPT_VERSION: &str = "search-v1";
+
+const ZVENO_URL: &str = "https://api.zveno.ai/v1/chat/completions";
+const ZVENO_PROVIDER: &str = "zveno";
+const DEFAULT_FREE_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
+const DEFAULT_ANALYTIC_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
+const DEFAULT_CONTEXT_CHARS: usize = 12_000;
+const DEFAULT_MAX_RESPONSE_TOKENS: u32 = 700;
+const MAX_CONTEXT_CHARS: usize = 50_000;
+const MAX_RESPONSE_TOKENS: u32 = 2_048;
+const CACHE_TTL_SECONDS: i64 = 24 * 60 * 60;
+const ANALYZE_PROMPT_VERSION: &str = "analyze-v1";
+const EDIT_PROMPT_VERSION: &str = "edit-v1";
+
+#[derive(Clone, Debug)]
+pub(super) struct AiSettings {
+    pub enabled: bool,
+    pub provider: String,
+    pub data_consent: bool,
+    pub paid_allowed: bool,
+    pub model_free: String,
+    pub model_analytic: String,
+    pub mode: String,
+    pub max_context_chars: usize,
+    pub max_response_tokens: u32,
+    pub style: String,
+}
+
+fn valid_model_id(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 { return None; }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-')) { return None; }
+    Some(trimmed.to_string())
+}
+
+fn setting_usize(db: &Connection, key: &str, default: usize, min: usize, max: usize) -> usize {
+    setting(db, key).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
+}
+
+fn load_ai_settings(db: &Connection) -> AiSettings {
+    let provider = setting(db, "ai-provider").unwrap_or_else(|| PROVIDER.into());
+    let provider = if provider == ZVENO_PROVIDER { provider } else { PROVIDER.into() };
+    let mode = setting(db, "ai-mode").unwrap_or_else(|| "economy".into());
+    let mode = if matches!(mode.as_str(), "economy" | "auto" | "analytic") { mode } else { "economy".into() };
+    AiSettings {
+        enabled: enabled(db),
+        provider,
+        data_consent: setting(db, "ai-data-consent").as_deref() == Some("true"),
+        paid_allowed: setting(db, "ai-paid-allowed").as_deref() == Some("true"),
+        model_free: setting(db, "ai-model-free").and_then(|v| valid_model_id(&v)).unwrap_or_else(|| DEFAULT_FREE_MODEL.into()),
+        model_analytic: setting(db, "ai-model-analytic").and_then(|v| valid_model_id(&v)).unwrap_or_else(|| DEFAULT_ANALYTIC_MODEL.into()),
+        mode,
+        max_context_chars: setting_usize(db, "ai-max-context-chars", DEFAULT_CONTEXT_CHARS, 1000, MAX_CONTEXT_CHARS),
+        max_response_tokens: setting(db, "ai-max-response-tokens").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(DEFAULT_MAX_RESPONSE_TOKENS).clamp(64, MAX_RESPONSE_TOKENS),
+        style: truncate_chars(setting(db, "ai-style").as_deref().unwrap_or(""), 1000),
+    }
+}
+
+/// Paid/analytical model is used only when explicitly allowed and data transfer
+/// consent is present; otherwise only the free model is selected.
+fn select_model(settings: &AiSettings, prefer_analytic: bool) -> (String, bool) {
+    let analytic = settings.provider == ZVENO_PROVIDER && prefer_analytic && settings.mode == "analytic"
+        && settings.paid_allowed && settings.data_consent;
+    if analytic { (settings.model_analytic.clone(), true) } else { (settings.model_free.clone(), false) }
+}
+
+fn require_remote_ready(db: &Connection, settings: &AiSettings, token_override: Option<&str>) -> Result<String, String> {
+    if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
+    if settings.provider == ZVENO_PROVIDER {
+        if !settings.data_consent {
+            return Err("Передача данных во внешний AI-сервис не разрешена. Включите явное разрешение в настройках.".into());
+        }
+        let token = match token_override {
+            Some(value) => secrets::validate_zveno_token(value)?,
+            None => {
+                use secrets::SecretStore;
+                secrets::read_zveno_token(&secrets::KeychainStore)?
+                    .ok_or_else(|| "Укажите API-ключ Zveno.ai в настройках".to_string())?
+            }
+        };
+        return Ok(token);
+    }
+    Ok(String::new())
+}
+
+pub(super) trait AiTransport {
+    fn chat(&self, url: &str, token: &str, body: &serde_json::Value) -> Result<(u16, String), String>;
+}
+
+pub(super) struct CurlTransport;
+
+impl AiTransport for CurlTransport {
+    fn chat(&self, url: &str, token: &str, body: &serde_json::Value) -> Result<(u16, String), String> {
+        use std::io::Write;
+        let program = if cfg!(target_os = "windows") { "curl.exe" } else { "/usr/bin/curl" };
+        let program = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { program };
+        let mut child = std::process::Command::new(program)
+            .args([
+                "--silent", "--show-error", "--max-time", "45", "--write-out", "\n%{http_code}",
+                "--config", "-",
+                "--header", "Content-Type: application/json",
+                "--data", &body.to_string(),
+                url,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| "Нет связи с Zveno.ai".to_string())?;
+        {
+            let mut input = child.stdin.take().ok_or_else(|| "Zveno.ai input unavailable".to_string())?;
+            write!(input, "header = \"Authorization: Bearer {token}\"\n").map_err(|e| e.to_string())?;
+        }
+        let output = child.wait_with_output().map_err(|_| "Нет связи с Zveno.ai".to_string())?;
+        if !output.status.success() && output.stdout.is_empty() {
+            return Err("Нет связи с Zveno.ai".into());
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let (body_text, code) = match raw.rsplit_once('\n') {
+            Some((body, code)) => (body.to_string(), code.trim().parse::<u16>().unwrap_or(0)),
+            None => (raw.to_string(), 0),
+        };
+        Ok((code, body_text))
+    }
+}
+
+fn response_cache_key(provider: &str, model: &str, kind: &str, input: &str) -> String {
+    crate::ocr::sha256_hex(format!("{provider}|{model}|{kind}|{input}").as_bytes())
+}
+
+fn cache_lookup(db: &Connection, key: &str) -> Option<serde_json::Value> {
+    let row: Option<(String, i64)> = db
+        .query_row("SELECT response_json,expires_at FROM ai_response_cache WHERE cache_key=?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional().ok().flatten();
+    let (payload, expires) = row?;
+    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap_or(0);
+    if expires <= now { return None; }
+    serde_json::from_str(&payload).ok()
+}
+
+fn cache_store(db: &Connection, key: &str, provider: &str, model: &str, kind: &str, input_hash: &str, response: &serde_json::Value) -> Result<(), String> {
+    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT OR REPLACE INTO ai_response_cache(cache_key,provider,model,kind,input_hash,response_json,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,unixepoch(),?7)",
+        params![key, provider, model, kind, input_hash, response.to_string(), now + CACHE_TTL_SECONDS],
+    ).map_err(|e| e.to_string())?;
+    let _ = db.execute("DELETE FROM ai_response_cache WHERE expires_at<=unixepoch()", []);
+    Ok(())
+}
+
+fn record_ai_usage(
+    db: &Connection, kind: &str, provider: &str, model: &str,
+    prompt: i64, completion: i64, total: i64, cached: bool, success: bool, error: Option<&str>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO ai_usage(request_kind,provider,model,prompt_tokens,completion_tokens,total_tokens,cached,success,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![kind, provider, model, prompt, completion, total, if cached { 1 } else { 0 }, if success { 1 } else { 0 }, error.map(|e| truncate_chars(e, 300))],
+    ).map_err(|e| e.to_string())?;
+    let _ = db.execute("DELETE FROM ai_usage WHERE id IN (SELECT id FROM ai_usage ORDER BY id DESC LIMIT -1 OFFSET 2000)", []);
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct RemoteChat {
+    content: String,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+    cached: bool,
+}
+
+fn zveno_chat(
+    db: &Connection,
+    transport: &dyn AiTransport,
+    settings: &AiSettings,
+    token: &str,
+    kind: &str,
+    model: &str,
+    system_prompt: &str,
+    user_content: &str,
+    max_tokens: u32,
+    force: bool,
+) -> Result<RemoteChat, String> {
+    let input_hash = crate::ocr::sha256_hex(format!("{system_prompt}\n{user_content}").as_bytes());
+    let cache_key = response_cache_key(settings.provider.as_str(), model, kind, &input_hash);
+    if !force {
+        if let Some(cached) = cache_lookup(db, &cache_key) {
+            if let Some(content) = cached.get("content").and_then(|v| v.as_str()) {
+                record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, true, true, None)?;
+                return Ok(RemoteChat { content: content.to_string(), prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached: true });
+            }
+        }
+    }
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+        "stream": false,
+    });
+    let response = transport.chat(ZVENO_URL, token, &body);
+    match response {
+        Ok((200, text)) => {
+            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+                let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some("invalid JSON response"));
+                "Некорректный ответ Zveno.ai".to_string()
+            })?;
+            let content = parsed.pointer("/choices/0/message/content").and_then(|v| v.as_str())
+                .or_else(|| parsed.pointer("/choices/0/text").and_then(|v| v.as_str()))
+                .map(str::trim).filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some("empty response"));
+                    "Пустой ответ Zveno.ai".to_string()
+                })?.to_string();
+            let prompt_tokens = parsed.pointer("/usage/prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let completion_tokens = parsed.pointer("/usage/completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total_tokens = parsed.pointer("/usage/total_tokens").and_then(|v| v.as_i64()).unwrap_or(prompt_tokens + completion_tokens);
+            let cached_payload = serde_json::json!({"content": content, "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": total_tokens}});
+            cache_store(db, &cache_key, &settings.provider, model, kind, &input_hash, &cached_payload)?;
+            record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, true, None)?;
+            Ok(RemoteChat { content, prompt_tokens, completion_tokens, total_tokens, cached: false })
+        }
+        Ok((code, _)) => {
+            let error = match code {
+                401 | 403 => "Zveno.ai отклонил API-ключ",
+                429 => "Превышен лимит запросов Zveno.ai",
+                400 | 404 => "Zveno.ai отклонил запрос или модель недоступна",
+                0 => "Нет связи с Zveno.ai",
+                _ => "Ошибка Zveno.ai",
+            };
+            let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some(&format!("{error} (HTTP {code})")));
+            Err(format!("{error} (HTTP {code})"))
+        }
+        Err(error) => {
+            let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some(&error));
+            Err(error)
+        }
+    }
+}
+
+fn trim_context(mut context: DraftContext, max_chars: usize) -> DraftContext {
+    let budget = max_chars.clamp(1000, MAX_CONTEXT_CHARS);
+    if context.body.chars().count() > budget / 2 {
+        context.body = truncate_chars(&context.body, budget / 2);
+    }
+    for source in &mut context.sources {
+        if let Some(excerpt) = &source.excerpt {
+            if excerpt.chars().count() > 400 {
+                source.excerpt = Some(truncate_chars(excerpt, 400));
+            }
+        }
+    }
+    while context.sources.len() > 1 {
+        let serialized = serde_json::to_string(&context.sources).unwrap_or_default();
+        let total = context.subject.chars().count() + context.body.chars().count() + serialized.chars().count() + 800;
+        if total <= budget { break; }
+        context.sources.pop();
+    }
+    context
+}
+
+fn context_json(context: &DraftContext, extra: serde_json::Value) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "subject": context.subject,
+        "sender": context.sender,
+        "address": context.address,
+        "organization": context.organization,
+        "organizationInn": context.organization_inn,
+        "manager": context.manager,
+        "body": context.body,
+        "sources": context.sources,
+    });
+    if let (Some(obj), Some(extra_obj)) = (value.as_object_mut(), extra.as_object()) {
+        for (key, item) in extra_obj { obj.insert(key.clone(), item.clone()); }
+    }
+    value
+}
 
 fn setting(db: &Connection, key: &str) -> Option<String> {
     db.query_row("SELECT payload FROM settings WHERE key=?1", [key], |r| r.get(0)).optional().ok().flatten()
@@ -315,63 +595,356 @@ fn load_context(db: &Connection, mail_id: i64) -> Result<DraftContext, String> {
     })
 }
 
-fn generate_draft(
+
+pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if version >= 25 {
+        return Ok(db);
+    }
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        db.execute_batch(include_str!("../migrations/0025_ai_usage.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(25)", []).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=25;").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => { db.execute_batch("COMMIT;").map_err(|e| e.to_string())?; Ok(db) }
+        Err(error) => { let _ = db.execute_batch("ROLLBACK;"); Err(error) }
+    }
+}
+
+fn internal_message_id(db: &Connection, mail_id: Option<i64>) -> Option<String> {
+    let mail_id = mail_id?;
+    db.query_row(
+        "SELECT l.message_id FROM local_mail lm JOIN mail_locations l USING(account,folder,validity,uid) WHERE lm.id=?1",
+        [mail_id], |r| r.get(0),
+    ).optional().ok().flatten()
+}
+
+fn store_analysis_run(
     db: &Connection,
+    mail_id: Option<i64>,
+    provider: &str,
+    model: &str,
+    prompt_version: &str,
+    status: &str,
+    input: &serde_json::Value,
+    result: Option<&serde_json::Value>,
+    error: Option<&str>,
+) -> Option<i64> {
+    let message_id = internal_message_id(db, mail_id)?;
+    db.execute(
+        "INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,input_json,result_json,error) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![message_id, provider, model, prompt_version, status, input.to_string(), result.map(|v| v.to_string()), error],
+    ).ok()?;
+    Some(db.last_insert_rowid())
+}
+
+fn parse_json_content(content: &str) -> Option<serde_json::Value> {
+    let trimmed = content.trim();
+    let without_fence = trimmed.strip_prefix("```json").or_else(|| trimmed.strip_prefix("```")).unwrap_or(trimmed).trim_end_matches("```").trim();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(without_fence) {
+        if value.is_object() { return Some(value); }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end <= start { return None; }
+    serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]).ok().filter(|v| v.is_object())
+}
+
+fn html_from_text(body: &str) -> String {
+    body.split('\n').map(|line| {
+        let escaped = line.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        if escaped.is_empty() { "<p><br></p>".to_string() } else { format!("<p>{escaped}</p>") }
+    }).collect()
+}
+
+fn mock_analyze(context: &DraftContext, style: &str) -> serde_json::Value {
+    let lower = context.body.to_lowercase();
+    let keywords = ["просим", "запрос", "нужно", "необходимо", "заявк", "счет", "счёт", "кп", "оплат", "предложен", "уточнит", "срок", "постав", "цен"];
+    let hits: Vec<&str> = keywords.iter().copied().filter(|keyword| lower.contains(keyword)).collect();
+    let need = !hits.is_empty();
+    let confidence = if need { (0.55 + 0.06 * hits.len() as f64).min(0.9) } else { 0.25 };
+    let first_line = context.body.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let summary = format!(
+        "Письмо от {} по теме «{}». {}",
+        if context.sender.trim().is_empty() { "отправителя" } else { context.sender.trim() },
+        if context.subject.trim().is_empty() { "Без темы" } else { context.subject.trim() },
+        truncate_chars(first_line, 180),
+    );
+    let key_points: Vec<String> = context.sources.iter().filter_map(|s| s.excerpt.clone()).take(3).collect();
+    serde_json::json!({
+        "summary": summary,
+        "needDetected": need,
+        "needConfidence": confidence,
+        "needReason": if need { format!("Найдены признаки запроса: {}", hits.join(", ")) } else { "Явных признаков потребности не найдено".to_string() },
+        "keyPoints": key_points,
+        "suggestedAction": if need { "Подготовить ответ или уточнить детали запроса" } else { "Ознакомиться с письмом" },
+        "styleUsed": truncate_chars(style, 300),
+        "requiresReview": true,
+        "canAutoSend": false,
+    })
+}
+
+fn mock_edit_draft(text: &str, instruction: &str, style: &str) -> (String, Option<String>) {
+    let lower = instruction.to_lowercase();
+    let original = text.trim().to_string();
+    let mut body = original.clone();
+    let mut note = None;
+    if lower.contains("сократ") || lower.contains("короче") {
+        let lines: Vec<&str> = body.lines().filter(|line| !line.trim().is_empty()).take(2).collect();
+        let shortened = lines.join("\n");
+        if !shortened.trim().is_empty() { body = shortened; note = Some("Текст сокращён локальным mock-провайдером".into()); }
+    }
+    if lower.contains("официаль") || lower.contains("формальн") {
+        body = body.replace("Привет", "Здравствуйте").replace("привет", "Здравствуйте");
+        note = Some("Обращение приведено к деловому стилю локальным mock-провайдером".into());
+    }
+    if body == original && note.is_none() {
+        note = Some("Локальный mock не изменяет смысл без явной инструкции; проверьте текст вручную".into());
+    }
+    if !style.trim().is_empty() {
+        note = Some(format!("{} · стиль: {}", note.unwrap_or_default(), truncate_chars(style.trim(), 120)).trim_matches(|c: char| c == ' ' || c == '·').to_string());
+    }
+    (body, note)
+}
+
+const DRAFT_SYSTEM_PROMPT: &str = "Ты помощник для деловой переписки на русском языке. Используй только переданные локальные данные письма, переписки, CRM и документов. Никогда не выдумывай цены, наличие, сроки, условия, характеристики или статус оплаты. Если данных нет, так и напиши. Верни строго JSON объекта {\"subject\": \"...\", \"body\": \"...\"} без пояснений вне JSON. Никогда не отправляй письмо самостоятельно.";
+const ANALYZE_SYSTEM_PROMPT: &str = "Ты аналитик деловой переписки. По переданному JSON письма и источников сделай краткое содержание, определи потребность клиента и предложи следующий шаг. Не выдумывай цены, наличие, сроки, условия, характеристики и статус оплаты; опирайся только на источники. Верни строго JSON {\"summary\":\"...\",\"needDetected\":true|false,\"needConfidence\":0..1,\"needReason\":\"...\",\"keyPoints\":[\"...\"],\"suggestedAction\":\"...\"}.";
+const EDIT_SYSTEM_PROMPT: &str = "Ты редактор деловых писем на русском языке. Отредактируй переданный текст по инструкции и стилю пользователя. Не добавляй новые факты, цены, наличие, сроки, условия или статус оплаты. Верни строго JSON {\"body\":\"...\"}.";
+
+fn record_remote_error_run(db: &Connection, mail_id: Option<i64>, provider: &str, model: &str, prompt_version: &str, input: &serde_json::Value, error: &str) {
+    let _ = store_analysis_run(db, mail_id, provider, model, prompt_version, "failed", input, None, Some(error));
+}
+
+pub(super) fn generate_draft_with_transport(
+    db: &Connection,
+    transport: &dyn AiTransport,
+    token_override: Option<&str>,
     mail_id: i64,
     mode: &str,
     style: &str,
+    force: bool,
 ) -> Result<serde_json::Value, String> {
-    ensure_enabled(db)?;
+    let settings = load_ai_settings(db);
+    if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
     if !matches!(mode, "reply" | "clarification" | "forward") {
         return Err("Некорректный режим AI-черновика".into());
     }
-    let provider = provider_for(db)?;
-    let context = load_context(db, mail_id)?;
-    let result = provider.draft(&context, mode, style)?;
-    let input = serde_json::json!({
-        "mailId": mail_id,
-        "subject": context.subject,
-        "sender": context.sender,
-        "mode": mode,
-        "style": truncate_chars(style, 500),
-        "sources": context.sources,
-    });
-    let output = serde_json::json!({
-        "subject": result.subject,
-        "body": result.body,
-        "html": result.html,
-        "provider": provider.name(),
-        "model": provider.model(),
-        "sources": context.sources,
-        "requiresReview": true,
-        "canAutoSend": false,
-    });
-    let internal_message_id: Option<String> = db
-        .query_row(
-            "SELECT l.message_id FROM local_mail lm JOIN mail_locations l USING(account,folder,validity,uid) WHERE lm.id=?1",
-            [mail_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let mut value = output;
-    if let Some(internal_id) = internal_message_id {
-        db.execute(
-            "INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,input_json,result_json) VALUES(?1,?2,?3,?4,'completed',?5,?6)",
-            params![
-                internal_id,
-                provider.name(),
-                provider.model(),
-                DRAFT_PROMPT_VERSION,
-                input.to_string(),
-                value.to_string()
-            ],
-        ).map_err(|e| e.to_string())?;
-        value["runId"] = serde_json::json!(db.last_insert_rowid());
-    } else {
-        value["runId"] = serde_json::Value::Null;
+    let context = trim_context(load_context(db, mail_id)?, settings.max_context_chars);
+    let style = if style.trim().is_empty() { settings.style.clone() } else { truncate_chars(style.trim(), 500) };
+    if settings.provider != ZVENO_PROVIDER {
+        let provider = MockProvider;
+        let result = provider.draft(&context, mode, &style)?;
+        let input = serde_json::json!({"mailId": mail_id, "subject": context.subject, "sender": context.sender, "mode": mode, "style": style, "sources": context.sources});
+        let output = serde_json::json!({
+            "subject": result.subject, "body": result.body, "html": result.html,
+            "provider": provider.name(), "model": provider.model(), "sources": context.sources,
+            "requiresReview": true, "canAutoSend": false, "cached": false, "paidModelUsed": false,
+        });
+        let _ = record_ai_usage(db, "draft", provider.name(), provider.model(), 0, 0, 0, false, true, None);
+        let mut value = output;
+        value["runId"] = serde_json::json!(store_analysis_run(db, Some(mail_id), provider.name(), provider.model(), DRAFT_PROMPT_VERSION, "completed", &input, Some(&value), None));
+        return Ok(value);
     }
-    Ok(value)
+    let token = require_remote_ready(db, &settings, token_override)?;
+    let (model, paid_used) = select_model(&settings, true);
+    let input = context_json(&context, serde_json::json!({"mode": mode, "style": style, "task": "draft_reply"}));
+    let user = input.to_string();
+    let chat = match zveno_chat(db, transport, &settings, &token, "draft", &model, DRAFT_SYSTEM_PROMPT, &user, settings.max_response_tokens, force) {
+        Ok(chat) => chat,
+        Err(error) => {
+            record_remote_error_run(db, Some(mail_id), ZVENO_PROVIDER, &model, DRAFT_PROMPT_VERSION, &input, &error);
+            return Err(error);
+        }
+    };
+    let parsed = parse_json_content(&chat.content);
+    let subject = parsed.as_ref().and_then(|v| v.get("subject")).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).unwrap_or_else(|| context.subject.clone());
+    let body = parsed.as_ref().and_then(|v| v.get("body")).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).unwrap_or_else(|| chat.content.trim().to_string());
+    if body.is_empty() { return Err("Пустой AI-черновик".into()); }
+    let mut output = serde_json::json!({
+        "subject": subject, "body": body, "html": html_from_text(&body),
+        "provider": ZVENO_PROVIDER, "model": model, "sources": context.sources,
+        "requiresReview": true, "canAutoSend": false, "cached": chat.cached, "paidModelUsed": paid_used,
+        "usage": {"promptTokens": chat.prompt_tokens, "completionTokens": chat.completion_tokens, "totalTokens": chat.total_tokens},
+    });
+    let run_id = store_analysis_run(db, Some(mail_id), ZVENO_PROVIDER, &model, DRAFT_PROMPT_VERSION, "completed", &input, Some(&output), None);
+    output["runId"] = serde_json::json!(run_id);
+    Ok(output)
+}
+
+fn generate_draft(db: &Connection, mail_id: i64, mode: &str, style: &str) -> Result<serde_json::Value, String> {
+    generate_draft_with_transport(db, &CurlTransport, None, mail_id, mode, style, false)
+}
+
+pub(super) fn analyze_mail_with_transport(
+    db: &Connection,
+    transport: &dyn AiTransport,
+    token_override: Option<&str>,
+    mail_id: i64,
+    style: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let settings = load_ai_settings(db);
+    if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
+    let context = trim_context(load_context(db, mail_id)?, settings.max_context_chars);
+    let style = if style.trim().is_empty() { settings.style.clone() } else { truncate_chars(style.trim(), 500) };
+    if settings.provider != ZVENO_PROVIDER {
+        let mut result = mock_analyze(&context, &style);
+        let input = serde_json::json!({"mailId": mail_id, "mode": "mock", "subject": context.subject, "sources": context.sources});
+        result["provider"] = serde_json::json!(PROVIDER);
+        result["model"] = serde_json::json!(MODEL);
+        result["sources"] = serde_json::json!(context.sources);
+        result["cached"] = serde_json::json!(false);
+        result["paidModelUsed"] = serde_json::json!(false);
+        result["usage"] = serde_json::json!({"promptTokens":0,"completionTokens":0,"totalTokens":0});
+        let _ = record_ai_usage(db, "analyze", PROVIDER, MODEL, 0, 0, 0, false, true, None);
+        result["runId"] = serde_json::json!(store_analysis_run(db, Some(mail_id), PROVIDER, MODEL, ANALYZE_PROMPT_VERSION, "completed", &input, Some(&result), None));
+        return Ok(result);
+    }
+    let token = require_remote_ready(db, &settings, token_override)?;
+    let (model, paid_used) = select_model(&settings, true);
+    let input = context_json(&context, serde_json::json!({"style": style, "task": "analyze_mail"}));
+    let user = input.to_string();
+    let chat = match zveno_chat(db, transport, &settings, &token, "analyze", &model, ANALYZE_SYSTEM_PROMPT, &user, settings.max_response_tokens, force) {
+        Ok(chat) => chat,
+        Err(error) => { record_remote_error_run(db, Some(mail_id), ZVENO_PROVIDER, &model, ANALYZE_PROMPT_VERSION, &input, &error); return Err(error); }
+    };
+    let parsed = parse_json_content(&chat.content).unwrap_or_else(|| serde_json::json!({"summary": truncate_chars(&chat.content, 2000), "needDetected": false, "needConfidence": 0.0, "needReason": "Ответ модели не в ожидаемом JSON-формате", "keyPoints": [], "suggestedAction": "Проверить ответ вручную"}));
+    let summary = parsed.get("summary").and_then(|v| v.as_str()).map(truncate_chars_str).unwrap_or_default();
+    let need_detected = parsed.get("needDetected").and_then(|v| v.as_bool()).unwrap_or(false);
+    let need_confidence = parsed.get("needConfidence").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0);
+    let need_reason = parsed.get("needReason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let key_points: Vec<String> = parsed.get("keyPoints").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).take(8).map(truncate_chars_str).collect()).unwrap_or_default();
+    let suggested_action = parsed.get("suggestedAction").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut output = serde_json::json!({
+        "summary": summary, "needDetected": need_detected, "needConfidence": need_confidence, "needReason": need_reason,
+        "keyPoints": key_points, "suggestedAction": suggested_action, "styleUsed": style, "sources": context.sources,
+        "provider": ZVENO_PROVIDER, "model": model, "promptVersion": ANALYZE_PROMPT_VERSION,
+        "requiresReview": true, "canAutoSend": false, "cached": chat.cached, "paidModelUsed": paid_used,
+        "usage": {"promptTokens": chat.prompt_tokens, "completionTokens": chat.completion_tokens, "totalTokens": chat.total_tokens},
+    });
+    let run_id = store_analysis_run(db, Some(mail_id), ZVENO_PROVIDER, &model, ANALYZE_PROMPT_VERSION, "completed", &input, Some(&output), None);
+    output["runId"] = serde_json::json!(run_id);
+    Ok(output)
+}
+
+fn truncate_chars_str(value: &str) -> String { truncate_chars(value.trim(), 2000) }
+
+pub(super) fn edit_draft_with_transport(
+    db: &Connection,
+    transport: &dyn AiTransport,
+    token_override: Option<&str>,
+    mail_id: Option<i64>,
+    text: &str,
+    instruction: &str,
+    style: &str,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    let settings = load_ai_settings(db);
+    if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
+    let source_text = text.trim();
+    if source_text.is_empty() { return Err("Нет текста для редактирования".into()); }
+    if source_text.chars().count() > 20_000 { return Err("Текст черновика превышает лимит AI-редактирования".into()); }
+    let instruction = truncate_chars(instruction.trim(), 1000);
+    if instruction.is_empty() { return Err("Опишите, как отредактировать текст".into()); }
+    let style = if style.trim().is_empty() { settings.style.clone() } else { truncate_chars(style.trim(), 500) };
+    if settings.provider != ZVENO_PROVIDER {
+        let (body, note) = mock_edit_draft(source_text, &instruction, &style);
+        let result = serde_json::json!({
+            "body": body, "html": html_from_text(&body), "note": note,
+            "provider": PROVIDER, "model": MODEL, "cached": false, "paidModelUsed": false,
+            "requiresReview": true, "canAutoSend": false, "usage": {"promptTokens":0,"completionTokens":0,"totalTokens":0},
+        });
+        let _ = record_ai_usage(db, "edit", PROVIDER, MODEL, 0, 0, 0, false, true, None);
+        return Ok(result);
+    }
+    let token = require_remote_ready(db, &settings, token_override)?;
+    let (model, paid_used) = select_model(&settings, true);
+    let input = serde_json::json!({"text": source_text, "instruction": instruction, "style": style, "task": "edit_draft"});
+    let user = input.to_string();
+    let chat = match zveno_chat(db, transport, &settings, &token, "edit", &model, EDIT_SYSTEM_PROMPT, &user, settings.max_response_tokens, force) {
+        Ok(chat) => chat,
+        Err(error) => { record_remote_error_run(db, mail_id, ZVENO_PROVIDER, &model, EDIT_PROMPT_VERSION, &input, &error); return Err(error); }
+    };
+    let parsed = parse_json_content(&chat.content);
+    let body = parsed.as_ref().and_then(|v| v.get("body")).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).unwrap_or_else(|| chat.content.trim().to_string());
+    if body.is_empty() { return Err("Пустой отредактированный текст".into()); }
+    let mut output = serde_json::json!({
+        "body": body, "html": html_from_text(&body), "note": null,
+        "provider": ZVENO_PROVIDER, "model": model, "cached": chat.cached, "paidModelUsed": paid_used,
+        "requiresReview": true, "canAutoSend": false,
+        "usage": {"promptTokens": chat.prompt_tokens, "completionTokens": chat.completion_tokens, "totalTokens": chat.total_tokens},
+    });
+    let run_id = store_analysis_run(db, mail_id, ZVENO_PROVIDER, &model, EDIT_PROMPT_VERSION, "completed", &input, Some(&output), None);
+    output["runId"] = serde_json::json!(run_id);
+    Ok(output)
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_analyze_mail(mail_id: i64, style: Option<String>, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    analyze_mail_with_transport(&db, &CurlTransport, None, mail_id, style.as_deref().unwrap_or(""), force.unwrap_or(false))
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_edit_draft(mail_id: Option<i64>, text: String, instruction: String, style: Option<String>, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    edit_draft_with_transport(&db, &CurlTransport, None, mail_id, &text, &instruction, style.as_deref().unwrap_or(""), force.unwrap_or(false))
+}
+
+#[tauri::command(async)]
+pub(super) fn zveno_key_status(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    use secrets::SecretStore;
+    let _db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let configured = secrets::read_zveno_token(&secrets::KeychainStore)?.is_some();
+    Ok(serde_json::json!({"configured": configured}))
+}
+
+#[tauri::command(async)]
+pub(super) fn save_zveno_key(token: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    use secrets::SecretStore;
+    let token = secrets::validate_zveno_token(&token)?;
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let store = secrets::KeychainStore;
+    store.set(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT, &token)?;
+    if store.get(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT)?.as_deref() != Some(token.as_str()) {
+        return Err("Не удалось проверить сохранение ключа Zveno.ai".into());
+    }
+    db.execute("DELETE FROM settings WHERE key=?1", [secrets::ZVENO_SETTING_KEY]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub(super) fn clear_zveno_key(app_handle: tauri::AppHandle) -> Result<(), String> {
+    use secrets::SecretStore;
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let store = secrets::KeychainStore;
+    store.delete(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT)?;
+    db.execute("DELETE FROM settings WHERE key=?1", [secrets::ZVENO_SETTING_KEY]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub(super) fn ai_usage_summary(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let (requests, prompt_tokens, completion_tokens, total_tokens, cached_requests, failed_requests): (i64, i64, i64, i64, i64, i64) = db.query_row(
+        "SELECT count(*),coalesce(sum(prompt_tokens),0),coalesce(sum(completion_tokens),0),coalesce(sum(total_tokens),0),coalesce(sum(cached),0),coalesce(sum(CASE WHEN success=0 THEN 1 ELSE 0 END),0) FROM ai_usage",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    ).map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare("SELECT request_kind,provider,model,prompt_tokens,completion_tokens,total_tokens,cached,success,coalesce(error,''),created_at FROM ai_usage ORDER BY id DESC LIMIT 20").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok(serde_json::json!({
+        "kind": r.get::<_,String>(0)?, "provider": r.get::<_,String>(1)?, "model": r.get::<_,String>(2)?,
+        "promptTokens": r.get::<_,i64>(3)?, "completionTokens": r.get::<_,i64>(4)?, "totalTokens": r.get::<_,i64>(5)?,
+        "cached": r.get::<_,i64>(6)? != 0, "success": r.get::<_,i64>(7)? != 0, "error": r.get::<_,String>(8)?, "createdAt": r.get::<_,i64>(9)?,
+    }))).map_err(|e| e.to_string())?;
+    let recent = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "requests": requests, "promptTokens": prompt_tokens, "completionTokens": completion_tokens,
+        "totalTokens": total_tokens, "cachedRequests": cached_requests, "failedRequests": failed_requests,
+        "recent": recent,
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -566,12 +1139,26 @@ fn ai_search(
 
 #[tauri::command(async)]
 pub(super) fn ai_status(app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    use secrets::SecretStore;
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let settings = load_ai_settings(&db);
+    let (model, paid_model) = select_model(&settings, true);
+    let key_configured = secrets::read_zveno_token(&secrets::KeychainStore)?.is_some();
     Ok(serde_json::json!({
-        "enabled": enabled(&db),
-        "provider": setting(&db, "ai-provider").unwrap_or_else(|| PROVIDER.into()),
-        "model": MODEL,
-        "localOnly": true,
+        "enabled": settings.enabled,
+        "provider": settings.provider,
+        "model": model,
+        "paidModelUsed": paid_model,
+        "freeModel": settings.model_free,
+        "analyticModel": settings.model_analytic,
+        "mode": settings.mode,
+        "dataConsent": settings.data_consent,
+        "paidAllowed": settings.paid_allowed,
+        "keyConfigured": key_configured,
+        "maxContextChars": settings.max_context_chars,
+        "maxResponseTokens": settings.max_response_tokens,
+        "style": settings.style,
+        "localOnly": settings.provider != ZVENO_PROVIDER,
         "canAutoSend": false,
     }))
 }
@@ -581,10 +1168,11 @@ pub(super) fn ai_draft_reply(
     mail_id: i64,
     mode: Option<String>,
     style: Option<String>,
+    force: Option<bool>,
     app_handle: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    generate_draft(&db, mail_id, mode.as_deref().unwrap_or("reply"), style.as_deref().unwrap_or(""))
+    generate_draft_with_transport(&db, &CurlTransport, None, mail_id, mode.as_deref().unwrap_or("reply"), style.as_deref().unwrap_or(""), force.unwrap_or(false))
 }
 
 #[tauri::command(async)]
@@ -684,5 +1272,175 @@ mod tests {
         // SQL/control characters are handled as search text, not executed.
         let safe = ai_search(&db, &accounts, "9001' OR 1=1 --", 10).unwrap();
         assert!(safe.items.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod zveno_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockTransport {
+        responses: Mutex<Vec<Result<(u16, String), String>>>,
+        requests: Mutex<Vec<(String, String, serde_json::Value)>>,
+    }
+    impl MockTransport {
+        fn ok_chat(content: &str) -> Self {
+            Self::new(vec![Ok((200, serde_json::json!({
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+            }).to_string()))])
+        }
+        fn new(responses: Vec<Result<(u16, String), String>>) -> Self {
+            Self { responses: Mutex::new(responses), requests: Mutex::new(Vec::new()) }
+        }
+        fn calls(&self) -> usize { self.requests.lock().unwrap().len() }
+    }
+    impl AiTransport for MockTransport {
+        fn chat(&self, url: &str, token: &str, body: &serde_json::Value) -> Result<(u16, String), String> {
+            self.requests.lock().unwrap().push((url.to_string(), token.to_string(), body.clone()));
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() { return Err("mock transport exhausted".into()); }
+            responses.remove(0)
+        }
+    }
+
+    fn memory() -> Connection {
+        super::super::open_cache(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    fn seed_mail(db: &Connection, uid: u32, text: &str) -> i64 {
+        let account = r#"["imap.example.test",993,"alex"]"#;
+        let payload = serde_json::json!({
+            "account": account, "folder": "INBOX", "validity": 1, "uid": uid, "key": format!("1:{uid}"),
+            "sender": "Клиент", "address": "client@example.test", "subject": "Тестовое письмо", "date": "",
+            "message_id": format!("<{uid}@example.test>"), "unread": false, "starred": false, "preview": ""
+        }).to_string();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',1,?2,?3,unixepoch())", params![account, uid, payload]).unwrap();
+        let id: i64 = db.query_row("SELECT id FROM local_mail WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=?2", params![account, uid], |r| r.get(0)).unwrap();
+        db.execute("INSERT OR REPLACE INTO bodies(account,folder,validity,uid,payload) VALUES(?1,'INBOX',1,?2,?3)", params![account, uid, serde_json::json!({"text": text, "html": null}).to_string()]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)", params![format!("m{uid}"), account, vec![uid as u8]]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,?2,?3)", params![account, uid, format!("m{uid}")]).unwrap();
+        id
+    }
+
+    fn enable_zveno(db: &Connection) {
+        set_setting(db, "ai-enabled", "true").unwrap();
+        set_setting(db, "ai-provider", "zveno").unwrap();
+        set_setting(db, "ai-data-consent", "true").unwrap();
+    }
+
+    #[test]
+    fn zveno_defaults_free_model_and_paid_requires_explicit_permission() {
+        let db = memory();
+        let settings = load_ai_settings(&db);
+        assert_eq!(settings.provider, "mock");
+        assert_eq!(settings.model_free, "nvidia/nemotron-3-ultra-550b-a55b:free");
+        assert_eq!(settings.model_analytic, "deepseek/deepseek-v4.1-flash-1214");
+        assert!(!settings.paid_allowed && !settings.data_consent);
+        assert_eq!(settings.mode, "economy");
+
+        let mail = seed_mail(&db, 1, "Просим подготовить предложение.");
+        enable_zveno(&db);
+        let transport = MockTransport::ok_chat(r#"{"subject":"Re: Тестовое письмо","body":"Здравствуйте! Спасибо за сообщение."}"#);
+        // Analytic mode without explicit paid permission must still use the free model.
+        set_setting(&db, "ai-mode", "analytic").unwrap();
+        let draft = generate_draft_with_transport(&db, &transport, Some("test-token"), mail, "reply", "", false).unwrap();
+        assert_eq!(draft["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
+        assert_eq!(draft["paidModelUsed"], false);
+        assert_eq!(draft["canAutoSend"], false);
+        assert_eq!(draft["requiresReview"], true);
+        let (url, token, body) = transport.requests.lock().unwrap()[0].clone();
+        assert_eq!(url, "https://api.zveno.ai/v1/chat/completions");
+        assert_eq!(token, "test-token");
+        assert_eq!(body["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
+        assert_eq!(body["max_tokens"], 700);
+
+        // Explicit permission switches analytic mode to the second model only.
+        set_setting(&db, "ai-paid-allowed", "true").unwrap();
+        let transport2 = MockTransport::ok_chat(r#"{"subject":"Re: Тестовое письмо","body":"Аналитический черновик."}"#);
+        let paid_draft = generate_draft_with_transport(&db, &transport2, Some("test-token"), mail, "reply", "", true).unwrap();
+        assert_eq!(paid_draft["model"], "deepseek/deepseek-v4.1-flash-1214");
+        assert_eq!(paid_draft["paidModelUsed"], true);
+        // Custom model identifiers from settings are honored and validated.
+        set_setting(&db, "ai-model-free", "catalog/custom-free:v2").unwrap();
+        set_setting(&db, "ai-mode", "economy").unwrap();
+        let transport3 = MockTransport::ok_chat(r#"{"subject":"S","body":"B."}"#);
+        let custom = generate_draft_with_transport(&db, &transport3, Some("test-token"), mail, "reply", "", true).unwrap();
+        assert_eq!(custom["model"], "catalog/custom-free:v2");
+        // No auto-send records are created.
+        assert_eq!(db.query_row("SELECT count(*) FROM outgoing_operations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM outgoing_drafts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn zveno_requires_data_consent_and_records_errors_without_retries() {
+        let db = memory();
+        let mail = seed_mail(&db, 1, "Текст письма");
+        enable_zveno(&db);
+        set_setting(&db, "ai-data-consent", "false").unwrap();
+        let transport = MockTransport::ok_chat("{}");
+        let err = generate_draft_with_transport(&db, &transport, Some("test-token"), mail, "reply", "", false).unwrap_err();
+        assert!(err.contains("разрешена"), "{err}");
+        assert_eq!(transport.calls(), 0);
+        set_setting(&db, "ai-data-consent", "true").unwrap();
+        set_setting(&db, "ai-mode", "analytic").unwrap();
+        set_setting(&db, "ai-paid-allowed", "false").unwrap();
+        let limited = MockTransport::new(vec![Ok((429, "{}".into()))]);
+        let err = generate_draft_with_transport(&db, &limited, Some("test-token"), mail, "reply", "", false).unwrap_err();
+        assert!(err.contains("429") || err.contains("лимит"), "{err}");
+        assert_eq!(limited.calls(), 1, "no hidden retries on rate limit");
+        let failed: (i64, i64) = db.query_row("SELECT count(*),coalesce(sum(success),0) FROM ai_usage WHERE provider='zveno'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(failed, (1, 0));
+        let runs: i64 = db.query_row("SELECT count(*) FROM analysis_runs WHERE provider='zveno' AND status='failed'", [], |r| r.get(0)).unwrap();
+        assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn zveno_cache_usage_context_limits_analysis_and_editing() {
+        let db = memory();
+        let mail = seed_mail(&db, 1, &format!("Начало {} конец-архива-маркер", "текст ".repeat(5000)));
+        enable_zveno(&db);
+        set_setting(&db, "ai-max-context-chars", "1000").unwrap();
+        set_setting(&db, "ai-max-response-tokens", "120").unwrap();
+        let transport = MockTransport::ok_chat(r#"{"subject":"Re: Тестовое письмо","body":"Черновик ответа"}"#);
+        let first = generate_draft_with_transport(&db, &transport, Some("test-token"), mail, "reply", "", false).unwrap();
+        assert_eq!(first["cached"], false);
+        let second = generate_draft_with_transport(&db, &transport, Some("test-token"), mail, "reply", "", false).unwrap();
+        assert_eq!(second["cached"], true);
+        assert_eq!(transport.calls(), 1, "second identical request comes from cache");
+        let (_, _, body) = transport.requests.lock().unwrap()[0].clone();
+        assert_eq!(body["max_tokens"], 120);
+        let user_message = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user_message.chars().count() < 2500, "context must be bounded: {}", user_message.chars().count());
+        assert!(!user_message.contains("конец-архива-маркер"), "full long mail must not be sent");
+        let usage = ai_usage_summary_rows(&db);
+        assert_eq!(usage.0, 2);
+        assert_eq!(usage.1, 1, "one cached request recorded");
+        assert_eq!(usage.2, 20, "tokens recorded from usage payload");
+
+        // Structured analysis with mock transport.
+        let analysis_transport = MockTransport::ok_chat(r#"{"summary":"Краткое содержание","needDetected":true,"needConfidence":0.8,"needReason":"Запрос","keyPoints":["пункт"],"suggestedAction":"Ответить"}"#);
+        let analysis = analyze_mail_with_transport(&db, &analysis_transport, Some("test-token"), mail, "деловой", true).unwrap();
+        assert_eq!(analysis["summary"], "Краткое содержание");
+        assert_eq!(analysis["needDetected"], true);
+        assert_eq!(analysis["needConfidence"], 0.8);
+        assert_eq!(analysis["canAutoSend"], false);
+
+        // Draft editing with remote JSON and local mock shortening.
+        let edit_transport = MockTransport::ok_chat(r#"{"body":"Короткий результат"}"#);
+        let edited = edit_draft_with_transport(&db, &edit_transport, Some("test-token"), Some(mail), "Длинный исходный текст", "сделай короче", "кратко", true).unwrap();
+        assert_eq!(edited["body"], "Короткий результат");
+        assert_eq!(edited["canAutoSend"], false);
+        set_setting(&db, "ai-provider", "mock").unwrap();
+        let mock_edit = edit_draft_with_transport(&db, &edit_transport, None, None, "Первая строка\nВторая строка\nТретья строка", "сократи", "", false).unwrap();
+        assert!(!mock_edit["body"].as_str().unwrap().contains("Третья строка"));
+    }
+
+    fn ai_usage_summary_rows(db: &Connection) -> (i64, i64, i64) {
+        db.query_row(
+            "SELECT count(*),coalesce(sum(cached),0),coalesce(sum(total_tokens),0) FROM ai_usage",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap()
     }
 }

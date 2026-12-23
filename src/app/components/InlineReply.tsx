@@ -33,6 +33,7 @@ interface InlineReplyProps {
   aiEnabled?: boolean;
   aiBusy?: boolean;
   onAiDraft?: () => void;
+  onAiEdit?: (instruction: string) => void;
   onAddFiles: (files: FileList | File[]) => void;
   onRemoveAttachment: (index: number) => void;
 }
@@ -64,11 +65,14 @@ export default function InlineReply({
   aiEnabled = false,
   aiBusy = false,
   onAiDraft,
+  onAiEdit,
   onAddFiles,
   onRemoveAttachment,
 }: InlineReplyProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [formatOpen, setFormatOpen] = useState(false);
+  const [aiEditOpen, setAiEditOpen] = useState(false);
+  const [aiInstruction, setAiInstruction] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const dragCounter = useRef(0);
@@ -76,6 +80,8 @@ export default function InlineReply({
   useEffect(() => {
     setDetailsOpen(false);
     setFormatOpen(false);
+    setAiEditOpen(false);
+    setAiInstruction("");
     setDragOver(false);
     dragCounter.current = 0;
   }, [draft.id]);
@@ -221,14 +227,19 @@ export default function InlineReply({
         ))}
       </div>}
 
+      {aiEnabled && onAiEdit && aiEditOpen && <div className="flex flex-wrap items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--input)] p-1.5 text-xs">
+        <input aria-label="Инструкция для AI-редактирования" className="min-w-40 flex-1 bg-transparent text-[var(--text)] outline-none" placeholder="Как отредактировать текст (например, сократить)" value={aiInstruction} disabled={busy || aiBusy} onChange={event => setAiInstruction(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && aiInstruction.trim() && !busy && !aiBusy) { onAiEdit(aiInstruction); setAiEditOpen(false); setAiInstruction(""); } }} />
+        <button type="button" disabled={busy || aiBusy || !aiInstruction.trim()} onClick={() => { onAiEdit(aiInstruction); setAiEditOpen(false); setAiInstruction(""); }} className="rounded border border-[var(--border)] px-2 py-1 disabled:opacity-40">{aiBusy ? "…" : "Применить"}</button>
+      </div>}
       <div className="flex flex-wrap items-center gap-1.5">
         <input ref={fileRef} type="file" multiple hidden onChange={e => { if (e.target.files?.length) onAddFiles(e.target.files); e.target.value = ""; }} />
         <button type="button" disabled={busy} onClick={() => fileRef.current?.click()} className={actionClass} title="Прикрепить файл" aria-label="Прикрепить файл">
           <Paperclip size={17} />
         </button>
-        {aiEnabled && onAiDraft && <button type="button" disabled={busy || aiBusy} onClick={onAiDraft} className={actionClass} title="AI-черновик (локальный mock, требует проверки)" aria-label="AI-черновик">
+        {aiEnabled && onAiDraft && <button type="button" disabled={busy || aiBusy} onClick={onAiDraft} className={actionClass} title="AI-черновик (требует проверки)" aria-label="AI-черновик">
           <Sparkles size={17} className={aiBusy ? "animate-pulse" : ""} />
         </button>}
+        {aiEnabled && onAiEdit && <button type="button" disabled={busy || aiBusy} aria-expanded={aiEditOpen} onClick={() => setAiEditOpen(value => !value)} className={actionClass + " px-1.5 text-[10px]"} title="AI-редактировать текст" aria-label="AI-редактировать текст">AI-ред.</button>}
         <TemplatePicker
           templates={templates}
           disabled={busy}

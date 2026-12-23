@@ -139,12 +139,31 @@ export default function SettingsModal({
  const [autoSaving,setAutoSaving]=useState(false);
  const [aiEnabled,setAiEnabled]=useState<boolean>(false);
  const [aiSaving,setAiSaving]=useState(false);
+ const [zvenoKeyConfigured,setZvenoKeyConfigured]=useState<boolean|null>(null);
+ const [zvenoToken,setZvenoToken]=useState("");
+ const [zvenoClearing,setZvenoClearing]=useState(false);
+ const [aiProvider,setAiProvider]=useState("mock");
+ const [aiDataConsent,setAiDataConsent]=useState(false);
+ const [aiPaidAllowed,setAiPaidAllowed]=useState(false);
+ const [aiMode,setAiMode]=useState("economy");
+ const [aiModelFree,setAiModelFree]=useState("nvidia/nemotron-3-ultra-550b-a55b:free");
+ const [aiModelAnalytic,setAiModelAnalytic]=useState("deepseek/deepseek-v4.1-flash-1214");
+ const [aiMaxContext,setAiMaxContext]=useState("12000");
+ const [aiMaxResponse,setAiMaxResponse]=useState("700");
+ const [aiStyle,setAiStyle]=useState("");
+ const [aiUsageText,setAiUsageText]=useState("");
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
  useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
  const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
- useEffect(()=>{if(!open)return;setToken("");setCrmNotice("");void refreshKeyStatus();},[open]);
+ const refreshZvenoStatus=async()=>{try{const status=await invoke<{configured:boolean}>("zveno_key_status");setZvenoKeyConfigured(status.configured);}catch{setZvenoKeyConfigured(null);}};
+ const refreshAiUsage=async()=>{try{const u=await invoke<{requests:number;totalTokens:number;cachedRequests:number;failedRequests:number}>("ai_usage_summary");setAiUsageText(`Запросов: ${u.requests} · токенов: ${u.totalTokens} · из кеша: ${u.cachedRequests} · ошибок: ${u.failedRequests}`);}catch{setAiUsageText("");}};
+ useEffect(()=>{if(!open)return;setToken("");setZvenoToken("");setCrmNotice("");void refreshKeyStatus();void refreshZvenoStatus();void refreshAiUsage();
+  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-style",setAiStyle]];
+  for(const [key,setter] of loads)void invoke<string|null>("load_setting",{key}).then(v=>{if(v!==null&&v!==undefined)setter(v);}).catch(()=>{});
+  for(const [key,setter] of [["ai-data-consent",setAiDataConsent],["ai-paid-allowed",setAiPaidAllowed]] as const)void invoke<string|null>("load_setting",{key}).then(v=>setter(v==="true")).catch(()=>{});
+ },[open]);
  useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});void invoke<string|null>("load_setting",{key:"ai-enabled"}).then(v=>{if(active)setAiEnabled(v==="true");}).catch(()=>{if(active)setAiEnabled(false);});return()=>{active=false;};},[open]);
  const [viewError,setViewError]=useState("");
  const [viewSaving,setViewSaving]=useState(false);
@@ -428,10 +447,52 @@ export default function SettingsModal({
        <input type="checkbox" className="mt-0.5" checked={autoEnrich===true} disabled={autoSaving||!keyConfigured} onChange={async e=>{const next=e.target.checked;setAutoSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"crm-dadata-auto-enabled",payload:String(next)});setAutoEnrich(next);setCrmNotice(next?"Автоматическое обогащение включено":"Автоматическое обогащение выключено");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAutoSaving(false);}}}/>
        <span>Автоматически уточнять реквизиты организаций по ИНН<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только ИНН и КПП. Ручные поля, фактические адреса и связи сохраняются; письма и документы не отправляются. Работает в фоне с ограничением частоты запросов.</small></span>
       </label>}
-      <label className="mt-4 flex items-start gap-2 border-t border-[var(--border)] pt-4 text-sm">
-       <input type="checkbox" className="mt-0.5" checked={aiEnabled} disabled={aiSaving} onChange={async e=>{const next=e.target.checked;setAiSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"ai-enabled",payload:String(next)});setAiEnabled(next);setCrmNotice(next?"AI-функции включены (локальный mock)":"AI-функции отключены");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAiSaving(false);}}}/>
-       <span>AI-черновики и умный поиск<small className="mt-1 block text-xs text-[var(--muted)]">Явное согласие. Сейчас используется только локальный mock-провайдер без сети: черновик никогда не отправляется автоматически, поиск показывает источники и отделяет факты от предположений. Реальные AI API не подключены.</small></span>
-      </label>
+      <div className="mt-4 space-y-3 border-t border-[var(--border)] pt-4 text-xs">
+       <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-0.5" checked={aiEnabled} disabled={aiSaving} onChange={async e=>{const next=e.target.checked;setAiSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"ai-enabled",payload:String(next)});setAiEnabled(next);setCrmNotice(next?"AI-функции включены":"AI-функции отключены");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAiSaving(false);}}}/>
+        <span>Включить AI-функции<small className="mt-1 block text-[var(--muted)]">Явное включение. Черновики никогда не отправляются автоматически.</small></span>
+       </label>
+       <p className="text-[11px] text-[var(--muted)]">Провайдер и модели по умолчанию: Zveno.ai (OpenAI-совместимый API), бесплатная модель используется всегда; аналитическая — только при явном разрешении и режиме «Аналитический». Идентификаторы моделей можно изменить.</p>
+       <label className="block">Провайдер
+        <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiProvider} onChange={e=>setAiProvider(e.target.value)}>
+         <option value="mock">Локальный mock (без сети)</option>
+         <option value="zveno">Zveno.ai</option>
+        </select>
+       </label>
+       <div className="rounded border border-[var(--border)] p-2">
+        <p className="mb-1">API-ключ Zveno.ai</p>
+        <p className="mb-2 text-[var(--muted)]" role="status">{zvenoKeyConfigured===null?"Состояние ключа недоступно":zvenoKeyConfigured?"Ключ сохранён в системном хранилище":"Ключ не задан"}</p>
+        <input type="password" autoComplete="off" placeholder="Введите ключ Zveno.ai" className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={zvenoToken} onChange={e=>setZvenoToken(e.target.value)} disabled={aiSaving||zvenoClearing}/>
+        <div className="mt-2 flex flex-wrap gap-2">
+         <button type="button" disabled={aiSaving||zvenoClearing||!zvenoToken.trim()} className="rounded border border-[var(--border)] px-2 py-1 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{await invoke("save_zveno_key",{token:zvenoToken.trim()});setZvenoToken("");await refreshZvenoStatus();setCrmNotice("Ключ Zveno.ai сохранён в системном хранилище");}catch(error){setCrmNotice("Не удалось сохранить ключ: "+String(error));}finally{setAiSaving(false);}}}>{zvenoKeyConfigured?"Заменить ключ":"Сохранить ключ"}</button>
+         {zvenoKeyConfigured&&<button type="button" disabled={aiSaving||zvenoClearing} className="rounded border border-[var(--border)] px-2 py-1 text-[var(--error)] disabled:opacity-50" onClick={async()=>{setZvenoClearing(true);setCrmNotice("");try{await invoke("clear_zveno_key");await refreshZvenoStatus();setCrmNotice("Ключ Zveno.ai удалён");}catch(error){setCrmNotice("Не удалось удалить ключ: "+String(error));}finally{setZvenoClearing(false);}}}>Удалить ключ</button>}
+        </div>
+       </div>
+       <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-0.5" checked={aiDataConsent} onChange={e=>setAiDataConsent(e.target.checked)}/>
+        <span>Разрешить передачу данных выбранному внешнему AI-сервису (только контекст одного письма/источников, без полного архива)</span>
+       </label>
+       <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-0.5" checked={aiPaidAllowed} disabled={!aiDataConsent||aiProvider!=="zveno"} onChange={e=>setAiPaidAllowed(e.target.checked)}/>
+        <span>Разрешить платную/аналитическую модель (без отдельного разрешения используется только бесплатная)</span>
+       </label>
+       <label className="block">Режим
+        <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMode} onChange={e=>setAiMode(e.target.value)}>
+         <option value="economy">Экономичный (бесплатная модель)</option>
+         <option value="auto">Автоматический (бесплатная модель)</option>
+         <option value="analytic">Аналитический (нужно разрешение платной модели)</option>
+        </select>
+       </label>
+       <label className="block">Бесплатная модель<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiModelFree} onChange={e=>setAiModelFree(e.target.value)}/></label>
+       <label className="block">Аналитическая модель<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiModelAnalytic} onChange={e=>setAiModelAnalytic(e.target.value)}/></label>
+       <div className="grid grid-cols-2 gap-2">
+        <label>Лимит контекста (симв.)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxContext} onChange={e=>setAiMaxContext(e.target.value)}/></label>
+        <label>Лимит ответа (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
+       </div>
+       <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
+       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-style",aiStyle]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
+       {aiUsageText&&<p className="text-[11px] text-[var(--muted)]">Usage: {aiUsageText}</p>}
+      </div>
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
      </div>}
 
