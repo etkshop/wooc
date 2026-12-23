@@ -65,6 +65,25 @@ pub(super) struct SearchPage {
     pub unindexed_bodies: i64,
     pub crm_organizations: Vec<CrmSearchOrg>,
     pub crm_contacts: Vec<CrmSearchContact>,
+    pub sources: Vec<SearchDocumentSource>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SearchDocumentSource {
+    pub account_key: String,
+    pub folder: String,
+    pub validity: u32,
+    pub uid: u32,
+    pub message_id: String,
+    pub attachment_id: i64,
+    pub filename: String,
+    pub document_id: i64,
+    pub extraction_id: i64,
+    pub extractor: String,
+    pub kind: String,
+    pub locator: serde_json::Value,
+    pub excerpt: String,
 }
 
 pub(super) fn filters_active(q: &str, f: &SearchFilters) -> bool {
@@ -216,6 +235,147 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
     Ok((orgs, contacts))
 }
 
+/// Exact match condition over extracted document content and structured invoice data.
+/// Five `?` placeholders are always emitted (block text, cell text, invoice number,
+/// buyer INN, buyer KPP).
+fn document_match_condition(alias: &str, q_numeric: bool) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM mail_locations ml \
+         JOIN attachments a ON a.message_id=ml.message_id \
+         JOIN documents d ON d.attachment_id=a.id \
+         JOIN document_extractions e ON e.document_id=d.id AND e.status='completed' \
+         WHERE ml.account={alias}.account AND ml.folder={alias}.folder AND ml.validity={alias}.validity AND ml.uid={alias}.uid AND (\
+           EXISTS(SELECT 1 FROM document_blocks b WHERE b.extraction_id=e.id AND {block}) \
+           OR EXISTS(SELECT 1 FROM document_tables t JOIN document_cells c ON c.table_id=t.id WHERE t.extraction_id=e.id AND {cell}) \
+           OR EXISTS(SELECT 1 FROM invoice_sources s \
+             JOIN invoice_revisions r ON r.id=s.revision_id \
+             JOIN invoices i ON i.id=r.invoice_id \
+             JOIN organizations o ON o.id=r.buyer_id \
+             WHERE s.message_id=ml.message_id AND s.attachment_id=a.id AND ({number} OR {inn} OR {kpp}))\
+         ))",
+        block = query_token_match("b.text", q_numeric),
+        cell = query_token_match("coalesce(c.raw_text,'')", q_numeric),
+        number = query_token_match("i.number", q_numeric),
+        inn = query_token_match("coalesce(o.inn,'')", q_numeric),
+        kpp = query_token_match("coalesce(r.buyer_kpp,'')", q_numeric),
+    )
+}
+
+fn document_sources_for_message(
+    db: &Connection,
+    account: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+    message_id: &str,
+    q: &str,
+    q_numeric: bool,
+) -> Result<Vec<SearchDocumentSource>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut push = |source: SearchDocumentSource| {
+        let key = format!("{}|{}|{}|{}", source.attachment_id, source.extraction_id, source.kind, source.locator);
+        if seen.insert(key) && out.len() < 8 {
+            out.push(source);
+        }
+    };
+    let block_value = if q_numeric { normalized_phrase(q) } else { q.trim().to_string() };
+    {
+        let sql = format!(
+            "SELECT a.id,a.filename,d.id,e.id,e.extractor,b.kind,b.locator_json,b.text \
+             FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id \
+             JOIN documents d ON d.attachment_id=a.id \
+             JOIN document_extractions e ON e.document_id=d.id AND e.status='completed' \
+             JOIN document_blocks b ON b.extraction_id=e.id \
+             WHERE ml.account=?1 AND ml.folder=?2 AND ml.validity=?3 AND ml.uid=?4 AND {} \
+             ORDER BY e.id DESC,b.ordinal LIMIT 4",
+            query_token_match("b.text", q_numeric)
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, folder, validity, uid, block_value], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, String>(7)?,
+            ))
+        }).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (attachment_id, filename, document_id, extraction_id, extractor, kind, locator, text) = row.map_err(|e| e.to_string())?;
+            let locator: serde_json::Value = serde_json::from_str(&locator).unwrap_or_else(|_| serde_json::json!({}));
+            push(SearchDocumentSource {
+                account_key: account.into(), folder: folder.into(), validity, uid, message_id: message_id.into(),
+                attachment_id, filename, document_id, extraction_id, extractor, kind,
+                locator, excerpt: text.chars().take(240).collect(),
+            });
+        }
+    }
+    {
+        let sql = format!(
+            "SELECT a.id,a.filename,d.id,e.id,e.extractor,t.locator_json,c.row_index,c.column_index,coalesce(c.raw_text,'') \
+             FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id \
+             JOIN documents d ON d.attachment_id=a.id \
+             JOIN document_extractions e ON e.document_id=d.id AND e.status='completed' \
+             JOIN document_tables t ON t.extraction_id=e.id \
+             JOIN document_cells c ON c.table_id=t.id \
+             WHERE ml.account=?1 AND ml.folder=?2 AND ml.validity=?3 AND ml.uid=?4 AND {} \
+             ORDER BY e.id DESC,c.row_index LIMIT 4",
+            query_token_match("coalesce(c.raw_text,'')", q_numeric)
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, folder, validity, uid, block_value], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?,
+            ))
+        }).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (attachment_id, filename, document_id, extraction_id, extractor, table_locator, row_index, column_index, text) = row.map_err(|e| e.to_string())?;
+            let table_locator: serde_json::Value = serde_json::from_str(&table_locator).unwrap_or_else(|_| serde_json::json!({}));
+            push(SearchDocumentSource {
+                account_key: account.into(), folder: folder.into(), validity, uid, message_id: message_id.into(),
+                attachment_id, filename, document_id, extraction_id, extractor, kind: "cell".into(),
+                locator: serde_json::json!({"table": table_locator, "row": row_index, "column": column_index}),
+                excerpt: text.chars().take(240).collect(),
+            });
+        }
+    }
+    {
+        let sql = format!(
+            "SELECT a.id,a.filename,d.id,e.id,e.extractor,i.number,r.invoice_date,o.inn,coalesce(r.buyer_kpp,''),r.total_minor \
+             FROM mail_locations ml JOIN invoice_sources s ON s.message_id=ml.message_id AND s.attachment_id IN (SELECT a2.id FROM attachments a2 WHERE a2.message_id=ml.message_id) \
+             JOIN attachments a ON a.id=s.attachment_id JOIN documents d ON d.attachment_id=a.id \
+             JOIN document_extractions e ON e.document_id=d.id AND e.status='completed' \
+             JOIN invoice_revisions r ON r.id=s.revision_id JOIN invoices i ON i.id=r.invoice_id \
+             JOIN organizations o ON o.id=r.buyer_id \
+             WHERE ml.account=?1 AND ml.folder=?2 AND ml.validity=?3 AND ml.uid=?4 AND ({number} OR {inn} OR {kpp}) \
+             ORDER BY r.id DESC LIMIT 3",
+            number = query_token_match("i.number", q_numeric),
+            inn = query_token_match("coalesce(o.inn,'')", q_numeric),
+            kpp = query_token_match("coalesce(r.buyer_kpp,'')", q_numeric),
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, folder, validity, uid, block_value, block_value, block_value], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        }).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (attachment_id, filename, document_id, extraction_id, extractor, number, date, inn, kpp, total) = row.map_err(|e| e.to_string())?;
+            push(SearchDocumentSource {
+                account_key: account.into(), folder: folder.into(), validity, uid, message_id: message_id.into(),
+                attachment_id, filename, document_id, extraction_id, extractor, kind: "invoice".into(),
+                locator: serde_json::json!({"invoice_number": number, "invoice_date": date, "buyer_inn": inn, "buyer_kpp": kpp, "total_minor": total}),
+                excerpt: format!("Счёт №{number} от {date}"),
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn search_cache_extended(
     db: &Connection,
     accounts: &[MailPageAccount],
@@ -239,6 +399,7 @@ pub(super) fn search_cache_extended(
             unindexed_bodies: 0,
             crm_organizations: Vec::new(),
             crm_contacts: Vec::new(),
+            sources: Vec::new(),
         });
     }
     let keys: Vec<String> = accounts
@@ -307,6 +468,10 @@ pub(super) fn search_cache_extended(
             values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
             for key in ["$.to", "$.cc", "$.reply_to"] {
                 sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(h.payload,'{}'),'[]')) r WHERE {})", key, query_token_match("r.value", q_numeric)));
+                values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
+            }
+            sql.push_str(&format!(" OR {}", document_match_condition("h", q_numeric)));
+            for _ in 0..5 {
                 values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
             }
             sql.push_str(")");
@@ -421,6 +586,10 @@ pub(super) fn search_cache_extended(
             ));
             rank_values.push(Value::Text(body_phrase));
         }
+        parts.push(format!("CASE WHEN {} THEN 900 ELSE 0 END", document_match_condition("inner_src", q_numeric)));
+        for _ in 0..5 {
+            rank_values.push(Value::Text(if q_numeric { q_phrase.clone() } else { q.to_string() }));
+        }
         rank_sql = parts.join("+");
     }
     let final_sql = format!(
@@ -447,6 +616,7 @@ pub(super) fn search_cache_extended(
         })
         .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
+    let mut sources = Vec::new();
     let mut last = None;
     let mut more = false;
     for row in rows {
@@ -458,6 +628,11 @@ pub(super) fn search_cache_extended(
         }
         let mut header: Incoming = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
         header.preview.clear();
+        if !q.is_empty() {
+            sources.extend(document_sources_for_message(
+                db, &account_key, &folder, validity, uid, &header.message_id, q, q_numeric,
+            )?);
+        }
         let login = logins
             .get(&account_key)
             .cloned()
@@ -493,6 +668,7 @@ pub(super) fn search_cache_extended(
         unindexed_bodies,
         crm_organizations,
         crm_contacts,
+        sources,
     })
 }
 
@@ -1061,6 +1237,60 @@ mod tests {
         let by_contact_name = recipient_suggestions(&db, "петров", 20).unwrap();
         assert!(by_contact_name.iter().any(|s| s.email == "client@romashka.ru"));
         let _ = merged;
+    }
+
+
+    #[test]
+    fn unified_search_finds_extracted_documents_invoices_and_exact_sources() {
+        let db = memory();
+        let a = seed(&db, 1, "INBOX", "INBOX", "Письмо без номера", "Иван", "ivan@example.test", 300, false, false, serde_json::json!({}));
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m-doc',?1,x'00')", [ACCOUNT]).unwrap();
+        db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',5,1,'m-doc')", [ACCOUNT]).unwrap();
+        db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m-doc','1','scan.pdf','application/pdf',x'00')", []).unwrap();
+        let attachment: i64 = db.query_row("SELECT id FROM attachments WHERE message_id='m-doc'", [], |r| r.get(0)).unwrap();
+        let document: i64 = db.query_row("SELECT id FROM documents WHERE attachment_id=?1", [attachment], |r| r.get(0)).unwrap();
+        db.execute("INSERT INTO document_extractions(document_id,extractor,version,status) VALUES(?1,'pdf','7','completed')", [document]).unwrap();
+        let extraction: i64 = db.query_row("SELECT id FROM document_extractions WHERE document_id=?1", [document], |r| r.get(0)).unwrap();
+        db.execute(
+            "INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,1,'page','Счёт на оплату № УТ-4471 ИНН 7707083893','{\"page\":1}')",
+            [extraction],
+        ).unwrap();
+        db.execute("INSERT INTO document_tables(extraction_id,ordinal,title,locator_json) VALUES(?1,1,'Лист1','{\"sheet\":\"Лист1\"}')", [extraction]).unwrap();
+        let table: i64 = db.query_row("SELECT id FROM document_tables WHERE extraction_id=?1", [extraction], |r| r.get(0)).unwrap();
+        db.execute("INSERT INTO document_cells(table_id,row_index,column_index,raw_text) VALUES(?1,2,3,'Артикул 7788')", [table]).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Внутренний'),(2,'500100732259','Покупатель'); INSERT INTO own_organizations(organization_id) VALUES(1); INSERT INTO invoices(id,supplier_id,number) VALUES(1,1,'УТ-9001'); INSERT INTO invoice_revisions(id,invoice_id,buyer_id,buyer_kpp,invoice_date,content_fingerprint,currency,total_minor) VALUES(1,1,2,'500101001','2026-01-02','fp','RUB',1000);").unwrap();
+        db.execute("INSERT INTO invoice_sources(revision_id,message_id,attachment_id) VALUES(1,'m-doc',?1)", [attachment]).unwrap();
+
+        let ids = |page: &SearchPage| page.items.iter().map(|i| i.header.local_id).collect::<Vec<_>>();
+        // Text inside an extracted PDF is searchable even without it in subject or filename.
+        let block = run(&db, "4471", None, None, 20);
+        assert_eq!(ids(&block), vec![a]);
+        assert!(block.sources.iter().any(|s| s.kind == "page" && s.filename == "scan.pdf" && s.locator == serde_json::json!({"page":1}) && s.excerpt.contains("4471")));
+        // Numeric token boundaries are preserved for document numbers too.
+        assert!(run(&db, "11036", None, None, 20).items.is_empty());
+        // Spreadsheet cells retain exact sheet/row/column provenance.
+        let cell = run(&db, "7788", None, None, 20);
+        assert_eq!(ids(&cell), vec![a]);
+        let source = cell.sources.iter().find(|s| s.kind == "cell").expect("cell source");
+        assert_eq!(source.locator["row"], 2);
+        assert_eq!(source.locator["column"], 3);
+        assert_eq!(source.locator["table"]["sheet"], "Лист1");
+        // Structured invoice number and buyer INN are searchable with invoice source.
+        let invoice = run(&db, "9001", None, None, 20);
+        assert_eq!(ids(&invoice), vec![a]);
+        assert!(invoice.sources.iter().any(|s| s.kind == "invoice" && s.locator["invoice_number"] == "УТ-9001"));
+        let by_inn = run(&db, "500100732259", None, None, 20);
+        assert_eq!(ids(&by_inn), vec![a]);
+        assert!(by_inn.sources.iter().any(|s| s.kind == "invoice" && s.locator["buyer_inn"] == "500100732259"));
+        assert!(run(&db, "неттакого", None, None, 20).items.is_empty());
+        // Extractors that are not completed must not leak unverified text.
+        db.execute("UPDATE document_extractions SET status='failed' WHERE id=?1", [extraction]).unwrap();
+        assert!(run(&db, "4471", None, None, 20).items.is_empty());
+        db.execute("UPDATE document_extractions SET status='completed' WHERE id=?1", [extraction]).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
     }
 
 }
