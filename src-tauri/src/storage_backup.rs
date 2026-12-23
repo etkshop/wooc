@@ -102,11 +102,11 @@ fn create_private_file(path: &Path) -> Result<File, String> {
 }
 
 fn sync_file(path: &Path) -> Result<(), String> {
-    File::open(path).map_err(err)?.sync_all().map_err(err)
+    OpenOptions::new().read(true).write(true).open(path).map_err(err)?.sync_all().map_err(err)
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<(), String> { sync_file(path) }
+fn sync_dir(path: &Path) -> Result<(), String> { File::open(path).map_err(err)?.sync_all().map_err(err) }
 #[cfg(not(unix))]
 fn sync_dir(_path: &Path) -> Result<(), String> { Ok(()) }
 
@@ -207,13 +207,15 @@ fn cancel_restore_at(path: &Path) -> Result<(), String> {
     // Only the reserved staging file and its journals may be discarded, not
     // the active database or any original backup. No restore runs in parallel.
     let candidate = staged(path);
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let file = sidecar(&candidate, suffix);
-        if exists(&file)? {
-            if fs::symlink_metadata(&file).map_err(err)?.file_type().is_dir() {
-                return Err("Неожиданный каталог на месте файла восстановления".into());
+    for base in [&candidate, &candidate.with_extension("partial")] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let file = sidecar(base, suffix);
+            if exists(&file)? {
+                if fs::symlink_metadata(&file).map_err(err)?.file_type().is_dir() {
+                    return Err("Неожиданный каталог на месте файла восстановления".into());
+                }
+                fs::remove_file(&file).map_err(err)?;
             }
-            fs::remove_file(&file).map_err(err)?;
         }
     }
     sync_dir(parent(path)?)
@@ -261,7 +263,12 @@ fn quarantine_restored(db: &mut Connection, rollback: Option<&str>) -> Result<()
 // before starting any mail, CRM, rule or document worker.
 pub(super) fn apply_pending(path: &Path) -> Result<(), String> {
     let candidate = staged(path);
-    if !exists(&candidate)? { return Ok(()); }
+    if !exists(&candidate)? {
+        if exists(&candidate.with_extension("partial"))? {
+            return Err("Подготовка восстановления прервана. Отмените незавершённую операцию в настройках.".into());
+        }
+        return Ok(());
+    }
     validate(&candidate)?;
     // A verified rollback is mandatory if an active file already exists.
     // If the live database is too damaged to snapshot, fail closed.
@@ -278,8 +285,10 @@ pub(super) fn apply_pending(path: &Path) -> Result<(), String> {
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).map_err(err)?;
         if mode.to_ascii_lowercase() != "wal" { return Err("Не удалось подготовить WAL восстановленной базы".into()); }
     }
-    checkpoint_closed(&candidate)?;
+    // A read-only validation of a WAL database may itself leave empty
+    // sidecars. Always perform the final checkpoint/close AFTER validation.
     validate(&candidate)?;
+    checkpoint_closed(&candidate)?;
     no_sidecars(&candidate)?;
     sync_file(&candidate)?;
     if exists(path)? { checkpoint_closed(path)?; }
@@ -329,7 +338,7 @@ fn status_at(path: &Path, startup_error: Option<String>) -> Result<BackupStatus,
         let raw: Option<String> = db.query_row("SELECT payload FROM settings WHERE key=?1", [RESTORE_SETTING], |r| r.get(0)).optional().map_err(err)?;
         raw.and_then(|s| serde_json::from_str(&s).ok())
     } else { None };
-    Ok(BackupStatus { backups, pending: exists(&staged(path))?, startup_error, last_restore })
+    Ok(BackupStatus { backups, pending: exists(&staged(path))? || exists(&staged(path).with_extension("partial"))?, startup_error, last_restore })
 }
 
 #[tauri::command(async)]
