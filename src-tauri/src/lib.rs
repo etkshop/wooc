@@ -1122,10 +1122,27 @@ pub fn run() {
                         let login = account.get(2).and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let password = load_password(login.clone()).ok().flatten().unwrap_or_default();
                         if host.is_empty() || login.is_empty() || password.is_empty() { continue; }
-                        let content = fetch_remote_attachment_bytes(&host, port, &login, &password, &job.folder, job.validity, job.uid, &job.section, &job.encoding).await;
+                        // Claim before network I/O; complete_job accepts only running jobs.
+                        let claimed = match open_cache(&path) {
+                            Ok(db) => match document_archive::claim_job(&db, job.id) {
+                                Ok(value) => value,
+                                Err(e) => { log::warn!("Archive claim failed: {}",e); false }
+                            },
+                            Err(e) => { log::warn!("Archive cache unavailable: {}",e); false }
+                        };
+                        if !claimed { continue; }
+                        let content = match tokio::time::timeout(Duration::from_secs(120), fetch_remote_attachment_bytes(&host, port, &login, &password, &job.folder, job.validity, job.uid, &job.section, &job.encoding)).await {
+                            Ok(result) => result,
+                            Err(_) => Err("Archive download timed out".into()),
+                        };
                         if let Ok(mut db) = open_cache(&path) {
                             match content {
-                                Ok(bytes) => { let _ = document_archive::complete_job(&mut db, &job, &bytes); }
+                                Ok(bytes) => {
+                                    if let Err(error) = document_archive::complete_job(&mut db, &job, &bytes) {
+                                        log::warn!("Archive completion failed: {}",error);
+                                        let _ = document_archive::fail_job(&db,job.id,&error);
+                                    }
+                                }
                                 Err(error) => { let _ = document_archive::fail_job(&db, job.id, &error); }
                             }
                         }
