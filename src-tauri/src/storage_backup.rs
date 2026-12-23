@@ -14,6 +14,7 @@ use tauri::Manager;
 const MAX_SCHEMA_VERSION: i64 = 29;
 const MIN_SCHEMA_VERSION: i64 = 16;
 const STAGED_NAME: &str = "restore-next.sqlite3";
+const ATTEMPT_NAME: &str = "restore-attempted";
 const RESTORE_SETTING: &str = "storage-last-restore";
 const HOLD_UNTIL: i64 = 253402300799; // historical Sent reconciliation requires manual review
 static MAINTENANCE: Mutex<()> = Mutex::new(());
@@ -193,11 +194,13 @@ pub(super) fn create_backup_at(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn staged(path: &Path) -> PathBuf { path.with_file_name(STAGED_NAME) }
+fn attempted(path: &Path) -> PathBuf { path.with_file_name(ATTEMPT_NAME) }
 
 fn prepare_restore_at(path: &Path, name: &str) -> Result<(), String> {
     if !valid_name(name) { return Err("Некорректное имя резервной копии".into()); }
     let source = backup_dir(path)?.join(name);
     let candidate = staged(path);
+    if exists(&attempted(path))? { return Err("Отмените предыдущую незавершённую попытку восстановления".into()); }
     no_sidecars(&candidate)?;
     // Stage a separate copy; the selected original backup remains immutable.
     publish_snapshot(&source, &candidate)
@@ -218,6 +221,8 @@ fn cancel_restore_at(path: &Path) -> Result<(), String> {
             }
         }
     }
+    let marker = attempted(path);
+    if exists(&marker)? { fs::remove_file(marker).map_err(err)?; }
     sync_dir(parent(path)?)
 }
 
@@ -263,12 +268,21 @@ fn quarantine_restored(db: &mut Connection, rollback: Option<&str>) -> Result<()
 // before starting any mail, CRM, rule or document worker.
 pub(super) fn apply_pending(path: &Path) -> Result<(), String> {
     let candidate = staged(path);
+    let marker = attempted(path);
     if !exists(&candidate)? {
         if exists(&candidate.with_extension("partial"))? {
             return Err("Подготовка восстановления прервана. Отмените незавершённую операцию в настройках.".into());
         }
+        // A crash after the atomic replacement may leave only the marker.
+        // Do not reapply any snapshot.
+        if exists(&marker)? { fs::remove_file(&marker).map_err(err)?; }
         return Ok(());
     }
+    if exists(&marker)? {
+        return Err("Предыдущая попытка восстановления не завершилась. Автоматический повтор заблокирован; отмените её и подготовьте копию заново.".into());
+    }
+    create_private_file(&marker)?.sync_all().map_err(err)?;
+    sync_dir(parent(path)?)?;
     validate(&candidate)?;
     // A verified rollback is mandatory if an active file already exists.
     // If the live database is too damaged to snapshot, fail closed.
@@ -296,6 +310,8 @@ pub(super) fn apply_pending(path: &Path) -> Result<(), String> {
     // Same-directory atomic replacement. Never delete or rename away the
     // active file first. The rollback snapshot is already verified and durable.
     fs::rename(&candidate, path).map_err(err)?;
+    // The replacement is committed. A leftover marker is harmless.
+    if let Err(e) = fs::remove_file(&marker) { log::warn!("Restore marker cleanup: {}", e); }
     if let Err(e) = sync_dir(parent(path)?) {
         log::warn!("Restored profile directory sync: {}", e);
     }
@@ -338,7 +354,7 @@ fn status_at(path: &Path, startup_error: Option<String>) -> Result<BackupStatus,
         let raw: Option<String> = db.query_row("SELECT payload FROM settings WHERE key=?1", [RESTORE_SETTING], |r| r.get(0)).optional().map_err(err)?;
         raw.and_then(|s| serde_json::from_str(&s).ok())
     } else { None };
-    Ok(BackupStatus { backups, pending: exists(&staged(path))? || exists(&staged(path).with_extension("partial"))?, startup_error, last_restore })
+    Ok(BackupStatus { backups, pending: exists(&staged(path))? || exists(&staged(path).with_extension("partial"))? || exists(&attempted(path))?, startup_error, last_restore })
 }
 
 #[tauri::command(async)]
