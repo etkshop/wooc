@@ -363,16 +363,17 @@ function EmailViewImpl({
   showOriginal = false,
 }: EmailViewProps) {
   const light=useSyncExternalStore(subscribeTheme,getTheme,serverTheme);
+  const viewIdentity=email ? (email.outgoingId ? JSON.stringify([email.account,"outgoing",email.outgoingId]) : JSON.stringify([email.account,"mail",email.id])) : null;
   const [documentsOnly,setDocumentsOnly]=useState(false);
-  useEffect(()=>setDocumentsOnly(false),[email?.id]);
+  useEffect(()=>setDocumentsOnly(false),[viewIdentity]);
   const [labelsOpen,setLabelsOpen]=useState(false);
   useEffect(()=>setLabelsOpen(false),[email?.id]);
   const [exporting,setExporting]=useState<string|null>(null);
   const [exportError,setExportError]=useState("");
   const [exportErrorKey,setExportErrorKey]=useState("");
-  const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;attachmentId:number|null;operationId?:string;partPath?:string}|null>(null);
+  const [localPreview,setLocalPreview]=useState<{url:string;name:string;mime:string;emailId:number;viewIdentity:string|null;attachmentId:number|null;operationId?:string;partPath?:string}|null>(null);
   useEffect(()=>()=>{if(localPreview)URL.revokeObjectURL(localPreview.url);},[localPreview]);
-  useEffect(()=>setLocalPreview(null),[email?.id]);
+  useEffect(()=>setLocalPreview(null),[viewIdentity]);
   const exportFile=async(file: NonNullable<Email["attachments"]>[number], preview=false)=>{
     const key=String(file.id ?? file.section);
     setExporting(key);setExportError("");setExportErrorKey("");
@@ -382,12 +383,12 @@ function EmailViewImpl({
         if(preview && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())){
           const bytes=await invoke<number[]>("preview_local_sent_attachment",local);
           const mime=file.mime_type.toLowerCase();
-          setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,attachmentId:null,...local});
+          setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,viewIdentity,attachmentId:null,...local});
         }else await invoke<boolean>("export_local_sent_attachment",{...local,preview});
       } else if(preview && email && file.id!==null && file.size<=16777216 && ["application/pdf","image/png","image/jpeg","image/gif","image/webp"].includes(file.mime_type.toLowerCase())) {
       const bytes=await invoke<number[]>("preview_attachment_bytes",{id:file.id});
       const mime=file.mime_type.toLowerCase();
-      setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,attachmentId:file.id});
+      setLocalPreview({url:URL.createObjectURL(new Blob([new Uint8Array(bytes)],{type:mime})),name:file.filename,mime,emailId:email.id,viewIdentity,attachmentId:file.id});
     } else if(file.id!==null) await invoke<boolean>("export_attachment",{id:file.id,preview}); else if(email && file.section) await onExportRemote(email,file.section,preview); }
     catch { setExportErrorKey(key); setExportError(preview ? "Не удалось открыть предварительный просмотр." : "Не удалось сохранить или загрузить файл. Проверьте права доступа и повторите попытку."); }
     finally { setExporting(null); }
@@ -526,7 +527,7 @@ function EmailViewImpl({
   }
   function formatSize(size:number){return size<0?"Размер не определён":size<1024?size+" Б":size<1048576?(size/1024).toFixed(1)+" КБ":(size/1048576).toFixed(1)+" МБ";}
 
-  if(email && localPreview?.emailId===email.id){
+  if(email && localPreview && localPreview.viewIdentity===viewIdentity){
     return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]">
       <header className="flex shrink-0 items-center gap-2 border-b border-[var(--border)] p-2"><button onClick={()=>setLocalPreview(null)} className={iconButton} title="Назад" aria-label="Назад"><X size={18}/></button><span className="min-w-0 flex-1 truncate text-sm font-medium" title={localPreview.name}>{localPreview.name}</span><button className={iconButton} title="Открыть системным просмотрщиком" onClick={()=>{void (localPreview.operationId && localPreview.partPath ? invoke("export_local_sent_attachment",{operationId:localPreview.operationId,partPath:localPreview.partPath,preview:true}) : invoke("export_attachment",{id:localPreview.attachmentId,preview:true})).catch(()=>setExportError("Не удалось открыть файл"));}}><Eye size={16}/></button></header>
       {exportError&&<p role="alert" className="p-2 text-xs text-[var(--error)]">{exportError}</p>}
