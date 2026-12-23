@@ -67,7 +67,7 @@ fn escape_html(value: &str) -> String {
 }
 
 /// Conservative outgoing HTML sanitizer: scripts, embedded frames/forms, event handlers and unsafe URLs are removed.
-fn decode_attr_entities(value: &str) -> String {
+pub(super) fn decode_attr_entities(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let chars: Vec<char> = value.chars().collect();
     let mut i = 0usize;
