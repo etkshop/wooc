@@ -113,6 +113,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   const [snoozeDays, setSnoozeDays] = useState<Record<string, number>>({});
   const [aiState, setAiState] = useState<{ caseKey: string; loading: boolean; error: string; data: AiResult | null } | null>(null);
   const requestRef = useRef(0);
+  const aiRequestRef = useRef(0);
+  const aiPending = useRef(false);
+  const actionPending = useRef(false);
+  const mounted = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -163,7 +167,16 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     }
   }, [payload]);
 
-  useEffect(() => { if (ready) void load(); }, [ready, load]);
+  const latestLoad = useRef(load);
+  useEffect(() => { latestLoad.current = load; }, [load]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; requestRef.current++; aiRequestRef.current++; };
+  }, []);
+  useEffect(() => {
+    if (ready) void load();
+    return () => { requestRef.current++; };
+  }, [ready, load]);
 
   useEffect(() => {
     if (!ready || !focusCaseKey) return;
@@ -174,36 +187,40 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   }, [ready, focusCaseKey]);
 
   const act = async (caseKey: string, action: string, snoozeUntil?: number) => {
-    if (busyKey) return;
+    if (actionPending.current) return;
+    actionPending.current = true;
     setBusyKey(caseKey);
     setError("");
     try {
       await invoke("control_update", { caseKey, action, snoozeUntil: snoozeUntil ?? null, note: null });
-      await load();
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusyKey(""); }
+      if (mounted.current) await latestLoad.current();
+    } catch (cause) { if (mounted.current) setError(String(cause)); }
+    finally { actionPending.current = false; if (mounted.current) setBusyKey(""); }
   };
 
   const decideLink = async (caseKey: string, organizationId: number, decision: "confirmed" | "rejected") => {
-    if (busyKey) return;
+    if (actionPending.current) return;
+    actionPending.current = true;
     setBusyKey(caseKey);
     setError("");
     try {
       await invoke("control_link_decision", { caseKey, organizationId, decision, note: null });
-      await load();
-    } catch (cause) { setError(String(cause)); }
-    finally { setBusyKey(""); }
+      if (mounted.current) await latestLoad.current();
+    } catch (cause) { if (mounted.current) setError(String(cause)); }
+    finally { actionPending.current = false; if (mounted.current) setBusyKey(""); }
   };
 
   const analyze = async (caseKey: string) => {
-    if (aiState?.loading) return;
+    if (aiPending.current) return;
+    aiPending.current = true;
+    const request = ++aiRequestRef.current;
     setAiState({ caseKey, loading: true, error: "", data: null });
     try {
       const result = await invoke<AiResult>("control_ai_analyze", { caseKey, force: false });
-      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: "", data: result } : old);
+      if (request === aiRequestRef.current) setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: "", data: result } : old);
     } catch (cause) {
-      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: String(cause), data: null } : old);
-    }
+      if (request === aiRequestRef.current) setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: String(cause), data: null } : old);
+    } finally { aiPending.current = false; }
   };
 
   const tabs = data?.summary.tabs ?? {};
@@ -216,7 +233,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
         <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
-        <button type="button" onClick={() => { setFilter(EMPTY_FILTER); setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
+        <button type="button" onClick={() => { setFilter(EMPTY_FILTER); aiRequestRef.current++; setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
         <button type="button" disabled={loading} onClick={() => void load()} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
