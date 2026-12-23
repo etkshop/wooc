@@ -627,17 +627,24 @@ fn region_alias_list() -> &'static Vec<(String, &'static str)> {
 
 fn contains_region_alias(text: &str, alias: &str) -> bool {
     if alias.is_empty() { return false; }
-    let mut start = 0usize;
-    while let Some(pos) = text[start..].find(alias) {
-        let abs = start + pos;
-        let before = text[..abs].chars().next_back();
-        let after = text[abs + alias.len()..].chars().next();
-        let boundary = |c: Option<char>| c.map(|c| !c.is_alphanumeric()).unwrap_or(true);
-        if boundary(before) && boundary(after) { return true; }
-        start = abs + pos + 1;
-        if start >= text.len() { break; }
-    }
-    false
+    let boundary = |c: Option<char>| c.map(|c| !c.is_alphanumeric()).unwrap_or(true);
+    // match_indices returns UTF-8 byte boundaries, unlike incrementing a byte
+    // offset after a rejected match. Region aliases contain Cyrillic.
+    text.match_indices(alias).any(|(start, matched)| {
+        boundary(text[..start].chars().next_back())
+            && boundary(text[start + matched.len()..].chars().next())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn region_alias_search_is_utf8_safe_and_requires_word_boundaries() {
+    assert!(!contains_region_alias("новосибирск", "но"));
+    assert!(!contains_region_alias("новгород", "нов"));
+    assert!(contains_region_alias("новгород, нов", "нов"));
+    assert!(contains_region_alias("г. москва, россия", "москва"));
+    assert!(!contains_region_alias("подмосковье", "москва"));
+    assert!(!contains_region_alias("н", ""));
 }
 
 pub(super) fn region_from_address(address: &str) -> Option<String> {
