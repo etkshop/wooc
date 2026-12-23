@@ -60,6 +60,7 @@ struct OutgoingOperationSummary {
     error: Option<String>,
     subject: String,
     recipient: String,
+    warning_dismissed: bool,
 }
 #[tauri::command(async)]
 fn local_sent_messages(
@@ -133,7 +134,7 @@ fn list_outgoing_operations(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<OutgoingOperationSummary>, String> {
     let db = open_cache(&cache_path(&app_handle)?)?;
-    let mut stmt=db.prepare("SELECT operation_id,account_key,status,created_at,error,raw FROM outgoing_operations ORDER BY created_at DESC,operation_id LIMIT 500").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT o.operation_id,o.account_key,o.status,o.created_at,o.error,o.raw,EXISTS(SELECT 1 FROM settings s WHERE s.key='sent-warning-dismissed:'||o.operation_id) FROM outgoing_operations o ORDER BY o.created_at DESC,o.operation_id LIMIT 500").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -143,13 +144,14 @@ fn list_outgoing_operations(
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut result = Vec::new();
     for row in rows {
         use mailparse::MailHeaderMap;
-        let (operation_id, account_key, status, created_at, error, raw) =
+        let (operation_id, account_key, status, created_at, error, raw, warning_dismissed) =
             row.map_err(|e| e.to_string())?;
         let parsed = mailparse::parse_headers(&raw).ok();
         let subject = parsed.as_ref().and_then(|(headers,_)| headers.get_first_value("Subject")).unwrap_or_default();
@@ -162,9 +164,36 @@ fn list_outgoing_operations(
             error,
             subject,
             recipient,
+            warning_dismissed,
         });
     }
     Ok(result)
+}
+
+// Acknowledgement changes journal visibility only. Keep the original MIME,
+// SMTP/IMAP status, error evidence and reconciliation safeguards untouched.
+fn dismiss_sent_warnings_at(db: &Connection, ids: &[String]) -> Result<usize,String> {
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let mut count=0;
+    for id in ids {
+        count+=tx.execute("INSERT OR IGNORE INTO settings(key,payload) SELECT 'sent-warning-dismissed:'||operation_id,'true' FROM outgoing_operations WHERE operation_id=?1 AND status IN ('accepted','append_pending')",[id]).map_err(|e|e.to_string())?;
+    }
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(count)
+}
+
+#[tauri::command(async)]
+fn dismiss_sent_warnings(operation_ids:Vec<String>,app_handle:tauri::AppHandle)->Result<usize,String>{
+    if operation_ids.len()>500 {return Err("Выберите не более 500 операций".into());}
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    dismiss_sent_warnings_at(&db,&operation_ids)
+}
+
+#[tauri::command(async)]
+fn restore_sent_warning(operation_id:String,app_handle:tauri::AppHandle)->Result<(),String>{
+    let db=open_cache(&cache_path(&app_handle)?)?;
+    db.execute("DELETE FROM settings WHERE key=?1",[format!("sent-warning-dismissed:{operation_id}")]).map_err(|e|e.to_string())?;
+    Ok(())
 }
 
 fn migrate_legacy_drafts(db: &Connection) -> Result<(), String> {
@@ -397,7 +426,7 @@ fn link_verified_sent(db:&Connection,id:&str,account:&str,folder:&str,v:u32,u:u3
     db.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
     }
     db.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced')",[id]).map_err(|e|e.to_string())?;
-    db.execute("DELETE FROM settings WHERE key=?1",[format!("sent-auto-missing:{id}")]).map_err(|e|e.to_string())?;
+    db.execute("DELETE FROM settings WHERE key IN (?1,?2)",params![format!("sent-auto-missing:{id}"),format!("sent-warning-dismissed:{id}")]).map_err(|e|e.to_string())?;
     Ok(())
 }
 // An unspecified setting is automatic; an explicit server-only choice remains
@@ -1150,6 +1179,8 @@ pub fn run() {
             outgoing_draft_submission,
             local_sent_messages,
             list_outgoing_operations,
+            dismiss_sent_warnings,
+            restore_sent_warning,
             outgoing_operation_status,
             save_outgoing_draft,
             list_outgoing_drafts,
@@ -6604,6 +6635,25 @@ mod stage3_outgoing_tests {
         let mut ids=pending_outgoing_operations_at(&db).unwrap();
         ids.sort();
         assert_eq!(ids,vec!["accepted","pending","synced"]);
+    }
+
+    #[test]
+    fn dismiss_sent_warnings_preserves_originals_status_and_retry_safety() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        for (id,status) in [("a","accepted"),("p","append_pending"),("u","uncertain"),("q","queued"),("s","synced")] {
+            db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,error) VALUES(?1,'smtp:test',x'0102',?2,'original error')",params![id,status]).unwrap();
+        }
+        let ids=["a","p","u","q","s","missing"].map(str::to_owned);
+        assert_eq!(dismiss_sent_warnings_at(&db,&ids).unwrap(),2);
+        assert_eq!(dismiss_sent_warnings_at(&db,&ids).unwrap(),0);
+        let preserved:i64=db.query_row("SELECT count(*) FROM outgoing_operations WHERE raw=x'0102' AND error='original error'",[],|r|r.get(0)).unwrap();
+        assert_eq!(preserved,5);
+        let status:String=db.query_row("SELECT status FROM outgoing_operations WHERE operation_id='p'",[],|r|r.get(0)).unwrap();
+        assert_eq!(status,"append_pending");
+        assert!(!claim_sent_append(&db,"p").unwrap());
+        link_verified_sent(&db,"a","test","Sent",1,7).unwrap();
+        let count:i64=db.query_row("SELECT count(*) FROM settings WHERE key LIKE 'sent-warning-dismissed:%'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
     }
 
     #[test]
