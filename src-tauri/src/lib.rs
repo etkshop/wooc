@@ -397,8 +397,54 @@ fn link_verified_sent(db:&Connection,id:&str,account:&str,folder:&str,v:u32,u:u3
     db.execute("UPDATE local_mail SET revision=revision+1 WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![account,folder,v,u]).map_err(|e|e.to_string())?;
     }
     db.execute("UPDATE outgoing_operations SET status='synced',error=NULL WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced')",[id]).map_err(|e|e.to_string())?;
+    db.execute("DELETE FROM settings WHERE key=?1",[format!("sent-auto-missing:{id}")]).map_err(|e|e.to_string())?;
     Ok(())
 }
+// An unspecified setting is automatic; an explicit server-only choice remains
+// authoritative. Unknown legacy values fail closed, never enabling APPEND.
+fn effective_sent_mode(config: &serde_json::Value) -> &str {
+    match config.get("sent_mode").and_then(|v| v.as_str()) {
+        None | Some("auto") => "auto",
+        Some("client") => "client",
+        _ => "server",
+    }
+}
+
+const SENT_AUTO_GRACE_SECS: i64 = 300;
+
+// Called only after a successful, unambiguous search found no matching copy.
+// Persist the first negative observation across restarts. A different folder
+// or UIDVALIDITY requires a fresh observation, not an immediate APPEND.
+fn auto_sent_append_ready(
+    db: &Connection,
+    operation_id: &str,
+    folder: &str,
+    validity: u32,
+    now: i64,
+) -> Result<bool, String> {
+    use rusqlite::OptionalExtension;
+    let key = format!("sent-auto-missing:{operation_id}");
+    let previous: Option<String> = db.query_row(
+        "SELECT payload FROM settings WHERE key=?1", [&key], |r| r.get(0)
+    ).optional().map_err(|e| e.to_string())?;
+    let first = match previous.as_deref().and_then(|raw| serde_json::from_str::<(String,u32,i64)>(raw).ok()) {
+        Some((old_folder, old_validity, first))
+            if old_folder == folder && old_validity == validity && first <= now => first,
+        _ => {
+            let payload = serde_json::to_string(&(folder, validity, now)).map_err(|e| e.to_string())?;
+            db.execute("INSERT INTO settings(key,payload) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", params![key,payload]).map_err(|e| e.to_string())?;
+            now
+        }
+    };
+    let deadline = first.saturating_add(SENT_AUTO_GRACE_SECS);
+    if now < deadline {
+        // Do not let an old exponential backoff postpone the grace-period check.
+        db.execute("UPDATE outgoing_sync_schedule SET next_attempt=min(next_attempt,?2) WHERE operation_id=?1",params![operation_id,deadline]).map_err(|e| e.to_string())?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn claim_sent_append(db:&Connection,operation_id:&str)->Result<bool,String>{
     db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id=?1 AND status='accepted'",[operation_id])
         .map(|n|n==1).map_err(|e|e.to_string())
@@ -462,11 +508,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
-            config
-                .get("sent_mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("server")
-                .to_owned(),
+            effective_sent_mode(&config).to_owned(),
         )
     };
     let mut appended=false;
@@ -483,12 +525,12 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                 let attrs:Vec<String>=name.attributes().iter().map(|a|format!("{:?}",a).to_lowercase()).collect();
                 if attrs.iter().any(|a|a.contains("noselect")){continue;}
                 if attrs.iter().any(|a|a.contains("trash")||a.contains("junk")){continue;}
-                if sent_folder.as_deref().map_or_else(||attrs.iter().any(|a|a.trim_start_matches('\\')=="sent"),|folder|folder==name.name()){sent.push(name.name().to_string());}
+                if sent_folder.as_deref().map_or_else(||attrs.iter().any(|a|matches!(a.as_str(),"sent"|"\\sent"|r#"extension("\\sent")"#|r#"extension("sent")"#)),|folder|folder==name.name()){sent.push(name.name().to_string());}
                 if matches!(name.name().to_lowercase().as_str(),"sent"|"sent items"|"sent messages"|"inbox.sent"|"inbox/sent"){fallback_sent.push(name.name().to_string());}
             }
         }
         if sent.is_empty() && sent_folder.is_none() && fallback_sent.len()==1 {sent=fallback_sent;}
-        if sent.len()!=1{let _=session.logout().await;return Err("Unique IMAP Sent folder not found".to_string());}
+        if sent.len()!=1{let _=session.logout().await;return Err("Не удалось однозначно определить папку отправленных IMAP. Выберите серверную папку в настройках SMTP.".to_string());}
         let validity=session.examine(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
         let (original,_)=mailparse::parse_headers(&raw).map_err(|e|e.to_string())?;
         // Verify again on the same connection immediately after a successful APPEND.
@@ -516,10 +558,16 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         if conflicting_id {
             return Err("Найдено письмо с тем же Message-ID, но отличающимися заголовками; APPEND заблокирован до проверки".into());
         }
-        if exact.is_none() && !appended && status=="accepted" && (save_mode=="client" || allow_append) {
+        if exact.is_none() && !appended && status=="accepted" && (save_mode=="client" || save_mode=="auto" || allow_append) {
             let claimed={
                 let db=open_cache(&path)?;
-                claim_sent_append(&db,&operation_id)?
+                let ready = if allow_append || save_mode=="client" {
+                    true
+                } else {
+                    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                    auto_sent_append_ready(&db,&operation_id,&sent[0],validity,now)?
+                };
+                ready && claim_sent_append(&db,&operation_id)?
             };
             if claimed {
                 if let Err(e)=session.append(&sent[0],Some("(\\Seen)"),None,&raw).await {
@@ -554,7 +602,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         Ok("synced".into())
     } else {
         let db = open_cache(&path)?;
-        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if appended {"IMAP: сервер принял копию через APPEND; ожидается сверка Message-ID"} else if status=="append_pending" {"IMAP: результат предыдущего APPEND ожидает сверки; повторное сохранение заблокировано"} else if save_mode=="client" || allow_append {"IMAP: копия пока не подтверждена; проверьте статус"} else {"IMAP: копия не найдена в папке отправленных. Используйте «Сохранить копию на сервере» или измените режим сохранения в настройках SMTP."}]).map_err(|e|e.to_string())?;
+        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if appended {"IMAP: сервер принял копию через APPEND; ожидается сверка Message-ID"} else if status=="append_pending" {"IMAP: результат предыдущего APPEND ожидает сверки; повторное сохранение заблокировано"} else if save_mode=="client" || allow_append {"IMAP: копия пока не подтверждена; проверьте статус"} else if save_mode=="auto" {"IMAP: копия не найдена. Автоматический режим повторно проверит папку после паузы и сохранит копию при её отсутствии."} else {"IMAP: копия не найдена в папке отправленных. Выбран режим «Почтовый сервер сохраняет сам». Выберите автоматический режим или сохранение клиентом в настройках SMTP."}]).map_err(|e|e.to_string())?;
         let _=app_handle.emit("outgoing-operation-changed",&operation_id);
         db.query_row(
             "SELECT status FROM outgoing_operations WHERE operation_id=?1",
@@ -3961,6 +4009,12 @@ fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> R
         MIME_ANALYSIS_WAKE.notify_one();
         DOCUMENT_ANALYSIS_WAKE.notify_one();
     }
+    if key.starts_with("smtp:") {
+        // A corrected Sent mode/folder should take effect for the existing
+        // accepted backlog instead of waiting for an old backoff interval.
+        db.execute("UPDATE outgoing_sync_schedule SET next_attempt=0,attempts=0 WHERE operation_id IN (SELECT operation_id FROM outgoing_operations WHERE account_key=?1 AND status IN ('accepted','append_pending'))", [&key]).map_err(|e| e.to_string())?;
+        outbox::SENT.notify_one();
+    }
     Ok(())
 }
 #[tauri::command(async)]
@@ -6550,6 +6604,35 @@ mod stage3_outgoing_tests {
         let mut ids=pending_outgoing_operations_at(&db).unwrap();
         ids.sort();
         assert_eq!(ids,vec!["accepted","pending","synced"]);
+    }
+
+    #[test]
+    fn sent_mode_defaults_to_auto_but_preserves_explicit_choices() {
+        assert_eq!(effective_sent_mode(&serde_json::json!({})), "auto");
+        for mode in ["auto","client","server"] {
+            assert_eq!(effective_sent_mode(&serde_json::json!({"sent_mode":mode})),mode);
+        }
+        assert_eq!(effective_sent_mode(&serde_json::json!({"sent_mode":"unknown"})), "server");
+    }
+
+    #[test]
+    fn sent_auto_requires_two_negative_observations_and_resets_on_location_change() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('auto-test','smtp:test',x'00','accepted')",[]).unwrap();
+        db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES('auto-test',10000,7)",[]).unwrap();
+        assert!(!auto_sent_append_ready(&db,"auto-test","Sent",1,1000).unwrap());
+        let next:i64=db.query_row("SELECT next_attempt FROM outgoing_sync_schedule WHERE operation_id='auto-test'",[],|r|r.get(0)).unwrap();
+        assert_eq!(next,1300);
+        assert!(!auto_sent_append_ready(&db,"auto-test","Sent",1,1299).unwrap());
+        assert!(auto_sent_append_ready(&db,"auto-test","Sent",1,1300).unwrap());
+        assert!(!auto_sent_append_ready(&db,"auto-test","Sent",2,1300).unwrap());
+        assert!(!auto_sent_append_ready(&db,"auto-test","Other Sent",2,1600).unwrap());
+        assert!(auto_sent_append_ready(&db,"auto-test","Other Sent",2,1900).unwrap());
+        assert!(claim_sent_append(&db,"auto-test").unwrap());
+        assert!(!claim_sent_append(&db,"auto-test").unwrap());
+        link_verified_sent(&db,"auto-test","test","Other Sent",2,42).unwrap();
+        let marker:i64=db.query_row("SELECT count(*) FROM settings WHERE key='sent-auto-missing:auto-test'",[],|r|r.get(0)).unwrap();
+        assert_eq!(marker,0);
     }
 
     #[test]
