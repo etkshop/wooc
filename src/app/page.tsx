@@ -4,6 +4,7 @@ import {computeMailStatus} from "./mailStatus";
 import {SEARCH_HISTORY_SETTING_KEY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "./searchHistory";
 import OutgoingJournal from "./components/OutgoingJournal";
 import AiSearchPanel from "./components/AiSearchPanel";
+import AnalyticsWorkspace from "./components/AnalyticsWorkspace";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
 import { useMailPages } from "./useMailPages";
@@ -267,11 +268,14 @@ export default function MailPage() {
   const [templates, setTemplates] = useState<MailTemplate[]>([]);
   const [searchNotice, setSearchNotice] = useState("");
   const [crmOpen,setCrmOpen]=useState(false);
+  const [analyticsOpen,setAnalyticsOpen]=useState(false);
   const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
   const openCrm=useCallback((target?:{tab:"orgs"|"contacts";id?:number})=>{
     if(target)setCrmState(old=>({...old,tab:target.tab,orgId:target.tab==="orgs"&&target.id!==undefined?target.id:old.orgId,contactId:target.tab==="contacts"&&target.id!==undefined?target.id:old.contactId}));
+    setAnalyticsOpen(false);
     setCrmOpen(true);
   },[]);
+  const openAnalytics=useCallback(()=>{setCrmOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
   const [crmHits,setCrmHits]=useState<{orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>({orgs:[],contacts:[]});
   const [searchSources,setSearchSources]=useState<SearchDocumentSource[]>([]);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
@@ -500,7 +504,7 @@ export default function MailPage() {
   const contactFocus=contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
   const workspaceFocus=contactFocus||readingFocus;
   const contactTargetWidth=Math.min(contactWidth,Math.floor((containerWidth-64)*0.55));
-  const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout,crmOpen);
+  const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout,crmOpen||analyticsOpen);
   const applyWorkspaceSettings=useCallback(async(next:{width:number;pinned:boolean})=>{
     setContactWidth(next.width);setContactPinned(next.pinned);
     let ok=true;
@@ -1716,7 +1720,7 @@ export default function MailPage() {
     <Sidebar
       activeFolder={folder}
       onDropEmail={handleMove}
-      onFolderChange={next=>{setCrmOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
+      onFolderChange={next=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
       onSettings={() => setSettingsOpen(true)}
       onCompose={handleCompose}
       account={session?.login ?? config.login}
@@ -1724,8 +1728,8 @@ export default function MailPage() {
       unreadCount={unreadCount} folderCounts={folderCounts}
       remoteFolders={remoteFolders}
       accounts={savedAccounts.map(a=>a.login)}
-      collapsed={crmOpen||workspaceFocus||collapsed}
-      onExpandWorkspace={()=>{if(crmOpen){setCrmOpen(false);setReadingFocus(false);toggleContact(false);return;}setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
+      collapsed={crmOpen||analyticsOpen||workspaceFocus||collapsed}
+      onExpandWorkspace={()=>{if(crmOpen||analyticsOpen){setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);return;}setReadingFocus(false);toggleContact(false);if(!workspaceFocus){const group=groupRef.current;if(group){const sizes=group.getLayout();const target=Math.min(30,240/containerWidth*100);const delta=target-sizes[0];if(delta>0)group.setLayout([target,sizes[1],sizes[2]-delta]);}}}}
       onAddAccount={()=>{setSettingsOpen(true);editAccount();}}
       labels={orderedLabels}
       activeLabelId={activeLabelId}
@@ -1739,6 +1743,8 @@ export default function MailPage() {
       onOpenDiagnostics={()=>{setSettingsTab("diagnostics");setSettingsOpen(true);}}
       crmOpen={crmOpen}
       onOpenCrm={openCrm}
+      analyticsOpen={analyticsOpen}
+      onOpenAnalytics={openAnalytics}
       urgentCount={urgentCount}
       urgentLabel={urgentLabel}
     />
@@ -1752,7 +1758,16 @@ export default function MailPage() {
           ref={containerRef}
           className="h-full w-full min-w-[800px]"
         >
-          {connected ? crmOpen ? (
+          {connected ? analyticsOpen ? (
+            <div className="flex h-full w-full min-w-0">
+              <div className="w-11 shrink-0 border-r border-[var(--border)]">
+                {navigation}
+              </div>
+              <div className="h-full min-w-0 flex-1 overflow-hidden">
+                <AnalyticsWorkspace accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onOpenMail={(login,header)=>{setAnalyticsOpen(false);openAiSearchEmail(login,header);}} />
+              </div>
+            </div>
+          ) : crmOpen ? (
             <div className="flex h-full w-full min-w-0">
               <div className="w-11 shrink-0 border-r border-[var(--border)]">
                 {navigation}

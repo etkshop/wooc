@@ -2,6 +2,7 @@
 //! No parallel catalog/CRM is created; facts are computed from invoices,
 //! invoice_revisions/items/sources and sales_requests/items/evidence/revisions.
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -180,6 +181,8 @@ pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Val
             "invoiceId": group.invoice_id,
             "number": group.number,
             "invoiceDate": latest_date,
+            "dateUtc": latest_date.get(..).and_then(date_to_unix_utc).unwrap_or(0),
+            "reference": format!("invoice:{}:{}", group.invoice_id, group.number),
             "year": group.invoice_date.chars().take(4).collect::<String>(),
             "currency": if group.currency.is_empty() { "UNKNOWN" } else { &group.currency },
             "totalMinor": latest_total,
@@ -260,14 +263,19 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
         let fields: Vec<Value> = fields_json.as_deref().and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()).unwrap_or_default();
         let manual = manual_edits > 0 || fields.iter().any(|f| f.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
         let mut directions: BTreeSet<String> = BTreeSet::new();
-        if let (Some(accounts), Some(raws)) = (accounts_joined.as_deref(), raws_joined.as_deref()) {
-            // group_concat may include commas in JSON; use source rows directly for accuracy.
-            let _ = (accounts, raws);
-            let mut src_stmt = db.prepare("SELECT l.account,m.raw FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN mail_messages m ON m.id=s.message_id WHERE s.request_id=?1").map_err(|e| e.to_string())?;
-            let src_rows = src_stmt.query_map([request_id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Vec<u8>>(1)?))).map_err(|e| e.to_string())?;
+        let mut source_messages: BTreeSet<String> = BTreeSet::new();
+        let mut source_accounts: BTreeSet<String> = BTreeSet::new();
+        let mut date_utc: i64 = 0;
+        {
+            let _ = (accounts_joined.as_deref(), raws_joined.as_deref());
+            let mut src_stmt = db.prepare("SELECT l.account,m.raw,m.id,coalesce(lm.date_utc,0) FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN mail_messages m ON m.id=s.message_id LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid WHERE s.request_id=?1").map_err(|e| e.to_string())?;
+            let src_rows = src_stmt.query_map([request_id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Vec<u8>>(1)?, r.get::<_,String>(2)?, r.get::<_,i64>(3)?))).map_err(|e| e.to_string())?;
             for src in src_rows {
-                let (account, raw) = src.map_err(|e| e.to_string())?;
+                let (account, raw, message_id, date) = src.map_err(|e| e.to_string())?;
                 directions.insert(direction_for_message(&account, &raw).to_string());
+                source_messages.insert(message_id);
+                source_accounts.insert(account);
+                date_utc = date_utc.max(date);
             }
         }
         let direction = if directions.is_empty() { "unknown".to_string() } else if directions.len() == 1 { directions.iter().next().cloned().unwrap_or_default() } else { "mixed".into() };
@@ -301,6 +309,9 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
             "requiresReview": !included || class_status.as_deref() == Some("auto") && manual == false && kind == "unknown",
             "requestId": request_id,
             "documentId": document_id,
+            "reference": format!("sales_request:{}", request_id),
+            "dateUtc": date_utc,
+            "sourceMessages": source_messages,
             "classificationKind": kind,
             "classificationStatus": class_status,
             "confidence": confidence,
@@ -312,7 +323,7 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
             "comment": comment,
             "direction": direction,
             "isRevenue": false,
-            "accountKeys": accounts_joined,
+            "accountKeys": source_accounts,
             "fields": fields,
             "items": items,
             "sourceCount": source_count,
@@ -476,6 +487,674 @@ pub(super) fn read_model(db: &Connection, limit: i64) -> Result<Value, String> {
     }))
 }
 
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month as i64 + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn date_to_unix_utc(date: &str) -> Option<i64> {
+    let date = date.trim();
+    if date.len() < 10 { return None; }
+    let year = date.get(0..4)?.parse::<i64>().ok()?;
+    let month = date.get(5..7)?.parse::<u32>().ok()?;
+    let day = date.get(8..10)?.parse::<u32>().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1900..=9999).contains(&year) { return None; }
+    Some(days_from_civil(year, month, day) * 86_400)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn date_from_unix_utc(unix: i64) -> String {
+    let (y, m, d) = civil_from_days(unix.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct AnalyticsFilter {
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub account_key: Option<String>,
+    pub manager_id: Option<i64>,
+    pub organization_id: Option<i64>,
+    pub document_type: Option<String>,
+    pub currency: Option<String>,
+}
+
+#[derive(Clone)]
+struct OrgInfo { name: Option<String>, inn: String, manager_id: Option<i64>, manager_name: Option<String> }
+
+#[derive(Clone)]
+struct AnalyticsFact {
+    value: Value,
+    reference: String,
+    is_invoice: bool,
+    invoice_factura: bool,
+    document_type: String,
+    date: i64,
+    currency: String,
+    total_minor: i64,
+    organization_id: Option<i64>,
+    organization_name: Option<String>,
+    organization_inn: Option<String>,
+    manager_id: Option<i64>,
+    manager_name: Option<String>,
+    account_keys: Vec<String>,
+    included: bool,
+}
+
+#[derive(Default, Clone)]
+struct CurrencyTotal { count: i64, total_minor: i64 }
+
+#[derive(Default)]
+struct RangeMetrics {
+    invoices: i64,
+    invoice_factura: i64,
+    offers: i64,
+    requests: i64,
+    contracts: i64,
+    specifications: i64,
+    organizations: BTreeSet<i64>,
+    invoice_by_currency: BTreeMap<String, CurrencyTotal>,
+    factura_by_currency: BTreeMap<String, CurrencyTotal>,
+}
+
+impl RangeMetrics {
+    fn add(&mut self, fact: &AnalyticsFact) {
+        if !fact.included { return; }
+        if fact.is_invoice {
+            if fact.invoice_factura {
+                self.invoice_factura += 1;
+                let entry = self.factura_by_currency.entry(fact.currency.clone()).or_default();
+                entry.count += 1; entry.total_minor += fact.total_minor;
+            } else {
+                self.invoices += 1;
+                let entry = self.invoice_by_currency.entry(fact.currency.clone()).or_default();
+                entry.count += 1; entry.total_minor += fact.total_minor;
+            }
+        }
+        match fact.document_type.as_str() {
+            "commercial_offer" => self.offers += 1,
+            "request" => self.requests += 1,
+            "contract" => self.contracts += 1,
+            "specification" => self.specifications += 1,
+            _ => {}
+        }
+        if let Some(org) = fact.organization_id { self.organizations.insert(org); }
+    }
+    fn invoice_totals_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (currency, total) in &self.invoice_by_currency {
+            map.insert(currency.clone(), json!({
+                "count": total.count, "totalMinor": total.total_minor,
+                "averageMinor": if total.count > 0 { total.total_minor / total.count } else { 0 },
+            }));
+        }
+        Value::Object(map)
+    }
+    fn factura_totals_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (currency, total) in &self.factura_by_currency {
+            map.insert(currency.clone(), json!({"count": total.count, "totalMinor": total.total_minor}));
+        }
+        Value::Object(map)
+    }
+    fn json(&self) -> Value {
+        json!({
+            "issuedInvoices": {
+                "count": self.invoices, "totalsByCurrency": self.invoice_totals_json(),
+                "amountUnit": "integer_minor_units", "isRevenue": false,
+            },
+            "invoiceFacturaUpd": {"count": self.invoice_factura, "totalsByCurrency": self.factura_totals_json()},
+            "commercialOffers": self.offers,
+            "requests": self.requests,
+            "contracts": self.contracts,
+            "specifications": self.specifications,
+            "organizationsCount": self.organizations.len(),
+        })
+    }
+}
+
+fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String, i64>, Vec<Value>) {
+    let mut orgs = BTreeMap::new();
+    let mut by_inn = BTreeMap::new();
+    let mut options = Vec::new();
+    if let Ok(mut stmt) = db.prepare("SELECT o.id,o.inn,o.name,o.manager_id,m.name FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL ORDER BY o.name,o.id") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((
+            r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<i64>>(3)?, r.get::<_,Option<String>>(4)?,
+        ))) {
+            for row in rows.flatten() {
+                let (id, inn, name, manager_id, manager_name) = row;
+                if inn != "0000000000" {
+                    by_inn.entry(inn.clone()).or_insert(id);
+                    options.push(json!({"id": id, "name": name, "inn": inn, "managerId": manager_id, "managerName": manager_name}));
+                    orgs.insert(id, OrgInfo { name, inn, manager_id, manager_name });
+                }
+            }
+        }
+    }
+    (orgs, by_inn, options)
+}
+
+fn sales_request_org_map(db: &Connection) -> BTreeMap<i64, i64> {
+    let mut map = BTreeMap::new();
+    if let Ok(mut stmt) = db.prepare("SELECT request_id, min(organization_id), count(DISTINCT organization_id) FROM sales_request_sources s JOIN organization_messages om ON om.message_id=s.message_id GROUP BY request_id") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?))) {
+            for (request_id, org_id, count) in rows.flatten() {
+                if count == 1 { map.insert(request_id, org_id); }
+            }
+        }
+    }
+    map
+}
+
+fn enrich_facts(db: &Connection) -> Result<(Vec<AnalyticsFact>, Vec<Value>, Vec<Value>), String> {
+    let (invoices, invoice_review) = canonical_invoices(db)?;
+    let (sales, sales_review) = canonical_sales(db)?;
+    let mut review = invoice_review;
+    review.extend(sales_review);
+    let (orgs, by_inn, _options) = load_org_catalog(db);
+    let request_org = sales_request_org_map(db);
+    let mut facts = Vec::new();
+    for mut fact in invoices {
+        let buyer_id = fact.pointer("/buyer/id").and_then(|v| v.as_i64());
+        let org = buyer_id.and_then(|id| orgs.get(&id));
+        let included = fact.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
+        let buyer_name_fallback = fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string);
+        let buyer_inn_fallback = fact.pointer("/buyer/inn").and_then(|v| v.as_str()).map(str::to_string);
+        let organization_name = org.and_then(|o| o.name.clone()).or_else(|| buyer_name_fallback.clone());
+        let organization_inn = buyer_inn_fallback.clone();
+        if let Some(obj) = fact.as_object_mut() {
+            obj.insert("organizationId".into(), json!(buyer_id));
+            obj.insert("organizationName".into(), json!(organization_name.clone()));
+            obj.insert("organizationInn".into(), json!(organization_inn.clone()));
+            obj.insert("managerId".into(), json!(org.and_then(|o| o.manager_id)));
+            obj.insert("managerName".into(), json!(org.and_then(|o| o.manager_name.clone())));
+        }
+        let currency = fact.get("currency").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
+        let doc_type = fact.get("documentType").and_then(|v| v.as_str()).unwrap_or("payment_invoice").to_string();
+        facts.push(AnalyticsFact {
+            reference: fact.get("reference").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            date: fact.get("dateUtc").and_then(|v| v.as_i64()).unwrap_or(0),
+            total_minor: fact.get("totalMinor").and_then(|v| v.as_i64()).unwrap_or(0),
+            is_invoice: true,
+            invoice_factura: doc_type == "invoice_factura_upd",
+            document_type: doc_type,
+            currency,
+            organization_id: buyer_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string)),
+            organization_inn: fact.pointer("/buyer/inn").and_then(|v| v.as_str()).map(str::to_string),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            account_keys: fact.get("accountKey").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]).unwrap_or_default(),
+            included,
+            value: fact,
+        });
+    }
+    for mut fact in sales {
+        let request_id = fact.get("requestId").and_then(|v| v.as_i64());
+        let mut org_id = None;
+        if let Some(fields) = fact.get("fields").and_then(|v| v.as_array()) {
+            for field in fields {
+                if matches!(field.get("field").and_then(|v| v.as_str()), Some("inn" | "inns")) {
+                    if let Some(value) = field.get("value").and_then(|v| v.as_str()) {
+                        for digits in value.split(',').map(str::trim) {
+                            if let Some(id) = by_inn.get(digits) { org_id = Some(*id); break; }
+                        }
+                    }
+                    if org_id.is_some() { break; }
+                }
+            }
+        }
+        if org_id.is_none() { if let Some(id) = request_id.and_then(|id| request_org.get(&id).copied()) { org_id = Some(id); } }
+        let org = org_id.and_then(|id| orgs.get(&id));
+        let included = fact.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
+        let doc_type = fact.get("documentType").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
+        let sales_org_name = org.and_then(|o| o.name.clone()).or_else(|| fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string));
+        let sales_org_inn = org.map(|o| o.inn.clone());
+        if let Some(obj) = fact.as_object_mut() {
+            obj.insert("organizationId".into(), json!(org_id));
+            obj.insert("organizationName".into(), json!(sales_org_name.clone()));
+            obj.insert("organizationInn".into(), json!(sales_org_inn.clone()));
+            obj.insert("managerId".into(), json!(org.and_then(|o| o.manager_id)));
+            obj.insert("managerName".into(), json!(org.and_then(|o| o.manager_name.clone())));
+        }
+        let account_keys = fact.get("accountKeys").and_then(|v| v.as_array()).map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        facts.push(AnalyticsFact {
+            reference: fact.get("reference").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            date: fact.get("dateUtc").and_then(|v| v.as_i64()).unwrap_or(0),
+            total_minor: 0,
+            is_invoice: false,
+            invoice_factura: false,
+            document_type: doc_type,
+            currency: String::new(),
+            organization_id: org_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string)),
+            organization_inn: org.map(|o| o.inn.clone()),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            account_keys,
+            included,
+            value: fact,
+        });
+    }
+    Ok((facts, review, Vec::new()))
+}
+
+fn matches_filter(fact: &AnalyticsFact, filter: &AnalyticsFilter) -> bool {
+    if let Some(account) = filter.account_key.as_deref().filter(|v| !v.is_empty()) {
+        if !fact.account_keys.iter().any(|key| key == account) { return false; }
+    }
+    if let Some(manager) = filter.manager_id { if fact.manager_id != Some(manager) { return false; } }
+    if let Some(org) = filter.organization_id { if fact.organization_id != Some(org) { return false; } }
+    if let Some(doc_type) = filter.document_type.as_deref().filter(|v| !v.is_empty()) {
+        if fact.document_type != doc_type { return false; }
+    }
+    if let Some(currency) = filter.currency.as_deref().filter(|v| !v.is_empty()) {
+        if !fact.is_invoice || fact.currency != currency { return false; }
+    }
+    true
+}
+
+fn bucket_ranges(from: i64, to: i64) -> Vec<(i64, i64, String)> {
+    let span_days = ((to - from).div_euclid(86_400)) + 1;
+    let mut buckets = Vec::new();
+    if span_days <= 45 {
+        let mut start = from - from.rem_euclid(86_400);
+        while start <= to && buckets.len() < 400 {
+            let end = start + 86_399;
+            buckets.push((start, end, date_from_unix_utc(start)));
+            start += 86_400;
+        }
+    } else if span_days <= 180 {
+        let mut start = from - from.rem_euclid(86_400);
+        while start <= to && buckets.len() < 400 {
+            let end = start + 7 * 86_400 - 1;
+            buckets.push((start, end, date_from_unix_utc(start)));
+            start += 7 * 86_400;
+        }
+    } else {
+        let (mut year, mut month, _) = civil_from_days(from.div_euclid(86_400));
+        let mut start = days_from_civil(year, month, 1) * 86_400;
+        while start <= to && buckets.len() < 400 {
+            month += 1;
+            if month > 12 { month = 1; year += 1; }
+            let next = days_from_civil(year, month, 1) * 86_400;
+            buckets.push((start, next - 1, date_from_unix_utc(start)[..7].to_string()));
+            start = next;
+        }
+    }
+    buckets
+}
+
+fn build_dynamics(facts: &[&AnalyticsFact], from: i64, to: i64) -> Value {
+    let ranges = bucket_ranges(from, to);
+    let mut buckets: Vec<Value> = Vec::new();
+    for (start, end, label) in ranges {
+        let mut metrics = RangeMetrics::default();
+        for fact in facts {
+            if fact.date >= start && fact.date <= end { metrics.add(fact); }
+        }
+        let totals = metrics.invoice_totals_json();
+        buckets.push(json!({
+            "start": start, "end": end, "label": label,
+            "invoiceCount": metrics.invoices, "invoiceFacturaUpd": metrics.invoice_factura,
+            "invoiceTotalsByCurrency": totals,
+            "commercialOffers": metrics.offers, "requests": metrics.requests,
+            "contracts": metrics.contracts, "specifications": metrics.specifications,
+        }));
+    }
+    Value::Array(buckets)
+}
+
+fn delta_percent(current: i64, previous: i64) -> Value {
+    if previous == 0 { Value::Null } else { json!(((current - previous) as f64 / previous as f64 * 100.0 * 10.0).round() / 10.0) }
+}
+
+fn build_comparison(current: &RangeMetrics, previous: &RangeMetrics) -> Value {
+    let count_cmp = |c: i64, p: i64| json!({"current": c, "previous": p, "delta": c - p, "percent": delta_percent(c, p)});
+    let mut currencies = serde_json::Map::new();
+    let keys: BTreeSet<String> = current.invoice_by_currency.keys().chain(previous.invoice_by_currency.keys()).cloned().collect();
+    for key in keys {
+        let c = current.invoice_by_currency.get(&key).map(|v| v.total_minor).unwrap_or(0);
+        let p = previous.invoice_by_currency.get(&key).map(|v| v.total_minor).unwrap_or(0);
+        currencies.insert(key, json!({"currentMinor": c, "previousMinor": p, "deltaMinor": c - p, "percent": delta_percent(c, p)}));
+    }
+    json!({
+        "issuedInvoices": count_cmp(current.invoices, previous.invoices),
+        "commercialOffers": count_cmp(current.offers, previous.offers),
+        "requests": count_cmp(current.requests, previous.requests),
+        "organizations": count_cmp(current.organizations.len() as i64, previous.organizations.len() as i64),
+        "issuedInvoiceTotalsByCurrency": Value::Object(currencies),
+        "isRevenue": false,
+    })
+}
+
+fn build_distributions(facts: &[&AnalyticsFact], top_limit: usize, primary_currency: Option<&str>) -> (Vec<Value>, Vec<Value>) {
+    #[derive(Default)]
+    struct ManagerAgg { name: String, invoices: i64, offers: i64, requests: i64, totals: BTreeMap<String, i64>, organizations: BTreeSet<i64> }
+    #[derive(Default)]
+    struct OrgAgg { id: i64, name: Option<String>, inn: Option<String>, invoices: i64, offers: i64, requests: i64, contracts: i64, specifications: i64, totals: BTreeMap<String, i64>, last_date: i64, managers: BTreeSet<String> }
+    let mut managers: BTreeMap<i64, ManagerAgg> = BTreeMap::new();
+    let mut orgs: BTreeMap<i64, OrgAgg> = BTreeMap::new();
+    for fact in facts {
+        let manager_key = fact.manager_id.unwrap_or(0);
+        let manager = managers.entry(manager_key).or_insert_with(|| ManagerAgg { name: fact.manager_name.clone().unwrap_or_else(|| "Без менеджера".into()), ..Default::default() });
+        if fact.is_invoice && !fact.invoice_factura {
+            manager.invoices += 1;
+            *manager.totals.entry(fact.currency.clone()).or_insert(0) += fact.total_minor;
+        }
+        match fact.document_type.as_str() { "commercial_offer" => manager.offers += 1, "request" => manager.requests += 1, _ => {} }
+        if let Some(org) = fact.organization_id { manager.organizations.insert(org); }
+        let org_key = fact.organization_id.unwrap_or(0);
+        let org = orgs.entry(org_key).or_insert_with(|| OrgAgg { id: org_key, name: fact.organization_name.clone(), inn: fact.organization_inn.clone(), ..Default::default() });
+        if org.name.is_none() { org.name = fact.organization_name.clone(); }
+        if fact.is_invoice && !fact.invoice_factura {
+            org.invoices += 1;
+            *org.totals.entry(fact.currency.clone()).or_insert(0) += fact.total_minor;
+        }
+        match fact.document_type.as_str() { "commercial_offer" => org.offers += 1, "request" => org.requests += 1, "contract" => org.contracts += 1, "specification" => org.specifications += 1, _ => {} }
+        if fact.date > org.last_date { org.last_date = fact.date; }
+        if let Some(name) = &fact.manager_name { org.managers.insert(name.clone()); }
+    }
+    let mut manager_rows: Vec<Value> = managers.into_iter().map(|(id, m)| json!({
+        "managerId": if id == 0 { Value::Null } else { json!(id) },
+        "managerName": m.name, "invoiceCount": m.invoices, "invoiceTotalsByCurrency": m.totals,
+        "commercialOffers": m.offers, "requests": m.requests, "organizationsCount": m.organizations.len(),
+    })).collect();
+    manager_rows.sort_by(|a, b| b["invoiceCount"].as_i64().unwrap_or(0).cmp(&a["invoiceCount"].as_i64().unwrap_or(0)));
+    let mut org_rows: Vec<OrgAgg> = orgs.into_values().collect();
+    org_rows.sort_by(|a, b| {
+        let sort_a = if let Some(currency) = primary_currency { *a.totals.get(currency).unwrap_or(&0) } else { 0 };
+        let sort_b = if let Some(currency) = primary_currency { *b.totals.get(currency).unwrap_or(&0) } else { 0 };
+        sort_b.cmp(&sort_a).then_with(|| b.invoices.cmp(&a.invoices)).then_with(|| (b.offers + b.requests).cmp(&(a.offers + a.requests))).then_with(|| a.id.cmp(&b.id))
+    });
+    let top: Vec<Value> = org_rows.into_iter().take(top_limit).map(|o| json!({
+        "organizationId": if o.id == 0 { Value::Null } else { json!(o.id) },
+        "organizationName": o.name, "inn": o.inn, "invoiceCount": o.invoices,
+        "invoiceTotalsByCurrency": o.totals, "commercialOffers": o.offers, "requests": o.requests,
+        "contracts": o.contracts, "specifications": o.specifications,
+        "lastActivityDate": if o.last_date > 0 { json!(date_from_unix_utc(o.last_date)) } else { Value::Null },
+        "managers": o.managers,
+    })).collect();
+    (manager_rows, top)
+}
+
+fn fact_summary(fact: &AnalyticsFact) -> Value {
+    let mut out = fact.value.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("fields");
+        obj.remove("items");
+        obj.remove("versions");
+        obj.insert("reference".into(), json!(fact.reference));
+        obj.insert("organizationId".into(), json!(fact.organization_id));
+        obj.insert("organizationName".into(), json!(fact.organization_name));
+        obj.insert("organizationInn".into(), json!(fact.organization_inn));
+        obj.insert("managerId".into(), json!(fact.manager_id));
+        obj.insert("managerName".into(), json!(fact.manager_name));
+    }
+    out
+}
+
+pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
+    let from_filter = match filter.date_from.as_deref().filter(|v| !v.trim().is_empty()) {
+        Some(date) => Some(date_to_unix_utc(date).ok_or_else(|| "Некорректная дата начала периода".to_string())?),
+        None => None,
+    };
+    let to_filter = match filter.date_to.as_deref().filter(|v| !v.trim().is_empty()) {
+        Some(date) => Some(date_to_unix_utc(date).ok_or_else(|| "Некорректная дата окончания периода".to_string())? + 86_399),
+        None => None,
+    };
+    if let (Some(from), Some(to)) = (from_filter, to_filter) {
+        if from > to { return Err("Дата начала периода позже даты окончания".into()); }
+    }
+    let (facts, mut review, _) = enrich_facts(db)?;
+    let mut document_review = document_review_items(db)?;
+    review.append(&mut document_review);
+    let in_range = |fact: &AnalyticsFact| {
+        if let Some(from) = from_filter { if fact.date < from { return false; } }
+        if let Some(to) = to_filter { if fact.date > to { return false; } }
+        matches_filter(fact, filter)
+    };
+    let filtered: Vec<&AnalyticsFact> = facts.iter().filter(|fact| in_range(fact)).collect();
+    let included: Vec<&AnalyticsFact> = filtered.iter().copied().filter(|fact| fact.included).collect();
+    let mut current_metrics = RangeMetrics::default();
+    for fact in &included { current_metrics.add(fact); }
+    let new_organizations: Option<usize> = from_filter.map(|from| {
+        let mut earliest: BTreeMap<i64, i64> = BTreeMap::new();
+        for fact in facts.iter().filter(|fact| fact.included && matches_filter(fact, filter)) {
+            if let Some(org) = fact.organization_id {
+                let entry = earliest.entry(org).or_insert(fact.date);
+                if fact.date > 0 && (*entry == 0 || fact.date < *entry) { *entry = fact.date; }
+            }
+        }
+        current_metrics.organizations.iter().filter(|org| earliest.get(org).map(|first| *first >= from).unwrap_or(false)).count()
+    });
+    let (comparison, previous_period) = if let (Some(from), Some(to)) = (from_filter, to_filter) {
+        let span = to - from + 1;
+        let prev_from = from - span;
+        let prev_to = from - 1;
+        let mut previous_metrics = RangeMetrics::default();
+        for fact in facts.iter().filter(|fact| fact.included && matches_filter(fact, filter) && fact.date >= prev_from && fact.date <= prev_to) {
+            previous_metrics.add(fact);
+        }
+        (Some(build_comparison(&current_metrics, &previous_metrics)), Some(json!({"from": date_from_unix_utc(prev_from), "to": date_from_unix_utc(prev_to)})))
+    } else { (None, None) };
+    let dynamics_range = match (from_filter, to_filter) {
+        (Some(from), Some(to)) => Some((from, to)),
+        _ => {
+            let dates: Vec<i64> = included.iter().map(|f| f.date).filter(|d| *d > 0).collect();
+            match (dates.iter().min().copied(), dates.iter().max().copied()) {
+                (Some(min), Some(max)) => Some((min, max)),
+                _ => None,
+            }
+        }
+    };
+    let dynamics = match dynamics_range {
+        Some((from, to)) => build_dynamics(&included, from, to),
+        None => json!([]),
+    };
+    let (manager_rows, top_organizations) = build_distributions(&included, 12, filter.currency.as_deref());
+    let mut fact_rows: Vec<Value> = included.iter().map(|fact| fact_summary(fact)).collect();
+    fact_rows.sort_by(|a, b| b["dateUtc"].as_i64().unwrap_or(0).cmp(&a["dateUtc"].as_i64().unwrap_or(0)));
+    let facts_total = fact_rows.len();
+    fact_rows.truncate(2000);
+    let review_total = review.len();
+    review.truncate(100);
+    let (_orgs, _by_inn, organization_options) = load_org_catalog(db);
+    let mut managers_options = Vec::new();
+    if let Ok(mut stmt) = db.prepare("SELECT id,name,active FROM crm_managers ORDER BY name,id") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok(json!({"id": r.get::<_,i64>(0)?, "name": r.get::<_,String>(1)?, "active": r.get::<_,bool>(2)?}))) {
+            for row in rows.flatten() { managers_options.push(row); }
+        }
+    }
+    let account_keys: BTreeSet<String> = facts.iter().flat_map(|f| f.account_keys.iter().cloned()).collect();
+    let mut currencies: BTreeSet<String> = current_metrics.invoice_by_currency.keys().cloned().collect();
+    currencies.extend(facts.iter().filter(|f| f.is_invoice && f.currency != "UNKNOWN").map(|f| f.currency.clone()));
+    let document_types: BTreeSet<String> = facts.iter().map(|f| f.document_type.clone()).collect();
+    let excluded_facts = filtered.len().saturating_sub(included.len());
+    let quality = json!({
+        "includedFacts": included.len(),
+        "excludedFacts": excluded_facts,
+        "undatedFacts": included.iter().filter(|f| f.date == 0).count(),
+        "reviewQueueCount": review_total,
+        "reviewQueue": review,
+        "coverage": coverage(db)?,
+        "note": "Суммы выставленных счетов — не выручка; валюты не смешиваются; версии и копии не суммируются.",
+    });
+    let mut metrics_json = current_metrics.json();
+    if let Some(obj) = metrics_json.as_object_mut() {
+        obj.insert("newOrganizationsCount".into(), json!(new_organizations));
+    }
+    Ok(json!({
+        "filter": filter,
+        "resolvedPeriod": {
+            "from": from_filter.map(date_from_unix_utc),
+            "to": to_filter.map(date_from_unix_utc),
+        },
+        "metrics": metrics_json,
+        "comparison": comparison,
+        "previousPeriod": previous_period,
+        "dynamics": dynamics,
+        "dynamicsGranularity": dynamics_range.map(|(from, to)| {
+            let days = ((to - from).div_euclid(86_400)) + 1;
+            if days <= 45 { "day" } else if days <= 180 { "week" } else { "month" }
+        }),
+        "byManager": manager_rows,
+        "topOrganizations": top_organizations,
+        "facts": fact_rows,
+        "factsTotal": facts_total,
+        "quality": quality,
+        "filterOptions": {
+            "accounts": account_keys,
+            "managers": managers_options,
+            "organizations": organization_options,
+            "documentTypes": document_types,
+            "currencies": currencies,
+        },
+    }))
+}
+
+pub(super) fn analytics_for_ai(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
+    let full = analytics(db, filter)?;
+    let compact = json!({
+        "period": full.get("resolvedPeriod").cloned().unwrap_or(Value::Null),
+        "previousPeriod": full.get("previousPeriod").cloned().unwrap_or(Value::Null),
+        "filter": filter,
+        "metrics": full.get("metrics").cloned().unwrap_or(Value::Null),
+        "comparison": full.get("comparison").cloned().unwrap_or(Value::Null),
+        "dynamics": serde_json::Value::Array(full.get("dynamics").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(60).collect()),
+        "byManager": serde_json::Value::Array(full.get("byManager").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(12).collect()),
+        "topOrganizations": serde_json::Value::Array(full.get("topOrganizations").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(12).collect()),
+        "quality": {
+            "includedFacts": full.pointer("/quality/includedFacts").cloned().unwrap_or(json!(0)),
+            "excludedFacts": full.pointer("/quality/excludedFacts").cloned().unwrap_or(json!(0)),
+            "reviewQueueCount": full.pointer("/quality/reviewQueueCount").cloned().unwrap_or(json!(0)),
+            "note": full.pointer("/quality/note").cloned().unwrap_or(Value::Null),
+        },
+    });
+    Ok(compact)
+}
+
+fn messages_for_reference(db: &Connection, reference: &str) -> Result<Vec<Value>, String> {
+    let message_ids: Vec<String> = if let Some(rest) = reference.strip_prefix("sales_request:") {
+        let request_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let mut stmt = db.prepare("SELECT DISTINCT message_id FROM sales_request_sources WHERE request_id=?1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([request_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    } else if let Some(rest) = reference.strip_prefix("invoice:") {
+        let invoice_id: i64 = rest.split(':').next().unwrap_or("").parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let mut stmt = db.prepare("SELECT DISTINCT s.message_id FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id WHERE r.invoice_id=?1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([invoice_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    } else if let Some(rest) = reference.strip_prefix("document:") {
+        let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let mut stmt = db.prepare("SELECT DISTINCT a.message_id FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([document_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    } else { Vec::new() };
+    let mut messages = Vec::new();
+    for message_id in message_ids.into_iter().take(20) {
+        let row: Option<(String, String)> = db.query_row(
+            "SELECT l.account,h.payload FROM mail_locations l JOIN headers h USING(account,folder,validity,uid) WHERE l.message_id=?1 ORDER BY h.date_utc DESC LIMIT 1",
+            [&message_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(|e| e.to_string())?;
+        if let Some((account_key, payload)) = row {
+            let login = account_login(&account_key).unwrap_or_default();
+            if let Ok(header) = serde_json::from_str::<Value>(&payload) {
+                messages.push(json!({"login": login, "header": header}));
+            }
+        }
+    }
+    Ok(messages)
+}
+
+pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, String> {
+    let reference = reference.trim();
+    let messages = messages_for_reference(db, reference)?;
+    if let Some(rest) = reference.strip_prefix("sales_request:") {
+        let request_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let row: Option<String> = db.query_row(
+            "SELECT json_object('requestId',r.id,'documentId',r.document_id,'status',r.status,'customerName',r.customer_name,'externalNumber',r.external_number,'requestedDeliveryDate',r.requested_delivery_date,'kind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id WHERE r.id=?1",
+            [request_id], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        let Some(fact) = row else { return Err("Коммерческий документ не найден".into()); };
+        let mut stmt = db.prepare("SELECT i.id,i.ordinal,i.raw_description,i.name,i.article,i.manufacturer,i.quantity,i.unit,i.attributes_json,i.confidence,(SELECT json_group_array(json_object('field',e.field,'blockId',e.block_id,'cellId',e.cell_id,'excerpt',e.excerpt)) FROM sales_item_evidence e WHERE e.item_id=i.id) FROM sales_request_items i WHERE i.request_id=?1 ORDER BY i.ordinal LIMIT 500").map_err(|e| e.to_string())?;
+        let items = stmt.query_map([request_id], |r| Ok(json!({"id": r.get::<_,i64>(0)?, "ordinal": r.get::<_,i64>(1)?, "rawDescription": r.get::<_,String>(2)?, "name": r.get::<_,Option<String>>(3)?, "article": r.get::<_,Option<String>>(4)?, "manufacturer": r.get::<_,Option<String>>(5)?, "quantity": r.get::<_,Option<String>>(6)?, "unit": r.get::<_,Option<String>>(7)?, "attributes": serde_json::from_str::<Value>(&r.get::<_,String>(8)?).unwrap_or_else(|_| json!({})), "confidence": r.get::<_,Option<f64>>(9)?, "evidence": serde_json::from_str::<Value>(&r.get::<_,String>(10)?).unwrap_or_else(|_| json!([]))}))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        let revisions: i64 = db.query_row("SELECT count(*) FROM sales_request_revisions WHERE request_id=?1", [request_id], |r| r.get(0)).unwrap_or(0);
+        return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "items": items, "revisionCount": revisions, "messages": messages, "documents": [], "note": "Исходные результаты и ручные правки сохранены в sales_request_revisions/sales_manual_edits"}));
+    }
+    if let Some(rest) = reference.strip_prefix("invoice:") {
+        let mut parts = rest.split(':');
+        let invoice_id: i64 = parts.next().unwrap_or("").parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let number = parts.next().unwrap_or("");
+        let mut revisions = Vec::new();
+        let mut stmt = db.prepare("SELECT r.id,r.invoice_date,r.currency,r.total_minor,r.vat_minor,r.content_fingerprint,r.buyer_kpp,r.supplier_kpp,r.supplier_inn,o.name,o.inn FROM invoice_revisions r JOIN organizations o ON o.id=r.buyer_id WHERE r.invoice_id=?1 ORDER BY r.id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([invoice_id], |r| Ok(json!({"revisionId": r.get::<_,i64>(0)?, "invoiceDate": r.get::<_,String>(1)?, "currency": r.get::<_,String>(2)?, "totalMinor": r.get::<_,i64>(3)?, "vatMinor": r.get::<_,Option<i64>>(4)?, "fingerprint": r.get::<_,String>(5)?, "buyerKpp": r.get::<_,Option<String>>(6)?, "supplierKpp": r.get::<_,Option<String>>(7)?, "supplierInn": r.get::<_,Option<String>>(8)?, "buyerName": r.get::<_,Option<String>>(9)?, "buyerInn": r.get::<_,String>(10)?}))).map_err(|e| e.to_string())?;
+        for row in rows { revisions.push(row.map_err(|e| e.to_string())?); }
+        let mut items = Vec::new();
+        if let Some(rev_id) = revisions.last().and_then(|r| r["revisionId"].as_i64()) {
+            let mut stmt = db.prepare("SELECT ordinal,code,name,quantity,unit,unit_price,total_minor,vat_rate,vat_minor FROM invoice_items WHERE revision_id=?1 ORDER BY ordinal").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([rev_id], |r| Ok(json!({"ordinal": r.get::<_,i64>(0)?, "code": r.get::<_,Option<String>>(1)?, "name": r.get::<_,String>(2)?, "quantity": r.get::<_,String>(3)?, "unit": r.get::<_,Option<String>>(4)?, "unitPrice": r.get::<_,Option<String>>(5)?, "totalMinor": r.get::<_,i64>(6)?, "vatRate": r.get::<_,Option<String>>(7)?, "vatMinor": r.get::<_,Option<i64>>(8)?}))).map_err(|e| e.to_string())?;
+            for row in rows { items.push(row.map_err(|e| e.to_string())?); }
+        }
+        let fact: Option<String> = db.query_row(
+            "SELECT json_object('invoiceId',i.id,'number',i.number,'supplierId',i.supplier_id,'supplier',o.name,'supplierNamespace','internal_supplier_namespace','latestRevisionId',r.id,'invoiceDate',r.invoice_date,'currency',r.currency,'totalMinor',r.total_minor,'vatMinor',r.vat_minor,'buyer',b.name,'buyerInn',b.inn,'buyerKpp',r.buyer_kpp,'supplierKpp',r.supplier_kpp,'supplierInn',r.supplier_inn) FROM invoices i JOIN invoice_revisions r ON r.invoice_id=i.id AND r.id=(SELECT max(id) FROM invoice_revisions WHERE invoice_id=i.id) JOIN organizations o ON o.id=i.supplier_id JOIN organizations b ON b.id=r.buyer_id WHERE i.id=?1",
+            [invoice_id], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        let mut docs = Vec::new();
+        let mut stmt = db.prepare("SELECT d.id,a.filename,a.mime_type FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id WHERE r.invoice_id=?1 GROUP BY d.id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([invoice_id], |r| Ok(json!({"documentId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?}))).map_err(|e| e.to_string())?;
+        for row in rows { docs.push(row.map_err(|e| e.to_string())?); }
+        return Ok(json!({"reference": reference, "fact": fact.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revisions": revisions, "items": items, "messages": messages, "documents": docs, "note": format!("Номер: {number}. Версии не суммируются; выставленные суммы не являются выручкой.")}));
+    }
+    if let Some(rest) = reference.strip_prefix("document:") {
+        let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
+        let doc: Option<String> = db.query_row("SELECT json_object('documentId',d.id,'filename',a.filename,'mimeType',a.mime_type,'size',length(a.content),'classificationKind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN document_classifications c ON c.document_id=d.id WHERE d.id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let Some(fact) = doc else { return Err("Документ не найден".into()); };
+        return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "messages": messages, "documents": [], "revisions": []}));
+    }
+    Err("Неизвестная ссылка drill-down".into())
+}
+
+#[tauri::command(async)]
+pub(super) fn commercial_analytics(filter: Option<AnalyticsFilter>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    analytics(&db, &filter.unwrap_or_default())
+}
+
+#[tauri::command(async)]
+pub(super) fn commercial_analytics_drilldown(reference: String, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    drilldown(&db, &reference)
+}
+
+#[tauri::command(async)]
+pub(super) fn commercial_ai_report(filter: Option<AnalyticsFilter>, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    let filter = filter.unwrap_or_default();
+    let aggregates = analytics_for_ai(&db, &filter)?;
+    let report = crate::ai::commercial_report_with_transport(&db, &crate::ai::CurlTransport, None, &aggregates, force.unwrap_or(false))?;
+    Ok(json!({"report": report, "aggregates": aggregates, "filter": filter}))
+}
+
 #[tauri::command(async)]
 pub(super) fn commercial_read_model(limit: Option<i64>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
@@ -498,10 +1177,12 @@ mod tests {
     fn seed_base(db: &Connection, account: &str, from: &str) -> String {
         let account_key = serde_json::json!(["imap.example.test", 993, account]).to_string();
         let msg_id = format!("m-{}-{}", account, from.replace('@', "-"));
+        let uid: u32 = if from == account { 1 } else { 2 };
         let raw = format!("From: {from}\r\nTo: {account}\r\nSubject: Invoice\r\n\r\nBody").into_bytes();
         db.execute("INSERT OR IGNORE INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)", params![msg_id, account_key, raw]).unwrap();
-        db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'Sent',1,1,?2)", params![account_key, msg_id]).unwrap();
-        db.execute("INSERT OR IGNORE INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,'Sent',1,1,'Sent',0,unixepoch())", [&account_key]).unwrap();
+        db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Sent',1,?2,'{}',unixepoch())", params![account_key, uid]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'Sent',1,?2,?3)", params![account_key, uid, msg_id]).unwrap();
+        db.execute("INSERT OR IGNORE INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,'Sent',1,?2,'Sent',0,unixepoch())", params![account_key, uid]).unwrap();
         db.execute("INSERT OR IGNORE INTO attachments(id,message_id,part_path,filename,mime_type,content) VALUES(1,?1,'1','invoice.pdf','application/pdf',x'00')", [&msg_id]).unwrap();
         db.execute("INSERT OR IGNORE INTO document_extractions(document_id,extractor,version,status) SELECT id,'pdf','7','completed' FROM documents WHERE attachment_id=1", []).unwrap();
         msg_id
@@ -619,5 +1300,117 @@ mod tests {
         assert_eq!(coverage["documentClassifications"], 1);
         assert!(coverage["accountsFolders"].as_array().unwrap().len() >= 1);
 
+    }
+
+    #[test]
+    fn analytics_aggregates_filters_compare_and_drill_down_without_mixing_currencies() {
+        let db = memory();
+        let m1 = seed_base(&db, "alex@example.test", "alex@example.test");
+        let m2 = seed_base(&db, "alex@example.test", "client@example.test");
+        seed_orgs(&db);
+        db.execute("INSERT INTO crm_managers(id,name,active) VALUES(100,'Иван Менеджер',1)", []).unwrap();
+        db.execute("UPDATE organizations SET manager_id=100 WHERE id=2", []).unwrap();
+        insert_invoice(&db, 1, "101", 1, 1, 2, "2026-01-10", "RUB", 100000, "fp101", &m1, 1, Some("7707083893"));
+        insert_invoice(&db, 2, "102", 1, 2, 2, "2026-02-10", "RUB", 200000, "fp102", &m1, 1, Some("7707083893"));
+        insert_invoice(&db, 3, "103", 1, 3, 3, "2026-02-11", "USD", 5000, "fp103", &m1, 1, Some("7707083893"));
+        db.execute("INSERT INTO sales_requests(id,document_id,status,customer_name,external_number) VALUES(1,1,'draft','Buyer A','Z-1')", []).unwrap();
+        db.execute("INSERT INTO document_classifications(document_id,kind,confidence,reasons_json,fields_json,fingerprint,version,status) VALUES(1,'request',0.85,'[]','[{\"field\":\"inn\",\"value\":\"500100732259\"}]','f','1','verified')", []).unwrap();
+        db.execute("INSERT INTO sales_request_sources(request_id,message_id,extraction_id) VALUES(1,?1,(SELECT id FROM document_extractions LIMIT 1))", [&m2]).unwrap();
+        db.execute("INSERT INTO sales_request_items(request_id,ordinal,raw_description,name,quantity,unit,attributes_json,confidence) VALUES(1,1,'Bearing 2 шт','Bearing','2','шт','{}',0.9)", []).unwrap();
+
+        let all = analytics(&db, &AnalyticsFilter::default()).unwrap();
+        assert_eq!(all["metrics"]["issuedInvoices"]["count"], 3);
+        assert_eq!(all["metrics"]["issuedInvoices"]["isRevenue"], false);
+        assert_eq!(all["metrics"]["issuedInvoices"]["totalsByCurrency"]["RUB"]["count"], 2);
+        assert_eq!(all["metrics"]["issuedInvoices"]["totalsByCurrency"]["RUB"]["totalMinor"], 300000);
+        assert_eq!(all["metrics"]["issuedInvoices"]["totalsByCurrency"]["RUB"]["averageMinor"], 150000);
+        assert_eq!(all["metrics"]["issuedInvoices"]["totalsByCurrency"]["USD"]["totalMinor"], 5000);
+        assert_eq!(all["metrics"]["organizationsCount"], 2);
+        assert_eq!(all["metrics"]["requests"], 1);
+        assert!(all["dynamics"].as_array().unwrap().len() >= 2);
+        assert!(all["byManager"].as_array().unwrap().iter().any(|m| m["managerName"] == "Иван Менеджер" && m["invoiceCount"] == 2));
+        assert_eq!(all["topOrganizations"].as_array().unwrap()[0]["organizationId"], 2);
+
+        let feb = analytics(&db, &AnalyticsFilter { date_from: Some("2026-02-01".into()), date_to: Some("2026-02-28".into()), ..Default::default() }).unwrap();
+        assert_eq!(feb["metrics"]["issuedInvoices"]["count"], 2);
+        assert_eq!(feb["metrics"]["organizationsCount"], 2);
+        assert_eq!(feb["metrics"]["newOrganizationsCount"], 1);
+        assert_eq!(all["metrics"]["newOrganizationsCount"], Value::Null);
+        assert_eq!(feb["previousPeriod"]["from"], "2026-01-04");
+        assert_eq!(feb["previousPeriod"]["to"], "2026-01-31");
+        assert_eq!(feb["comparison"]["issuedInvoices"]["previous"], 1);
+        assert_eq!(feb["comparison"]["issuedInvoices"]["delta"], 1);
+        assert_eq!(feb["comparison"]["issuedInvoices"]["percent"], 100.0);
+        assert_eq!(feb["comparison"]["issuedInvoiceTotalsByCurrency"]["RUB"]["currentMinor"], 200000);
+        assert_eq!(feb["comparison"]["issuedInvoiceTotalsByCurrency"]["RUB"]["previousMinor"], 100000);
+
+        let usd = analytics(&db, &AnalyticsFilter { currency: Some("USD".into()), ..Default::default() }).unwrap();
+        assert_eq!(usd["metrics"]["issuedInvoices"]["count"], 1);
+        assert_eq!(usd["metrics"]["issuedInvoices"]["totalsByCurrency"]["USD"]["totalMinor"], 5000);
+        assert!(usd["metrics"]["issuedInvoices"]["totalsByCurrency"].get("RUB").is_none());
+        assert_eq!(usd["metrics"]["requests"], 0);
+        let org2 = analytics(&db, &AnalyticsFilter { organization_id: Some(2), ..Default::default() }).unwrap();
+        assert_eq!(org2["metrics"]["issuedInvoices"]["count"], 2);
+        let manager = analytics(&db, &AnalyticsFilter { manager_id: Some(100), ..Default::default() }).unwrap();
+        assert_eq!(manager["metrics"]["issuedInvoices"]["count"], 2);
+        let requests_only = analytics(&db, &AnalyticsFilter { document_type: Some("request".into()), ..Default::default() }).unwrap();
+        assert_eq!(requests_only["metrics"]["requests"], 1);
+        assert_eq!(requests_only["metrics"]["issuedInvoices"]["count"], 0);
+
+        let invoice_drill = drilldown(&db, "invoice:1:101").unwrap();
+        assert_eq!(invoice_drill["fact"]["number"], "101");
+        assert_eq!(invoice_drill["revisions"].as_array().unwrap().len(), 1);
+        assert_eq!(invoice_drill["items"].as_array().unwrap().len(), 1);
+        assert_eq!(invoice_drill["messages"].as_array().unwrap().len(), 1);
+        let sales_drill = drilldown(&db, "sales_request:1").unwrap();
+        assert_eq!(sales_drill["fact"]["customerName"], "Buyer A");
+        assert_eq!(sales_drill["items"].as_array().unwrap().len(), 1);
+        assert_eq!(sales_drill["messages"].as_array().unwrap().len(), 1);
+        assert!(analytics(&db, &AnalyticsFilter { date_from: Some("bad".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn analytics_scale_20k_facts_keeps_totals_and_bounded_dynamics() {
+        let start = date_to_unix_utc("2026-01-01").unwrap();
+        let facts: Vec<AnalyticsFact> = (0..20_000).map(|i| {
+            let mut value = json!({"type": "invoice", "documentType": "payment_invoice", "included": true});
+            value["number"] = json!(format!("N{i}"));
+            AnalyticsFact {
+                value,
+                reference: format!("invoice:{}:N{i}", i + 1),
+                is_invoice: true,
+                invoice_factura: false,
+                document_type: "payment_invoice".into(),
+                date: start + (i as i64 % 730) * 86_400,
+                currency: "RUB".into(),
+                total_minor: 100,
+                organization_id: Some((i % 500) + 1),
+                organization_name: Some(format!("Org {}", i % 500)),
+                organization_inn: None,
+                manager_id: Some((i % 10) + 1),
+                manager_name: Some(format!("Manager {}", i % 10)),
+                account_keys: vec![],
+                included: true,
+            }
+        }).collect();
+        let refs: Vec<&AnalyticsFact> = facts.iter().collect();
+        let mut metrics = RangeMetrics::default();
+        for fact in &refs { metrics.add(fact); }
+        assert_eq!(metrics.invoices, 20_000);
+        assert_eq!(metrics.invoice_by_currency["RUB"].total_minor, 2_000_000);
+        assert_eq!(metrics.organizations.len(), 500);
+        let dynamics = build_dynamics(&refs, start, start + 729 * 86_400 + 86_399);
+        let buckets = dynamics.as_array().unwrap();
+        assert!(!buckets.is_empty() && buckets.len() <= 400);
+        let counted: i64 = buckets.iter().map(|b| b["invoiceCount"].as_i64().unwrap_or(0)).sum();
+        assert_eq!(counted, 20_000);
+        let (managers, top) = build_distributions(&refs, 12, Some("RUB"));
+        assert_eq!(managers.len(), 10);
+        assert_eq!(top.len(), 12);
+        let previous = RangeMetrics::default();
+        let comparison = build_comparison(&metrics, &previous);
+        assert_eq!(comparison["issuedInvoices"]["current"], 20_000);
+        assert_eq!(comparison["issuedInvoices"]["percent"], Value::Null);
+        assert_eq!(comparison["issuedInvoiceTotalsByCurrency"]["RUB"]["currentMinor"], 2_000_000);
     }
 }
