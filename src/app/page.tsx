@@ -202,6 +202,8 @@ export default function MailPage() {
       latestSent.current.set(operationId??"*",request);
       const rows=await invoke<{id:string;login:string;date:number;status:string;messageId:string;inReplyTo:string;references:string;subject:string;recipient:string;body:string;html?:string|null;hasAttachment?:boolean;attachments?:{partPath:string;filename:string;mimeType:string;size?:number}[]}[]>("local_sent_messages",{operationId:operationId??null});
       if(latestSent.current.get(operationId??"*")!==request)return;
+      // A newer full refresh supersedes earlier per-operation responses too.
+      if(operationId && (latestSent.current.get("*")??0)>request)return;
       const copies:Email[]=rows.map(row=>{
         let id=localSentIds.current.get(row.id);
         if(id===undefined){id=--nextId.current;localSentIds.current.set(row.id,id);}
@@ -210,7 +212,16 @@ export default function MailPage() {
       const latest=new Map(latestSent.current);
       const replace=(id:string)=>operationId?id===operationId:(latest.get(id)??0)<=request;
       setEmails(old=>[...old.filter(e=>e.folder!=="local-sent"||!replace(e.outgoingId!)),
-        ...copies.filter(c=>replace(c.outgoingId!)&&!old.some(e=>e.remote&&e.outgoingId===c.outgoingId))]);
+        ...copies.filter(c=>replace(c.outgoingId!)&&!old.some(e=>e.remote&&e.outgoingId===c.outgoingId)).map(c=>{
+          // Bulk responses intentionally omit sizes; do not erase a measured size
+          // from a previous targeted refresh of the same immutable MIME part.
+          const previous=old.find(e=>e.folder==="local-sent"&&e.outgoingId===c.outgoingId);
+          if(!previous?.attachments||!c.attachments)return c;
+          return {...c,attachments:c.attachments.map(file=>{
+            const saved=previous.attachments?.find(a=>a.section===file.section);
+            return file.size<0&&saved&&saved.size>=0?{...file,size:saved.size}:file;
+          })};
+        })]);
     }catch(error){console.error("Local sent copies",error);}
   },[]);
   useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;void listen<string>("outgoing-operation-changed",({payload})=>{if(!disposed){void refreshLocalSent(payload);void loadOutbox();}}).then(unlisten=>{if(disposed)unlisten();else{stop=unlisten;void refreshLocalSent();void loadOutbox();}}).catch(console.error);void refreshLocalSent();return ()=>{disposed=true;stop?.();};},[refreshLocalSent,loadOutbox]);
