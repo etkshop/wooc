@@ -135,12 +135,15 @@ export default function SettingsModal({
  const [token,setToken]=useState("");
  const [keyConfigured,setKeyConfigured]=useState<boolean|null>(null);
  const [keySaving,setKeySaving]=useState(false);
+ const [autoEnrich,setAutoEnrich]=useState<boolean|null>(null);
+ const [autoSaving,setAutoSaving]=useState(false);
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
  useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
  const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
  useEffect(()=>{if(!open)return;setToken("");setCrmNotice("");void refreshKeyStatus();},[open]);
+ useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});return()=>{active=false;};},[open]);
  const [viewError,setViewError]=useState("");
  const [viewSaving,setViewSaving]=useState(false);
  const [usage,setUsage]=useState<StorageUsage|null>(null);
@@ -404,16 +407,20 @@ export default function SettingsModal({
 
      {section==="integrations"&&<div className="max-w-md">
       <h3 className="text-base font-semibold">Интеграции</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится только в macOS Keychain и не записывается в SQLite.</p>
+      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится в системном хранилище секретов (macOS Keychain / Windows Credential Manager) и не записывается в SQLite.</p>
       <p className="mb-2 text-xs" role="status">{keyConfigured===null?"Состояние ключа недоступно":keyConfigured?"Ключ DaData сохранён в Keychain":"Ключ DaData не задан"}</p>
       <label className="block text-sm">{keyConfigured?"Заменить API-ключ DaData":"API-ключ DaData"}
        <input type="password" autoComplete="off" placeholder={keyConfigured?"Введите новый ключ":"Введите ключ"} className={input+" mt-2"} value={token} onChange={e=>setToken(e.target.value)} disabled={keySaving}/>
       </label>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-       <button type="button" disabled={keySaving||!token.trim()} className={primary} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("save_dadata_key",{token:token.trim()});setToken("");await refreshKeyStatus();setCrmNotice("Ключ сохранён в Keychain");}catch(e){setCrmNotice("Не удалось сохранить ключ: "+String(e));}finally{setKeySaving(false);}}}>{keySaving?"Сохранение…":keyConfigured?"Заменить ключ":"Сохранить ключ"}</button>
+       <button type="button" disabled={keySaving||!token.trim()} className={primary} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("save_dadata_key",{token:token.trim()});setToken("");await refreshKeyStatus();setCrmNotice("Ключ сохранён в системном хранилище");}catch(e){setCrmNotice("Не удалось сохранить ключ: "+String(e));}finally{setKeySaving(false);}}}>{keySaving?"Сохранение…":keyConfigured?"Заменить ключ":"Сохранить ключ"}</button>
        {keyConfigured&&<button type="button" disabled={keySaving} onClick={()=>setKeyClearConfirm(true)} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Удалить ключ</button>}
       </div>
-      {keyClearConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Удалить ключ DaData из Keychain? Определение организаций по ИНН перестанет работать до ввода нового ключа.<div className="mt-2 flex gap-3"><button type="button" disabled={keySaving} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("clear_dadata_key");setKeyClearConfirm(false);await refreshKeyStatus();setCrmNotice("Ключ удалён из Keychain");}catch(e){setCrmNotice("Не удалось удалить ключ: "+String(e));}finally{setKeySaving(false);}}} className="text-[var(--error)]">Удалить</button><button type="button" onClick={()=>setKeyClearConfirm(false)}>Отмена</button></div></div>}
+      {keyClearConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Удалить ключ DaData из системного хранилища? Определение организаций по ИНН перестанет работать до ввода нового ключа.<div className="mt-2 flex gap-3"><button type="button" disabled={keySaving} onClick={async()=>{setKeySaving(true);setCrmNotice("");try{await invoke("clear_dadata_key");setKeyClearConfirm(false);await refreshKeyStatus();setCrmNotice("Ключ удалён из системного хранилища");}catch(e){setCrmNotice("Не удалось удалить ключ: "+String(e));}finally{setKeySaving(false);}}} className="text-[var(--error)]">Удалить</button><button type="button" onClick={()=>setKeyClearConfirm(false)}>Отмена</button></div></div>}
+      {typeof keyConfigured==="boolean"&&<label className="mt-4 flex items-start gap-2 text-sm">
+       <input type="checkbox" className="mt-0.5" checked={autoEnrich===true} disabled={autoSaving||!keyConfigured} onChange={async e=>{const next=e.target.checked;setAutoSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"crm-dadata-auto-enabled",payload:String(next)});setAutoEnrich(next);setCrmNotice(next?"Автоматическое обогащение включено":"Автоматическое обогащение выключено");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAutoSaving(false);}}}/>
+       <span>Автоматически уточнять реквизиты организаций по ИНН<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только ИНН и КПП. Ручные поля, фактические адреса и связи сохраняются; письма и документы не отправляются. Работает в фоне с ограничением частоты запросов.</small></span>
+      </label>}
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
      </div>}
 

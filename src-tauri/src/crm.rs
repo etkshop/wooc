@@ -3521,33 +3521,84 @@ fn exact_dadata_match(
     if matching.next().is_some() { None } else { Some(selected) }
 }
 
-/// Reuse the existing DaData commands. One organization per tick, with persistent
-/// cursor and backoff. Never hold a SQLite transaction during the lookup.
-fn auto_dadata_tick(db: &Connection, app: &tauri::AppHandle) -> Result<(), String> {
-    if setting(db, "crm-extraction-paused").as_deref() == Some("true") { return Ok(()); }
-    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).map_err(err)?;
-    let next = setting(db, "crm-dadata-next-at").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    if now < next { return Ok(()); }
-    let cursor = setting(db, "crm-dadata-cursor").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-    let row: Option<(i64, String, Option<String>)> = db.query_row(
-        "SELECT id,inn,kpp FROM organizations WHERE id>?1 AND archived_at IS NULL AND merged_into_id IS NULL ORDER BY id LIMIT 1",
-        [cursor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    ).optional().map_err(err)?;
+/// Automatic DaData enrichment is explicitly opt-in. One organization per tick,
+/// with a persistent cursor, rate limit and exponential backoff on transient
+/// errors. Network lookups happen outside any SQLite transaction; only the
+/// exact INN (and optional KPP) leaves the application.
+pub(super) fn auto_dadata_tick_with<F>(
+    db: &mut Connection,
+    now: i64,
+    lookup: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&Connection, &str) -> Result<dadata::DadataSearchResult, String>,
+{
+    if setting(db, "crm-extraction-paused").as_deref() == Some("true") {
+        return Ok(false);
+    }
+    if setting(db, "crm-dadata-auto-enabled").as_deref() != Some("true") {
+        return Ok(false);
+    }
+    let next = setting(db, "crm-dadata-next-at")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    if now < next {
+        return Ok(false);
+    }
+    let cursor = setting(db, "crm-dadata-cursor")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let row: Option<(i64, String, Option<String>)> = db
+        .query_row(
+            "SELECT id,inn,kpp FROM organizations
+             WHERE id>?1 AND archived_at IS NULL AND merged_into_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=organizations.id)
+             ORDER BY id LIMIT 1",
+            [cursor],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(err)?;
     let Some((id, company_inn, kpp)) = row else {
         set_setting(db, "crm-dadata-cursor", "0")?;
-        return set_setting(db, "crm-dadata-next-at", &(now + 300).to_string());
+        set_setting(db, "crm-dadata-errors", "0")?;
+        set_setting(db, "crm-dadata-next-at", &(now + 300).to_string())?;
+        return Ok(false);
+    };
+    if !inn::is_valid_inn(&company_inn) {
+        set_setting(db, "crm-dadata-cursor", &id.to_string())?;
+        set_setting(db, "crm-dadata-next-at", &(now + 1).to_string())?;
+        return Ok(false);
+    }
+    let result = match lookup(&*db, &company_inn) {
+        Ok(result) => result,
+        Err(error) => {
+            // Keep the cursor so the same organization is retried after a delay.
+            let failures = setting(db, "crm-dadata-errors")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+                .saturating_add(1);
+            set_setting(db, "crm-dadata-errors", &failures.to_string())?;
+            let exponent = failures.saturating_sub(1).min(4);
+            let delay = (300i64.saturating_mul(1i64 << exponent)).min(3600);
+            set_setting(db, "crm-dadata-next-at", &(now + delay).to_string())?;
+            return Err(error);
+        }
     };
     set_setting(db, "crm-dadata-cursor", &id.to_string())?;
-    if !inn::is_valid_inn(&company_inn) { return Ok(()); }
-    // A failed lookup or apply leaves a five-minute cooldown, including on restart.
+    set_setting(db, "crm-dadata-errors", "0")?;
+    // A failed apply also leaves the normal cooldown for the next tick.
     set_setting(db, "crm-dadata-next-at", &(now + 300).to_string())?;
-    let result = dadata::crm_dadata_suggest(company_inn.clone(), Some("id".into()), app.clone())?;
     if let Some(mut item) = exact_dadata_match(result.suggestions.clone(), &company_inn, kpp.as_deref()) {
         // Re-read identity after the lookup: the card may have been edited in the meantime.
-        let current: Option<(String, Option<String>, String)> = db.query_row(
-            "SELECT inn,kpp,coalesce(source,'') FROM organizations WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        ).optional().map_err(err)?;
+        let current: Option<(String, Option<String>, String)> = db
+            .query_row(
+                "SELECT inn,kpp,coalesce(source,'') FROM organizations WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(err)?;
         if let Some((current_inn, current_kpp, source)) = current {
             if current_inn == company_inn && current_kpp == kpp {
                 let candidates = [
@@ -3561,16 +3612,30 @@ fn auto_dadata_tick(db: &Connection, app: &tauri::AppHandle) -> Result<(), Strin
                 ];
                 let mut fields = Vec::new();
                 for (field, value) in candidates {
-                    let Some(value) = value.filter(|v| !v.trim().is_empty()) else { continue; };
-                    if field == "kpp" && !is_valid_kpp(value) { continue; }
-                    if field == "ogrn" && !is_valid_ogrn(value) { continue; }
-                    let (old, provenance): (Option<String>, Option<String>) = db.query_row(
-                        &format!("SELECT o.{field},(SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=o.id AND field=?2) FROM organizations o WHERE o.id=?1"),
-                        params![id, field], |r| Ok((r.get(0)?, r.get(1)?))
-                    ).map_err(err)?;
-                    if provenance.as_deref() == Some("manual") { continue; }
+                    let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+                        continue;
+                    };
+                    if field == "kpp" && !is_valid_kpp(value) {
+                        continue;
+                    }
+                    if field == "ogrn" && !is_valid_ogrn(value) {
+                        continue;
+                    }
+                    let (old, provenance): (Option<String>, Option<String>) = db
+                        .query_row(
+                            &format!("SELECT o.{field},(SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=o.id AND field=?2) FROM organizations o WHERE o.id=?1"),
+                            params![id, field],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(err)?;
+                    if provenance.as_deref() == Some("manual") {
+                        continue;
+                    }
                     let empty = old.as_deref().map_or(true, |v| v.trim().is_empty());
-                    let automatic = matches!(provenance.as_deref(), Some("extraction" | "dadata" | "normalize" | "address" | "inn")) || (provenance.is_none() && source == "extraction");
+                    let automatic = matches!(
+                        provenance.as_deref(),
+                        Some("extraction" | "dadata" | "normalize" | "address" | "inn")
+                    ) || (provenance.is_none() && source == "extraction");
                     if (empty || automatic) && old.as_deref() != Some(value) {
                         fields.push(field.to_string());
                     }
@@ -3578,15 +3643,50 @@ fn auto_dadata_tick(db: &Connection, app: &tauri::AppHandle) -> Result<(), Strin
                 if !fields.is_empty() {
                     // Automatic enrichment does not establish additional domain links.
                     item.website = None;
-                    dadata::crm_dadata_apply(id, item, fields, Some(false), app.clone())?;
+                    dadata::apply_suggestion(db, id, item, fields, Some(false))?;
                 }
             }
         }
-    } else if result.suggestions.iter().any(|item| item.inn.as_deref() == Some(company_inn.as_str())) {
-        add_review(db, "branch_candidate", None, Some(&company_inn), kpp.as_deref(), Some(id), None, None, None,
-            "dadata", 0.5, &serde_json::json!({"inn": company_inn, "kpp": kpp, "reason": "DaData: неоднозначный филиал", "suggestions": result.suggestions}))?;
+    } else if result
+        .suggestions
+        .iter()
+        .any(|item| item.inn.as_deref() == Some(company_inn.as_str()))
+    {
+        add_review(
+            db,
+            "branch_candidate",
+            None,
+            Some(&company_inn),
+            kpp.as_deref(),
+            Some(id),
+            None,
+            None,
+            None,
+            "dadata",
+            0.5,
+            &serde_json::json!({"inn": company_inn, "kpp": kpp, "reason": "DaData: неоднозначный филиал", "suggestions": result.suggestions}),
+        )?;
     }
-    set_setting(db, "crm-dadata-next-at", &(now + 12).to_string())
+    set_setting(db, "crm-dadata-next-at", &(now + 12).to_string())?;
+    Ok(true)
+}
+
+fn auto_dadata_tick(db: &mut Connection) -> Result<(), String> {
+    if setting(db, "crm-extraction-paused").as_deref() == Some("true")
+        || setting(db, "crm-dadata-auto-enabled").as_deref() != Some("true")
+    {
+        return Ok(());
+    }
+    let Some(token) = secrets::read_dadata_token(db, &secrets::KeychainStore)? else {
+        return Ok(());
+    };
+    let now: i64 = db
+        .query_row("SELECT unixepoch()", [], |r| r.get(0))
+        .map_err(err)?;
+    auto_dadata_tick_with(db, now, |db, inn| {
+        dadata::suggest(db, &token, inn, Some("id"))
+    })?;
+    Ok(())
 }
 
 /// Low-priority resumable CRM worker. One short batch every few seconds; pause is stored in settings.
@@ -3595,7 +3695,6 @@ pub(super) async fn extraction_worker(app: tauri::AppHandle) {
         tokio::time::sleep(std::time::Duration::from_secs(12)).await;
         if mail_sync::background_yield() { continue; }
         let Ok(path) = cache_path(&app) else { continue; };
-        let worker_app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
             match open_cache(&path) {
                 Ok(mut db) => {
@@ -3605,7 +3704,7 @@ pub(super) async fn extraction_worker(app: tauri::AppHandle) {
                         if let Err(e) = process_batch(&mut db, 2, 1, 10) { log::debug!("CRM worker: {}", e); }
                     }
                     if mail_sync::background_yield() { return; }
-                    if auto_dadata_tick(&db, &worker_app).is_err() { log::debug!("CRM DaData enrichment postponed"); }
+                    if auto_dadata_tick(&mut db).is_err() { log::debug!("CRM DaData enrichment postponed"); }
                 }
                 Err(e) => log::debug!("CRM cache: {}", e),
             }
@@ -4237,6 +4336,129 @@ mod tests {
         resolve_review_item(&mut db, branch_review.0, "confirm", Some(head.id), None).unwrap();
         let detail = entities::organization_detail(&db, head.id).unwrap();
         assert!(detail.branches.iter().any(|b| b.kpp.as_deref() == Some("773602001")));
+    }
+
+
+    fn extraction_org(db: &mut Connection, inn: &str, name: Option<&str>, kpp: Option<&str>, city: Option<&str>) -> i64 {
+        let org = entities::save_organization(db, None, entities::OrganizationInput {
+            inn: inn.into(),
+            name: name.map(str::to_string),
+            kpp: kpp.map(str::to_string),
+            actual_address: Some("Фактический адрес".into()),
+            city: city.map(str::to_string),
+            ..Default::default()
+        }).unwrap();
+        db.execute("UPDATE organizations SET source='extraction' WHERE id=?1", [org.id]).unwrap();
+        db.execute("DELETE FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1", [org.id]).unwrap();
+        if city.is_some() {
+            db.execute("INSERT INTO crm_field_sources(entity_type,entity_id,field,source) VALUES('organization',?1,'city','manual')", [org.id]).unwrap();
+        }
+        db.execute("INSERT INTO crm_field_sources(entity_type,entity_id,field,source) VALUES('organization',?1,'name','extraction')", [org.id]).unwrap();
+        org.id
+    }
+
+    #[test]
+    fn auto_dadata_requires_opt_in_and_exact_match() {
+        let mut db = memory();
+        let org = extraction_org(&mut db, "7707083893", Some("Ошибочное имя"), None, Some("Ручной город"));
+        let mut calls = 0;
+        // No explicit opt-in: no network lookup and no cursor movement.
+        assert!(!auto_dadata_tick_with(&mut db, 1_000, |_, _| { calls += 1; Ok(dadata::DadataSearchResult::default()) }).unwrap());
+        assert_eq!(calls, 0);
+        assert_eq!(setting(&db, "crm-dadata-cursor"), None);
+
+        set_setting(&db, "crm-dadata-auto-enabled", "true").unwrap();
+        let suggestion = dadata::DadataSuggestion {
+            name: Some("ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО СБЕРБАНК".into()),
+            short_name: Some("ПАО СБЕРБАНК".into()),
+            inn: Some("7707083893".into()),
+            kpp: Some("773601001".into()),
+            full_name: None,
+            ogrn: Some("1027700132195".into()),
+            address: Some("Москва, ул. Вавилова, 19".into()),
+            region: Some("Москва".into()),
+            city: Some("Москва".into()),
+            federal_district: Some("ЦФО".into()),
+            website: Some("https://sberbank.ru".into()),
+        };
+        assert!(auto_dadata_tick_with(&mut db, 1_000, |_, inn| {
+            assert_eq!(inn, "7707083893");
+            calls += 1;
+            Ok(dadata::DadataSearchResult { suggestions: vec![suggestion.clone()], cached: false })
+        }).unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(setting(&db, "crm-dadata-cursor").as_deref(), Some(org.to_string().as_str()));
+        assert_eq!(setting(&db, "crm-dadata-next-at").as_deref(), Some("1012"));
+        let detail = entities::organization_detail(&db, org).unwrap();
+        assert_eq!(detail.name.as_deref(), Some("ПУБЛИЧНОЕ АКЦИОНЕРНОЕ ОБЩЕСТВО СБЕРБАНК"));
+        assert_eq!(detail.short_name.as_deref(), Some("ПАО СБЕРБАНК"));
+        assert_eq!(detail.kpp.as_deref(), Some("773601001"));
+        assert_eq!(detail.ogrn.as_deref(), Some("1027700132195"));
+        assert_eq!(detail.legal_address.as_deref(), Some("Москва, ул. Вавилова, 19"));
+        assert_eq!(detail.region.as_deref(), Some("Москва"));
+        assert_eq!(detail.city.as_deref(), Some("Ручной город"), "manual fields must be preserved");
+        assert_eq!(detail.actual_address.as_deref(), Some("Фактический адрес"));
+        assert!(detail.domains.is_empty(), "automatic enrichment must not add website domain links");
+        let source: String = db.query_row("SELECT source FROM crm_field_sources WHERE entity_type='organization' AND entity_id=?1 AND field='name'", [org], |r| r.get(0)).unwrap();
+        assert_eq!(source, "dadata");
+
+        // Not enough time passed: the rate limit prevents another lookup.
+        assert!(!auto_dadata_tick_with(&mut db, 1_005, |_, _| { calls += 1; Ok(dadata::DadataSearchResult::default()) }).unwrap());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn auto_dadata_rate_limit_retries_errors_and_queues_ambiguous_branches() {
+        let mut db = memory();
+        set_setting(&db, "crm-dadata-auto-enabled", "true").unwrap();
+        let first = extraction_org(&mut db, "7707083893", Some("Первая"), None, None);
+        let second = extraction_org(&mut db, "7736035485", Some("Вторая"), None, None);
+        let calls = std::cell::Cell::new(0);
+        let fail = |_: &Connection, _: &str| -> Result<dadata::DadataSearchResult, String> {
+            calls.set(calls.get() + 1);
+            Err("Нет связи с DaData".into())
+        };
+        assert!(auto_dadata_tick_with(&mut db, 1_000, fail).is_err());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(setting(&db, "crm-dadata-cursor"), None, "failed organization stays next");
+        assert_eq!(setting(&db, "crm-dadata-next-at").as_deref(), Some("1300"));
+        assert!(!auto_dadata_tick_with(&mut db, 1_100, fail).unwrap());
+        assert_eq!(calls.get(), 1);
+        assert!(auto_dadata_tick_with(&mut db, 1_300, fail).is_err());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(setting(&db, "crm-dadata-next-at").as_deref(), Some("1900"), "backoff grows on repeated failure");
+
+        // Recovery: exact match is applied, cursor advances to the next organization.
+        let suggestion = dadata::DadataSuggestion {
+            inn: Some("7707083893".into()),
+            kpp: Some("773601001".into()),
+            name: Some("Первая организация".into()),
+            ..Default::default()
+        };
+        assert!(auto_dadata_tick_with(&mut db, 1_900, |_, inn| {
+            assert_eq!(inn, "7707083893");
+            Ok(dadata::DadataSearchResult { suggestions: vec![suggestion.clone()], cached: false })
+        }).unwrap());
+        assert_eq!(setting(&db, "crm-dadata-errors").as_deref(), Some("0"));
+        assert_eq!(setting(&db, "crm-dadata-cursor").as_deref(), Some(first.to_string().as_str()));
+        assert_eq!(entities::organization_detail(&db, first).unwrap().name.as_deref(), Some("Первая организация"));
+
+        // Ambiguous branch candidates go to review; the card is not guessed.
+        let main = dadata::DadataSuggestion { inn: Some("7736035485".into()), kpp: Some("773601001".into()), name: Some("Главная".into()), ..Default::default() };
+        let branch = dadata::DadataSuggestion { inn: Some("7736035485".into()), kpp: Some("773602001".into()), name: Some("Филиал".into()), ..Default::default() };
+        assert!(auto_dadata_tick_with(&mut db, 1_912, |_, inn| {
+            assert_eq!(inn, "7736035485");
+            Ok(dadata::DadataSearchResult { suggestions: vec![main.clone(), branch.clone()], cached: false })
+        }).unwrap());
+        assert_eq!(entities::organization_detail(&db, second).unwrap().name.as_deref(), Some("Вторая"));
+        let reviews: i64 = db.query_row("SELECT count(*) FROM crm_review_items WHERE kind='branch_candidate' AND inn='7736035485' AND organization_id=?1 AND status='pending'", [second], |r| r.get(0)).unwrap();
+        assert_eq!(reviews, 1);
+
+        // A paused CRM worker does not advance or call the lookup.
+        set_setting(&db, "crm-extraction-paused", "true").unwrap();
+        set_setting(&db, "crm-dadata-cursor", "0").unwrap();
+        set_setting(&db, "crm-dadata-next-at", "0").unwrap();
+        assert!(!auto_dadata_tick_with(&mut db, 9_999, |_, _| panic!("paused worker must not query")).unwrap());
     }
 
 }

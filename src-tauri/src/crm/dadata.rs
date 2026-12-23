@@ -314,7 +314,7 @@ pub(crate) fn crm_dadata_apply(
     apply_suggestion(&mut db, organization_id, suggestion, fields, overwrite_manual)
 }
 
-fn apply_suggestion(
+pub(super) fn apply_suggestion(
     db: &mut Connection,
     organization_id: i64,
     suggestion: DadataSuggestion,
