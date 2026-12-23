@@ -3,8 +3,9 @@ import {useEffect,useState,useRef} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {invoke} from "@tauri-apps/api/core";
 import {X,RefreshCw} from "lucide-react";
+import {isSentCopyPending,requiresOutgoingAttention} from "../mailStatus";
 type Operation={operation_id:string;account_key:string;status:string;created_at:number;error:string|null;subject:string;recipient:string;warning_dismissed:boolean};
-const canDismiss=(r:Operation)=>!r.warning_dismissed&&(r.status==="accepted"||r.status==="append_pending");
+const canDismiss=(r:Operation)=>isSentCopyPending(r)&&requiresOutgoingAttention(r);
 const labels:Record<string,string>={queued:"В очереди",sending:"Отправляется",accepted:"Отправлено · копия на сервере не подтверждена",uncertain:"Отправка не подтверждена",append_pending:"Отправлено · проверка копии IMAP",synced:"Отправлено · синхронизировано",failed:"Не отправлено"};
 export default function OutgoingJournal({onClose}:{onClose:()=>void}){
  const [rows,setRows]=useState<Operation[]>([]);
@@ -13,7 +14,7 @@ export default function OutgoingJournal({onClose}:{onClose:()=>void}){
  const [pendingOnly,setPendingOnly]=useState(true);
  const [confirmIds,setConfirmIds]=useState<string[]|null>(null);
  const [notice,setNotice]=useState("");
- const visible=rows.filter(r=>!pendingOnly||(r.status!=="synced"&&!r.warning_dismissed));
+ const visible=rows.filter(r=>!pendingOnly||requiresOutgoingAttention(r));
  const oldIds=rows.filter(r=>canDismiss(r)&&r.created_at<=Date.now()/1000-86400).map(r=>r.operation_id);
  const request=useRef(0);
  async function readRows(){const seq=++request.current;const next=await invoke<Operation[]>("list_outgoing_operations");if(seq===request.current)setRows(next);}
