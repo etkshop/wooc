@@ -1,13 +1,10 @@
 "use client";
 import type { Label } from "./workspaceTypes";
 import { isUrgentLabel } from "./workspaceTypes";
+import DocumentIntelPanel, { type DocumentIntelData } from "./DocumentIntelPanel";
 type OcrPageState = {id:number;pageNumber:number;rotation:number;confidence:number|null;status:string;text:string;blocks?:{id:number;index:number;text:string;confidence:number|null;bbox:number[]}[]};
 type OcrRunState = {id:number;engine:string;version:string;language:string;status:string;attempts:number;error:string};
-type DocumentIntelState = {
-  documentId: number | null;
-  classification: {kind:string;confidence:number;status:string;reasons:string[];fields:{field:string;value:string;excerpt?:string}[]} | null;
-  items: {id:number;rawDescription:string;name:string|null;article:string|null;manufacturer:string|null;quantity:string|null;unit:string|null;confidence:number;evidence?:{field:string;excerpt:string}[]}[];
-};
+type DocumentIntelState = DocumentIntelData;
 
 import {
   MailOpen,
@@ -581,16 +578,16 @@ function EmailViewImpl({
       <div className="min-h-0 flex-1 overflow-y-auto p-4"><p className="mb-4 break-words text-sm text-[var(--muted)]">{email.subject}</p>
       {exportError&&<p role="alert" className="mb-3 text-sm text-[var(--error)]">{exportError}</p>}
       <div className="divide-y divide-[var(--border)] rounded-md border border-[var(--border)]">{email.attachments.map((file,index)=>{const {Icon,cls}=attachmentGlyph(file);const key=String(file.id ?? file.section);const busy=exporting===key;return <article key={file.id??file.section??index} className="flex min-w-0 items-center gap-2 px-2 py-1.5 hover:bg-[var(--hover)]"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded bg-[var(--surface)]"><Icon size={17} className={cls}/></span><div className="min-w-0 flex-1"><h3 title={file.filename} className="truncate text-sm font-medium">{file.filename}</h3><p className="truncate text-[11px] text-[var(--muted)]">{formatSize(file.size)} · {busy?"Загрузка…":exportErrorKey===key?"Ошибка загрузки":file.stored?"Локальный файл":"На сервере"}</p></div><button title="Открыть" aria-label={"Открыть "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file,true)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50">{busy?<LoaderCircle size={16} className="animate-spin"/>:<Eye size={16}/>}</button><button title="Сохранить" aria-label={"Сохранить "+file.filename} disabled={exporting!==null||(file.id===null&&!file.section)} onClick={()=>void exportFile(file)} className="shrink-0 rounded p-1.5 hover:bg-[var(--selected)] disabled:opacity-50"><Download size={16}/></button>{file.id!==null&&/\.(pdf|png|jpe?g|tiff?)$/i.test(file.filename)&&<button title="Проверка OCR" aria-label={"Проверка OCR "+file.filename} disabled={ocrState?.loading} onClick={()=>void openOcr(file)} className="shrink-0 rounded px-2 py-1.5 text-[11px] hover:bg-[var(--selected)] disabled:opacity-50">OCR</button>}{file.id!==null&&/\.(pdf|docx?|xlsx?)$/i.test(file.filename)&&<button title="Классификация и реквизиты" aria-label={"Анализ документа "+file.filename} disabled={docIntelState?.loading} onClick={()=>void openDocIntel(file)} className="shrink-0 rounded px-2 py-1.5 text-[11px] hover:bg-[var(--selected)] disabled:opacity-50">Анализ</button>}</article>;})}</div>
-      {docIntelState&&<section className="mt-4 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" aria-label="Анализ документа">
-        <div className="mb-2 flex items-center justify-between gap-2"><h3 className="min-w-0 truncate text-sm font-medium">Документ · {docIntelState.filename}</h3><button type="button" onClick={()=>setDocIntelState(null)} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="Закрыть анализ документа">Закрыть</button></div>
-        {docIntelState.loading&&<p role="status" className="text-[var(--muted)]">Загрузка анализа…</p>}
-        {docIntelState.error&&<p role="alert" className="text-[var(--error)]">{docIntelState.error}</p>}
-        {docIntelState.data&&(!docIntelState.data.classification?<p className="text-[var(--muted)]">Документ ещё не классифицирован (нужна папка с режимом обработки и завершённое извлечение).</p>:<>
-          <p className="mb-2"><span className="font-medium">{{request:"Заявка",invoice:"Счёт",commercial_offer:"Коммерческое предложение",contract:"Договор",specification:"Спецификация",unknown:"Не определено"}[docIntelState.data.classification.kind]??docIntelState.data.classification.kind}</span><span className="text-[var(--muted)]"> · уверенность {Math.round(docIntelState.data.classification.confidence*100)}%{docIntelState.data.classification.reasons.length?" · "+docIntelState.data.classification.reasons.join("; "):""}</span></p>
-          {docIntelState.data.classification.fields.length>0&&<dl className="mb-3 grid grid-cols-[minmax(0,10rem)_minmax(0,1fr)] gap-x-2 gap-y-1">{docIntelState.data.classification.fields.map((field,index)=><div key={field.field+index} className="contents"><dt className="text-[var(--muted)]">{{customer_name:"Заказчик",external_number:"Номер",requested_delivery_date:"Срок поставки",inn:"ИНН",kpp:"КПП",ogrn:"ОГРН",address:"Адрес",payment_terms:"Условия оплаты",delivery_terms:"Условия поставки",offer_validity:"Действительно до",contract_subject:"Предмет",currency:"Валюта"}[field.field]??field.field}</dt><dd className="break-words text-[var(--text)]">{field.value}</dd></div>)}</dl>}
-          {docIntelState.data.items.length>0&&<div className="space-y-1"><div className="font-medium">Позиции ({docIntelState.data.items.length})</div>{docIntelState.data.items.map(item=><div key={item.id} className="rounded border border-[var(--border)] p-2"><div className="flex flex-wrap gap-x-2"><span className="font-medium">{item.name??item.rawDescription}</span>{item.quantity&&<span>{item.quantity}{item.unit?" "+item.unit:""}</span>}{item.article&&<span className="text-[var(--muted)]">арт. {item.article}</span>}{item.manufacturer&&<span className="text-[var(--muted)]">{item.manufacturer}</span>}</div>{item.evidence?.filter(e=>e.excerpt).slice(0,2).map((evidence,index)=><p key={index} className="mt-1 truncate text-[11px] text-[var(--muted)]">{evidence.excerpt}</p>)}</div>)}</div>}
-        </>)}
-      </section>}
+      {docIntelState&&<DocumentIntelPanel
+        attachmentId={docIntelState.attachmentId}
+        filename={docIntelState.filename}
+        loading={docIntelState.loading}
+        error={docIntelState.error}
+        data={docIntelState.data}
+        onData={data=>setDocIntelState(old=>old?{...old,data}:old)}
+        onClose={()=>setDocIntelState(null)}
+        onError={error=>setDocIntelState(old=>old?{...old,error}:old)}
+      />}
       {ocrState&&<section className="mt-4 rounded-md border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" aria-label="Проверка OCR">
         <div className="mb-2 flex items-center justify-between gap-2"><h3 className="min-w-0 truncate text-sm font-medium">OCR · {ocrState.filename}</h3><button type="button" onClick={()=>setOcrState(null)} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" aria-label="Закрыть проверку OCR">Закрыть</button></div>
         {ocrState.loading&&<p role="status" className="text-[var(--muted)]">Загрузка страниц OCR…</p>}
