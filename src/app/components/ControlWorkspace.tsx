@@ -1,0 +1,335 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+type Account = { host: string; port: number; login: string };
+type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
+type PublicMessage = { login: string; header: Record<string, unknown>; direction?: string; dateUtc?: number; messageId?: string };
+type CandidateOrg = { organizationId: number; organizationName: string | null; inn: string | null; decision: string | null };
+type ControlCase = {
+  caseKey: string;
+  tab: "invoices" | "requests" | "discussions";
+  type: string;
+  title: string;
+  reasonCode: string;
+  reason: string;
+  baseDate: string | null;
+  dateUtc: number;
+  dueDate: string | null;
+  dueState: string;
+  daysWaiting: number;
+  priority: { level: "high" | "medium" | "low"; score: number; reasons: string[] };
+  organizationId: number | null;
+  organizationName: string | null;
+  organizationInn: string | null;
+  organizationLinkStatus: string;
+  organizationLinkConfirmed: boolean;
+  organizationCandidates: CandidateOrg[];
+  managerId: number | null;
+  managerName: string | null;
+  confirmedInvoices: { reference: string; number: string | null; currency: string; totalMinor: number; invoiceDate: string | null }[];
+  totalsByCurrency: Record<string, number>;
+  isRevenue: boolean;
+  eventFingerprint: string;
+  status: string;
+  storedStatus: string | null;
+  reopened: boolean;
+  statusReason: string | null;
+  snoozedUntil: number | null;
+  note: string | null;
+  primaryMessage: PublicMessage | null;
+  latestMessage: PublicMessage | null;
+  conversation: { threadKey: string | null; messageCount: number; latestMessage: PublicMessage | null };
+  messages: PublicMessage[];
+  documents: { documentId: number; attachmentId: number; filename: string; mimeType: string; messageId: string | null; login: string; header: Record<string, unknown> | null }[];
+  accountKeys: string[];
+  factReference: string | null;
+  sourceFactType: string | null;
+  noteDisclaimer: string;
+};
+type ControlData = {
+  summary: {
+    tabs: Record<string, number>;
+    statuses: Record<string, number>;
+    confirmedInvoicesByCurrency: Record<string, number>;
+    filteredCount: number;
+    coverage: { invoices?: { includedFacts?: number; canonicalFacts?: number }; salesFacts?: { includedFacts?: number; canonicalFacts?: number } } | null;
+  };
+  cases: ControlCase[];
+  filterOptions: {
+    accounts: string[];
+    managers: { id: number; name: string; active: boolean }[];
+    organizations: { id: number; name: string | null; inn: string; managerId: number | null; managerName: string | null }[];
+    currencies: string[];
+  };
+  note: string;
+};
+type AiResult = {
+  result: {
+    provider: string;
+    model: string;
+    cached: boolean;
+    paidModelUsed: boolean;
+    canAutoSend: boolean;
+    canAutoClose: boolean;
+    report: { summary: string; facts: string[]; hypotheses: string[]; recommendations: string[]; suggestedPriority: string; priorityReason: string };
+  };
+};
+
+const EMPTY_FILTER: FilterState = { tab: "all", status: "active", accountKey: "", managerId: "", organizationId: "", currency: "", dateFrom: "", dateTo: "", query: "", sort: "priority" };
+const TABS: { key: string; label: string }[] = [
+  { key: "all", label: "Все" },
+  { key: "invoices", label: "Счета" },
+  { key: "requests", label: "Заявки" },
+  { key: "discussions", label: "Открытые вопросы" },
+];
+const PRIORITY_LABEL: Record<string, string> = { high: "Высокий", medium: "Средний", low: "Низкий" };
+const PRIORITY_CLASS: Record<string, string> = {
+  high: "border-[var(--error)] text-[var(--error)]",
+  medium: "border-[var(--warning)] text-[var(--warning)]",
+  low: "border-[var(--border)] text-[var(--muted)]",
+};
+const STATUS_LABEL: Record<string, string> = { active: "В работе", reopened: "Переоткрыт", snoozed: "Отложен", done: "Обработано" };
+const LINK_LABEL: Record<string, string> = { known: "организация из документа", derived_verified: "связь CRM подтверждена", confirmed_manual: "связь подтверждена вручную", ambiguous: "организация неоднозначна", unlinked: "организация не определена" };
+
+const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
+
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization }: {
+  accounts: Account[];
+  onOpenMail: (login: string, header: unknown) => void;
+  onOpenDocument: (login: string, header: unknown, attachmentId: number) => void;
+  onOpenOrganization: (id: number) => void;
+}) {
+  const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [data, setData] = useState<ControlData | null>(null);
+  const [busyKey, setBusyKey] = useState("");
+  const [snoozeDays, setSnoozeDays] = useState<Record<string, number>>({});
+  const [aiState, setAiState] = useState<{ caseKey: string; loading: boolean; error: string; data: AiResult | null } | null>(null);
+  const requestRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    void invoke<string | null>("load_setting", { key: "control-filters" }).then(raw => {
+      if (!active) return;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            setFilter({ ...EMPTY_FILTER, ...Object.fromEntries(Object.entries(parsed).filter(([key]) => key in EMPTY_FILTER).map(([key, value]) => [key, typeof value === "string" ? value : ""])) });
+          }
+        } catch { /* ignore malformed saved filters */ }
+      }
+      setReady(true);
+    }).catch(() => { if (active) setReady(true); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!ready) return;
+    void invoke("save_setting", { key: "control-filters", payload: JSON.stringify(filter) }).catch(() => {});
+  }, [filter, ready]);
+
+  const payload = useMemo(() => ({
+    tab: filter.tab === "all" ? null : filter.tab,
+    status: filter.status || "active",
+    accountKey: filter.accountKey || null,
+    managerId: filter.managerId ? Number(filter.managerId) : null,
+    organizationId: filter.organizationId ? Number(filter.organizationId) : null,
+    currency: filter.currency || null,
+    dateFrom: filter.dateFrom || null,
+    dateTo: filter.dateTo || null,
+    query: filter.query.trim() || null,
+    sort: filter.sort || "priority",
+  }), [filter]);
+
+  const load = useCallback(async () => {
+    const request = ++requestRef.current;
+    setLoading(true);
+    setError("");
+    try {
+      const next = await invoke<ControlData>("control_list", { filter: payload });
+      if (request === requestRef.current) setData(next);
+    } catch (cause) {
+      if (request === requestRef.current) setError(String(cause));
+    } finally {
+      if (request === requestRef.current) setLoading(false);
+    }
+  }, [payload]);
+
+  useEffect(() => { if (ready) void load(); }, [ready, load]);
+
+  const act = async (caseKey: string, action: string, snoozeUntil?: number) => {
+    if (busyKey) return;
+    setBusyKey(caseKey);
+    setError("");
+    try {
+      await invoke("control_update", { caseKey, action, snoozeUntil: snoozeUntil ?? null, note: null });
+      await load();
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusyKey(""); }
+  };
+
+  const decideLink = async (caseKey: string, organizationId: number, decision: "confirmed" | "rejected") => {
+    if (busyKey) return;
+    setBusyKey(caseKey);
+    setError("");
+    try {
+      await invoke("control_link_decision", { caseKey, organizationId, decision, note: null });
+      await load();
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusyKey(""); }
+  };
+
+  const analyze = async (caseKey: string) => {
+    if (aiState?.loading) return;
+    setAiState({ caseKey, loading: true, error: "", data: null });
+    try {
+      const result = await invoke<AiResult>("control_ai_analyze", { caseKey, force: false });
+      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: "", data: result } : old);
+    } catch (cause) {
+      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: String(cause), data: null } : old);
+    }
+  };
+
+  const tabs = data?.summary.tabs ?? {};
+  const confirmedTotals = Object.entries(data?.summary.confirmedInvoicesByCurrency ?? {});
+
+  return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Контроль счетов и заявок">
+    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <h1 className="mr-1 text-base font-semibold">Контроль</h1>
+        <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
+          {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
+        </div>
+        <button type="button" onClick={() => { setFilter(EMPTY_FILTER); setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
+        <button type="button" disabled={loading} onClick={() => void load()} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+        <select aria-label="Статус" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.status} onChange={e => setFilter(old => ({ ...old, status: e.target.value }))}>
+          <option value="active">В работе</option>
+          <option value="snoozed">Отложенные</option>
+          <option value="done">Обработанные</option>
+          <option value="all">Все статусы</option>
+        </select>
+        <select aria-label="Менеджер" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.managerId} onChange={e => setFilter(old => ({ ...old, managerId: e.target.value }))}>
+          <option value="">Все менеджеры</option>
+          {(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}
+        </select>
+        <select aria-label="Организация" className="max-w-52 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.organizationId} onChange={e => setFilter(old => ({ ...old, organizationId: e.target.value }))}>
+          <option value="">Все организации</option>
+          {(data?.filterOptions.organizations ?? []).map(org => <option key={org.id} value={org.id}>{org.name ?? `ИНН ${org.inn}`}</option>)}
+        </select>
+        <select aria-label="Аккаунт" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.accountKey} onChange={e => setFilter(old => ({ ...old, accountKey: e.target.value }))}>
+          <option value="">Все аккаунты</option>
+          {accounts.map(account => { const key = JSON.stringify([account.host, account.port, account.login]); return <option key={key} value={key}>{account.login}</option>; })}
+        </select>
+        <select aria-label="Валюта" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.currency} onChange={e => setFilter(old => ({ ...old, currency: e.target.value }))}>
+          <option value="">Все валюты</option>
+          {Array.from(new Set([...(data?.filterOptions.currencies ?? []), "RUB", "USD", "EUR"])).map(code => <option key={code} value={code}>{code}</option>)}
+        </select>
+        <label className="text-[11px] text-[var(--muted)]">Период с<input type="date" aria-label="Период с" className="ml-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-1 text-xs" value={filter.dateFrom} onChange={e => setFilter(old => ({ ...old, dateFrom: e.target.value }))} /></label>
+        <label className="text-[11px] text-[var(--muted)]">по<input type="date" aria-label="Период по" className="ml-1 rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-1 text-xs" value={filter.dateTo} onChange={e => setFilter(old => ({ ...old, dateTo: e.target.value }))} /></label>
+        <select aria-label="Сортировка" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.sort} onChange={e => setFilter(old => ({ ...old, sort: e.target.value }))}>
+          <option value="priority">По приоритету</option>
+          <option value="waiting">По ожиданию</option>
+          <option value="date">По дате</option>
+          <option value="organization">По организации</option>
+        </select>
+        <input type="search" aria-label="Поиск по контролю" placeholder="Поиск: организация, номер, причина…" className="min-w-40 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.query} onChange={e => setFilter(old => ({ ...old, query: e.target.value }))} />
+      </div>
+      {data && <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
+        <span>В работе: {tabs.all ?? 0} · счетов: {tabs.invoices ?? 0} · заявок: {tabs.requests ?? 0} · открытых вопросов: {tabs.discussions ?? 0}</span>
+        {confirmedTotals.map(([code, total]) => <span key={code} className="rounded border border-[var(--border)] px-1.5 py-0.5">Подтверждённые счета ({code}): {money(total)} · не выручка</span>)}
+        {data.summary.coverage?.invoices && <span>Покрытие базы: счета {data.summary.coverage.invoices.includedFacts ?? 0}/{data.summary.coverage.invoices.canonicalFacts ?? 0}, коммерческие документы {data.summary.coverage.salesFacts?.includedFacts ?? 0}/{data.summary.coverage.salesFacts?.canonicalFacts ?? 0}</span>}
+      </div>}
+      {error && <p role="alert" className="mt-2 text-xs text-[var(--error)]">{error}</p>}
+    </header>
+
+    <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      {!data && !loading && !error && <p className="text-sm text-[var(--muted)]">Нет данных контроля.</p>}
+      {data && !data.cases.length && !loading && <p className="text-sm text-[var(--muted)]">В выбранном срезе нет вопросов. Это не доказывает отсутствие оплат или завершение обсуждений — проверяйте первичные документы.</p>}
+      {data && <div className="space-y-2">
+        {data.cases.map(item => {
+          const days = snoozeDays[item.caseKey] ?? 7;
+          const ai = aiState?.caseKey === item.caseKey ? aiState : null;
+          const aiMeta = ai?.data?.result ?? null;
+          const aiReport = aiMeta?.report ?? null;
+          return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="flex flex-wrap items-start gap-2">
+              <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_CLASS[item.priority.level] ?? ""}`} title={item.priority.reasons.join("; ")}>{PRIORITY_LABEL[item.priority.level] ?? item.priority.level}</span>
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-sm font-medium">{item.title}</h2>
+                <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                  {item.organizationName ?? (item.organizationId != null ? `Организация #${item.organizationId}` : "Организация не определена")}{item.organizationInn ? ` · ИНН ${item.organizationInn}` : ""} · {LINK_LABEL[item.organizationLinkStatus] ?? item.organizationLinkStatus}
+                  {item.managerName ? ` · менеджер: ${item.managerName}` : " · менеджер не назначен"}
+                </p>
+              </div>
+              <span className={`shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] ${item.reopened ? "text-[var(--warning)]" : "text-[var(--muted)]"}`} title={item.statusReason ?? undefined}>{STATUS_LABEL[item.status] ?? item.status}{item.snoozedUntil && item.status === "snoozed" ? ` до ${dateText(item.snoozedUntil)}` : ""}</span>
+              <span className="shrink-0 text-xs font-medium">{item.daysWaiting} дн. ожидания</span>
+            </div>
+
+            <p className="mt-2 text-xs text-[var(--text-secondary)]">{item.reason}</p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
+              {item.baseDate && <span>Событие: {item.baseDate}</span>}
+              {item.dueDate && <span className={item.dueState === "overdue" ? "text-[var(--error)]" : item.dueState === "soon" ? "text-[var(--warning)]" : ""}>Срок поставки: {item.dueDate}{item.dueState === "overdue" ? " (прошёл)" : ""}</span>}
+              {item.confirmedInvoices.length > 0 && <span>Подтверждённые счета: {item.confirmedInvoices.map(inv => `${inv.number ?? inv.reference} ${inv.currency} ${money(inv.totalMinor)}`).join("; ")} — не выручка</span>}
+              {item.conversation.messageCount > 0 && <span>Сообщений в разговоре: {item.conversation.messageCount}</span>}
+              <span>{item.priority.reasons.join(" · ")}</span>
+            </div>
+
+            {item.organizationCandidates.length > 0 && <div className="mt-2 rounded border border-[var(--border)] bg-[var(--input)] p-2 text-[11px]">
+              <div className="mb-1 font-medium">Неоднозначная связь с организацией — требуется ручное подтверждение</div>
+              <div className="space-y-1">{item.organizationCandidates.map(candidate => <div key={candidate.organizationId} className="flex flex-wrap items-center gap-2">
+                <span className="min-w-0 flex-1 truncate">{candidate.organizationName ?? `Организация #${candidate.organizationId}`}{candidate.inn ? ` · ИНН ${candidate.inn}` : ""}{candidate.decision ? ` · ${candidate.decision === "confirmed" ? "подтверждена" : "отклонена"}` : ""}</span>
+                <button type="button" disabled={busyKey === item.caseKey} onClick={() => void decideLink(item.caseKey, candidate.organizationId, "confirmed")} className="rounded border border-[var(--border)] px-2 py-0.5 hover:bg-[var(--hover)] disabled:opacity-50">Подтвердить</button>
+                <button type="button" disabled={busyKey === item.caseKey} onClick={() => void decideLink(item.caseKey, candidate.organizationId, "rejected")} className="rounded border border-[var(--border)] px-2 py-0.5 hover:bg-[var(--hover)] disabled:opacity-50">Отклонить</button>
+              </div>)}</div>
+            </div>}
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              {item.primaryMessage && <button type="button" onClick={() => onOpenMail(item.primaryMessage!.login, item.primaryMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Письмо</button>}
+              {item.conversation.latestMessage && <button type="button" onClick={() => onOpenMail(item.conversation.latestMessage!.login, item.conversation.latestMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Разговор</button>}
+              {item.documents.slice(0, 3).map(doc => <button key={`${doc.documentId}-${doc.attachmentId}`} type="button" disabled={!doc.header} onClick={() => { if (doc.header) onOpenDocument(doc.login, doc.header, doc.attachmentId); }} className="max-w-44 truncate rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50" title={`Документ: ${doc.filename}`}>Документ: {doc.filename}</button>)}
+              {item.organizationId != null && <button type="button" onClick={() => onOpenOrganization(item.organizationId!)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Организация</button>}
+              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
+              <span className="mx-1 h-4 w-px bg-[var(--border)]" />
+              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "done")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Обработано</button>
+              <select aria-label="Срок отложения" className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-1 text-[11px]" value={days} onChange={e => setSnoozeDays(old => ({ ...old, [item.caseKey]: Number(e.target.value) }))}>
+                {[3, 7, 14, 30].map(value => <option key={value} value={value}>{value} дн.</option>)}
+              </select>
+              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "snooze", Math.floor(Date.now() / 1000) + days * 86400)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Отложить</button>
+              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "restart")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Вернуть в работу</button>
+            </div>
+            <p className="mt-1.5 text-[10px] text-[var(--muted)]">{item.noteDisclaimer}</p>
+
+            {ai && <div className="mt-2 rounded border border-[var(--border)] bg-[var(--input)] p-2 text-[11px]" aria-label="AI-разбор выбранного обсуждения">
+              {ai.error && <p role="alert" className="text-[var(--error)]">{ai.error}</p>}
+              {ai.loading && <p role="status" className="text-[var(--muted)]">AI анализирует только выбранный кейс и ограниченные сообщения…</p>}
+              {aiMeta && aiReport && <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2 text-[10px] text-[var(--muted)]">
+                  <span className="font-medium text-[var(--text)]">AI-рекомендация, требуется проверка</span>
+                  <span>{aiMeta.provider} · {aiMeta.model}{aiMeta.cached ? " · из кеша" : ""}{aiMeta.paidModelUsed ? " · аналитическая модель" : ""}</span>
+                  <span>Предложенный приоритет: {PRIORITY_LABEL[aiReport.suggestedPriority] ?? aiReport.suggestedPriority}</span>
+                  <span>Статус не изменяется; письма не отправляются.</span>
+                </div>
+                {aiReport.summary && <p>{aiReport.summary}</p>}
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+                  {([["facts", "Факты"], ["hypotheses", "Гипотезы"], ["recommendations", "Рекомендации"]] as const).map(([key, label]) => <div key={key} className="rounded border border-[var(--border)] p-1.5">
+                    <div className="mb-1 font-medium">{label}</div>
+                    {(aiReport[key] ?? []).length ? <ul className="list-disc space-y-0.5 pl-4 text-[var(--text-secondary)]">{(aiReport[key] ?? []).map((line, index) => <li key={index}>{line}</li>)}</ul> : <span className="text-[var(--muted)]">—</span>}
+                  </div>)}
+                </div>
+                {aiReport.priorityReason && <p className="text-[var(--muted)]">Обоснование приоритета: {aiReport.priorityReason}</p>}
+              </div>}
+            </div>}
+          </article>;
+        })}
+      </div>}
+    </div>
+  </section>;
+}

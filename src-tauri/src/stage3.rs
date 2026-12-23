@@ -2480,7 +2480,7 @@ mod tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                27
+                28
             );
             let account = r#"smtp:["smtp.example.test",465,"alex"]"#;
             let rows = list_signatures_in_db(&db, Some(account.into())).unwrap();

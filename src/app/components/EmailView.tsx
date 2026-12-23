@@ -111,6 +111,8 @@ interface EmailViewProps {
   onToggleQuote?: () => void;
   onToggleSignature?: () => void;
   showOriginal?: boolean;
+  focusAttachmentId?: number | null;
+  onFocusAttachmentHandled?: () => void;
 }
 
 function subscribeTheme(callback:()=>void){
@@ -369,6 +371,8 @@ function EmailViewImpl({
   onToggleQuote,
   onToggleSignature,
   showOriginal = false,
+  focusAttachmentId = null,
+  onFocusAttachmentHandled,
 }: EmailViewProps) {
   const light=useSyncExternalStore(subscribeTheme,getTheme,serverTheme);
   const viewIdentity=email ? (email.outgoingId ? JSON.stringify([email.account,"outgoing",email.outgoingId]) : JSON.stringify([email.account,"mail",email.id])) : null;
@@ -408,6 +412,14 @@ function EmailViewImpl({
       setDocIntelState(old=>old&&old.attachmentId===file.id?{...old,loading:false,error:String(error)}:old);
     }
   };
+  useEffect(()=>{
+    if(!email||focusAttachmentId==null)return;
+    const file=email.attachments?.find(item=>item.id===focusAttachmentId);
+    if(!file)return;
+    setDocumentsOnly(true);
+    void openDocIntel(file);
+    onFocusAttachmentHandled?.();
+  },[email?.attachments,focusAttachmentId,viewIdentity]);
   const openOcr=async(file:NonNullable<Email["attachments"]>[number])=>{
     if(file.id===null)return;
     setOcrState({attachmentId:file.id,filename:file.filename,loading:true,error:"",saving:null,runs:[],pages:[]});

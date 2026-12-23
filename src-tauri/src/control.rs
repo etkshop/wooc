@@ -1,0 +1,1664 @@
+//! Stage 9.2: invoice/request follow-up control built over the canonical
+//! commercial read-model, existing CRM links and mail thread/document IDs.
+//! No parallel commercial catalog or CRM is created here.
+use crate::commercial::{canonical_invoices, canonical_sales, coverage, date_from_unix_utc, date_to_unix_utc};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct ControlFilter {
+    pub tab: Option<String>,
+    pub status: Option<String>,
+    pub account_key: Option<String>,
+    pub manager_id: Option<i64>,
+    pub organization_id: Option<i64>,
+    pub currency: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub query: Option<String>,
+    pub sort: Option<String>,
+}
+
+#[derive(Clone)]
+struct OrgInfo {
+    id: i64,
+    inn: String,
+    name: Option<String>,
+    manager_id: Option<i64>,
+    manager_name: Option<String>,
+    active: bool,
+}
+
+struct OrgCatalog {
+    by_id: BTreeMap<i64, OrgInfo>,
+    by_inn: BTreeMap<String, i64>,
+    email_orgs: BTreeMap<String, BTreeSet<i64>>,
+}
+
+fn account_login(account_key: &str) -> Option<String> {
+    serde_json::from_str::<Value>(account_key).ok().and_then(|v| v.get(2).and_then(|x| x.as_str()).map(str::to_string))
+}
+
+fn load_org_catalog(db: &Connection) -> Result<OrgCatalog, String> {
+    let mut by_id = BTreeMap::new();
+    let mut by_inn = BTreeMap::new();
+    let mut stmt = db.prepare(
+        "SELECT o.id,o.inn,o.name,o.manager_id,m.name,coalesce(o.archived_at,0),coalesce(o.merged_into_id,0)
+         FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id ORDER BY o.name,o.id",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((
+        r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+        r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?,
+        r.get::<_, i64>(5)?, r.get::<_, i64>(6)?,
+    ))).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (id, inn, name, manager_id, manager_name, archived_at, merged_into_id) = row.map_err(|e| e.to_string())?;
+        let active = archived_at == 0 && merged_into_id == 0;
+        if active && inn != "0000000000" { by_inn.entry(inn.clone()).or_insert(id); }
+        by_id.insert(id, OrgInfo { id, inn, name, manager_id, manager_name, active });
+    }
+    let mut email_orgs: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    if let Ok(mut stmt) = db.prepare(
+        "SELECT lower(trim(coalesce(e.email,c.email))),v.organization_id
+         FROM crm_verified_contact_links v JOIN contacts c ON c.id=v.contact_id
+         LEFT JOIN crm_contact_emails e ON e.contact_id=c.id
+         WHERE coalesce(c.archived_at,0)=0 AND coalesce(c.merged_into_id,0)=0",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for row in rows.flatten() {
+                if !row.0.is_empty() { email_orgs.entry(row.0).or_default().insert(row.1); }
+            }
+        }
+    }
+    Ok(OrgCatalog { by_id, by_inn, email_orgs })
+}
+
+#[derive(Clone)]
+struct Msg {
+    message_id: String,
+    account_key: String,
+    login: String,
+    local_id: Option<i64>,
+    folder: String,
+    validity: i64,
+    uid: i64,
+    date_utc: i64,
+    subject: String,
+    sender: String,
+    address: String,
+    preview: String,
+    header: Value,
+    direction: String,
+    outgoing: bool,
+    incoming: bool,
+}
+
+impl Msg {
+    fn public(&self) -> Value {
+        json!({"login": self.login, "header": self.header, "direction": self.direction, "dateUtc": self.date_utc, "messageId": self.message_id})
+    }
+}
+
+fn load_messages(db: &Connection, ids: &BTreeSet<String>) -> Result<BTreeMap<String, Msg>, String> {
+    let mut out: BTreeMap<String, Msg> = BTreeMap::new();
+    if ids.is_empty() { return Ok(out); }
+    let all: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+    for chunk in all.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT l.message_id,l.account,l.folder,l.validity,l.uid,lm.id,coalesce(h.date_utc,lm.date_utc,0),h.payload
+             FROM mail_locations l
+             LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
+             LEFT JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
+             WHERE l.message_id IN ({placeholders})
+             ORDER BY coalesce(h.date_utc,lm.date_utc,0) DESC, l.rowid DESC"
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<String>>(7)?,
+        ))).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (message_id, account_key, folder, validity, uid, local_id, mut date_utc, payload) = row.map_err(|e| e.to_string())?;
+            let payload_value: Option<Value> = payload.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let has_header = payload_value.is_some();
+            if let Some(existing) = out.get(&message_id) {
+                if !has_header { continue; }
+                if existing.header.get("subject").is_some() && existing.local_id.is_some() { continue; }
+            }
+            let header_obj = match payload_value.unwrap_or_else(|| json!({})) {
+                Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            let text = |key: &str| header_obj.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let subject = text("subject");
+            let sender = text("sender");
+            let address = text("address");
+            let preview = text("preview");
+            let message_id_header = text("message_id");
+            let login = account_login(&account_key).unwrap_or_default();
+            if date_utc == 0 {
+                let date_text = text("date");
+                if let Ok(parsed) = mailparse::dateparse(&date_text) { date_utc = parsed; }
+            }
+            let mut participants = crate::parse_participant_addresses(&address);
+            if participants.is_empty() { participants = crate::parse_participant_addresses(&sender); }
+            let outgoing = !login.is_empty() && participants.iter().any(|p| p.eq_ignore_ascii_case(&login));
+            let direction = if outgoing { "outgoing" } else if !participants.is_empty() { "incoming" } else { "unknown" };
+            let mut header = Value::Object(header_obj);
+            if let Some(obj) = header.as_object_mut() {
+                if local_id.is_some() && !obj.contains_key("local_id") { obj.insert("local_id".into(), json!(local_id)); }
+                obj.insert("folder".into(), json!(folder));
+                obj.insert("validity".into(), json!(validity));
+                obj.insert("uid".into(), json!(uid));
+                obj.insert("message_id".into(), json!(message_id_header));
+                if !obj.contains_key("account") { obj.insert("account".into(), json!(login)); }
+            }
+            out.insert(message_id.clone(), Msg {
+                message_id, account_key, login, local_id, folder, validity, uid, date_utc,
+                subject, sender, address, preview, header, direction: direction.to_string(), outgoing,
+                incoming: direction == "incoming",
+            });
+        }
+    }
+    Ok(out)
+}
+
+struct Dsu { parent: HashMap<String, String> }
+impl Dsu {
+    fn new() -> Self { Self { parent: HashMap::new() } }
+    fn add(&mut self, id: &str) {
+        self.parent.entry(id.to_string()).or_insert_with(|| id.to_string());
+    }
+    fn find(&mut self, id: &str) -> String {
+        self.add(id);
+        let parent = self.parent.get(id).cloned().unwrap_or_else(|| id.to_string());
+        if parent == id { return parent; }
+        let root = self.find(&parent);
+        self.parent.insert(id.to_string(), root.clone());
+        root
+    }
+    fn union(&mut self, a: &str, b: &str) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb { self.parent.insert(rb, ra); }
+    }
+    fn components(mut self) -> BTreeMap<String, BTreeSet<String>> {
+        let nodes: Vec<String> = self.parent.keys().cloned().collect();
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for node in nodes {
+            let root = self.find(&node);
+            out.entry(root).or_default().insert(node);
+        }
+        out
+    }
+}
+
+fn build_thread_dsu(db: &Connection, seed_ids: &BTreeSet<String>, fact_source_groups: &[Vec<String>]) -> Result<Dsu, String> {
+    let mut dsu = Dsu::new();
+    for id in seed_ids { dsu.add(id); }
+    for group in fact_source_groups {
+        for id in group { dsu.add(id); }
+        if let Some(first) = group.first() {
+            for id in group.iter().skip(1) { dsu.union(first, id); }
+        }
+    }
+    let mut seed_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let all: Vec<&str> = seed_ids.iter().map(|s| s.as_str()).collect();
+    for chunk in all.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT k.account,k.thread_key FROM mail_locations l
+             JOIN mail_thread_keys k ON k.account=l.account AND k.folder=l.folder AND k.validity=l.validity AND k.uid=l.uid
+             WHERE l.message_id IN ({placeholders})"
+        );
+        let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        for row in rows { seed_keys.insert(row.map_err(|e| e.to_string())?); }
+    }
+    for (account, key) in seed_keys {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT l.message_id FROM mail_thread_keys k
+             JOIN mail_locations l ON l.account=k.account AND l.folder=k.folder AND l.validity=k.validity AND l.uid=k.uid
+             WHERE k.account=?1 AND k.thread_key=?2",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![account, key], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let members: Vec<String> = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        for member in &members { dsu.add(member); }
+        if let Some(first) = members.first() {
+            for member in members.iter().skip(1) { dsu.union(first, member); }
+        }
+    }
+    Ok(dsu)
+}
+
+fn verified_orgs_for_messages(db: &Connection, msgs: &BTreeMap<String, Msg>, catalog: &OrgCatalog) -> Result<BTreeMap<String, BTreeSet<i64>>, String> {
+    let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    let ids: Vec<&str> = msgs.keys().map(|s| s.as_str()).collect();
+    for chunk in ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT message_id,organization_id FROM crm_verified_message_links WHERE message_id IN ({placeholders})");
+        if let Ok(mut stmt) = db.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() { out.entry(row.0).or_default().insert(row.1); }
+            }
+        }
+    }
+    let local_ids: Vec<i64> = msgs.values().filter_map(|m| m.local_id).collect();
+    let mut local_orgs: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    let local_refs: Vec<i64> = local_ids.clone();
+    for chunk in local_refs.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT local_id,organization_id FROM crm_verified_mail_links WHERE local_id IN ({placeholders})");
+        if let Ok(mut stmt) = db.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() { local_orgs.entry(row.0).or_default().insert(row.1); }
+            }
+        }
+    }
+    for msg in msgs.values() {
+        let entry = out.entry(msg.message_id.clone()).or_default();
+        if let Some(local_id) = msg.local_id {
+            if let Some(orgs) = local_orgs.get(&local_id) { entry.extend(orgs.iter().copied()); }
+        }
+        let mut addresses = crate::parse_participant_addresses(&msg.address);
+        if addresses.is_empty() { addresses = crate::parse_participant_addresses(&msg.sender); }
+        for address in addresses {
+            if let Some(orgs) = catalog.email_orgs.get(&address.to_lowercase()) {
+                entry.extend(orgs.iter().copied());
+            }
+        }
+    }
+    Ok(out.into_iter().filter(|(_, v)| !v.is_empty()).collect())
+}
+
+fn org_linked_message_ids(db: &Connection, org_id: i64, min_date: i64) -> Result<BTreeSet<String>, String> {
+    let mut stmt = db.prepare(
+        "SELECT x.message_id,MAX(x.d) md FROM (
+           SELECT l.message_id,coalesce(h.date_utc,lm.date_utc,0) d
+           FROM mail_locations l
+           LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
+           LEFT JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
+           WHERE l.message_id IN (SELECT message_id FROM crm_verified_message_links WHERE organization_id=?1)
+           UNION ALL
+           SELECT l.message_id,coalesce(h.date_utc,lm.date_utc,0) d
+           FROM crm_verified_mail_links v
+           JOIN local_mail lm0 ON lm0.id=v.local_id
+           JOIN mail_locations l ON l.account=lm0.account AND l.folder=lm0.folder AND l.validity=lm0.validity AND l.uid=lm0.uid
+           LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
+           LEFT JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
+           WHERE v.organization_id=?1
+         ) x WHERE x.d>=?2 GROUP BY x.message_id ORDER BY md DESC LIMIT 300",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![org_id, min_date], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<BTreeSet<_>, _>>().map_err(|e| e.to_string())
+}
+
+#[derive(Clone)]
+struct FactDoc {
+    kind: String,
+    reference: String,
+    document_type: String,
+    date_utc: i64,
+    date_text: Option<String>,
+    org_id: Option<i64>,
+    org_link_status: String,
+    candidate_orgs: BTreeSet<i64>,
+    source_messages: Vec<String>,
+    account_keys: BTreeSet<String>,
+    currency: Option<String>,
+    total_minor: i64,
+    invoice_id: Option<i64>,
+    document_id: Option<i64>,
+    latest_revision: Option<i64>,
+    number: Option<String>,
+    party_name: Option<String>,
+    due_date: Option<String>,
+    direction: String,
+}
+
+fn invoice_fact_docs(invoice_facts: &[Value]) -> Vec<FactDoc> {
+    let mut out = Vec::new();
+    for fact in invoice_facts {
+        if fact.get("included").and_then(|v| v.as_bool()) != Some(true) { continue; }
+        if fact.get("documentType").and_then(|v| v.as_str()) != Some("payment_invoice") { continue; }
+        if fact.get("direction").and_then(|v| v.as_str()) != Some("outgoing_confirmed") { continue; }
+        let date_utc = fact.get("dateUtc").and_then(|v| v.as_i64()).unwrap_or(0);
+        let date_text = fact.get("invoiceDate").and_then(|v| v.as_str()).map(str::to_string);
+        let source_messages = fact.get("sourceMessages").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let account_keys: BTreeSet<String> = fact.get("accountKey").and_then(|v| v.as_str()).map(|s| s.to_string()).into_iter().collect();
+        let org_id = fact.pointer("/buyer/id").and_then(|v| v.as_i64());
+        out.push(FactDoc {
+            kind: "invoice".into(),
+            reference: fact.get("reference").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            document_type: "payment_invoice".into(),
+            date_utc,
+            date_text,
+            org_id,
+            org_link_status: if org_id.is_some() { "known".into() } else { "unlinked".into() },
+            candidate_orgs: BTreeSet::new(),
+            source_messages,
+            account_keys,
+            currency: fact.get("currency").and_then(|v| v.as_str()).map(str::to_string),
+            total_minor: fact.get("totalMinor").and_then(|v| v.as_i64()).unwrap_or(0),
+            invoice_id: fact.get("invoiceId").and_then(|v| v.as_i64()),
+            document_id: None,
+            latest_revision: fact.get("latestRevisionId").and_then(|v| v.as_i64()),
+            number: fact.get("number").and_then(|v| v.as_str()).map(str::to_string),
+            party_name: fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string),
+            due_date: None,
+            direction: "outgoing_confirmed".into(),
+        });
+    }
+    out
+}
+
+fn sales_fact_docs(sales_facts: &[Value], catalog: &OrgCatalog) -> Vec<FactDoc> {
+    let mut out = Vec::new();
+    for fact in sales_facts {
+        if fact.get("included").and_then(|v| v.as_bool()) != Some(true) { continue; }
+        let doc_type = fact.get("documentType").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !matches!(doc_type.as_str(), "request" | "commercial_offer" | "contract" | "specification") { continue; }
+        let direction = fact.get("direction").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if direction != "incoming" && direction != "outgoing_confirmed" { continue; }
+        let date_utc = fact.get("dateUtc").and_then(|v| v.as_i64()).unwrap_or(0);
+        let source_messages: Vec<String> = fact.get("sourceMessages").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let account_keys: BTreeSet<String> = fact.get("accountKeys").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let mut org_ids: BTreeSet<i64> = BTreeSet::new();
+        if let Some(fields) = fact.get("fields").and_then(|v| v.as_array()) {
+            for field in fields {
+                if !matches!(field.get("field").and_then(|v| v.as_str()), Some("inn" | "inns")) { continue; }
+                if let Some(value) = field.get("value").and_then(|v| v.as_str()) {
+                    for digits in value.split(',').map(str::trim) {
+                        if let Some(id) = catalog.by_inn.get(digits) { org_ids.insert(*id); }
+                    }
+                }
+            }
+        }
+        let (org_id, status) = if org_ids.len() == 1 {
+            (org_ids.iter().next().copied(), "known")
+        } else if org_ids.len() > 1 {
+            (None, "ambiguous")
+        } else {
+            (None, "unlinked")
+        };
+        out.push(FactDoc {
+            kind: if doc_type == "request" { "request".into() } else { "sales".into() },
+            reference: fact.get("reference").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            document_type: doc_type,
+            date_utc,
+            date_text: if date_utc > 0 { Some(date_from_unix_utc(date_utc)) } else { None },
+            org_id,
+            org_link_status: status.into(),
+            candidate_orgs: if org_ids.len() > 1 { org_ids } else { BTreeSet::new() },
+            source_messages,
+            account_keys,
+            currency: None,
+            total_minor: 0,
+            invoice_id: None,
+            document_id: fact.get("documentId").and_then(|v| v.as_i64()),
+            latest_revision: None,
+            number: fact.get("externalNumber").and_then(|v| v.as_str()).map(str::to_string),
+            party_name: fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string),
+            due_date: fact.get("requestedDeliveryDate").and_then(|v| v.as_str()).map(str::to_string),
+            direction,
+        });
+    }
+    out
+}
+
+#[derive(Clone)]
+struct ConfirmedInvoice {
+    reference: String,
+    number: Option<String>,
+    currency: String,
+    total_minor: i64,
+    invoice_date: Option<String>,
+    date_utc: i64,
+}
+
+fn doc_signature(fact: &FactDoc) -> String {
+    format!("{}|{}|{}|{}|{}|{}", fact.reference, fact.document_type, fact.date_utc, fact.latest_revision.unwrap_or(0), fact.currency.clone().unwrap_or_default(), fact.total_minor)
+}
+
+fn msg_signature(msg: Option<&Msg>) -> String {
+    msg.map(|m| format!("{}:{}:{}", m.message_id, m.date_utc, m.direction)).unwrap_or_default()
+}
+
+fn latest_of<'a>(msgs: &[&'a Msg]) -> Option<&'a Msg> {
+    msgs.iter().copied().max_by(|a, b| a.date_utc.cmp(&b.date_utc).then_with(|| a.message_id.cmp(&b.message_id)))
+}
+
+fn scope_messages<'a>(ids: &[String], messages: &'a BTreeMap<String, Msg>) -> Vec<&'a Msg> {
+    let mut out: Vec<&Msg> = ids.iter().filter_map(|id| messages.get(id)).collect();
+    out.sort_by(|a, b| a.date_utc.cmp(&b.date_utc).then_with(|| a.message_id.cmp(&b.message_id)));
+    out
+}
+
+fn combine_message_ids(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> {
+    let mut set = a.clone();
+    set.extend(b.iter().cloned());
+    set.into_iter().collect()
+}
+
+fn priority_for(kind: &str, days: i64, due_date: Option<&str>, now: i64) -> (Value, String) {
+    let due_utc = due_date.and_then(date_to_unix_utc).map(|d| d + 86_399);
+    let due_state = match due_utc {
+        Some(due) if due < now => "overdue",
+        Some(due) if due <= now + 3 * 86_400 => "soon",
+        Some(_) => "scheduled",
+        None => "none",
+    };
+    let mut score = if days >= 30 { 4 } else if days >= 14 { 3 } else if days >= 7 { 2 } else if days >= 3 { 1 } else { 0 };
+    let mut reasons = Vec::new();
+    if days > 0 { reasons.push(format!("Ожидание {days} дн.")); } else { reasons.push("Ожидание менее суток".into()); }
+    match due_state {
+        "overdue" => { score += 3; reasons.push("Срок поставки прошёл".into()); }
+        "soon" => { score += 1; reasons.push("Срок поставки в ближайшие 3 дня".into()); }
+        _ => {}
+    }
+    let level = if kind == "invoice_reaction" {
+        if days >= 14 || due_state == "overdue" { "high" } else if days >= 7 || due_state == "soon" { "medium" } else { "low" }
+    } else if days >= 14 || due_state == "overdue" { "high" } else if days >= 7 || due_state == "soon" { "medium" } else { "low" };
+    (json!({"level": level, "score": score, "reasons": reasons}), due_state.to_string())
+}
+
+fn case_documents(db: &Connection, facts: &[&FactDoc], messages: &BTreeMap<String, Msg>) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for fact in facts {
+        if fact.kind == "invoice" {
+            let Some(invoice_id) = fact.invoice_id else { continue; };
+            let mut stmt = db.prepare(
+                "SELECT d.id,a.id,a.filename,a.mime_type,s.message_id
+                 FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id
+                 JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id
+                 WHERE r.invoice_id=?1 ORDER BY s.id LIMIT 12",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([invoice_id], |r| Ok((
+                r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+            ))).map_err(|e| e.to_string())?;
+            for row in rows {
+                let (document_id, attachment_id, filename, mime, message_id) = row.map_err(|e| e.to_string())?;
+                if !seen.insert(attachment_id) { continue; }
+                let msg = messages.get(&message_id);
+                let login = msg.map(|m| m.login.clone()).unwrap_or_default();
+                out.push(json!({"documentId": document_id, "attachmentId": attachment_id, "filename": filename, "mimeType": mime, "messageId": message_id, "login": login, "header": msg.map(|m| m.header.clone())}));
+            }
+        } else if let Some(document_id) = fact.document_id {
+            let row: Option<(i64, String, String)> = db.query_row(
+                "SELECT a.id,a.filename,a.mime_type FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
+                [document_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional().map_err(|e| e.to_string())?;
+            if let Some((attachment_id, filename, mime)) = row {
+                if seen.insert(attachment_id) {
+                    let source = fact.source_messages.first().and_then(|id| messages.get(id));
+                    out.push(json!({"documentId": document_id, "attachmentId": attachment_id, "filename": filename, "mimeType": mime, "messageId": source.map(|m| m.message_id.clone()), "login": source.map(|m| m.login.clone()).unwrap_or_default(), "header": source.map(|m| m.header.clone())}));
+                }
+            }
+        }
+        if out.len() >= 12 { break; }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct Case {
+    case_key: String,
+    tab: String,
+    case_type: String,
+    title: String,
+    reason_code: String,
+    reason: String,
+    base_date: Option<String>,
+    date_utc: i64,
+    due_date: Option<String>,
+    days_waiting: i64,
+    due_state: String,
+    priority: Value,
+    organization_id: Option<i64>,
+    organization_name: Option<String>,
+    organization_inn: Option<String>,
+    link_status: String,
+    organization_link_confirmed: bool,
+    candidate_orgs: BTreeSet<i64>,
+    candidate_decisions: BTreeMap<i64, String>,
+    manager_id: Option<i64>,
+    manager_name: Option<String>,
+    confirmed_invoices: Vec<ConfirmedInvoice>,
+    totals_by_currency: BTreeMap<String, i64>,
+    event_fingerprint: String,
+    stored_status: Option<String>,
+    effective_status: String,
+    reopened: bool,
+    status_reason: Option<String>,
+    snoozed_until: Option<i64>,
+    note: Option<String>,
+    primary_message: Option<Msg>,
+    latest_message: Option<Msg>,
+    conversation_message_count: usize,
+    messages: Vec<Msg>,
+    documents: Vec<Value>,
+    account_keys: BTreeSet<String>,
+    fact_reference: Option<String>,
+    thread_key: Option<String>,
+    source_fact_type: Option<String>,
+}
+
+impl Case {
+    fn to_json(&self, catalog: &OrgCatalog) -> Value {
+        let candidate_rows: Vec<Value> = self.candidate_orgs.iter().map(|id| {
+            let org = catalog.by_id.get(id);
+            json!({
+                "organizationId": id,
+                "organizationName": org.and_then(|o| o.name.clone()),
+                "inn": org.map(|o| o.inn.clone()),
+                "decision": self.candidate_decisions.get(id).cloned(),
+            })
+        }).collect();
+        let messages: Vec<Value> = self.messages.iter().take(10).map(|m| m.public()).collect();
+        let confirmed: Vec<Value> = self.confirmed_invoices.iter().map(|inv| json!({
+            "reference": inv.reference, "number": inv.number, "currency": inv.currency,
+            "totalMinor": inv.total_minor, "invoiceDate": inv.invoice_date, "dateUtc": inv.date_utc,
+        })).collect();
+        json!({
+            "caseKey": self.case_key,
+            "tab": self.tab,
+            "type": self.case_type,
+            "title": self.title,
+            "reasonCode": self.reason_code,
+            "reason": self.reason,
+            "baseDate": self.base_date,
+            "dateUtc": self.date_utc,
+            "dueDate": self.due_date,
+            "dueState": self.due_state,
+            "daysWaiting": self.days_waiting,
+            "priority": self.priority,
+            "organizationId": self.organization_id,
+            "organizationName": self.organization_name,
+            "organizationInn": self.organization_inn,
+            "organizationLinkStatus": self.link_status,
+            "organizationLinkConfirmed": self.organization_link_confirmed,
+            "organizationCandidates": candidate_rows,
+            "managerId": self.manager_id,
+            "managerName": self.manager_name,
+            "confirmedInvoices": confirmed,
+            "totalsByCurrency": self.totals_by_currency,
+            "amountUnit": "integer_minor_units",
+            "isRevenue": false,
+            "eventFingerprint": self.event_fingerprint,
+            "status": self.effective_status,
+            "storedStatus": self.stored_status,
+            "reopened": self.reopened,
+            "statusReason": self.status_reason,
+            "snoozedUntil": self.snoozed_until,
+            "note": self.note,
+            "primaryMessage": self.primary_message.as_ref().map(Msg::public),
+            "latestMessage": self.latest_message.as_ref().map(Msg::public),
+            "conversation": {
+                "threadKey": self.thread_key,
+                "messageCount": self.conversation_message_count,
+                "latestMessage": self.latest_message.as_ref().map(Msg::public),
+            },
+            "messages": messages,
+            "documents": self.documents,
+            "accountKeys": self.account_keys,
+            "factReference": self.fact_reference,
+            "sourceFactType": self.source_fact_type,
+            "paymentStatusKnown": false,
+            "noteDisclaimer": "Отсутствие ответа клиента не означает отсутствие оплаты; выставленный счёт не является выручкой.",
+        })
+    }
+}
+
+fn fingerprint(parts: &[String]) -> String {
+    crate::ocr::sha256_hex(parts.join("\n").as_bytes())
+}
+
+struct RawContext {
+    catalog: OrgCatalog,
+    facts: Vec<FactDoc>,
+    messages: BTreeMap<String, Msg>,
+    org_messages: BTreeMap<i64, BTreeSet<String>>,
+    org_docs: BTreeMap<i64, Vec<usize>>,
+    comp_messages: BTreeMap<String, BTreeSet<String>>,
+    facts_by_root: BTreeMap<String, Vec<usize>>,
+    fact_root: Vec<String>,
+    verified_orgs: BTreeMap<String, BTreeSet<i64>>,
+    thread_key_by_msg: BTreeMap<String, String>,
+}
+
+fn load_context(db: &Connection) -> Result<RawContext, String> {
+    let catalog = load_org_catalog(db)?;
+    let (invoice_facts, _) = canonical_invoices(db)?;
+    let (sales_facts, _) = canonical_sales(db)?;
+    let mut facts = invoice_fact_docs(&invoice_facts);
+    facts.extend(sales_fact_docs(&sales_facts, &catalog));
+    let mut seed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut fact_source_groups = Vec::new();
+    for fact in &facts {
+        for id in &fact.source_messages { seed_ids.insert(id.clone()); }
+        fact_source_groups.push(fact.source_messages.clone());
+    }
+    let dsu = build_thread_dsu(db, &seed_ids, &fact_source_groups)?;
+    let comp_messages = dsu.components();
+    let mut all_ids: BTreeSet<String> = comp_messages.values().flat_map(|s| s.iter().cloned()).collect();
+    all_ids.extend(seed_ids.iter().cloned());
+    let mut messages = load_messages(db, &all_ids)?;
+    let verified = verified_orgs_for_messages(db, &messages, &catalog)?;
+    // Derive request/offer organization from verified message links when no explicit INN was found.
+    for fact in &mut facts {
+        if fact.org_id.is_some() || fact.kind != "sales" && fact.kind != "request" { continue; }
+        let mut orgs: BTreeSet<i64> = fact.candidate_orgs.clone();
+        for message_id in &fact.source_messages {
+            if let Some(found) = verified.get(message_id) { orgs.extend(found.iter().copied()); }
+        }
+        if orgs.len() == 1 {
+            fact.org_id = orgs.iter().next().copied();
+            fact.org_link_status = "derived_verified".into();
+            fact.candidate_orgs.clear();
+        } else if orgs.len() > 1 {
+            fact.candidate_orgs = orgs;
+            fact.org_link_status = "ambiguous".into();
+        }
+    }
+    // Load verified-org mail around the earliest commercial fact per organization.
+    let mut earliest_org: BTreeMap<i64, i64> = BTreeMap::new();
+    for fact in &facts {
+        if let Some(org) = fact.org_id {
+            let entry = earliest_org.entry(org).or_insert(fact.date_utc);
+            if fact.date_utc > 0 && (*entry == 0 || fact.date_utc < *entry) { *entry = fact.date_utc; }
+        }
+    }
+    let mut org_messages: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut extra_ids: BTreeSet<String> = BTreeSet::new();
+    for (org, first_date) in earliest_org {
+        let min_date = if first_date > 0 { first_date - 30 * 86_400 } else { 0 };
+        let ids = org_linked_message_ids(db, org, min_date)?;
+        for id in &ids { if !messages.contains_key(id) { extra_ids.insert(id.clone()); } }
+        org_messages.insert(org, ids);
+    }
+    if !extra_ids.is_empty() {
+        let extra = load_messages(db, &extra_ids)?;
+        messages.extend(extra);
+    }
+    let mut facts_by_root: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut fact_root = Vec::with_capacity(facts.len());
+    for (index, fact) in facts.iter().enumerate() {
+        let root = fact.source_messages.iter().find_map(|id| comp_messages.iter().find(|(_, set)| set.contains(id)).map(|(root, _)| root.clone()))
+            .unwrap_or_else(|| format!("fact:{}", fact.reference));
+        fact_root.push(root.clone());
+        facts_by_root.entry(root).or_default().push(index);
+    }
+    let mut org_docs: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (index, fact) in facts.iter().enumerate() {
+        if let Some(org) = fact.org_id { org_docs.entry(org).or_default().push(index); }
+    }
+    let mut thread_key_by_msg = BTreeMap::new();
+    for msg in messages.values() {
+        if let Some(root) = comp_messages.iter().find(|(_, set)| set.contains(&msg.message_id)).map(|(r, _)| r.clone()) {
+            thread_key_by_msg.entry(msg.message_id.clone()).or_insert(root);
+        }
+    }
+    Ok(RawContext { catalog, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
+}
+
+fn confirmed_invoices(ctx: &RawContext, fact_indices: &[usize]) -> Vec<ConfirmedInvoice> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for index in fact_indices {
+        let fact = &ctx.facts[*index];
+        if fact.kind != "invoice" { continue; }
+        if !seen.insert(fact.reference.clone()) { continue; }
+        out.push(ConfirmedInvoice {
+            reference: fact.reference.clone(),
+            number: fact.number.clone(),
+            currency: fact.currency.clone().unwrap_or_else(|| "UNKNOWN".into()),
+            total_minor: fact.total_minor,
+            invoice_date: fact.date_text.clone(),
+            date_utc: fact.date_utc,
+        });
+    }
+    out
+}
+
+fn totals(confirmed: &[ConfirmedInvoice]) -> BTreeMap<String, i64> {
+    let mut map = BTreeMap::new();
+    for inv in confirmed { *map.entry(inv.currency.clone()).or_insert(0) += inv.total_minor; }
+    map
+}
+
+fn account_keys(facts: &[&FactDoc], messages: &[&Msg]) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for fact in facts { keys.extend(fact.account_keys.iter().cloned()); }
+    for msg in messages { if !msg.account_key.is_empty() { keys.insert(msg.account_key.clone()); } }
+    keys
+}
+
+fn pick_primary_message(msgs: &[&Msg], prefer_outgoing: bool) -> Option<Msg> {
+    let mut sorted = msgs.to_vec();
+    sorted.sort_by(|a, b| a.date_utc.cmp(&b.date_utc).then_with(|| a.message_id.cmp(&b.message_id)));
+    if prefer_outgoing {
+        sorted.iter().rev().find(|m| m.outgoing).or_else(|| sorted.last()).map(|m| (*m).clone())
+    } else {
+        sorted.last().map(|m| (*m).clone())
+    }
+}
+
+fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Case>, String> {
+    let mut cases: Vec<Case> = Vec::new();
+    // 1. Issued invoices without any subsequent incoming client message.
+    for (index, fact) in ctx.facts.iter().enumerate() {
+        if fact.kind != "invoice" { continue; }
+        let root = &ctx.fact_root[index];
+        let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
+        let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
+        let scope_ids = combine_message_ids(&comp, &org_scope);
+        let scope = scope_messages(&scope_ids, &ctx.messages);
+        let reacted = scope.iter().any(|m| m.incoming && m.date_utc > fact.date_utc);
+        if reacted { continue; }
+        let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
+        let (priority, due_state) = priority_for("invoice_reaction", days, None, now);
+        let confirmed = confirmed_invoices(ctx, &[index]);
+        let totals_map = totals(&confirmed);
+        let primary = pick_primary_message(&scope, true).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
+        let latest = latest_of(&scope).cloned();
+        let mut parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
+        if let Some(org) = fact.org_id {
+            if let Some(docs) = ctx.org_docs.get(&org) {
+                for d in docs.iter().take(30) { parts.push(doc_signature(&ctx.facts[*d])); }
+            }
+        }
+        let docs = case_documents(db, &[fact], &ctx.messages)?;
+        let org = fact.org_id.and_then(|id| ctx.catalog.by_id.get(&id));
+        let fact_refs = [fact];
+        cases.push(Case {
+            case_key: format!("invoice_reaction:{}", fact.reference),
+            tab: "invoices".into(),
+            case_type: "invoice_reaction".into(),
+            title: format!("Счёт №{} — нет наблюдаемой реакции", fact.number.as_deref().unwrap_or("б/н")),
+            reason_code: "no_incoming_after_invoice".into(),
+            reason: "После выставленного счёта не найдено входящих сообщений клиента. Отсутствие реакции не означает отсутствие оплаты; статус оплаты неизвестен.".into(),
+            base_date: fact.date_text.clone(),
+            date_utc: fact.date_utc,
+            due_date: None,
+            days_waiting: days,
+            due_state,
+            priority,
+            organization_id: fact.org_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.party_name.clone()),
+            organization_inn: org.map(|o| o.inn.clone()),
+            link_status: fact.org_link_status.clone(),
+            organization_link_confirmed: fact.org_id.is_some(),
+            candidate_orgs: fact.candidate_orgs.clone(),
+            candidate_decisions: BTreeMap::new(),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            confirmed_invoices: confirmed,
+            totals_by_currency: totals_map,
+            event_fingerprint: fingerprint(&parts),
+            stored_status: None,
+            effective_status: "active".into(),
+            reopened: false,
+            status_reason: None,
+            snoozed_until: None,
+            note: None,
+            primary_message: primary,
+            latest_message: latest,
+            conversation_message_count: scope.len(),
+            messages: scope.iter().take(20).map(|m| (*m).clone()).collect(),
+            documents: docs,
+            account_keys: account_keys(&fact_refs, &scope),
+            fact_reference: Some(fact.reference.clone()),
+            thread_key: ctx.thread_key_by_msg.get(&fact.source_messages.first().cloned().unwrap_or_default()).cloned(),
+            source_fact_type: Some("payment_invoice".into()),
+        });
+    }
+    // 2. Incoming requests without an outgoing response (message, document or same-thread document).
+    for (index, fact) in ctx.facts.iter().enumerate() {
+        if fact.kind != "request" || fact.direction != "incoming" { continue; }
+        let root = &ctx.fact_root[index];
+        let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
+        let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
+        let scope_ids = combine_message_ids(&comp, &org_scope);
+        let scope = scope_messages(&scope_ids, &ctx.messages);
+        let answered_by_message = scope.iter().any(|m| m.outgoing && m.date_utc > fact.date_utc);
+        let answered_by_thread_doc = ctx.facts_by_root.get(root).map(|indices| indices.iter().any(|i| {
+            let other = &ctx.facts[*i];
+            other.kind != "request" && other.date_utc > fact.date_utc
+        })).unwrap_or(false);
+        let answered_by_org_doc = fact.org_id.and_then(|org| ctx.org_docs.get(&org)).map(|indices| indices.iter().any(|i| {
+            let other = &ctx.facts[*i];
+            other.kind != "request" && other.date_utc > fact.date_utc
+        })).unwrap_or(false);
+        if answered_by_message || answered_by_thread_doc || answered_by_org_doc { continue; }
+        let mut candidates = fact.candidate_orgs.clone();
+        let mut org_id = fact.org_id;
+        if org_id.is_none() {
+            for id in &scope_ids {
+                if let Some(orgs) = ctx.verified_orgs.get(id) { candidates.extend(orgs.iter().copied()); }
+            }
+        }
+        let link_status = if org_id.is_some() {
+            fact.org_link_status.clone()
+        } else if candidates.len() == 1 {
+            org_id = candidates.iter().next().copied();
+            candidates.clear();
+            "derived_verified".into()
+        } else if candidates.len() > 1 {
+            "ambiguous".into()
+        } else {
+            "unlinked".into()
+        };
+        let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
+        let (priority, due_state) = priority_for("request_no_response", days, fact.due_date.as_deref(), now);
+        let primary = pick_primary_message(&scope, false).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
+        let latest = latest_of(&scope).cloned();
+        let mut parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
+        if let Some(org) = org_id {
+            if let Some(docs) = ctx.org_docs.get(&org) {
+                for d in docs.iter().take(30) { parts.push(doc_signature(&ctx.facts[*d])); }
+            }
+        }
+        let docs = case_documents(db, &[fact], &ctx.messages)?;
+        let org = org_id.and_then(|id| ctx.catalog.by_id.get(&id));
+        let fact_refs = [fact];
+        cases.push(Case {
+            case_key: format!("request_no_response:{}", fact.reference),
+            tab: "requests".into(),
+            case_type: "request_no_response".into(),
+            title: format!("Заявка №{} — нет ответа", fact.number.as_deref().unwrap_or("б/н")),
+            reason_code: "no_outgoing_response_after_request".into(),
+            reason: "На входящую заявку не найдено исходящего ответа (письма, КП или счёта). Отсутствие ответа клиента не означает отсутствие оплаты.".into(),
+            base_date: fact.date_text.clone(),
+            date_utc: fact.date_utc,
+            due_date: fact.due_date.clone(),
+            days_waiting: days,
+            due_state,
+            priority,
+            organization_id: org_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.party_name.clone()),
+            organization_inn: org.map(|o| o.inn.clone()),
+            link_status,
+            organization_link_confirmed: org_id.is_some(),
+            candidate_orgs: candidates,
+            candidate_decisions: BTreeMap::new(),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            confirmed_invoices: Vec::new(),
+            totals_by_currency: BTreeMap::new(),
+            event_fingerprint: fingerprint(&parts),
+            stored_status: None,
+            effective_status: "active".into(),
+            reopened: false,
+            status_reason: None,
+            snoozed_until: None,
+            note: None,
+            primary_message: primary,
+            latest_message: latest,
+            conversation_message_count: scope.len(),
+            messages: scope.iter().take(20).map(|m| (*m).clone()).collect(),
+            documents: docs,
+            account_keys: account_keys(&fact_refs, &scope),
+            fact_reference: Some(fact.reference.clone()),
+            thread_key: ctx.thread_key_by_msg.get(&fact.source_messages.first().cloned().unwrap_or_default()).cloned(),
+            source_fact_type: Some(fact.document_type.clone()),
+        });
+    }
+    // 3. Unfinished commercial discussions where a client message is the last significant event.
+    let mut discussion_roots: BTreeSet<String> = BTreeSet::new();
+    for (root, indices) in &ctx.facts_by_root {
+        let has_outgoing_doc = indices.iter().any(|i| {
+            let f = &ctx.facts[*i];
+            f.kind != "request" && matches!(f.document_type.as_str(), "commercial_offer" | "payment_invoice" | "contract" | "specification")
+        });
+        if !has_outgoing_doc { continue; }
+        let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
+        let comp_msgs = scope_messages(&comp.iter().cloned().collect::<Vec<_>>(), &ctx.messages);
+        let Some(latest) = latest_of(&comp_msgs) else { continue; };
+        if !latest.incoming || latest.date_utc == 0 { continue; }
+        let outgoing_before = indices.iter().any(|i| {
+            let f = &ctx.facts[*i];
+            f.kind != "request" && f.date_utc > 0 && f.date_utc <= latest.date_utc
+        });
+        if !outgoing_before { continue; }
+        let related: Vec<&FactDoc> = indices.iter().map(|i| &ctx.facts[*i]).filter(|f| f.kind != "request").collect();
+        if related.is_empty() { continue; }
+        let first_fact = related.iter().max_by_key(|f| f.date_utc).copied().unwrap_or(related[0]);
+        let c_invoices = confirmed_invoices(ctx, indices);
+        let totals_map = totals(&c_invoices);
+        let days = ((now - latest.date_utc).max(0)) / 86_400;
+        let due = indices.iter().filter_map(|i| ctx.facts[*i].due_date.clone()).min();
+        let (priority, due_state) = priority_for("open_discussion", days, due.as_deref(), now);
+        let org_id = first_fact.org_id.or_else(|| indices.iter().find_map(|i| ctx.facts[*i].org_id));
+        let mut candidates: BTreeSet<i64> = first_fact.candidate_orgs.clone();
+        if org_id.is_none() {
+            for id in &comp { if let Some(orgs) = ctx.verified_orgs.get(id) { candidates.extend(orgs.iter().copied()); } }
+            for i in indices { candidates.extend(ctx.facts[*i].candidate_orgs.iter().copied()); }
+        }
+        let link_status = if org_id.is_some() { "known" } else if candidates.len() == 1 { "derived_verified" } else if candidates.len() > 1 { "ambiguous" } else { "unlinked" };
+        let org_id = if link_status == "derived_verified" { candidates.iter().next().copied() } else { org_id };
+        let org = org_id.and_then(|id| ctx.catalog.by_id.get(&id));
+        let source_ids: Vec<String> = related.iter().flat_map(|f| f.source_messages.iter().cloned()).collect();
+        let primary = comp_msgs.iter().rev().find(|m| m.incoming).or(Some(&latest)).map(|m| (*m).clone()).or_else(|| source_ids.first().and_then(|id| ctx.messages.get(id)).cloned());
+        let mut parts = vec!["discussion".into(), root.clone(), msg_signature(Some(latest)), comp.len().to_string()];
+        for i in indices { parts.push(doc_signature(&ctx.facts[*i])); }
+        let docs = case_documents(db, &related, &ctx.messages)?;
+        let fact_refs: Vec<&FactDoc> = indices.iter().map(|i| &ctx.facts[*i]).collect();
+        let reason = if first_fact.document_type == "payment_invoice" {
+            "Последнее сообщение в обсуждении — входящее от клиента после счёта; исходящего ответа после него не найдено. Это не означает отсутствие оплаты."
+        } else {
+            "Последнее сообщение в коммерческом обсуждении — входящее от клиента; исходящего ответа после него не найдено."
+        };
+        cases.push(Case {
+            case_key: format!("open_discussion:thread:{root}"),
+            tab: "discussions".into(),
+            case_type: "open_discussion".into(),
+            title: format!("Открытый вопрос: {}", org.and_then(|o| o.name.clone()).or_else(|| first_fact.party_name.clone()).unwrap_or_else(|| "клиент не определён".into())),
+            reason_code: "client_message_without_reply".into(),
+            reason: reason.into(),
+            base_date: Some(date_from_unix_utc(latest.date_utc)),
+            date_utc: latest.date_utc,
+            due_date: due,
+            days_waiting: days,
+            due_state,
+            priority,
+            organization_id: org_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| first_fact.party_name.clone()),
+            organization_inn: org.map(|o| o.inn.clone()),
+            link_status: link_status.into(),
+            organization_link_confirmed: org_id.is_some(),
+            candidate_orgs: if org_id.is_some() { BTreeSet::new() } else { candidates },
+            candidate_decisions: BTreeMap::new(),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            confirmed_invoices: c_invoices,
+            totals_by_currency: totals_map,
+            event_fingerprint: fingerprint(&parts),
+            stored_status: None,
+            effective_status: "active".into(),
+            reopened: false,
+            status_reason: None,
+            snoozed_until: None,
+            note: None,
+            primary_message: primary,
+            latest_message: Some(latest.clone()),
+            conversation_message_count: comp_msgs.len(),
+            messages: comp_msgs.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev().map(|m| (*m).clone()).collect(),
+            documents: docs,
+            account_keys: account_keys(&fact_refs, &comp_msgs),
+            fact_reference: Some(first_fact.reference.clone()),
+            thread_key: Some(root.clone()),
+            source_fact_type: Some(first_fact.document_type.clone()),
+        });
+        discussion_roots.insert(root.clone());
+    }
+    // 4. Outgoing offers/contracts/specifications without any incoming answer.
+    let mut offers_by_root: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, fact) in ctx.facts.iter().enumerate() {
+        if fact.kind != "sales" || !matches!(fact.document_type.as_str(), "commercial_offer" | "contract" | "specification") { continue; }
+        if fact.direction != "outgoing_confirmed" && fact.direction != "outgoing" { continue; }
+        let root = &ctx.fact_root[index];
+        if discussion_roots.contains(root) { continue; }
+        let replace = offers_by_root.get(root).map(|cur| fact.date_utc >= ctx.facts[*cur].date_utc).unwrap_or(true);
+        if replace { offers_by_root.insert(root.clone(), index); }
+    }
+    for (root, index) in offers_by_root {
+        if discussion_roots.contains(&root) { continue; }
+        let fact = &ctx.facts[index];
+        let comp: BTreeSet<String> = ctx.comp_messages.get(&root).cloned().unwrap_or_default();
+        let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
+        let scope_ids = combine_message_ids(&comp, &org_scope);
+        let scope = scope_messages(&scope_ids, &ctx.messages);
+        if scope.iter().any(|m| m.incoming && m.date_utc > fact.date_utc) { continue; }
+        let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
+        let (priority, due_state) = priority_for("open_discussion", days, fact.due_date.as_deref(), now);
+        let primary = pick_primary_message(&scope, true).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
+        let latest = latest_of(&scope).cloned();
+        let mut candidates: BTreeSet<i64> = fact.candidate_orgs.clone();
+        if fact.org_id.is_none() {
+            for id in &comp { if let Some(orgs) = ctx.verified_orgs.get(id) { candidates.extend(orgs.iter().copied()); } }
+        }
+        let org_id = fact.org_id.or_else(|| if candidates.len() == 1 { candidates.iter().next().copied() } else { None });
+        let link_status = if fact.org_id.is_some() { fact.org_link_status.as_str() } else if org_id.is_some() { "derived_verified" } else if candidates.len() > 1 { "ambiguous" } else { "unlinked" };
+        let org = org_id.and_then(|id| ctx.catalog.by_id.get(&id));
+        let label = match fact.document_type.as_str() { "commercial_offer" => "КП", "contract" => "Договор", _ => "Спецификация" };
+        let parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
+        let docs = case_documents(db, &[fact], &ctx.messages)?;
+        cases.push(Case {
+            case_key: format!("open_discussion:offer:{}", fact.reference),
+            tab: "discussions".into(),
+            case_type: "offer_without_response".into(),
+            title: format!("{label} №{} — нет ответа", fact.number.as_deref().unwrap_or("б/н")),
+            reason_code: "no_incoming_after_outgoing_document".into(),
+            reason: format!("После исходящего документа ({label}) не найдено входящих сообщений клиента. Статус заказа и оплаты неизвестен."),
+            base_date: fact.date_text.clone(),
+            date_utc: fact.date_utc,
+            due_date: fact.due_date.clone(),
+            days_waiting: days,
+            due_state,
+            priority,
+            organization_id: org_id,
+            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.party_name.clone()),
+            organization_inn: org.map(|o| o.inn.clone()),
+            link_status: link_status.into(),
+            organization_link_confirmed: org_id.is_some(),
+            candidate_orgs: if org_id.is_some() { BTreeSet::new() } else { candidates },
+            candidate_decisions: BTreeMap::new(),
+            manager_id: org.and_then(|o| o.manager_id),
+            manager_name: org.and_then(|o| o.manager_name.clone()),
+            confirmed_invoices: Vec::new(),
+            totals_by_currency: BTreeMap::new(),
+            event_fingerprint: fingerprint(&parts),
+            stored_status: None,
+            effective_status: "active".into(),
+            reopened: false,
+            status_reason: None,
+            snoozed_until: None,
+            note: None,
+            primary_message: primary,
+            latest_message: latest,
+            conversation_message_count: scope.len(),
+            messages: scope.iter().take(20).map(|m| (*m).clone()).collect(),
+            documents: docs,
+            account_keys: account_keys(&[fact], &scope),
+            fact_reference: Some(fact.reference.clone()),
+            thread_key: ctx.thread_key_by_msg.get(&fact.source_messages.first().cloned().unwrap_or_default()).cloned(),
+            source_fact_type: Some(fact.document_type.clone()),
+        });
+    }
+    Ok(cases)
+}
+
+struct CaseDecisionRow { status: String, snoozed_until: Option<i64>, fingerprint: String, note: Option<String> }
+
+fn apply_decisions(db: &Connection, ctx: &RawContext, mut cases: Vec<Case>, now: i64) -> Result<Vec<Case>, String> {
+    let mut stored: BTreeMap<String, CaseDecisionRow> = BTreeMap::new();
+    {
+        let mut stmt = db.prepare("SELECT case_key,status,snoozed_until,event_fingerprint,note FROM control_cases").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, CaseDecisionRow {
+            status: r.get(1)?, snoozed_until: r.get(2)?, fingerprint: r.get(3)?, note: r.get(4)?,
+        }))).map_err(|e| e.to_string())?;
+        for row in rows { let (key, value) = row.map_err(|e| e.to_string())?; stored.insert(key, value); }
+    }
+    let mut links: BTreeMap<String, BTreeMap<i64, String>> = BTreeMap::new();
+    {
+        let mut stmt = db.prepare("SELECT case_key,target_key,decision FROM control_link_decisions WHERE target_type='organization'").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
+        for row in rows {
+            let (case_key, target, decision) = row.map_err(|e| e.to_string())?;
+            if let Ok(org_id) = target.parse::<i64>() { links.entry(case_key).or_default().insert(org_id, decision); }
+        }
+    }
+    for case in &mut cases {
+        let decisions = links.get(&case.case_key).cloned().unwrap_or_default();
+        // Apply organization candidates requiring manual confirmation.
+        if case.organization_id.is_none() && !case.candidate_orgs.is_empty() {
+            let confirmed: Vec<i64> = case.candidate_orgs.iter().copied().filter(|id| decisions.get(id).map(|d| d == "confirmed").unwrap_or(false)).collect();
+            let rejected_count = case.candidate_orgs.iter().filter(|id| decisions.get(*id).map(|d| d == "rejected").unwrap_or(false)).count();
+            if let Some(org_id) = confirmed.first().copied() {
+                if let Some(org) = ctx.catalog.by_id.get(&org_id) {
+                    case.organization_id = Some(org_id);
+                    case.organization_name = org.name.clone();
+                    case.organization_inn = Some(org.inn.clone());
+                    case.manager_id = org.manager_id;
+                    case.manager_name = org.manager_name.clone();
+                    case.link_status = "confirmed_manual".into();
+                    case.organization_link_confirmed = true;
+                }
+            } else if rejected_count == case.candidate_orgs.len() {
+                case.link_status = "unlinked".into();
+            }
+        }
+        case.candidate_decisions = decisions;
+        if let Some(row) = stored.get(&case.case_key) {
+            case.stored_status = Some(row.status.clone());
+            case.snoozed_until = row.snoozed_until;
+            case.note = row.note.clone();
+            match row.status.as_str() {
+                "done" => {
+                    if row.fingerprint == case.event_fingerprint {
+                        case.effective_status = "done".into();
+                    } else {
+                        case.effective_status = "reopened".into();
+                        case.reopened = true;
+                        case.status_reason = Some("new_significant_events_after_done".into());
+                    }
+                }
+                "snoozed" => {
+                    if row.fingerprint != case.event_fingerprint {
+                        case.effective_status = "reopened".into();
+                        case.reopened = true;
+                        case.status_reason = Some("new_significant_events_while_snoozed".into());
+                    } else if row.snoozed_until.unwrap_or(0) > now {
+                        case.effective_status = "snoozed".into();
+                    } else {
+                        case.effective_status = "active".into();
+                        case.status_reason = Some("snooze_expired".into());
+                    }
+                }
+                _ => { case.effective_status = "active".into(); }
+            }
+        }
+    }
+    Ok(cases)
+}
+
+fn matches_scope(case: &Case, filter: &ControlFilter, ignore_tab: bool, ignore_status: bool, date_from: Option<i64>, date_to: Option<i64>) -> bool {
+    if let Some(from) = date_from { if case.date_utc < from { return false; } }
+    if let Some(to) = date_to { if case.date_utc > to { return false; } }
+    if !ignore_tab {
+        if let Some(tab) = filter.tab.as_deref().filter(|t| !t.is_empty() && *t != "all") {
+            if case.tab != tab { return false; }
+        }
+    }
+    if !ignore_status {
+        let status = filter.status.as_deref().unwrap_or("active");
+        if status != "all" {
+            let ok = match status {
+                "active" => matches!(case.effective_status.as_str(), "active" | "reopened"),
+                "snoozed" => case.effective_status == "snoozed",
+                "done" => case.effective_status == "done",
+                "reopened" => case.effective_status == "reopened",
+                _ => true,
+            };
+            if !ok { return false; }
+        }
+    }
+    if let Some(account) = filter.account_key.as_deref().filter(|v| !v.is_empty()) {
+        if !case.account_keys.contains(account) { return false; }
+    }
+    if let Some(manager) = filter.manager_id {
+        if case.manager_id != Some(manager) { return false; }
+    }
+    if let Some(org) = filter.organization_id {
+        if case.organization_id != Some(org) { return false; }
+    }
+    if let Some(currency) = filter.currency.as_deref().filter(|v| !v.is_empty()) {
+        if !case.confirmed_invoices.iter().any(|inv| inv.currency == currency) { return false; }
+    }
+    if let Some(query) = filter.query.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let q = query.to_lowercase();
+        let hay = [
+            case.title.clone(), case.reason.clone(), case.organization_name.clone().unwrap_or_default(),
+            case.organization_inn.clone().unwrap_or_default(), case.manager_name.clone().unwrap_or_default(),
+            case.fact_reference.clone().unwrap_or_default(), case.note.clone().unwrap_or_default(),
+            case.primary_message.as_ref().map(|m| format!("{} {}", m.subject, m.address)).unwrap_or_default(),
+        ].join(" ").to_lowercase();
+        if !hay.contains(&q) { return false; }
+    }
+    true
+}
+
+fn sort_cases(cases: &mut [Case], sort: Option<&str>) {
+    let key = sort.unwrap_or("priority");
+    cases.sort_by(|a, b| {
+        let ord = match key {
+            "waiting" => b.days_waiting.cmp(&a.days_waiting),
+            "date" => b.date_utc.cmp(&a.date_utc),
+            "organization" => a.organization_name.as_deref().unwrap_or("\u{ffff}").to_lowercase().cmp(&b.organization_name.as_deref().unwrap_or("\u{ffff}").to_lowercase()),
+            _ => {
+                b.priority["score"].as_i64().unwrap_or(0).cmp(&a.priority["score"].as_i64().unwrap_or(0))
+                    .then_with(|| b.days_waiting.cmp(&a.days_waiting))
+            }
+        };
+        ord.then_with(|| b.date_utc.cmp(&a.date_utc)).then_with(|| a.case_key.cmp(&b.case_key))
+    });
+}
+
+fn summary_json(ctx: &RawContext, all_cases: &[Case], filtered: &[Case]) -> Value {
+    let mut tabs = BTreeMap::from([("all".to_string(), 0i64), ("invoices".to_string(), 0i64), ("requests".to_string(), 0i64), ("discussions".to_string(), 0i64)]);
+    let mut statuses = BTreeMap::from([("active".to_string(), 0i64), ("snoozed".to_string(), 0i64), ("done".to_string(), 0i64), ("reopened".to_string(), 0i64)]);
+    for case in all_cases {
+        let is_open = matches!(case.effective_status.as_str(), "active" | "reopened");
+        if is_open {
+            *tabs.entry("all".into()).or_insert(0) += 1;
+            *tabs.entry(case.tab.clone()).or_insert(0) += 1;
+        }
+        *statuses.entry(match case.effective_status.as_str() { "reopened" => "reopened".to_string(), "snoozed" => "snoozed".to_string(), "done" => "done".to_string(), _ => "active".to_string() }).or_insert(0) += 1;
+    }
+    let mut unique: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    for case in filtered {
+        for inv in &case.confirmed_invoices {
+            *unique.entry(inv.reference.clone()).or_default().entry(inv.currency.clone()).or_insert(0) += inv.total_minor;
+        }
+    }
+    let mut confirmed_by_currency: BTreeMap<String, i64> = BTreeMap::new();
+    for currencies in unique.values() {
+        for (currency, total) in currencies { *confirmed_by_currency.entry(currency.clone()).or_insert(0) += *total; }
+    }
+    json!({
+        "tabs": tabs,
+        "statuses": statuses,
+        "confirmedInvoicesByCurrency": confirmed_by_currency,
+        "amountUnit": "integer_minor_units",
+        "isRevenue": false,
+        "filteredCount": filtered.len(),
+        "coverage": coverage_for_quality(ctx),
+    })
+}
+
+fn coverage_for_quality(_ctx: &RawContext) -> Value {
+    // Filled by list_cases with the real coverage command; placeholder keeps summary fn pure.
+    Value::Null
+}
+
+fn filter_options(db: &Connection, ctx: &RawContext) -> Result<Value, String> {
+    let mut managers = Vec::new();
+    if let Ok(mut stmt) = db.prepare("SELECT id,name,active FROM crm_managers ORDER BY name,id") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "active": r.get::<_, bool>(2)?}))) {
+            for row in rows.flatten() { managers.push(row); }
+        }
+    }
+    let organizations: Vec<Value> = ctx.catalog.by_id.values().filter(|o| o.active).map(|o| json!({"id": o.id, "name": o.name, "inn": o.inn, "managerId": o.manager_id, "managerName": o.manager_name})).collect();
+    let mut accounts = BTreeSet::new();
+    let mut currencies = BTreeSet::new();
+    for fact in &ctx.facts {
+        accounts.extend(fact.account_keys.iter().cloned());
+        if let Some(currency) = &fact.currency { currencies.insert(currency.clone()); }
+    }
+    Ok(json!({"accounts": accounts, "managers": managers, "organizations": organizations, "currencies": currencies}))
+}
+
+pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> Result<Value, String> {
+    let date_from = match filter.date_from.as_deref().filter(|v| !v.trim().is_empty()) {
+        Some(value) => Some(date_to_unix_utc(value).ok_or_else(|| "Некорректная дата начала периода".to_string())?),
+        None => None,
+    };
+    let date_to = match filter.date_to.as_deref().filter(|v| !v.trim().is_empty()) {
+        Some(value) => Some(date_to_unix_utc(value).ok_or_else(|| "Некорректная дата окончания периода".to_string())? + 86_399),
+        None => None,
+    };
+    if let (Some(from), Some(to)) = (date_from, date_to) {
+        if from > to { return Err("Дата начала периода позже даты окончания".into()); }
+    }
+    let ctx = load_context(db)?;
+    let raw = build_raw_cases(db, &ctx, now)?;
+    let all = apply_decisions(db, &ctx, raw, now)?;
+    let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
+    let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
+    sort_cases(&mut filtered, filter.sort.as_deref());
+    let summary = summary_json(&ctx, &all, &filtered);
+    let mut summary = summary;
+    if let Some(obj) = summary.as_object_mut() { obj.insert("coverage".into(), coverage(db)?); }
+    let cases: Vec<Value> = filtered.iter().map(|c| c.to_json(&ctx.catalog)).collect();
+    Ok(json!({
+        "filter": filter,
+        "now": now,
+        "summary": summary,
+        "cases": cases,
+        "filterOptions": filter_options(db, &ctx)?,
+        "counts": {
+            "totalDerived": all.len(),
+            "returned": filtered.len(),
+        },
+        "note": "Локальный контроль по существующим коммерческим документам, CRM-связям и тредам писем. Отсутствие ответа не означает отсутствие оплаты; счета не являются выручкой; AI-результаты не меняют статусы автоматически.",
+    }))
+}
+
+fn find_case(db: &Connection, case_key: &str, now: i64) -> Result<(RawContext, Case), String> {
+    let ctx = load_context(db)?;
+    let raw = build_raw_cases(db, &ctx, now)?;
+    let all = apply_decisions(db, &ctx, raw, now)?;
+    let case = all.into_iter().find(|c| c.case_key == case_key).ok_or_else(|| "Контрольный вопрос больше не актуален".to_string())?;
+    Ok((ctx, case))
+}
+
+pub(super) fn update_case(db: &Connection, case_key: &str, action: &str, snooze_until: Option<i64>, note: Option<&str>, now: i64) -> Result<Value, String> {
+    let (_, case) = find_case(db, case_key, now)?;
+    match action {
+        "done" => {
+            db.execute(
+                "INSERT INTO control_cases(case_key,status,snoozed_until,event_fingerprint,note,updated_at) VALUES(?1,'done',NULL,?2,?3,?4)
+                 ON CONFLICT(case_key) DO UPDATE SET status='done',snoozed_until=NULL,event_fingerprint=excluded.event_fingerprint,note=excluded.note,updated_at=excluded.updated_at",
+                params![case_key, case.event_fingerprint, note, now],
+            ).map_err(|e| e.to_string())?;
+        }
+        "snooze" => {
+            let until = snooze_until.unwrap_or(now + 7 * 86_400).clamp(now + 3_600, now + 90 * 86_400);
+            db.execute(
+                "INSERT INTO control_cases(case_key,status,snoozed_until,event_fingerprint,note,updated_at) VALUES(?1,'snoozed',?2,?3,?4,?5)
+                 ON CONFLICT(case_key) DO UPDATE SET status='snoozed',snoozed_until=excluded.snoozed_until,event_fingerprint=excluded.event_fingerprint,note=excluded.note,updated_at=excluded.updated_at",
+                params![case_key, until, case.event_fingerprint, note, now],
+            ).map_err(|e| e.to_string())?;
+        }
+        "restart" | "active" => {
+            db.execute(
+                "INSERT INTO control_cases(case_key,status,snoozed_until,event_fingerprint,note,updated_at) VALUES(?1,'active',NULL,?2,?3,?4)
+                 ON CONFLICT(case_key) DO UPDATE SET status='active',snoozed_until=NULL,event_fingerprint=excluded.event_fingerprint,note=excluded.note,updated_at=excluded.updated_at",
+                params![case_key, case.event_fingerprint, note, now],
+            ).map_err(|e| e.to_string())?;
+        }
+        _ => return Err("Неизвестное действие контроля".into()),
+    }
+    Ok(json!({"ok": true, "caseKey": case_key, "action": action}))
+}
+
+pub(super) fn set_link_decision(db: &Connection, case_key: &str, organization_id: i64, decision: &str, note: Option<&str>, now: i64) -> Result<Value, String> {
+    if !matches!(decision, "confirmed" | "rejected") { return Err("Некорректное решение по связи".into()); }
+    let (ctx, case) = find_case(db, case_key, now)?;
+    if !ctx.catalog.by_id.contains_key(&organization_id) { return Err("Организация не найдена".into()); }
+    if !case.candidate_orgs.contains(&organization_id) { return Err("Организация не является кандидатом для этого вопроса".into()); }
+    db.execute(
+        "INSERT INTO control_link_decisions(case_key,target_type,target_key,decision,note,updated_at) VALUES(?1,'organization',?2,?3,?4,?5)
+         ON CONFLICT(case_key,target_type,target_key) DO UPDATE SET decision=excluded.decision,note=excluded.note,updated_at=excluded.updated_at",
+        params![case_key, organization_id.to_string(), decision, note, now],
+    ).map_err(|e| e.to_string())?;
+    Ok(json!({"ok": true, "caseKey": case_key, "organizationId": organization_id, "decision": decision}))
+}
+
+fn body_excerpt(db: &Connection, msg: &Msg) -> String {
+    let text: Option<String> = db.query_row(
+        "SELECT b.payload FROM local_mail lm JOIN bodies b ON b.account=lm.account AND b.folder=lm.folder AND b.validity=lm.validity AND b.uid=lm.uid WHERE lm.account=?1 AND lm.folder=?2 AND lm.validity=?3 AND lm.uid=?4 LIMIT 1",
+        params![msg.account_key, msg.folder, msg.validity, msg.uid], |r| r.get(0),
+    ).optional().ok().flatten();
+    let raw = text.and_then(|p| serde_json::from_str::<Value>(&p).ok()).and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string)).unwrap_or_else(|| msg.preview.clone());
+    let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    trimmed.chars().take(300).collect()
+}
+
+fn ai_input_for_case(db: &Connection, case: &Case, ctx: &RawContext) -> Value {
+    let mut recent: Vec<&Msg> = case.messages.iter().collect();
+    recent.sort_by(|a, b| a.date_utc.cmp(&b.date_utc));
+    let selected: Vec<&Msg> = recent.into_iter().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+    let messages: Vec<Value> = selected.into_iter().map(|m| json!({
+        "direction": m.direction,
+        "date": if m.date_utc > 0 { date_from_unix_utc(m.date_utc) } else { String::new() },
+        "subject": m.subject.chars().take(200).collect::<String>(),
+        "excerpt": body_excerpt(db, m),
+    })).collect();
+    let org = case.organization_id.and_then(|id| ctx.catalog.by_id.get(&id));
+    let candidates: Vec<Value> = case.candidate_orgs.iter().map(|id| {
+        let o = ctx.catalog.by_id.get(id);
+        json!({"name": o.and_then(|o| o.name.clone()), "inn": o.map(|o| o.inn.clone())})
+    }).collect();
+    json!({
+        "case": {
+            "caseKey": case.case_key,
+            "type": case.case_type,
+            "tab": case.tab,
+            "reasonCode": case.reason_code,
+            "title": case.title,
+            "daysWaiting": case.days_waiting,
+            "dueDate": case.due_date,
+            "priority": case.priority,
+            "status": case.effective_status,
+            "organization": {
+                "name": org.and_then(|o| o.name.clone()).or_else(|| case.organization_name.clone()),
+                "inn": org.map(|o| o.inn.clone()).or_else(|| case.organization_inn.clone()),
+                "linkStatus": case.link_status,
+                "candidates": candidates,
+            },
+            "managerName": case.manager_name,
+            "confirmedInvoices": case.confirmed_invoices.iter().map(|i| json!({"number": i.number, "currency": i.currency, "totalMinor": i.total_minor, "invoiceDate": i.invoice_date})).collect::<Vec<_>>(),
+            "totalsByCurrency": case.totals_by_currency,
+            "documentCount": case.documents.len(),
+            "isRevenue": false,
+            "paymentStatusKnown": false,
+        },
+        "messages": messages,
+    })
+}
+
+pub(super) fn ai_analyze_case(db: &Connection, case_key: &str, force: bool, now: i64) -> Result<Value, String> {
+    let (ctx, case) = find_case(db, case_key, now)?;
+    let input = ai_input_for_case(db, &case, &ctx);
+    let result = crate::ai::control_report_with_transport(db, &crate::ai::CurlTransport, None, &input, force)?;
+    Ok(json!({"caseKey": case_key, "input": input, "result": result}))
+}
+
+#[tauri::command(async)]
+pub(super) fn control_list(filter: Option<ControlFilter>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    list_cases(&db, &filter.unwrap_or_default(), unix_now())
+}
+
+#[tauri::command(async)]
+pub(super) fn control_update(case_key: String, action: String, snooze_until: Option<i64>, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    update_case(&db, &case_key, &action, snooze_until, note.as_deref(), unix_now())
+}
+
+#[tauri::command(async)]
+pub(super) fn control_link_decision(case_key: String, organization_id: i64, decision: String, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    set_link_decision(&db, &case_key, organization_id, &decision, note.as_deref(), unix_now())
+}
+
+#[tauri::command(async)]
+pub(super) fn control_ai_analyze(case_key: String, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    ai_analyze_case(&db, &case_key, force.unwrap_or(false), unix_now())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory() -> Connection { super::super::open_cache(std::path::Path::new(":memory:")).unwrap() }
+
+    fn acct(login: &str) -> String { serde_json::json!(["imap.example.test", 993, login]).to_string() }
+
+    fn seed_orgs(db: &Connection) {
+        db.execute("INSERT OR IGNORE INTO crm_managers(id,name,active) VALUES(100,'Иван Менеджер',1)", []).unwrap();
+        db.execute("INSERT OR IGNORE INTO crm_managers(id,name,active) VALUES(101,'Пётр Менеджер',1)", []).unwrap();
+        for (id, inn, name, manager) in [
+            (1_i64, "0000000000", "Внутренний поставщик", None),
+            (2, "500100732259", "Покупатель А", Some(100_i64)),
+            (3, "7728168971", "Покупатель Б", Some(101)),
+        ] {
+            db.execute("INSERT OR IGNORE INTO organizations(id,inn,name,manager_id) VALUES(?1,?2,?3,?4)", params![id, inn, name, manager]).unwrap();
+        }
+        db.execute("INSERT OR IGNORE INTO own_organizations(organization_id) VALUES(1)", []).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_msg(db: &Connection, account_key: &str, uid: i64, msg_id: &str, from: &str, date_utc: i64, subject: &str, header_id: &str, in_reply: &str, references: &str, folder: &str, thread_keys: &[&str], body: &str) -> i64 {
+        let login = account_login(account_key).unwrap_or_default();
+        let raw = format!("From: {from}\r\nTo: {login}\r\nSubject: {subject}\r\n\r\n{body}").into_bytes();
+        db.execute("INSERT OR IGNORE INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)", params![msg_id, account_key, raw]).unwrap();
+        db.execute("INSERT OR IGNORE INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,?2,1,?3,?2,0,?4)", params![account_key, folder, uid, date_utc]).unwrap();
+        let local_id: i64 = db.query_row("SELECT id FROM local_mail WHERE account=?1 AND folder=?2 AND validity=1 AND uid=?3", params![account_key, folder, uid], |r| r.get(0)).unwrap();
+        let payload = json!({
+            "local_id": local_id, "account": login, "folder": folder, "validity": 1, "uid": uid,
+            "subject": subject, "sender": from, "address": from, "date": "2026-02-01T10:00:00Z",
+            "message_id": header_id, "in_reply_to": in_reply, "references": references,
+            "preview": body.chars().take(120).collect::<String>(), "unread": false, "starred": false,
+        }).to_string();
+        db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,?2,1,?3,?4,?5)", params![account_key, folder, uid, payload, date_utc]).unwrap();
+        db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,1,?3,?4)", params![account_key, folder, uid, msg_id]).unwrap();
+        db.execute("INSERT OR IGNORE INTO bodies(account,folder,validity,uid,payload) VALUES(?1,?2,1,?3,?4)", params![account_key, folder, uid, json!({"text": body}).to_string()]).unwrap();
+        for key in thread_keys {
+            db.execute("INSERT OR IGNORE INTO mail_thread_keys(account,folder,validity,uid,thread_key) VALUES(?1,?2,1,?3,?4)", params![account_key, folder, uid, key]).unwrap();
+        }
+        local_id
+    }
+
+    fn add_document(db: &Connection, _account_key: &str, attachment_id: i64, msg_id: &str) -> i64 {
+        db.execute("INSERT OR IGNORE INTO attachments(id,message_id,part_path,filename,mime_type,content) VALUES(?1,?2,'1','doc.pdf','application/pdf',x'00')", params![attachment_id, msg_id]).unwrap();
+        db.query_row("SELECT id FROM documents WHERE attachment_id=?1", [attachment_id], |r| r.get(0)).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_invoice(db: &Connection, invoice_id: i64, number: &str, revision_id: i64, buyer_id: i64, date: &str, currency: &str, total: i64, msg_id: &str, attachment_id: i64) {
+        db.execute("INSERT OR IGNORE INTO invoices(id,supplier_id,number) VALUES(?1,1,?2)", params![invoice_id, number]).unwrap();
+        db.execute("INSERT OR IGNORE INTO invoice_revisions(id,invoice_id,buyer_id,invoice_date,content_fingerprint,currency,total_minor,vat_minor,supplier_inn) VALUES(?1,?2,?3,?4,?5,?6,?7,0,'7707083893')", params![revision_id, invoice_id, buyer_id, date, format!("fp-{invoice_id}-{revision_id}"), currency, total]).unwrap();
+        db.execute("INSERT OR IGNORE INTO invoice_items(revision_id,ordinal,code,name,quantity,unit,unit_price,total_minor,vat_rate,vat_minor) VALUES(?1,1,'00001','Товар','1','шт','100.00',?2,'0%',0)", params![revision_id, total]).unwrap();
+        db.execute("INSERT OR IGNORE INTO invoice_sources(revision_id,message_id,attachment_id) VALUES(?1,?2,?3)", params![revision_id, msg_id, attachment_id]).unwrap();
+    }
+
+    fn insert_sales_doc(db: &Connection, account_key: &str, request_id: i64, document_id: i64, kind: &str, msg_id: &str, customer: &str, number: &str, inn: Option<&str>) -> i64 {
+        db.execute("INSERT OR IGNORE INTO document_extractions(id,document_id,extractor,version,status) VALUES(?1,?2,'pdf','7','completed')", params![1000 + document_id, document_id]).unwrap();
+        let fields = match inn {
+            Some(inn) => json!([{"field": "inn", "value": inn}]).to_string(),
+            None => "[]".to_string(),
+        };
+        db.execute("INSERT OR REPLACE INTO document_classifications(document_id,extraction_id,kind,confidence,reasons_json,fields_json,status,fingerprint,version) VALUES(?1,?2,?3,0.9,'[]',?4,'verified',?5,'1')", params![document_id, 1000 + document_id, kind, fields, format!("cfp-{document_id}")]).unwrap();
+        db.execute("INSERT OR IGNORE INTO sales_requests(id,document_id,status,customer_name,external_number) VALUES(?1,?2,'draft',?3,?4)", params![request_id, document_id, customer, number]).unwrap();
+        db.execute("INSERT OR IGNORE INTO sales_request_items(request_id,ordinal,raw_description,name,quantity,unit,attributes_json,confidence) VALUES(?1,1,'Товар','Товар','1','шт','{}',0.9)", [request_id]).unwrap();
+        let extraction_id = 1000 + document_id;
+        db.execute("INSERT INTO sales_request_sources(request_id,message_id,extraction_id) VALUES(?1,?2,?3)", params![request_id, msg_id, extraction_id]).unwrap();
+        let _ = account_key;
+        extraction_id
+    }
+
+    fn date(day: &str) -> i64 { date_to_unix_utc(day).unwrap() }
+    fn at(day: &str, hour: i64) -> i64 { date(day) + hour * 3600 }
+
+    #[test]
+    fn control_cases_reactions_threads_ambiguity_statuses_ai_and_currencies() {
+        let db = memory();
+        seed_orgs(&db);
+        let account = acct("alex@example.test");
+        // Invoice 101 to Buyer A: no incoming reaction. Same-subject mail from another sender is NOT linked.
+        seed_msg(&db, &account, 1, "m-inv101", "alex@example.test", at("2026-02-01", 12), "Счёт 101", "<inv101@example.test>", "", "", "Sent", &["inv101@example.test"], "Счёт во вложении");
+        let doc1 = add_document(&db, &account, 1, "m-inv101");
+        insert_invoice(&db, 1, "101", 1, 2, "2026-02-01", "RUB", 100000, "m-inv101", 1);
+        seed_msg(&db, &account, 2, "m-other", "other@example.test", at("2026-02-05", 12), "Re: Счёт 101", "<other@example.test>", "", "", "INBOX", &["other@example.test"], "Я не из этой организации");
+        // Invoice 102 to Buyer B: client replied in the same thread by Message-ID/In-Reply-To -> open discussion.
+        seed_msg(&db, &account, 3, "m-inv102", "alex@example.test", at("2026-02-02", 12), "Счёт 102", "<inv102@example.test>", "", "", "Sent", &["inv102@example.test"], "Счёт во вложении");
+        add_document(&db, &account, 2, "m-inv102");
+        insert_invoice(&db, 2, "102", 2, 3, "2026-02-02", "USD", 5000, "m-inv102", 2);
+        seed_msg(&db, &account, 4, "m-reply102", "client@b.example.test", at("2026-02-04", 12), "Re: Счёт 102", "<reply102@example.test>", "<inv102@example.test>", "<inv102@example.test>", "INBOX", &["inv102@example.test"], "Уточните условия оплаты");
+        // Request 1 from Buyer B: incoming, no outgoing response; same-subject outgoing to another address is not a response.
+        seed_msg(&db, &account, 5, "m-req1", "client@b.example.test", at("2026-02-03", 10), "Заявка 1", "<req1@example.test>", "", "", "INBOX", &["req1@example.test"], "Нужен товар");
+        let reqdoc1 = add_document(&db, &account, 3, "m-req1");
+        insert_sales_doc(&db, &account, 1, reqdoc1, "request", "m-req1", "Покупатель Б", "R-1", Some("7728168971"));
+        seed_msg(&db, &account, 6, "m-other-out", "alex@example.test", at("2026-02-04", 9), "Re: Заявка 1", "<otherout@example.test>", "", "", "Sent", &["otherout@example.test"], "Ответ другому адресату");
+        // Request 2: unknown INN, but same thread has earlier verified links to two different organizations -> manual confirmation required.
+        seed_msg(&db, &account, 7, "m-amb-a", "a@client.example.test", at("2026-01-30", 10), "Заявка A", "<amba@example.test>", "", "", "INBOX", &["amb1@example.test"], "Раннее письмо A");
+        seed_msg(&db, &account, 8, "m-amb-b", "b@client.example.test", at("2026-01-31", 10), "Заявка B", "<ambb@example.test>", "", "", "INBOX", &["amb1@example.test"], "Раннее письмо B");
+        seed_msg(&db, &account, 9, "m-req2", "unknown@example.test", at("2026-02-06", 10), "Заявка без ИНН", "<req2@example.test>", "", "", "INBOX", &["amb1@example.test"], "Нужен товар");
+        db.execute("INSERT OR IGNORE INTO organization_messages(organization_id,message_id) VALUES(2,'m-amb-a')", []).unwrap();
+        db.execute("INSERT OR IGNORE INTO organization_messages(organization_id,message_id) VALUES(3,'m-amb-b')", []).unwrap();
+        let reqdoc2 = add_document(&db, &account, 4, "m-req2");
+        insert_sales_doc(&db, &account, 2, reqdoc2, "request", "m-req2", "Неизвестный заказчик", "R-2", None);
+        // Outgoing offer to Buyer A with no incoming response -> open commercial question.
+        seed_msg(&db, &account, 10, "m-offer1", "alex@example.test", at("2026-02-07", 10), "КП 55", "<offer1@example.test>", "", "", "Sent", &["offer1@example.test"], "Коммерческое предложение");
+        let offdoc = add_document(&db, &account, 5, "m-offer1");
+        insert_sales_doc(&db, &account, 3, offdoc, "commercial_offer", "m-offer1", "Покупатель А", "55", Some("500100732259"));
+
+        let now = at("2026-02-20", 12);
+        let active = list_cases(&db, &ControlFilter::default(), now).unwrap();
+        let cases = active["cases"].as_array().unwrap();
+        let find = |key: &str| cases.iter().find(|c| c["caseKey"] == key).cloned();
+        let inv_case = find("invoice_reaction:invoice:1:101").expect("invoice without reaction");
+        assert_eq!(inv_case["tab"], "invoices");
+        assert_eq!(inv_case["organizationId"], 2);
+        assert_eq!(inv_case["managerName"], "Иван Менеджер");
+        assert_eq!(inv_case["totalsByCurrency"]["RUB"], 100000);
+        assert_eq!(inv_case["isRevenue"], false);
+        assert_eq!(inv_case["paymentStatusKnown"], false);
+        assert_eq!(inv_case["daysWaiting"], 19);
+        assert_eq!(inv_case["priority"]["level"], "high");
+        assert_eq!(inv_case["documents"][0]["attachmentId"], 1);
+        assert_eq!(inv_case["documents"][0]["documentId"], doc1);
+        assert_eq!(active["summary"]["confirmedInvoicesByCurrency"]["RUB"], 100000);
+        assert!(find("invoice_reaction:invoice:2:102").is_none(), "invoice 102 has a same-thread client reply");
+        assert_eq!(active["summary"]["confirmedInvoicesByCurrency"]["USD"], 5000, "currencies are kept separate and invoices are not double counted");
+        let discussion_inv = cases.iter().find(|c| c["tab"] == "discussions" && c["type"] == "open_discussion" && c["confirmedInvoices"].as_array().map(|a| a.iter().any(|i| i["reference"] == "invoice:2:102")).unwrap_or(false)).expect("discussion after invoice reply");
+        assert_eq!(discussion_inv["organizationId"], 3);
+        assert_eq!(discussion_inv["totalsByCurrency"]["USD"], 5000);
+        assert_eq!(discussion_inv["latestMessage"]["direction"], "incoming");
+        assert_eq!(discussion_inv["conversation"]["messageCount"], 2);
+        assert!(discussion_inv["reason"].as_str().unwrap().contains("не означает отсутствие оплаты"));
+
+        let req_case = find("request_no_response:sales_request:1").expect("request without response");
+        assert_eq!(req_case["tab"], "requests");
+        assert_eq!(req_case["organizationId"], 3);
+        assert_eq!(req_case["managerName"], "Пётр Менеджер");
+        assert_eq!(req_case["daysWaiting"], 17);
+        assert!(req_case["totalsByCurrency"].as_object().unwrap().is_empty());
+        assert_eq!(req_case["documents"][0]["attachmentId"], 3);
+
+        let amb_key = "request_no_response:sales_request:2";
+        let amb = find(amb_key).expect("ambiguous request");
+        assert_eq!(amb["organizationLinkStatus"], "ambiguous");
+        assert!(amb["organizationId"].is_null());
+        let candidates: Vec<i64> = amb["organizationCandidates"].as_array().unwrap().iter().map(|c| c["organizationId"].as_i64().unwrap()).collect();
+        assert_eq!(candidates, vec![2, 3]);
+
+        let offer = find("open_discussion:offer:sales_request:3").expect("offer without response");
+        assert_eq!(offer["reasonCode"], "no_incoming_after_outgoing_document");
+        assert_eq!(offer["organizationId"], 2);
+
+        // Manual confirmation applies only to control; candidates change to confirmed_manual and manager resolves.
+        set_link_decision(&db, amb_key, 2, "confirmed", Some("Подтверждено вручную"), now).unwrap();
+        let after_link = list_cases(&db, &ControlFilter::default(), now).unwrap();
+        let amb2 = after_link["cases"].as_array().unwrap().iter().find(|c| c["caseKey"] == amb_key).unwrap().clone();
+        assert_eq!(amb2["organizationId"], 2);
+        assert_eq!(amb2["organizationLinkStatus"], "confirmed_manual");
+        assert_eq!(amb2["organizationLinkConfirmed"], true);
+        assert_eq!(amb2["managerName"], "Иван Менеджер");
+        assert!(set_link_decision(&db, amb_key, 1, "confirmed", None, now).is_err(), "non-candidate cannot be linked");
+
+        // Done persists while no new significant event exists.
+        update_case(&db, "request_no_response:sales_request:1", "done", None, Some("Проверено"), now).unwrap();
+        let done_filter = ControlFilter { status: Some("done".into()), ..Default::default() };
+        let done = list_cases(&db, &done_filter, now).unwrap();
+        assert!(done["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1" && c["status"] == "done"));
+        let active_after_done = list_cases(&db, &ControlFilter::default(), now).unwrap();
+        assert!(!active_after_done["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1"));
+        // New incoming message in the same thread is a significant event -> closed question reopens.
+        seed_msg(&db, &account, 11, "m-req1-follow", "client@b.example.test", at("2026-02-21", 10), "Re: Заявка 1", "<req1follow@example.test>", "<req1@example.test>", "<req1@example.test>", "INBOX", &["req1@example.test"], "Повторно уточняем заявку");
+        let now2 = at("2026-02-22", 12);
+        let reopened = list_cases(&db, &ControlFilter::default(), now2).unwrap();
+        let re = reopened["cases"].as_array().unwrap().iter().find(|c| c["caseKey"] == "request_no_response:sales_request:1").unwrap().clone();
+        assert_eq!(re["status"], "reopened");
+        assert_eq!(re["reopened"], true);
+        assert_eq!(re["statusReason"], "new_significant_events_after_done");
+        // Snooze persists, then a new event reopens early.
+        update_case(&db, "request_no_response:sales_request:1", "snooze", Some(now2 + 7 * 86_400), None, now2).unwrap();
+        let snoozed_filter = ControlFilter { status: Some("snoozed".into()), ..Default::default() };
+        assert!(list_cases(&db, &snoozed_filter, now2).unwrap()["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1" && c["status"] == "snoozed"));
+        assert!(!list_cases(&db, &ControlFilter::default(), now2).unwrap()["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1"));
+        seed_msg(&db, &account, 12, "m-req1-follow2", "client@b.example.test", at("2026-02-23", 10), "Re: Заявка 1", "<req1follow2@example.test>", "<req1@example.test>", "<req1@example.test>", "INBOX", &["req1@example.test"], "Ещё одно уточнение");
+        let now3 = at("2026-02-24", 12);
+        let early = list_cases(&db, &ControlFilter::default(), now3).unwrap();
+        let early_case = early["cases"].as_array().unwrap().iter().find(|c| c["caseKey"] == "request_no_response:sales_request:1").unwrap().clone();
+        assert_eq!(early_case["status"], "reopened");
+        assert_eq!(early_case["statusReason"], "new_significant_events_while_snoozed");
+        update_case(&db, "request_no_response:sales_request:1", "restart", None, None, now3).unwrap();
+        let restarted = list_cases(&db, &ControlFilter::default(), now3).unwrap();
+        assert!(restarted["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1" && c["status"] == "active"));
+
+        // Filters and sorting.
+        let invoices_filter = ControlFilter { tab: Some("invoices".into()), currency: Some("RUB".into()), ..Default::default() };
+        let invoice_only = list_cases(&db, &invoices_filter, now3).unwrap();
+        assert_eq!(invoice_only["cases"].as_array().unwrap().len(), 1);
+        assert_eq!(invoice_only["cases"][0]["caseKey"], "invoice_reaction:invoice:1:101");
+        let req_only = list_cases(&db, &ControlFilter { tab: Some("requests".into()), ..Default::default() }, now3).unwrap();
+        assert_eq!(req_only["cases"].as_array().unwrap().len(), 2);
+        let dated = list_cases(&db, &ControlFilter { date_from: Some("2026-02-07".into()), date_to: Some("2026-02-07".into()), ..Default::default() }, now3).unwrap();
+        assert!(dated["cases"].as_array().unwrap().iter().all(|c| c["baseDate"] == "2026-02-07"));
+        assert!(dated["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "open_discussion:offer:sales_request:3"));
+        assert!(list_cases(&db, &ControlFilter { date_from: Some("bad".into()), ..Default::default() }, now3).is_err());
+        let sorted = list_cases(&db, &ControlFilter { sort: Some("waiting".into()), ..Default::default() }, now3).unwrap();
+        let days: Vec<i64> = sorted["cases"].as_array().unwrap().iter().map(|c| c["daysWaiting"].as_i64().unwrap()).collect();
+        assert!(days.windows(2).all(|w| w[0] >= w[1]));
+
+        // AI analysis is explicit, uses only the selected case and limited messages, and does not change statuses.
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-enabled','true')", []).unwrap();
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-provider','mock')", []).unwrap();
+        let ai = ai_analyze_case(&db, amb_key, false, now3).unwrap();
+        assert_eq!(ai["result"]["provider"], "mock");
+        assert_eq!(ai["result"]["canAutoSend"], false);
+        assert_eq!(ai["result"]["canAutoClose"], false);
+        assert!(!ai["result"]["report"]["facts"].as_array().unwrap().is_empty());
+        assert!(!ai["result"]["report"]["hypotheses"].as_array().unwrap().is_empty());
+        assert!(!ai["result"]["report"]["recommendations"].as_array().unwrap().is_empty());
+        assert!(ai["input"]["messages"].as_array().unwrap().len() <= 6);
+        assert!(ai["input"].get("archive").is_none());
+        let status_after_ai: String = db.query_row("SELECT status FROM control_cases WHERE case_key=?1", [amb_key], |r| r.get(0)).unwrap_or_else(|_| "none".into());
+        assert_eq!(status_after_ai, "none", "AI never closes or changes a case");
+        let outgoing: i64 = db.query_row("SELECT count(*) FROM outgoing_operations", [], |r| r.get(0)).unwrap();
+        assert_eq!(outgoing, 0);
+    }
+}

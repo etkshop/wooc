@@ -21,6 +21,7 @@ import {
   Send,
   FilePenLine,
   Activity,
+  ClipboardCheck,
   RefreshCw,
   Search,
   X,
@@ -90,6 +91,8 @@ interface SidebarProps {
   crmOpen?: boolean;
   onOpenAnalytics?: () => void;
   analyticsOpen?: boolean;
+  onOpenControl?: () => void;
+  controlOpen?: boolean;
   urgentCount?: number;
   urgentLabel?: Label | null;
 }
@@ -118,6 +121,7 @@ export default function Sidebar({
   labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
   mailStatus, onOpenJournal, onOpenDiagnostics, onOpenCrm, crmOpen = false,
   onOpenAnalytics, analyticsOpen = false,
+  onOpenControl, controlOpen = false,
   urgentCount = 0, urgentLabel = null,
 }: SidebarProps) {
   const dialogs = useDialogs();
@@ -285,15 +289,17 @@ export default function Sidebar({
     <button title="Написать" aria-label="Написать" onClick={onCompose} disabled={!connected} className="rounded-lg p-2 hover:bg-[var(--hover)] disabled:opacity-40"><SquarePen size={20}/></button>
     {onOpenCrm&&<button title="CRM" aria-label="Открыть CRM" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm()} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
     {onOpenAnalytics&&<button title="Аналитика" aria-label="Открыть аналитику" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
+    {onOpenControl&&<button title="Контроль" aria-label="Открыть контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
     <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
   </aside>;
   return (
     <aside className="mail-navigation flex h-full min-w-0 bg-[var(--sidebar)]">
       <div className="flex w-11 shrink-0 flex-col items-center gap-2 border-r border-[var(--border)] py-3">
-        <button title="Почта" aria-label="Почта" aria-current={!crmOpen&&!analyticsOpen?"page":undefined} onClick={()=>onFolderChange("all-inbox")} className={`rounded-lg p-2 ${!crmOpen&&!analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Mail size={19}/></button>
+        <button title="Почта" aria-label="Почта" aria-current={!crmOpen&&!analyticsOpen&&!controlOpen?"page":undefined} onClick={()=>onFolderChange("all-inbox")} className={`rounded-lg p-2 ${!crmOpen&&!analyticsOpen&&!controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Mail size={19}/></button>
         {onOpenCrm&&<button title="Организации и контакты" aria-label="Организации и контакты" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm({tab:"orgs"})} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
         {onOpenAnalytics&&<button title="Аналитика" aria-label="Аналитика" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
+        {onOpenControl&&<button title="Контроль" aria-label="Контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
         <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Settings size={19}/></button>
       </div>
       <div className="flex min-w-0 flex-1 flex-col">

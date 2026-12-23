@@ -8,15 +8,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if version >= 27 { return Ok(db); }
+    if version >= 28 { return Ok(db); }
     db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let result = (|| -> Result<(), String> {
-        let has_column: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('invoice_revisions') WHERE name='supplier_inn')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-        if !has_column {
-            db.execute_batch(include_str!("../migrations/0027_commercial_identity.sql")).map_err(|e| e.to_string())?;
+        if version < 27 {
+            let has_column: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('invoice_revisions') WHERE name='supplier_inn')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if !has_column {
+                db.execute_batch(include_str!("../migrations/0027_commercial_identity.sql")).map_err(|e| e.to_string())?;
+            }
+            db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(27)", []).map_err(|e| e.to_string())?;
         }
-        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(27)", []).map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA user_version=27;").map_err(|e| e.to_string())?;
+        db.execute_batch(include_str!("../migrations/0028_control.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(28)", []).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=28;").map_err(|e| e.to_string())?;
         Ok(())
     })();
     match result {
@@ -498,7 +502,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn date_to_unix_utc(date: &str) -> Option<i64> {
+pub(super) fn date_to_unix_utc(date: &str) -> Option<i64> {
     let date = date.trim();
     if date.len() < 10 { return None; }
     let year = date.get(0..4)?.parse::<i64>().ok()?;
@@ -521,7 +525,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
 
-fn date_from_unix_utc(unix: i64) -> String {
+pub(super) fn date_from_unix_utc(unix: i64) -> String {
     let (y, m, d) = civil_from_days(unix.div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02}")
 }
