@@ -1,0 +1,811 @@
+//! Deterministic classification and conservative extraction of commercial
+//! document fields and line items. Runs after document extraction/OCR and
+//! stores provenance in existing sales_request_* / document_* tables.
+use crate::invoice_parser;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+pub(super) const VERSION: &str = "1";
+const MAX_TEXT: usize = 400_000;
+const MAX_ITEMS: usize = 500;
+const MAX_FIELDS_CHARS: usize = 500;
+
+pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if version >= 22 {
+        return Ok(db);
+    }
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let has_document_id: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sales_requests') WHERE name='document_id')", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !has_document_id {
+            db.execute("ALTER TABLE sales_requests ADD COLUMN document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE", [])
+                .map_err(|e| e.to_string())?;
+        }
+        db.execute_batch(include_str!("../migrations/0022_document_intel.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(22)", []).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=22;").map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => { db.execute_batch("COMMIT;").map_err(|e| e.to_string())?; Ok(db) }
+        Err(error) => { let _ = db.execute_batch("ROLLBACK;"); Err(error) }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct EvidenceDraft {
+    pub field: String,
+    pub block_id: Option<i64>,
+    pub cell_id: Option<i64>,
+    pub excerpt: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct ItemDraft {
+    pub ordinal: i64,
+    pub raw_description: String,
+    pub name: Option<String>,
+    pub article: Option<String>,
+    pub manufacturer: Option<String>,
+    pub quantity: Option<String>,
+    pub unit: Option<String>,
+    pub attributes_json: String,
+    pub confidence: f64,
+    pub evidence: Vec<EvidenceDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct FieldDraft {
+    pub field: String,
+    pub value: String,
+    pub block_id: Option<i64>,
+    pub cell_id: Option<i64>,
+    pub excerpt: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub(super) struct Analysis {
+    pub kind: String,
+    pub confidence: f64,
+    pub reasons: Vec<String>,
+    pub customer_name: Option<String>,
+    pub external_number: Option<String>,
+    pub requested_delivery_date: Option<String>,
+    pub fields: Vec<FieldDraft>,
+    pub items: Vec<ItemDraft>,
+    pub fingerprint: String,
+}
+
+#[derive(Clone)]
+struct BlockRef { id: i64, text: String, #[allow(dead_code)] locator: String }
+#[derive(Clone)]
+struct CellRef { id: i64, table_id: i64, row: i64, column: i64, text: String, #[allow(dead_code)] locator: String }
+
+fn clip(text: &str, max: usize) -> String { text.chars().take(max).collect() }
+
+fn lower(text: &str) -> String { text.to_lowercase() }
+
+fn clean_value(value: &str) -> Option<String> {
+    let v = value.trim().trim_matches(|c: char| matches!(c, ':' | '-' | '—' | '–' | ',' | ';' | '|' | '.')).trim();
+    if v.is_empty() || v.chars().count() > MAX_FIELDS_CHARS { None } else { Some(v.to_string()) }
+}
+
+fn after_label<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
+    let lower_line = line.to_lowercase();
+    for label in labels {
+        if let Some(pos) = lower_line.find(label) {
+            let after = &line[pos + label.len()..];
+            let after = after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—' | '№'));
+            if !after.trim().is_empty() {
+                return Some(after);
+            }
+        }
+    }
+    None
+}
+
+fn find_document_number(lines: &[&str]) -> Option<String> {
+    for line in lines {
+        if let Some(value) = extract_number_after(line, &["заявка", "заявке", "счет", "счёт", "кп", "договор", "контракт", "спецификация", "приложение", "№", "номер"]) {
+            return Some(value);
+        }
+    }
+    None
+}
+fn extract_number_after(line: &str, markers: &[&str]) -> Option<String> {
+    let lower_line = line.to_lowercase();
+    for marker in markers {
+        if let Some(pos) = lower_line.find(marker) {
+            let start = pos + marker.len();
+            let tail = line.get(start..)?;
+            // For the literal number sign, skip whitespace only; for word labels require a number sign or ":".
+            if *marker != "№" && *marker != "номер" {
+                let trimmed = tail.trim_start();
+                if !trimmed.starts_with('№') { continue; }
+            }
+            let tail = tail.trim_start_matches(|c: char| c.is_whitespace() || c == '№' || c == ':' || c == '.' || c == '-');
+            let token: String = tail.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_')).collect();
+            let token = token.trim_matches('-').trim_end_matches('.').to_string();
+            if token.chars().any(|c| c.is_ascii_digit()) && token.chars().count() <= 60 && !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn find_customer_name(lines: &[&str]) -> Option<String> {
+    let labels = ["покупатель", "заказчик", "клиент", "контрагент", "организация"];
+    for line in lines {
+        if let Some(value) = after_label(line, &labels) {
+            let value = value.split(" ИНН").next().unwrap_or(value);
+            let value = value.split(" КПП").next().unwrap_or(value);
+            if let Some(clean) = clean_value(value) {
+                if clean.chars().any(|c| c.is_alphabetic()) { return Some(clean); }
+            }
+        }
+    }
+    for line in lines {
+        let t = line.trim();
+        let lower_t = t.to_lowercase();
+        if ["ооо ", "ооо\"", "ооо «", "ао ", "зао ", "пао ", "ип ", "общество с ограниченной", "акционерное общество"]
+            .iter().any(|prefix| lower_t.starts_with(prefix))
+        {
+            if let Some(clean) = clean_value(t.split(" ИНН").next().unwrap_or(t)) { return Some(clean); }
+        }
+    }
+    None
+}
+
+fn find_delivery_date(lines: &[&str]) -> Option<String> {
+    let labels = ["срок поставки", "дата поставки", "поставить до", "поставка до", "доставить до", "нужно до", "срок:"];
+    for line in lines {
+        let lower_line = line.to_lowercase();
+        if labels.iter().any(|label| lower_line.contains(label)) {
+            for word in line.split_whitespace() {
+                let token = word.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != '-');
+                let digits = token.chars().filter(|c| c.is_ascii_digit()).count();
+                if digits >= 6 && (token.contains('.') || token.contains('-')) {
+                    if let Some(clean) = clean_value(token) { return Some(clean); }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn expected_kind(text_lower: &str) -> Vec<(&'static str, f64, &'static str)> {
+    let mut scores = Vec::new();
+    let has = |needle: &str| text_lower.contains(needle);
+    if has("счет на оплату") || has("счёт на оплату") || has("счет-фактура") || has("invoice") {
+        scores.push(("invoice", 0.95, "найдены реквизиты счёта"));
+    }
+    if has("коммерческое предложение") || has("прайс-лист") || has("прайс лист") {
+        scores.push(("commercial_offer", 0.9, "найдено коммерческое предложение"));
+    }
+    if has("договор") || has("контракт") || has("соглашение") {
+        let strong = has("договор №") || has("договор поставки") || has("стороны") || has("предмет договора");
+        scores.push(("contract", if strong { 0.9 } else { 0.72 }, "найдены признаки договора"));
+    }
+    if has("спецификация") || (has("приложение №") && has("наименование")) {
+        scores.push(("specification", 0.86, "найдена спецификация"));
+    }
+    if has("заявка") || has("заявку") || has("просим ") || has("запрос ") || has("требуется ") || has("необходимо ") || has("заказать") {
+        scores.push(("request", 0.85, "найдены признаки заявки/запроса"));
+    }
+    if has("подшипник") || has("артикул") && has("количество") && (has("шт") || has("ед")) {
+        scores.push(("request", 0.6, "найдена таблица товарных позиций"));
+    }
+    scores
+}
+
+fn parse_items_from_cells(cells: &[CellRef]) -> Vec<ItemDraft> {
+    let mut by_table: BTreeMap<i64, Vec<&CellRef>> = BTreeMap::new();
+    for cell in cells { by_table.entry(cell.table_id).or_default().push(cell); }
+    let mut items = Vec::new();
+    for (_table, mut table_cells) in by_table {
+        table_cells.sort_by_key(|c| (c.row, c.column));
+        let max_row = table_cells.iter().map(|c| c.row).max().unwrap_or(0);
+        // Pick the first plausible header row (within first 3 rows).
+        let mut header: Option<(i64, BTreeMap<String, i64>)> = None;
+        for row in 1..=max_row.min(3) {
+            let row_cells: Vec<_> = table_cells.iter().copied().filter(|c| c.row == row).collect();
+            let mut columns = BTreeMap::new();
+            for cell in &row_cells {
+                let l = cell.text.to_lowercase();
+                let key = if l.contains("артикул") || l.contains("код") { Some("article") }
+                    else if l.contains("наименован") || l.contains("товар") || l.contains("описан") || l.contains("услуг") { Some("name") }
+                    else if l.contains("кол-во") || l.contains("колич") || l.contains("qty") { Some("quantity") }
+                    else if l.contains("ед.") || l.contains("ед.изм") || l.contains("единиц") || l.contains("unit") { Some("unit") }
+                    else if l.contains("производ") || l.contains("бренд") || l.contains("manufact") { Some("manufacturer") }
+                    else if l.contains("цена") || l.contains("стоимост") || l.contains("сумма") { Some("price") }
+                    else { None };
+                if let Some(key) = key { columns.insert(key.to_string(), cell.column); }
+            }
+            if columns.contains_key("name") && columns.len() >= 2 {
+                header = Some((row, columns));
+                break;
+            }
+        }
+        let Some((header_row, columns)) = header else { continue; };
+        for row in (header_row + 1)..=max_row {
+            let row_cells: Vec<_> = table_cells.iter().copied().filter(|c| c.row == row).collect();
+            if row_cells.is_empty() { continue; }
+            let get = |field: &str| -> Option<String> {
+                let column = columns.get(field)?;
+                row_cells.iter().find(|c| c.column == *column).and_then(|c| clean_value(&c.text))
+            };
+            let name = get("name");
+            let raw = row_cells.iter().map(|c| c.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" | ");
+            if raw.trim().is_empty() { continue; }
+            // Skip repeated header rows and pure separators.
+            if name.as_deref().is_some_and(|n| { let l = n.to_lowercase(); l.contains("наименован") || l.contains("товар") || l.contains("описан") }) { continue; }
+            let article = get("article");
+            let quantity = get("quantity");
+            let unit = get("unit");
+            let manufacturer = get("manufacturer");
+            let price = get("price");
+            let mut evidence = Vec::new();
+            let cells_for = |field: &str, value: Option<&String>| -> Option<EvidenceDraft> {
+                let column = *columns.get(field)?;
+                let cell = row_cells.iter().find(|c| c.column == column)?;
+                Some(EvidenceDraft {
+                    field: field.into(), block_id: None, cell_id: Some(cell.id),
+                    excerpt: clip(value.map(String::as_str).unwrap_or(&cell.text), 240),
+                })
+            };
+            if let Some(e) = cells_for("name", name.as_ref()) { evidence.push(e); }
+            if let Some(e) = cells_for("article", article.as_ref()) { evidence.push(e); }
+            if let Some(e) = cells_for("quantity", quantity.as_ref()) { evidence.push(e); }
+            if let Some(e) = cells_for("unit", unit.as_ref()) { evidence.push(e); }
+            if let Some(e) = cells_for("manufacturer", manufacturer.as_ref()) { evidence.push(e); }
+            if let Some(e) = cells_for("price", price.as_ref()) { evidence.push(e); }
+            if name.is_none() && article.is_none() && quantity.is_none() { continue; }
+            let mut attrs = serde_json::Map::new();
+            if let Some(price) = price { attrs.insert("price".into(), serde_json::json!(price)); }
+            let confidence = if name.is_some() && quantity.is_some() { 0.9 } else { 0.7 };
+            items.push(ItemDraft {
+                ordinal: (items.len() + 1) as i64,
+                raw_description: clip(&raw, 500),
+                name: name.map(|v| clip(&v, 300)),
+                article: article.map(|v| clip(&v, 100)),
+                manufacturer: manufacturer.map(|v| clip(&v, 200)),
+                quantity: quantity.map(|v| clip(&v, 60)),
+                unit: unit.map(|v| clip(&v, 40)),
+                attributes_json: if attrs.is_empty() { "{}".into() } else { serde_json::Value::Object(attrs).to_string() },
+                confidence,
+                evidence,
+            });
+            if items.len() >= MAX_ITEMS { break; }
+        }
+    }
+    items
+}
+
+fn unit_token(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| !c.is_alphabetic() && c != '.').to_lowercase();
+    matches!(t.as_str(), "шт" | "шт." | "компл" | "комплект" | "ед" | "ед." | "м" | "мм" | "кг" | "г" | "л" | "мл" | "упак" | "уп" | "пар" | "рул" | "км" | "т" | "час" | "ч")
+}
+
+fn parse_items_from_blocks(blocks: &[BlockRef]) -> Vec<ItemDraft> {
+    let mut items = Vec::new();
+    for block in blocks {
+        for line in block.text.lines() {
+            let original = line.trim();
+            if original.len() < 4 || original.len() > 500 { continue; }
+            let original_lower = original.to_lowercase();
+            if ["итого", "всего", "подпись", "с уважением", "наименование", "артикул", "количество", "цена", "сумма"].iter().any(|h| original_lower.starts_with(h)) { continue; }
+            let item_line = if let Some((prefix, rest)) = original.split_once(':') {
+                let pl = prefix.to_lowercase();
+                if ["просим", "поставить", "заказать", "перечень", "позиции", "товары", "требуется", "необходимо"].iter().any(|k| pl.contains(k)) && rest.trim().chars().any(|c| c.is_alphabetic()) { rest.trim() } else { original }
+            } else { original };
+            let trimmed = item_line;
+            if trimmed.len() < 4 { continue; }
+            let lower_line = trimmed.to_lowercase();
+            if ["итого", "всего", "подпись", "с уважением", "наименование", "артикул", "количество", "цена", "сумма"].iter().any(|h| lower_line.starts_with(h)) { continue; }
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            let mut quantity = None;
+            let mut unit = None;
+            let mut quantity_index = None;
+            for (i, word) in words.iter().enumerate() {
+                let token = word.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')'));
+                if token.chars().next().is_some_and(|c| c.is_ascii_digit()) && token.chars().any(|c| c.is_ascii_digit()) && token.len() <= 12 {
+                    let next_unit = words.get(i + 1).copied().map(|w| w.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')'))).unwrap_or("");
+                    if next_unit.is_empty() { continue; }
+                    let unit_head = next_unit.split_whitespace().next().unwrap_or(next_unit);
+                    if unit_token(unit_head) {
+                        quantity = Some(token.to_string());
+                        unit = Some(unit_head.trim_matches(|c: char| !c.is_alphabetic() && c != '.').to_string());
+                        quantity_index = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(q_index) = quantity_index else { continue; };
+            if q_index < 1 { continue; }
+            let name_part = words[..q_index].join(" ");
+            let name_part = name_part.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == ' ').trim();
+            if name_part.chars().filter(|c| c.is_alphabetic()).count() < 2 { continue; }
+            let explicit_article = after_label(trimmed, &["артикул", "код"]);
+            let explicit_manufacturer = after_label(trimmed, &["производитель", "бренд"]);
+            let article = explicit_article.and_then(|v| clean_value(v.split_whitespace().next().unwrap_or("")));
+            let manufacturer = explicit_manufacturer.and_then(|v| clean_value(v.split("  ").next().unwrap_or(v)));
+            let mut attrs = serde_json::Map::new();
+            if let Some(pos) = lower_line.find("цена") {
+                let price_part = trimmed[pos..].trim();
+                if let Some(token) = price_part.split_whitespace().find(|w| w.chars().any(|c| c.is_ascii_digit())) {
+                    attrs.insert("price".into(), serde_json::json!(token));
+                }
+            }
+            items.push(ItemDraft {
+                ordinal: (items.len() + 1) as i64,
+                raw_description: clip(original, 500),
+                name: Some(clip(name_part.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '-')), 300)),
+                article: article.map(|v| clip(&v, 100)),
+                manufacturer: manufacturer.map(|v| clip(&v, 200)),
+                quantity,
+                unit,
+                attributes_json: if attrs.is_empty() { "{}".into() } else { serde_json::Value::Object(attrs).to_string() },
+                confidence: 0.6,
+                evidence: vec![EvidenceDraft {
+                    field: "raw_description".into(),
+                    block_id: Some(block.id), cell_id: None,
+                    excerpt: clip(trimmed, 240),
+                }],
+            });
+            if items.len() >= MAX_ITEMS { break; }
+        }
+        if items.len() >= MAX_ITEMS { break; }
+    }
+    items
+}
+
+fn analyze(blocks: &[BlockRef], cells: &[CellRef], ocr_pages: &[(i64, String, String)]) -> Analysis {
+    let mut all_text = String::new();
+    for block in blocks { all_text.push_str(&block.text); all_text.push('\n'); }
+    for (_, text, _) in ocr_pages { all_text.push_str(text); all_text.push('\n'); }
+    for cell in cells { all_text.push_str(&cell.text); all_text.push('\n'); }
+    let text = clip(&all_text, MAX_TEXT);
+    let lower_text = lower(&text);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut scores = expected_kind(&lower_text);
+    let mut reasons = Vec::new();
+    let (kind, confidence) = if scores.is_empty() {
+        ("unknown".to_string(), 0.2)
+    } else {
+        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, _, reason) in &scores { reasons.push((*reason).to_string()); }
+        let (kind, conf, _) = scores[0];
+        (kind.to_string(), conf)
+    };
+    let mut fields = Vec::new();
+    let mut push_field = |field: &str, value: Option<String>, evidence_text: Option<(&str, Option<i64>)>| -> Option<String> {
+        let value = value?;
+        let (excerpt, block_id) = evidence_text.map(|(e, id)| (clip(e, 240), id)).unwrap_or_else(|| (clip(&value, 240), None));
+        fields.push(FieldDraft { field: field.into(), value: value.clone(), block_id, cell_id: None, excerpt });
+        Some(value)
+    };
+    let find_block = |needle: &str| -> Option<i64> {
+        blocks.iter().find(|b| b.text.to_lowercase().contains(needle)).map(|b| b.id)
+    };
+    let external_number = if kind == "invoice" {
+        invoice_parser::parse(&text).map(|i| i.number)
+    } else { None };
+    let external_number = push_field(
+        "external_number",
+        external_number.or_else(|| find_document_number(&lines)),
+        find_block("№").or_else(|| find_block("номер")).map(|id| {
+            let excerpt = blocks.iter().find(|b| b.id == id).map(|b| b.text.as_str()).unwrap_or("");
+            (excerpt, Some(id))
+        }),
+    );
+    let customer = find_customer_name(&lines);
+    let customer_name = push_field(
+        "customer_name",
+        customer,
+        ["покупатель", "заказчик", "клиент", "контрагент", "организация"]
+            .iter().find_map(|label| {
+                let id = find_block(label)?;
+                let excerpt = blocks.iter().find(|b| b.id == id).map(|b| b.text.as_str()).unwrap_or("");
+                Some((excerpt, Some(id)))
+            }),
+    );
+    let delivery = find_delivery_date(&lines);
+    let requested_delivery_date = push_field(
+        "requested_delivery_date",
+        delivery,
+        find_block("поставк").or_else(|| find_block("доставк")).map(|id| {
+            let excerpt = blocks.iter().find(|b| b.id == id).map(|b| b.text.as_str()).unwrap_or("");
+            (excerpt, Some(id))
+        }),
+    );
+    // Requisites are only recognized from explicit labels/existing helper.
+    let inns = crate::inn::find_labeled_inns(&text);
+    if !inns.is_empty() {
+        let evidence = lines.iter().find(|line| crate::inn::find_labeled_inns(line).iter().any(|i| i == &inns[0])).copied();
+        push_field("inn", Some(inns.join(",")), evidence.map(|e| (e, find_block("инн"))));
+    }
+    let kpps: Vec<String> = lines.iter().filter_map(|line| {
+        if let Some(value) = after_label(line, &["кпп"]) {
+            let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+            (digits.len() == 9).then_some(digits)
+        } else { None }
+    }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if !kpps.is_empty() { push_field("kpp", Some(kpps.join(",")), lines.iter().find(|l| l.to_lowercase().contains("кпп")).map(|e| (*e, find_block("кпп")))); }
+    let ogrns: Vec<String> = lines.iter().filter_map(|line| {
+        if let Some(value) = after_label(line, &["огрн"]) {
+            let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+            (digits.len() == 13 || digits.len() == 15).then_some(digits)
+        } else { None }
+    }).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    if !ogrns.is_empty() { push_field("ogrn", Some(ogrns.join(",")), lines.iter().find(|l| l.to_lowercase().contains("огрн")).map(|e| (*e, find_block("огрн")))); }
+
+    let mut items = parse_items_from_cells(cells);
+    if items.is_empty() {
+        items = parse_items_from_blocks(blocks);
+    }
+    if items.is_empty() && !ocr_pages.is_empty() {
+        let pseudo: Vec<BlockRef> = ocr_pages.iter().map(|(_, text, _)| BlockRef { id: 0, text: text.clone(), locator: "{}".into() }).collect();
+        items = parse_items_from_blocks(&pseudo);
+        // OCR evidence has no document_blocks id; keep extracted text in evidence excerpt only.
+        for item in &mut items { for e in &mut item.evidence { e.block_id = None; } }
+    }
+    let fingerprint = crate::ocr::sha256_hex(format!("{}|{}|{}|{}|{}|{:?}", kind, confidence, external_number.clone().unwrap_or_default(), customer_name.clone().unwrap_or_default(), requested_delivery_date.clone().unwrap_or_default(), items).as_bytes());
+    Analysis {
+        kind,
+        confidence,
+        reasons,
+        customer_name,
+        external_number,
+        requested_delivery_date,
+        fields,
+        items,
+        fingerprint,
+    }
+}
+
+fn message_for_document(db: &Connection, document_id: i64) -> Result<String, String> {
+    db.query_row(
+        "SELECT a.message_id FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
+        [document_id], |r| r.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+fn load_sources(db: &Connection, document_id: i64) -> Result<(Vec<BlockRef>, Vec<CellRef>, Vec<(i64, String, String)>, Option<i64>), String> {
+    let extraction: Option<i64> = db
+        .query_row(
+            "SELECT id FROM document_extractions WHERE document_id=?1 AND status='completed' ORDER BY id DESC LIMIT 1",
+            [document_id], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+    let mut blocks = Vec::new();
+    let mut cells = Vec::new();
+    if let Some(extraction_id) = extraction {
+        let mut stmt = db.prepare(
+            "SELECT id,text,locator_json FROM document_blocks WHERE extraction_id=?1 AND kind IN ('page','paragraph','ocr-line') ORDER BY ordinal LIMIT 2000",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([extraction_id], |r| Ok(BlockRef { id: r.get(0)?, text: r.get(1)?, locator: r.get(2)? })).map_err(|e| e.to_string())?;
+        for row in rows { blocks.push(row.map_err(|e| e.to_string())?); }
+        let mut stmt = db.prepare(
+            "SELECT c.id,c.table_id,c.row_index,c.column_index,coalesce(c.raw_text,''),t.locator_json FROM document_cells c JOIN document_tables t ON t.id=c.table_id JOIN document_extractions e ON e.id=t.extraction_id WHERE e.document_id=?1 AND e.status='completed' ORDER BY t.id,c.row_index,c.column_index LIMIT 5000",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([document_id], |r| Ok(CellRef {
+            id: r.get(0)?, table_id: r.get(1)?, row: r.get(2)?, column: r.get(3)?, text: r.get(4)?, locator: r.get(5)?,
+        })).map_err(|e| e.to_string())?;
+        for row in rows { cells.push(row.map_err(|e| e.to_string())?); }
+    }
+    let mut stmt = db.prepare(
+        "SELECT p.id,p.text,r.id FROM ocr_pages p JOIN ocr_runs r ON r.id=p.run_id WHERE r.document_id=?1 AND r.status='completed' AND p.status<>'rejected' ORDER BY p.page_number LIMIT 100",
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([document_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).map_err(|e| e.to_string())?;
+    let mut ocr = Vec::new();
+    for row in rows {
+        let (page_id, text, run_id) = row.map_err(|e| e.to_string())?;
+        ocr.push((page_id, text, serde_json::json!({"ocr_run_id": run_id}).to_string()));
+    }
+    Ok((blocks, cells, ocr, extraction))
+}
+
+fn save_analysis(db: &mut Connection, document_id: i64, extraction_id: Option<i64>, analysis: &Analysis) -> Result<bool, String> {
+    let message_id = message_for_document(db, document_id)?;
+    let existing: Option<(i64, i64, String, String)> = db
+        .query_row(
+            "SELECT c.id,coalesce(r.id,0),c.fingerprint,c.status FROM document_classifications c LEFT JOIN sales_requests r ON r.document_id=c.document_id WHERE c.document_id=?1",
+            [document_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional().map_err(|e| e.to_string())?;
+    if let Some((_, _, fingerprint, _)) = &existing {
+        if fingerprint == &analysis.fingerprint { return Ok(false); }
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let existing_row: Option<(i64, i64)> = tx.query_row(
+        "SELECT id,coalesce((SELECT id FROM sales_requests r WHERE r.document_id=c.document_id),0) FROM document_classifications c WHERE c.document_id=?1",
+        [document_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(|e| e.to_string())?;
+    let classification_id = if let Some((id, _)) = existing_row {
+        tx.execute(
+            "UPDATE document_classifications SET extraction_id=?2,kind=?3,confidence=?4,reasons_json=?5,fields_json=?6,fingerprint=?7,version=?8,updated_at=unixepoch() WHERE id=?1",
+            params![id, extraction_id, analysis.kind, analysis.confidence, serde_json::to_string(&analysis.reasons).unwrap_or_else(|_| "[]".into()), serde_json::to_string(&analysis.fields).unwrap_or_else(|_| "{}".into()), analysis.fingerprint, VERSION],
+        ).map_err(|e| e.to_string())?;
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO document_classifications(document_id,extraction_id,kind,confidence,reasons_json,fields_json,fingerprint,version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![document_id, extraction_id, analysis.kind, analysis.confidence, serde_json::to_string(&analysis.reasons).unwrap_or_else(|_| "[]".into()), serde_json::to_string(&analysis.fields).unwrap_or_else(|_| "{}".into()), analysis.fingerprint, VERSION],
+        ).map_err(|e| e.to_string())?;
+        tx.last_insert_rowid()
+    };
+    let request_id: i64 = if let Some((_, request)) = existing_row.filter(|(_, request)| *request > 0) {
+        tx.execute(
+            "UPDATE sales_requests SET customer_name=?2,external_number=?3,requested_delivery_date=?4 WHERE id=?1",
+            params![request, analysis.customer_name, analysis.external_number, analysis.requested_delivery_date],
+        ).map_err(|e| e.to_string())?;
+        request
+    } else {
+        let run_id: i64 = {
+            // analysis_runs keeps provider/prompt metadata; deterministic rules are local.
+            let existing_run: Option<i64> = tx.query_row(
+                "SELECT id FROM analysis_runs WHERE message_id=?1 AND provider='local-rules' AND prompt_version=?2 ORDER BY id DESC LIMIT 1",
+                params![message_id, format!("doc-intel-{VERSION}")], |r| r.get(0),
+            ).optional().map_err(|e| e.to_string())?;
+            match existing_run {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,input_json,result_json) VALUES(?1,'local-rules','deterministic-rules',?2,'completed',?3,NULL)",
+                        params![message_id, format!("doc-intel-{VERSION}"), serde_json::json!({"documentId": document_id}).to_string()],
+                    ).map_err(|e| e.to_string())?;
+                    tx.last_insert_rowid()
+                }
+            }
+        };
+        tx.execute(
+            "INSERT INTO sales_requests(analysis_run_id,document_id,status,customer_name,external_number,requested_delivery_date) VALUES(?1,?2,'draft',?3,?4,?5)",
+            params![run_id, document_id, analysis.customer_name, analysis.external_number, analysis.requested_delivery_date],
+        ).map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        id
+    };
+    // Keep one source row per message/extraction/document.
+    let source_id: i64 = {
+        let existing: Option<i64> = tx.query_row(
+            "SELECT id FROM sales_request_sources WHERE request_id=?1 AND message_id=?2 AND extraction_id IS ?3 LIMIT 1",
+            params![request_id, message_id, extraction_id], |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        match existing {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO sales_request_sources(request_id,message_id,extraction_id) VALUES(?1,?2,?3)",
+                    params![request_id, message_id, extraction_id],
+                ).map_err(|e| e.to_string())?;
+                tx.last_insert_rowid()
+            }
+        }
+    };
+    // Replace derived items/evidence; request id and revision history remain.
+    tx.execute(
+        "DELETE FROM sales_item_evidence WHERE item_id IN (SELECT id FROM sales_request_items WHERE request_id=?1)",
+        [request_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM sales_request_items WHERE request_id=?1", [request_id]).map_err(|e| e.to_string())?;
+    for item in analysis.items.iter().take(MAX_ITEMS) {
+        tx.execute(
+            "INSERT INTO sales_request_items(request_id,ordinal,raw_description,name,article,manufacturer,quantity,unit,attributes_json,confidence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![request_id, item.ordinal, item.raw_description, item.name, item.article, item.manufacturer, item.quantity, item.unit, item.attributes_json, item.confidence],
+        ).map_err(|e| e.to_string())?;
+        let item_id = tx.last_insert_rowid();
+        for ev in &item.evidence {
+            tx.execute(
+                "INSERT INTO sales_item_evidence(item_id,field,source_id,block_id,cell_id,excerpt) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![item_id, ev.field, source_id, ev.block_id, ev.cell_id, ev.excerpt],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    let snapshot = serde_json::json!({
+        "classificationId": classification_id,
+        "kind": analysis.kind,
+        "confidence": analysis.confidence,
+        "customerName": analysis.customer_name,
+        "externalNumber": analysis.external_number,
+        "requestedDeliveryDate": analysis.requested_delivery_date,
+        "fields": analysis.fields,
+        "items": analysis.items,
+    }).to_string();
+    let previous: Option<String> = tx.query_row(
+        "SELECT snapshot_json FROM sales_request_revisions WHERE request_id=?1 ORDER BY id DESC LIMIT 1",
+        [request_id], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    if previous.as_deref() != Some(snapshot.as_str()) {
+        tx.execute(
+            "INSERT INTO sales_request_revisions(request_id,snapshot_json) VALUES(?1,?2)",
+            params![request_id, snapshot],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub(super) fn process_document(db: &mut Connection, document_id: i64) -> Result<bool, String> {
+    let (blocks, cells, ocr, extraction_id) = load_sources(db, document_id)?;
+    if blocks.is_empty() && cells.is_empty() && ocr.is_empty() { return Ok(false); }
+    let analysis = analyze(&blocks, &cells, &ocr);
+    save_analysis(db, document_id, extraction_id, &analysis)
+}
+
+pub(super) fn process_selected(db: &mut Connection) -> Result<usize, String> {
+    if super::mail_sync::background_yield() { return Ok(0); }
+    let ids: Vec<i64> = {
+        let mut stmt = db.prepare(
+            "SELECT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_locations l ON l.message_id=a.message_id
+             LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
+             JOIN settings s ON s.key='processing-folders'
+             JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
+             WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
+               AND (EXISTS(SELECT 1 FROM document_extractions e WHERE e.document_id=d.id AND e.status='completed')
+                    OR EXISTS(SELECT 1 FROM ocr_runs r WHERE r.document_id=d.id AND r.status='completed'))
+               AND NOT EXISTS(SELECT 1 FROM document_classifications c WHERE c.document_id=d.id AND c.version=?1)
+             ORDER BY coalesce(lm.date_utc,0) DESC,d.id LIMIT 2",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([VERSION], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+    };
+    let mut processed = 0;
+    for id in ids {
+        if super::mail_sync::background_yield() { break; }
+        if process_document(db, id)? { processed += 1; }
+    }
+    Ok(processed)
+}
+
+pub(super) fn document_detail(db: &Connection, attachment_id: i64) -> Result<serde_json::Value, String> {
+    let document_id: Option<i64> = db.query_row("SELECT id FROM documents WHERE attachment_id=?1", [attachment_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let Some(document_id) = document_id else { return Ok(serde_json::json!({"documentId":null,"classification":null,"request":null})); };
+    let class: Option<String> = db.query_row(
+        "SELECT json_object('id',c.id,'kind',c.kind,'confidence',c.confidence,'status',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json),'extractionId',c.extraction_id,'updatedAt',c.updated_at) FROM document_classifications c WHERE c.document_id=?1",
+        [document_id], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?;
+    let request: Option<i64> = db.query_row("SELECT id FROM sales_requests WHERE document_id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    if let Some(request_id) = request {
+        let mut stmt = db.prepare(
+            "SELECT i.id,i.ordinal,i.raw_description,i.name,i.article,i.manufacturer,i.quantity,i.unit,i.attributes_json,i.confidence,
+                    (SELECT json_group_array(json_object('field',e.field,'blockId',e.block_id,'cellId',e.cell_id,'excerpt',e.excerpt)) FROM sales_item_evidence e WHERE e.item_id=i.id)
+             FROM sales_request_items i WHERE i.request_id=?1 ORDER BY i.ordinal LIMIT ?2",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![request_id, MAX_ITEMS as i64], |r| {
+            let evidence: String = r.get(10)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_,i64>(0)?, "ordinal": r.get::<_,i64>(1)?, "rawDescription": r.get::<_,String>(2)?,
+                "name": r.get::<_,Option<String>>(3)?, "article": r.get::<_,Option<String>>(4)?,
+                "manufacturer": r.get::<_,Option<String>>(5)?, "quantity": r.get::<_,Option<String>>(6)?,
+                "unit": r.get::<_,Option<String>>(7)?,
+                "attributes": serde_json::from_str::<serde_json::Value>(&r.get::<_,String>(8)?).unwrap_or(serde_json::json!({})),
+                "confidence": r.get::<_,f64>(9)?,
+                "evidence": serde_json::from_str::<serde_json::Value>(&evidence).unwrap_or_else(|_| serde_json::json!([])),
+            }))
+        }).map_err(|e| e.to_string())?;
+        for row in rows { items.push(row.map_err(|e| e.to_string())?); }
+    }
+    Ok(serde_json::json!({"documentId": document_id, "classification": class.map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)), "items": items}))
+}
+
+#[tauri::command(async)]
+pub(super) fn document_intel_get(attachment_id: i64, app_handle: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
+    document_detail(&db, attachment_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_with_doc(filename: &str, content: &[u8]) -> (Connection, i64) {
+        let db = super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)", [serde_json::json!([{"account":"a","folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m1','a',x'00')", []).unwrap();
+        db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES('a','INBOX',1,1,'m1')", []).unwrap();
+        db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m1','1',?1,'application/pdf',?2)", params![filename, content]).unwrap();
+        let attachment: i64 = db.query_row("SELECT id FROM attachments WHERE message_id='m1'", [], |r| r.get(0)).unwrap();
+        let document: i64 = db.query_row("SELECT id FROM documents WHERE attachment_id=?1", [attachment], |r| r.get(0)).unwrap();
+        (db, document)
+    }
+
+    fn add_extraction(db: &Connection, document: i64, text: &str) -> i64 {
+        db.execute("INSERT INTO document_extractions(document_id,extractor,version,status) VALUES(?1,'pdf','7','completed')", [document]).unwrap();
+        let extraction = db.last_insert_rowid();
+        for (ordinal, page) in text.split('\u{000c}').enumerate() {
+            let kind = if page.trim().is_empty() { "ocr-required" } else { "page" };
+            db.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,?2,?3,?4,?5)",
+                params![extraction, ordinal as i64, kind, page, serde_json::json!({"page": ordinal + 1}).to_string()]).unwrap();
+        }
+        extraction
+    }
+
+    #[test]
+    fn classifies_request_extracts_requisites_items_and_provenance_idempotently() {
+        let (mut db, document) = db_with_doc("request.pdf", b"pdf");
+        let text = "Заявка № 42 от 01.02.2026\nЗаказчик: ООО Ромашка, ИНН 7707083893, КПП 773601001\nСрок поставки до 15.03.2026\nПросим поставить:\n1. Подшипник 6205 4 шт";
+        let extraction = add_extraction(&db, document, text);
+        let block_id: i64 = db.query_row("SELECT id FROM document_blocks WHERE extraction_id=?1 AND ordinal=0", [extraction], |r| r.get(0)).unwrap();
+        assert_eq!(process_selected(&mut db).unwrap(), 1);
+        assert_eq!(process_selected(&mut db).unwrap(), 0, "unchanged document is idempotent");
+        let detail = document_detail(&db, 1).unwrap();
+        assert_eq!(detail["classification"]["kind"], "request");
+        assert_eq!(detail["classification"]["reasons"].as_array().unwrap().len() > 0, true);
+        assert_eq!(detail["classification"]["fields"].as_array().unwrap().iter().any(|f| f["field"] == "inn" && f["value"] == "7707083893"), true);
+        let request: (String, String, String) = db.query_row("SELECT customer_name,external_number,requested_delivery_date FROM sales_requests WHERE document_id=?1", [document], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(request, ("ООО Ромашка".into(), "42".into(), "15.03.2026".into()));
+        let items = detail["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["name"], "Подшипник 6205");
+        assert_eq!(items[0]["quantity"], "4");
+        assert_eq!(items[0]["unit"], "шт");
+        assert!(items[0]["evidence"].as_array().unwrap().iter().any(|e| e["blockId"] == block_id && e["excerpt"].as_str().unwrap().contains("Подшипник")));
+        // Revisions are appended only when derived content changes.
+        let revisions = |db: &Connection| -> i64 { db.query_row("SELECT count(*) FROM sales_request_revisions", [], |r| r.get(0)).unwrap() };
+        assert_eq!(revisions(&db), 1);
+        db.execute("UPDATE document_blocks SET text=?2 WHERE id=?1", params![block_id, "Заявка № 42 от 01.02.2026\nЗаказчик: ООО Ромашка\n1. Подшипник 6205 6 шт"]).unwrap();
+        // Stored classification version remains; force a retry by changing its fingerprint/version.
+        db.execute("UPDATE document_classifications SET fingerprint='changed',version='0' WHERE document_id=?1", [document]).unwrap();
+        assert_eq!(process_selected(&mut db).unwrap(), 1);
+        assert_eq!(revisions(&db), 2);
+        assert_eq!(document_detail(&db, 1).unwrap()["items"][0]["quantity"], "6");
+    }
+
+    #[test]
+    fn extracts_table_items_with_cell_provenance_and_classifies_offer() {
+        let (mut db, document) = db_with_doc("kp.pdf", b"pdf");
+        let extraction = add_extraction(&db, document, "Коммерческое предложение № КП-7\nНаименование | Артикул | Кол-во | Ед. | Производитель\nНасос | NP-10 | 2 | шт | Grundfos");
+        let table_locator = serde_json::json!({"page": 1}).to_string();
+        db.execute("INSERT INTO document_tables(extraction_id,ordinal,title,locator_json) VALUES(?1,0,'Таблица',?2)", params![extraction, table_locator]).unwrap();
+        let table = db.last_insert_rowid();
+        let rows = [
+            (1, 1, "Наименование"), (1, 2, "Артикул"), (1, 3, "Кол-во"), (1, 4, "Ед."), (1, 5, "Производитель"),
+            (2, 1, "Насос"), (2, 2, "NP-10"), (2, 3, "2"), (2, 4, "шт"), (2, 5, "Grundfos"),
+        ];
+        for (row, col, text) in rows {
+            db.execute("INSERT INTO document_cells(table_id,row_index,column_index,raw_text) VALUES(?1,?2,?3,?4)", params![table, row, col, text]).unwrap();
+        }
+        let name_cell: i64 = db.query_row("SELECT id FROM document_cells WHERE table_id=?1 AND row_index=2 AND column_index=1", [table], |r| r.get(0)).unwrap();
+        assert_eq!(process_selected(&mut db).unwrap(), 1);
+        let detail = document_detail(&db, 1).unwrap();
+        assert_eq!(detail["classification"]["kind"], "commercial_offer");
+        let item = &detail["items"][0];
+        assert_eq!(item["name"], "Насос");
+        assert_eq!(item["article"], "NP-10");
+        assert_eq!(item["manufacturer"], "Grundfos");
+        assert_eq!(item["quantity"], "2");
+        assert_eq!(item["unit"], "шт");
+        assert!(item["evidence"].as_array().unwrap().iter().any(|e| e["cellId"] == name_cell && e["field"] == "name"));
+        assert_eq!(db.query_row("SELECT count(*) FROM sales_request_revisions WHERE request_id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn classifies_invoice_and_ocr_only_request_without_inventing_fields() {
+        let (mut db, invoice_doc) = db_with_doc("invoice.pdf", b"pdf");
+        add_extraction(&db, invoice_doc, "Счет на оплату № Т-1 от 12 марта 2026 г.\nПоставщик ИНН 7707083893\nПокупатель ИНН 500100732259\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB");
+        assert_eq!(process_selected(&mut db).unwrap(), 1);
+        let detail = document_detail(&db, 1).unwrap();
+        assert_eq!(detail["classification"]["kind"], "invoice");
+        assert_eq!(detail["classification"]["fields"].as_array().unwrap().iter().any(|f| f["field"] == "inn" && f["value"].as_str().unwrap().contains("500100732259")), true);
+
+        // OCR-only document (image) uses OCR page text and keeps excerpt evidence without block/cell ids.
+        let (mut ocr_db, ocr_doc) = db_with_doc("scan.png", b"png");
+        ocr_db.execute("INSERT INTO ocr_runs(document_id,image_hash,engine,version,language,status) VALUES(?1,'h','tesseract','1','rus+eng','completed')", [ocr_doc]).unwrap();
+        let run: i64 = ocr_db.last_insert_rowid();
+        ocr_db.execute("INSERT INTO ocr_pages(run_id,page_number,status,text) VALUES(?1,1,'verified','Заявка № 9\nПросим поставить: 3. Кабель ВВГ 3x2.5 10 м')", [run]).unwrap();
+        assert_eq!(process_selected(&mut ocr_db).unwrap(), 1);
+        let ocr_detail = document_detail(&ocr_db, 1).unwrap();
+        assert_eq!(ocr_detail["classification"]["kind"], "request");
+        assert_eq!(ocr_detail["classification"]["extractionId"], serde_json::Value::Null);
+        assert_eq!(ocr_detail["items"][0]["name"], "Кабель ВВГ 3x2.5");
+        assert_eq!(ocr_detail["items"][0]["quantity"], "10");
+        assert_eq!(ocr_detail["items"][0]["unit"], "м");
+        assert_eq!(ocr_detail["items"][0]["evidence"][0]["blockId"], serde_json::Value::Null);
+    }
+}
