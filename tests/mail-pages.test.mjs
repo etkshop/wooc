@@ -219,3 +219,16 @@ test("sent handoff keeps offline body, preview and attachments and updates selec
   const preserved=preserveSentAttachmentSizes({attachments:merged.attachments},withoutSize);
   assert.equal(preserved.attachments[0].size,123);
 });
+
+test("search document sources format provenance and match message location", async()=>{
+  const {searchSourceLabel,searchSourceEmail}=await import("../src/app/searchSources.ts");
+  const base={accountKey:'["imap.example.test",993,"alex"]',folder:"Sent",validity:5,uid:7,messageId:"<m@example.test>",attachmentId:11,filename:"scan.pdf",documentId:3,extractionId:4,extractor:"pdf",kind:"ocr",locator:{page:2,rotation:90,confidence:91.4},excerpt:"Счёт 5521"};
+  assert.match(searchSourceLabel(base),/OCR.*стр\. 2.*поворот 90.*91%/);
+  assert.match(searchSourceLabel({...base,kind:"cell",locator:{table:{sheet:"Лист1"},row:2,column:3}}),/Ячейка.*Лист1.*R2:C3/);
+  assert.match(searchSourceLabel({...base,kind:"invoice",locator:{invoice_number:"УТ-1",invoice_date:"2026-01-02",buyer_inn:"7707083893"}}),/Счёт №УТ-1.*2026-01-02.*7707083893/);
+  assert.match(searchSourceLabel({...base,kind:"page",locator:{page:1}}),/PDF.*стр\. 1/);
+  const emails=[{id:1,account:"alex",remote:{folder:"Sent",validity:5,uid:7}},{id:2,account:"alex",remote:{folder:"INBOX",validity:5,uid:7}}];
+  assert.equal(searchSourceEmail(base,emails,[{login:"alex",key:base.accountKey}])?.id,1);
+  assert.equal(searchSourceEmail(base,emails,[{login:"other",key:base.accountKey}]),undefined);
+  assert.equal(searchSourceEmail({...base,kind:"ocr",locator:{page:1}}, [{id:3,account:"other",remote:{folder:"Sent",validity:5,uid:7}}], [{login:"alex",key:base.accountKey}]),undefined);
+});

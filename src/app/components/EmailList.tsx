@@ -1,12 +1,14 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
-import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound } from "lucide-react";
+import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
 import { folderDisplayName, folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import AdvancedSearch from "./AdvancedSearch";
 import type { Label, SearchFilters } from "./workspaceTypes";
 import { isUrgentLabel } from "./workspaceTypes";
+import { searchSourceLabel, searchSourceEmail, type SearchDocumentSource } from "../searchSources";
+export type { SearchDocumentSource };
 
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
@@ -203,6 +205,7 @@ interface EmailListProps {
   freshIds?: ReadonlySet<number>;
   onHighlightEnd?: (id: number) => void;
   crmHits?: {orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]};
+  documentSources?: SearchDocumentSource[];
   onOpenCrm?: (target?:{tab:"orgs"|"contacts";id?:number})=>void;
   onCrmContact?: (email:string)=>void;
 }
@@ -411,6 +414,7 @@ export default function EmailList({
   freshIds = new Set<number>(),
   onHighlightEnd,
   crmHits,
+  documentSources = [],
   onOpenCrm,
   onCrmContact,
 }: EmailListProps) {
@@ -636,9 +640,29 @@ export default function EmailList({
         </div>
       )}
 
+      {searching && documentSources.length > 0 && (
+        <div aria-label="Источники в документах" className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
+            <FileText size={12}/><span>Источники в документах</span><span>{documentSources.length}</span>
+          </div>
+          <div className="max-h-56 overflow-y-auto">
+            {documentSources.slice(0, 40).map((source, index) => {
+              const target = searchSourceEmail(source, emails, accounts);
+              return <button type="button" key={`${source.attachmentId}-${source.kind}-${index}`} disabled={!target} onClick={() => target && onSelect(target)} className="flex w-full items-start gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)] disabled:cursor-default disabled:hover:bg-transparent">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-medium text-[var(--text)]">{source.filename}</span>
+                  <span className="block truncate text-[10px] text-[var(--muted)]">{searchSourceLabel(source)}</span>
+                  {source.excerpt && <span className="mt-0.5 line-clamp-2 block break-words text-[11px] text-[var(--text-secondary)]">{source.excerpt}</span>}
+                </span>
+              </button>;
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Письма */}
       <div ref={viewport} onScroll={handleViewportScroll} className="min-h-0 flex-1 overflow-y-auto">
-        {emails.length === 0 && !hasCrmHits && (
+        {emails.length === 0 && !hasCrmHits && documentSources.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
             <Inbox size={30} strokeWidth={1.3} />
             <span className="text-sm">{folder === "urgent" ? "Нет срочных писем" : searching ? "Нет результатов" : "Нет писем"}</span>

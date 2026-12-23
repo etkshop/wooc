@@ -30,7 +30,7 @@ import Sidebar from "./components/Sidebar";
 import type { Folder, RemoteFolder } from "./components/Sidebar";
 
 import EmailList from "./components/EmailList";
-import type { Email } from "./components/EmailList";
+import type { Email, SearchDocumentSource } from "./components/EmailList";
 
 import EmailView from "./components/EmailView";
 import ContactPanel from "./components/ContactPanel";
@@ -270,6 +270,7 @@ export default function MailPage() {
     setCrmOpen(true);
   },[]);
   const [crmHits,setCrmHits]=useState<{orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>({orgs:[],contacts:[]});
+  const [searchSources,setSearchSources]=useState<SearchDocumentSource[]>([]);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const searchHistoryRef = useRef<string[]>([]);
   const [freshIds, setFreshIds] = useState<Set<number>>(new Set());
@@ -543,7 +544,7 @@ export default function MailPage() {
   const crmSearchKey=JSON.stringify([searchQuery,effectiveFilters,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login]);
   const crmSearchKeyRef=useRef(crmSearchKey);
   crmSearchKeyRef.current=crmSearchKey;
-  useEffect(()=>{setCrmHits({orgs:[],contacts:[]});},[crmSearchKey]);
+  useEffect(()=>{setCrmHits({orgs:[],contacts:[]});setSearchSources([]);},[crmSearchKey]);
   const pageKey=JSON.stringify([pageEnabled,searchQuery,effectiveFilters,folder,savedAccounts.map(a=>[a.host,a.port,a.login]),session?.login,folderRefresh]);
   const pageKeyRef=useRef(pageKey);
   pageKeyRef.current=pageKey;
@@ -553,10 +554,13 @@ export default function MailPage() {
       if(pageKeyRef.current===pageKey)rememberMailManagers(headers.map(h=>({mail_id:h.local_id,manager_name:h.manager_name})));
     };
     if(filtersActive){
-      const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number;crmOrganizations?:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];crmContacts?:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters:effectiveFilters,cursor,limit:100});
+      const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number;crmOrganizations?:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];crmContacts?:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[];sources?:SearchDocumentSource[]}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters:effectiveFilters,cursor,limit:100});
       if(crmSearchKeyRef.current===requestKey){
-        if(!cursor)setCrmHits({orgs:result.crmOrganizations??[],contacts:result.crmContacts??[]});
-        else if(result.crmOrganizations?.length||result.crmContacts?.length)setCrmHits(old=>({orgs:[...old.orgs,...(result.crmOrganizations??[])],contacts:[...old.contacts,...(result.crmContacts??[])]}));
+        if(!cursor){setCrmHits({orgs:result.crmOrganizations??[],contacts:result.crmContacts??[]});setSearchSources(result.sources??[]);}
+        else {
+          if(result.crmOrganizations?.length||result.crmContacts?.length)setCrmHits(old=>({orgs:[...old.orgs,...(result.crmOrganizations??[])],contacts:[...old.contacts,...(result.crmContacts??[])]}));
+          if(result.sources?.length)setSearchSources(old=>[...old,...(result.sources??[]).filter(source=>!old.some(item=>item.accountKey===source.accountKey&&item.folder===source.folder&&item.validity===source.validity&&item.uid===source.uid&&item.kind===source.kind&&JSON.stringify(item.locator)===JSON.stringify(source.locator)))]);
+        }
       }
       const missing=result.unindexed_bodies??0;
       if(crmSearchKeyRef.current===requestKey)setSearchNotice(missing>0?`Тексты писем ещё не загружены локально (${missing} шт.): поиск по содержимому и вложениям может быть неполным.`:"");
@@ -1796,6 +1800,7 @@ export default function MailPage() {
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
                   crmHits={filtersActive?crmHits:undefined}
+                  documentSources={filtersActive?searchSources:undefined}
                   onOpenCrm={openCrm}
                   onCrmContact={email=>{setSearch(email);setCrmOpen(false);}}
                   activeLabel={activeLabel}
