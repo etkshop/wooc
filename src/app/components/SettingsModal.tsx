@@ -145,6 +145,8 @@ export default function SettingsModal({
  const [aiProvider,setAiProvider]=useState("mock");
  const [aiDataConsent,setAiDataConsent]=useState(false);
  const [aiPaidAllowed,setAiPaidAllowed]=useState(false);
+ const [aiWebConsent,setAiWebConsent]=useState(false);
+ const [aiWebMax,setAiWebMax]=useState("3");
  const [aiMode,setAiMode]=useState("economy");
  const [aiModelFree,setAiModelFree]=useState("nvidia/nemotron-3-ultra-550b-a55b:free");
  const [aiModelAnalytic,setAiModelAnalytic]=useState("deepseek/deepseek-v4.1-flash-1214");
@@ -160,9 +162,9 @@ export default function SettingsModal({
  const refreshZvenoStatus=async()=>{try{const status=await invoke<{configured:boolean}>("zveno_key_status");setZvenoKeyConfigured(status.configured);}catch{setZvenoKeyConfigured(null);}};
  const refreshAiUsage=async()=>{try{const u=await invoke<{requests:number;totalTokens:number;cachedRequests:number;failedRequests:number}>("ai_usage_summary");setAiUsageText(`Запросов: ${u.requests} · токенов: ${u.totalTokens} · из кеша: ${u.cachedRequests} · ошибок: ${u.failedRequests}`);}catch{setAiUsageText("");}};
  useEffect(()=>{if(!open)return;setToken("");setZvenoToken("");setCrmNotice("");void refreshKeyStatus();void refreshZvenoStatus();void refreshAiUsage();
-  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-style",setAiStyle]];
+  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-style",setAiStyle],["ai-web-search-max-results",setAiWebMax]];
   for(const [key,setter] of loads)void invoke<string|null>("load_setting",{key}).then(v=>{if(v!==null&&v!==undefined)setter(v);}).catch(()=>{});
-  for(const [key,setter] of [["ai-data-consent",setAiDataConsent],["ai-paid-allowed",setAiPaidAllowed]] as const)void invoke<string|null>("load_setting",{key}).then(v=>setter(v==="true")).catch(()=>{});
+  for(const [key,setter] of [["ai-data-consent",setAiDataConsent],["ai-paid-allowed",setAiPaidAllowed],["ai-web-search-consent",setAiWebConsent]] as const)void invoke<string|null>("load_setting",{key}).then(v=>setter(v==="true")).catch(()=>{});
  },[open]);
  useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});void invoke<string|null>("load_setting",{key:"ai-enabled"}).then(v=>{if(active)setAiEnabled(v==="true");}).catch(()=>{if(active)setAiEnabled(false);});return()=>{active=false;};},[open]);
  const [viewError,setViewError]=useState("");
@@ -476,6 +478,11 @@ export default function SettingsModal({
         <input type="checkbox" className="mt-0.5" checked={aiPaidAllowed} disabled={!aiDataConsent||aiProvider!=="zveno"} onChange={e=>setAiPaidAllowed(e.target.checked)}/>
         <span>Разрешить платную/аналитическую модель (без отдельного разрешения используется только бесплатная)</span>
        </label>
+       <label className="flex items-start gap-2">
+        <input type="checkbox" className="mt-0.5" checked={aiWebConsent} disabled={!aiDataConsent||aiProvider!=="zveno"} onChange={e=>setAiWebConsent(e.target.checked)}/>
+        <span>Разрешить платный веб-поиск Zveno.ai для проверки контрагентов (отдельное согласие)<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только публичные ИНН/ОГРН/КПП/название/сайт; переписка, документы и заметки не отправляются. Только по кнопке, без автоматических запросов. Для бесплатной модели поиск стоит 1,8 ₽ за запрос; для платной — оценка/фактическая стоимость провайдера. Ответственность за проверку остаётся на пользователе.</small></span>
+       </label>
+       <label className="block">Максимум результатов веб-поиска (1–5)<input inputMode="numeric" className="mt-1 w-24 rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiWebMax} onChange={e=>setAiWebMax(e.target.value)}/></label>
        <label className="block">Режим
         <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMode} onChange={e=>setAiMode(e.target.value)}>
          <option value="economy">Экономичный (бесплатная модель)</option>
@@ -490,7 +497,7 @@ export default function SettingsModal({
         <label>Лимит ответа (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
        </div>
        <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
-       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-style",aiStyle]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
+       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-style",aiStyle],["ai-web-search-consent",String(aiWebConsent&&aiDataConsent&&aiProvider==="zveno")],["ai-web-search-max-results",aiWebMax.trim()]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
        {aiUsageText&&<p className="text-[11px] text-[var(--muted)]">Usage: {aiUsageText}</p>}
       </div>
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}

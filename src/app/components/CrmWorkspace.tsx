@@ -1,7 +1,8 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip, StickyNote } from "lucide-react";
+import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip, StickyNote, ShieldCheck } from "lucide-react";
+import CounterpartyCheckPanel from "./CounterpartyCheckPanel";
 import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
@@ -287,7 +288,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [sub, setSub] = useState<"card" | "contacts" | "history" | "docs" | "notes">("card");
+  const [sub, setSub] = useState<"card" | "contacts" | "history" | "docs" | "notes" | "check">("card");
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<OrgInput>({ inn: "" });
   const [phonesText, setPhonesText] = useState("");
@@ -325,12 +326,13 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     catch (e) { onError(String(e)); }
   }
   const display = shortOrgName(detail);
-  const tabs: [typeof sub, string][] = [["card", "Карточка"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"]];
+  const tabs: [typeof sub, string][] = [["card", "Карточка"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"], ["check", "Проверка контрагента"]];
   const editFields: [string, "inn" | "name" | "shortName" | "kpp" | "legalAddress" | "actualAddress" | "region" | "city" | "website"][] = [["ИНН", "inn"], ["Краткое название", "shortName"], ["Полное наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"], ["Город", "city"], ["Сайт", "website"]];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
       <button type="button" title="Закрыть карточку" aria-label="Закрыть карточку" className={btn} onClick={onBack}><X size={13}/></button>
       <div className="min-w-0 flex-1"><div className="break-words text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
+      <button type="button" title="Проверить контрагента" aria-label="Проверить контрагента" className={btn} onClick={() => { setEditing(false); setSub("check"); }}><ShieldCheck size={13} />Проверить контрагента</button>
       <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
     </div>
@@ -341,6 +343,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
       {sub === "history" && <HistoryBox kind="organization" id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
       {sub === "docs" && <OrgDocumentsBox id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
       {sub === "notes" && <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />}
+      {sub === "check" && <CounterpartyCheckPanel orgId={detail.id} onError={onError} />}
       {sub === "contacts" && <div>
         {detail.contacts.map(c => {
           const title = c.name || c.email;

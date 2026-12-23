@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if version >= 28 { return Ok(db); }
+    if version >= 29 { return Ok(db); }
     db.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let result = (|| -> Result<(), String> {
         if version < 27 {
@@ -18,9 +18,13 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
             }
             db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(27)", []).map_err(|e| e.to_string())?;
         }
-        db.execute_batch(include_str!("../migrations/0028_control.sql")).map_err(|e| e.to_string())?;
-        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(28)", []).map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA user_version=28;").map_err(|e| e.to_string())?;
+        if version < 28 {
+            db.execute_batch(include_str!("../migrations/0028_control.sql")).map_err(|e| e.to_string())?;
+            db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(28)", []).map_err(|e| e.to_string())?;
+        }
+        db.execute_batch(include_str!("../migrations/0029_counterparty_reports.sql")).map_err(|e| e.to_string())?;
+        db.execute("INSERT OR IGNORE INTO storage_migrations(version) VALUES(29)", []).map_err(|e| e.to_string())?;
+        db.execute_batch("PRAGMA user_version=29;").map_err(|e| e.to_string())?;
         Ok(())
     })();
     match result {
