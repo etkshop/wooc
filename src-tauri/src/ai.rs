@@ -107,7 +107,7 @@ impl AiTransport for CurlTransport {
         let program = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { program };
         let mut child = std::process::Command::new(program)
             .args([
-                "--silent", "--show-error", "--max-time", "45", "--write-out", "\n%{http_code}",
+                "-q", "--silent", "--show-error", "--connect-timeout", "15", "--max-time", "120", "--max-filesize", "2097152", "--write-out", "\n%{http_code}",
                 "--config", "-",
                 "--header", "Content-Type: application/json",
                 "--data", &body.to_string(),
@@ -123,8 +123,16 @@ impl AiTransport for CurlTransport {
             write!(input, "header = \"Authorization: Bearer {token}\"\n").map_err(|e| e.to_string())?;
         }
         let output = child.wait_with_output().map_err(|_| "Нет связи с Zveno.ai".to_string())?;
-        if !output.status.success() && output.stdout.is_empty() {
-            return Err("Нет связи с Zveno.ai".into());
+        // curl can report HTTP 200 even when the response body was interrupted.
+        // Never pass a partial HTTP response to the JSON decoder.
+        if !output.status.success() {
+            return Err(match output.status.code() {
+                Some(28) => "Zveno.ai не завершил ответ за 120 секунд. Повторите запрос вручную.",
+                Some(18 | 56 | 92) => "Соединение с Zveno.ai прервано при получении ответа. Повторите запрос вручную.",
+                Some(63) => "Ответ Zveno.ai превышает допустимый размер.",
+                Some(35 | 51 | 60) => "Не удалось установить защищённое соединение с Zveno.ai.",
+                _ => "Ошибка соединения с Zveno.ai. Повторите запрос вручную.",
+            }.into());
         }
         let raw = String::from_utf8_lossy(&output.stdout);
         let (body_text, code) = match raw.rsplit_once('\n') {
@@ -215,10 +223,25 @@ fn zveno_chat(
     let response = transport.chat(ZVENO_URL, token, &body);
     match response {
         Ok((200, text)) => {
-            let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-                let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some("invalid JSON response"));
-                "Некорректный ответ Zveno.ai".to_string()
+            let parsed: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}').trim()).map_err(|error| {
+                // Do not log response content: it can contain commercial correspondence.
+                let message = if error.is_eof() {
+                    "Zveno.ai вернул незавершённый HTTP-ответ (JSON оборван). Повторите запрос вручную."
+                } else if text.trim_start().starts_with('<') {
+                    "Zveno.ai вернул HTML вместо ответа API. Возможно, сервис временно недоступен."
+                } else if text.trim_start().starts_with("data:") {
+                    "Zveno.ai вернул потоковый ответ вместо обычного JSON. Повторите запрос вручную."
+                } else {
+                    "Zveno.ai вернул ответ в неподдерживаемом формате JSON. Повторите запрос вручную."
+                };
+                let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some(message));
+                message.to_string()
             })?;
+            if parsed.get("error").is_some_and(|v| !v.is_null()) {
+                let message = "Zveno.ai сообщил об ошибке выполнения запроса, несмотря на HTTP 200. Проверьте доступность модели и лимиты сервиса.";
+                let _ = record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, false, false, Some(message));
+                return Err(message.into());
+            }
             let prompt_tokens = parsed.pointer("/usage/prompt_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
             let completion_tokens = parsed.pointer("/usage/completion_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
             let total_tokens = parsed.pointer("/usage/total_tokens").and_then(|v| v.as_i64()).unwrap_or(prompt_tokens + completion_tokens);
@@ -241,7 +264,7 @@ fn zveno_chat(
                     "Пустой ответ Zveno.ai".to_string()
                 })?.to_string();
             if !valid_chat_content(kind, &content) {
-                let message = "AI вернул неполный или некорректный результат. Потребность не определена; повторите запрос вручную. При повторении увеличьте лимит ответа.";
+                let message = "AI вернул неполный или некорректный результат. Повторите запрос вручную. При повторении увеличьте лимит ответа.";
                 let _ = record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, false, Some(message));
                 return Err(message.into());
             }
@@ -1719,6 +1742,27 @@ mod zveno_tests {
         db.execute("DELETE FROM bodies",[]).unwrap();
         assert!(analyze_mail_with_transport(&db,&transport,Some("test-token"),mail,"",false).is_err());
         assert_eq!(transport.calls(),1);
+    }
+
+    #[test]
+    fn draft_reports_invalid_http_payload_without_caching_or_retrying() {
+        let db=memory();
+        let mail=seed_mail(&db,1,"Просим подготовить предложение.");
+        enable_zveno(&db);
+        for (payload, expected) in [
+            ("{\"choices\":[", "JSON оборван"),
+            ("<html>Service unavailable</html>", "HTML"),
+            ("data: {}", "потоковый"),
+            ("{\"error\":{\"message\":\"unavailable\"}}", "HTTP 200"),
+        ] {
+            let transport=MockTransport::new(vec![Ok((200,payload.into()))]);
+            let error=generate_draft_with_transport(&db,&transport,Some("test-token"),mail,"reply","",false).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(transport.calls(),1);
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM ai_response_cache",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let valid=MockTransport::ok_chat(r#"{"subject":"Ответ","body":"Добрый день!"}"#);
+        assert_eq!(generate_draft_with_transport(&db,&valid,Some("test-token"),mail,"reply","",false).unwrap()["body"],"Добрый день!");
     }
 
     #[test]
