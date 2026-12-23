@@ -1132,6 +1132,8 @@ pub fn run() {
             local::enqueue_mail_move,
             local::mail_move_recovery_status,
             list_attachments,
+            export_local_sent_attachment,
+            preview_local_sent_attachment,
             preview_attachment_bytes,
             export_attachment,
             export_remote_attachment,
@@ -5118,6 +5120,44 @@ async fn export_remote_attachment(
     .map_err(|e| e.to_string())?
 }
 
+// Resolve the exact MIME part from the immutable, SMTP-confirmed original.
+fn local_sent_attachment_at(db:&Connection,operation_id:&str,part_path:&str)->Result<DecodedAttachment,String>{
+    let raw:Vec<u8>=db.query_row(
+        "SELECT raw FROM outgoing_operations WHERE operation_id=?1 AND status IN ('accepted','append_pending','synced')",
+        params![operation_id],|r|r.get(0)
+    ).map_err(|e|e.to_string())?;
+    let parsed=mailparse::parse_mail(&raw).map_err(|e|e.to_string())?;
+    let mut found=None;
+    visit_attachment_parts(&parsed,"1",&mut |part,path,filename|{
+        if path==part_path {found=Some(decode_attachment(part,path,filename)?);}
+        Ok(())
+    })?;
+    found.ok_or_else(||"Local attachment not found".into())
+}
+
+#[tauri::command]
+async fn export_local_sent_attachment(operation_id:String,part_path:String,preview:Option<bool>,app_handle:tauri::AppHandle)->Result<bool,String>{
+    tokio::task::spawn_blocking(move || {
+        let db=open_mail_read_cache(&cache_path(&app_handle)?)?;
+        let file=local_sent_attachment_at(&db,&operation_id,&part_path)?;
+        drop(db);
+        if preview.unwrap_or(false) {preview_file(&file.filename,&file.bytes)}
+        else {save_exported_file(&app_handle,&file.filename,&file.bytes)}
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn preview_local_sent_attachment(operation_id:String,part_path:String,app_handle:tauri::AppHandle)->Result<Vec<u8>,String>{
+    tokio::task::spawn_blocking(move || {
+        let db=open_mail_read_cache(&cache_path(&app_handle)?)?;
+        let file=local_sent_attachment_at(&db,&operation_id,&part_path)?;
+        if file.bytes.len()>16777216 || !["application/pdf","image/png","image/jpeg","image/gif","image/webp"].contains(&file.mime_type.to_lowercase().as_str()){
+            return Err("Unsupported preview type or size".into());
+        }
+        Ok(file.bytes)
+    }).await.map_err(|e|e.to_string())?
+}
+
 #[tauri::command]
 async fn preview_attachment_bytes(
     id: i64,
@@ -6503,6 +6543,11 @@ mod stage3_outgoing_tests {
         }).unwrap();
         assert_eq!(decoded.len(),1);
         assert_eq!(decoded[0].bytes,bytes);
+        let part=after[0]["attachments"][0]["partPath"].as_str().unwrap();
+        assert_eq!(local_sent_attachment_at(&db,"attachment-test",part).unwrap().bytes,bytes);
+        assert!(local_sent_attachment_at(&db,"attachment-test","999").is_err());
+        db.execute("UPDATE outgoing_operations SET status='uncertain' WHERE operation_id='attachment-test'",[]).unwrap();
+        assert!(local_sent_attachment_at(&db,"attachment-test",part).is_err());
     }
 
     #[test]
