@@ -66,6 +66,7 @@ fn local_sent_messages(
 }
 fn local_sent_messages_at(db:&Connection,operation_id:Option<String>)->Result<Vec<serde_json::Value>,String>{
     use mailparse::MailHeaderMap;
+    let measure_size=operation_id.is_some();
     let mut stmt=db.prepare("SELECT operation_id,account_key,created_at,status,raw FROM outgoing_operations o WHERE (?1 IS NULL OR o.operation_id=?1) AND status IN ('accepted','append_pending','synced') ORDER BY created_at DESC LIMIT 500").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([operation_id], |r| {
@@ -101,7 +102,7 @@ fn local_sent_messages_at(db:&Connection,operation_id:Option<String>)->Result<Ve
         let mut attachments = Vec::new();
         visit_attachment_parts(&mail,"1",&mut |part,path,filename| {
             attachments.push(serde_json::json!({
-                "partPath":path,"filename":decode_filename(filename),"mimeType":part.ctype.mimetype
+                "partPath":path,"filename":decode_filename(filename),"mimeType":part.ctype.mimetype,"size":if measure_size {part.get_body_raw().map(|bytes|bytes.len() as i64).unwrap_or(-1)} else {-1}
             }));
             Ok(())
         })?;
@@ -4844,6 +4845,24 @@ fn list_attachments_at(
     materialize: bool,
 ) -> Result<Vec<AttachmentInfo>, String> {
     use rusqlite::OptionalExtension;
+    // A verified Sent link gives us the original even before IMAP MIME hydration.
+    let retained:Option<Vec<u8>>=db.query_row(
+        "SELECT o.raw FROM sent_links l JOIN outgoing_operations o USING(operation_id) WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND o.status='synced'",
+        params![account,folder,validity,uid],|r|r.get(0)
+    ).optional().map_err(|e|e.to_string())?;
+    if let Some(raw)=retained {
+        let parsed=mailparse::parse_mail(&raw).map_err(|e|e.to_string())?;
+        let mut items=Vec::new();
+        visit_attachment_parts(&parsed,"1",&mut |part,part_path,filename|{
+            items.push(AttachmentInfo{
+                id:None,filename:decode_filename(filename),mime_type:part.ctype.mimetype.clone(),
+                size:part.get_body_raw().map(|bytes|bytes.len() as i64).unwrap_or(-1),
+                section:Some(format!("local-sent:{part_path}")),stored:true,
+            });
+            Ok(())
+        })?;
+        return Ok(items);
+    }
     let id: Option<String> = db.query_row("SELECT message_id FROM mail_locations WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4", params![account,folder,validity,uid], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if let Some(id) = id {
         if materialize && folder_keeps_content(path, account, folder)? {
@@ -6545,6 +6564,12 @@ mod stage3_outgoing_tests {
         assert_eq!(decoded[0].bytes,bytes);
         let part=after[0]["attachments"][0]["partPath"].as_str().unwrap();
         assert_eq!(local_sent_attachment_at(&db,"attachment-test",part).unwrap().bytes,bytes);
+        assert_eq!(after[0]["attachments"][0]["size"],4);
+        let linked=list_attachments_at(&mut db,std::path::Path::new(":memory:"),account,"Sent",1,7,false).unwrap();
+        assert_eq!(linked.len(),1);
+        assert_eq!(linked[0].size,4);
+        assert_eq!(linked[0].section.as_deref(),Some(format!("local-sent:{part}").as_str()));
+        assert!(linked[0].stored);
         assert!(local_sent_attachment_at(&db,"attachment-test","999").is_err());
         db.execute("UPDATE outgoing_operations SET status='uncertain' WHERE operation_id='attachment-test'",[]).unwrap();
         assert!(local_sent_attachment_at(&db,"attachment-test",part).is_err());
