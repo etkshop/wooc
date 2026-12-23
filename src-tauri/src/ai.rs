@@ -446,6 +446,36 @@ fn provider_for(db: &Connection) -> Result<Box<dyn AiProvider>, String> {
     }
 }
 
+// HTML-only MIME messages have an empty text field in the local cache.
+// Extract readable text locally; never send raw markup or fetch remote images.
+fn readable_mail_body(text: &str, html: &str) -> String {
+    if !text.trim().is_empty() { return truncate_chars(text.trim(), 6000); }
+    // Bound the conversion even for large inline HTML images.
+    let mut end = html.len().min(2 * 1024 * 1024);
+    while !html.is_char_boundary(end) { end -= 1; }
+    let clean = super::stage3::sanitize_html(&html[..end]);
+    let mut out = String::new();
+    let mut rest = clean.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('<') {
+            let Some(end) = after.find('>') else { break; };
+            let name = after[..end].trim_start_matches('/').split_whitespace().next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
+            match name.as_str() {
+                "br" | "p" | "div" | "tr" | "li" | "blockquote" | "hr" | "h1" | "h2" | "h3" => out.push('\n'),
+                "td" | "th" => out.push('\t'),
+                _ => {}
+            }
+            rest = &after[end+1..];
+        } else {
+            let end = rest.find('<').unwrap_or(rest.len());
+            out.push_str(&super::stage3::decode_attr_entities(&rest[..end]).replace("&nbsp;", " ").replace('\u{a0}', " "));
+            rest = &rest[end..];
+        }
+    }
+    let normalized = out.lines().map(|line| line.trim()).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
+    truncate_chars(&normalized, 6000)
+}
+
 fn load_context(db: &Connection, mail_id: i64) -> Result<DraftContext, String> {
     let row: Option<(String, String, u32, u32, String)> = db
         .query_row(
@@ -463,16 +493,21 @@ fn load_context(db: &Connection, mail_id: i64) -> Result<DraftContext, String> {
     let sender = header.get("sender").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let address = header.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let message_id = header.get("message_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let body: String = db
+    let cached: Option<(String,String)> = db
         .query_row(
-            "SELECT coalesce(json_extract(payload,'$.text'),'') FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
+            "SELECT coalesce(json_extract(payload,'$.text'),''),coalesce(json_extract(payload,'$.html'),'') FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
             params![account, folder, validity, uid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?,r.get(1)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| header.get("preview").and_then(|v| v.as_str()).unwrap_or("").to_string());
-    let body = truncate_chars(&body, 6000);
+        .map_err(|e| e.to_string())?;
+    let Some((text,html)) = cached else {
+        return Err("Тело письма ещё не загружено. Откройте письмо, дождитесь загрузки и повторите AI-анализ.".into());
+    };
+    let body = readable_mail_body(&text,&html);
+    if body.trim().is_empty() {
+        return Err("В локальной копии нет читаемого текста письма. AI-анализ не выполнен.".into());
+    }
     let mut sources = vec![AiSource {
         kind: "mail".into(),
         id: Some(mail_id),
@@ -486,7 +521,7 @@ fn load_context(db: &Connection, mail_id: i64) -> Result<DraftContext, String> {
     let related = {
         let mut stmt = db
             .prepare(
-                "SELECT DISTINCT lm.id,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(b.payload,'$.text'),'') \
+                "SELECT DISTINCT lm.id,coalesce(json_extract(h.payload,'$.subject'),''),coalesce(json_extract(h.payload,'$.sender'),''),coalesce(json_extract(b.payload,'$.text'),''),coalesce(json_extract(b.payload,'$.html'),'') \
                  FROM mail_thread_keys k1
                  JOIN mail_thread_keys k2 ON k2.account=k1.account AND k2.thread_key=k1.thread_key
                  JOIN mail_locations l ON l.account=k2.account AND l.folder=k2.folder AND l.validity=k2.validity AND l.uid=k2.uid
@@ -499,12 +534,13 @@ fn load_context(db: &Connection, mail_id: i64) -> Result<DraftContext, String> {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![account, folder, validity, uid, mail_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
-    for (id, subject, sender, text) in related {
+    for (id, subject, sender, text, html) in related {
+        let text = readable_mail_body(&text,&html);
         sources.push(AiSource {
             kind: "thread".into(),
             id: Some(id),
@@ -1661,6 +1697,28 @@ mod zveno_tests {
         assert_eq!(failed, (1, 0));
         let runs: i64 = db.query_row("SELECT count(*) FROM analysis_runs WHERE provider='zveno' AND status='failed'", [], |r| r.get(0)).unwrap();
         assert_eq!(runs, 1);
+    }
+
+    #[test]
+    fn html_only_mail_is_readable_and_missing_body_never_calls_ai() {
+        let db=memory();
+        let mail=seed_mail(&db,1,"");
+        enable_zveno(&db);
+        let html="<html><head><style>hidden</style></head><body><p>Прошу передать код маркировки &amp; проверить УПД.</p><table><tr><td>ТКГ-200</td><td>19 шт.</td></tr></table><script>hidden</script></body></html>";
+        db.execute("UPDATE bodies SET payload=?1", [serde_json::json!({"text":"","html":html}).to_string()]).unwrap();
+        let context=load_context(&db,mail).unwrap();
+        assert!(context.body.contains("код маркировки & проверить УПД"));
+        assert!(context.body.contains("ТКГ-200"));
+        assert!(context.body.contains("19 шт."));
+        assert!(!context.body.contains("hidden"));
+        assert_eq!(readable_mail_body("Обычный текст",html),"Обычный текст");
+        let transport=MockTransport::ok_chat(r#"{"summary":"Запрос маркировки","needDetected":true,"needConfidence":0.9,"needReason":"Запрос помощи","keyPoints":["УПД"],"suggestedAction":"Проверить"}"#);
+        let result=analyze_mail_with_transport(&db,&transport,Some("test-token"),mail,"",false).unwrap();
+        assert_eq!(result["needDetected"],true);
+        assert!(transport.requests.lock().unwrap()[0].2["messages"][1]["content"].as_str().unwrap().contains("код маркировки"));
+        db.execute("DELETE FROM bodies",[]).unwrap();
+        assert!(analyze_mail_with_transport(&db,&transport,Some("test-token"),mail,"",false).is_err());
+        assert_eq!(transport.calls(),1);
     }
 
     #[test]
