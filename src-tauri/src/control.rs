@@ -1183,7 +1183,7 @@ fn matches_scope(case: &Case, filter: &ControlFilter, ignore_tab: bool, ignore_s
     if let Some(query) = filter.query.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
         let q = query.to_lowercase();
         let hay = [
-            case.title.clone(), case.reason.clone(), case.organization_name.clone().unwrap_or_default(),
+            case.case_key.clone(), case.title.clone(), case.reason.clone(), case.organization_name.clone().unwrap_or_default(),
             case.organization_inn.clone().unwrap_or_default(), case.manager_name.clone().unwrap_or_default(),
             case.fact_reference.clone().unwrap_or_default(), case.note.clone().unwrap_or_default(),
             case.primary_message.as_ref().map(|m| format!("{} {}", m.subject, m.address)).unwrap_or_default(),

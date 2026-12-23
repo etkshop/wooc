@@ -3,6 +3,7 @@ mod commercial;
 mod control;
 mod counterparty;
 mod crm;
+mod customer;
 mod document_intel;
 mod document_archive;
 mod document_extraction;
@@ -1296,6 +1297,8 @@ pub fn run() {
             control::control_ai_analyze,
             counterparty::counterparty_get_report,
             counterparty::counterparty_check,
+            customer::customer_profile,
+            customer::customer_ai_summary,
             document_archive::document_archive_status,
             document_archive::document_archive_for_message,
             document_archive::document_archive_read,

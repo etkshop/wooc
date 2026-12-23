@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Building2, Contact, GitMerge, ListChecks, Settings2, X, RefreshCw, Plus, Check, Ban, Trash2, Search, ExternalLink, Pencil, Archive, Copy, ChevronLeft, Play, Pause, ScanSearch, AlertTriangle, Paperclip, StickyNote, ShieldCheck } from "lucide-react";
 import CounterpartyCheckPanel from "./CounterpartyCheckPanel";
+import CustomerProfilePanel from "./CustomerProfilePanel";
 import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
@@ -284,7 +285,7 @@ function OrgDocumentsBox({ id, accounts, convert, onSelectEmail }: { id: number;
   </div>;
 }
 
-function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onChanged: () => void; onError: (s: string) => void }) {
+function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -363,10 +364,24 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           <div><div className="text-[11px] text-[var(--muted)]">Ответственный менеджер</div><select aria-label="Ответственный менеджер" className={`${fld} mt-1 max-w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
           <div><div className="text-[11px] text-[var(--muted)]">ИНН</div><div className="mt-1 flex items-center gap-1 font-mono">{detail.inn}<CopyBtn value={detail.inn} label="ИНН" /></div></div>
           {detail.kpp && <div><div className="text-[11px] text-[var(--muted)]">КПП</div><div className="mt-1 font-mono">{detail.kpp}</div></div>}
+          {detail.ogrn && <div><div className="text-[11px] text-[var(--muted)]">ОГРН</div><div className="mt-1 font-mono">{detail.ogrn}</div></div>}
           {detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress}</div></div>}
           {detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
         </div>
-        <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
+        <CustomerProfilePanel
+          orgId={detail.id}
+          onOpenMail={(login, header) => onOpenMail ? onOpenMail(login, header) : onSelectEmail?.(convert(header, login))}
+          onOpenDocument={(login, header, attachmentId) => onOpenDocument ? onOpenDocument(login, header, attachmentId) : (onOpenMail ? onOpenMail(login, header) : onSelectEmail?.(convert(header, login)))}
+          onOpenControl={caseKey => onOpenControl?.(caseKey)}
+          onOpenCheck={() => { setEditing(false); setSub("check"); }}
+          onOpenHistory={() => setSub("history")}
+          onOpenDocs={() => setSub("docs")}
+          onError={onError}
+        />
+        <section className="rounded border border-[var(--border)] bg-[var(--surface)] p-2" aria-label="Заметки пользователя">
+          <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Заметки пользователя</h3>
+          <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />
+        </section>
       </div>)}
     </div>
   </div>;
@@ -763,7 +778,7 @@ function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accou
   </div>;
 }
 
-export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onClose?: () => void }) {
+export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onClose?: () => void }) {
   const dialogs = useDialogs();
   const startTab = state?.tab ?? initialTab;
   const [tab, setTab] = useState<Tab>(startTab);
@@ -861,7 +876,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
           <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={setSelectedOrgId} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
+            <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "contacts" && <div className="flex min-h-0 flex-1">

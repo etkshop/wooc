@@ -271,6 +271,7 @@ export default function MailPage() {
   const [crmOpen,setCrmOpen]=useState(false);
   const [analyticsOpen,setAnalyticsOpen]=useState(false);
   const [controlOpen,setControlOpen]=useState(false);
+  const [controlFocusCaseKey,setControlFocusCaseKey]=useState<string|null>(null);
   const [controlFocusAttachment,setControlFocusAttachment]=useState<number|null>(null);
   const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
   const openCrm=useCallback((target?:{tab:"orgs"|"contacts";id?:number})=>{
@@ -280,7 +281,7 @@ export default function MailPage() {
     setCrmOpen(true);
   },[]);
   const openAnalytics=useCallback(()=>{setCrmOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
-  const openControl=useCallback(()=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlOpen(true);},[]);
+  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
   const [crmHits,setCrmHits]=useState<{orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>({orgs:[],contacts:[]});
   const [searchSources,setSearchSources]=useState<SearchDocumentSource[]>([]);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
@@ -1776,6 +1777,8 @@ export default function MailPage() {
                   onOpenMail={(login,header)=>{setControlOpen(false);openAiSearchEmail(login,header);}}
                   onOpenDocument={(login,header,attachmentId)=>{setControlOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}}
                   onOpenOrganization={id=>openCrm({tab:"orgs",id})}
+                  focusCaseKey={controlFocusCaseKey}
+                  onFocusHandled={()=>setControlFocusCaseKey(null)}
                 />
               </div>
             </div>
@@ -1794,7 +1797,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}}/>
+                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}} onOpenControl={caseKey=>openControl(caseKey)}/>
               </div>
             </div>
           ) : (

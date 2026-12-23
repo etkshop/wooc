@@ -96,11 +96,13 @@ const LINK_LABEL: Record<string, string> = { known: "организация из
 const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
 
-export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization }: {
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled }: {
   accounts: Account[];
   onOpenMail: (login: string, header: unknown) => void;
   onOpenDocument: (login: string, header: unknown, attachmentId: number) => void;
   onOpenOrganization: (id: number) => void;
+  focusCaseKey?: string | null;
+  onFocusHandled?: () => void;
 }) {
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
@@ -162,6 +164,14 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   }, [payload]);
 
   useEffect(() => { if (ready) void load(); }, [ready, load]);
+
+  useEffect(() => {
+    if (!ready || !focusCaseKey) return;
+    setFilter({ ...EMPTY_FILTER, tab: "all", status: "all", sort: "priority", query: focusCaseKey });
+    onFocusHandled?.();
+    // Only react to a newly supplied focus target.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, focusCaseKey]);
 
   const act = async (caseKey: string, action: string, snoozeUntil?: number) => {
     if (busyKey) return;
