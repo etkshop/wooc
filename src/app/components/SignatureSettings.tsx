@@ -21,8 +21,12 @@ export default function SignatureSettings({ accountKey, login, onDirtyChange, on
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const dirty = !!editing && JSON.stringify(editing) !== baseline;
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  // The parent may recreate its callback on every render. Notify only when
+  // dirty changes, and clear the registration only on actual unmount.
+  const dirtyChangeRef = useRef(onDirtyChange);
+  useEffect(() => { dirtyChangeRef.current = onDirtyChange; }, [onDirtyChange]);
+  useEffect(() => { dirtyChangeRef.current?.(dirty); }, [dirty]);
+  useEffect(() => () => dirtyChangeRef.current?.(false), []);
 
   async function load(selectFirst = false) {
     try {
