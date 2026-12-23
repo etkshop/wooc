@@ -351,3 +351,112 @@ test("partial attachment refresh never puts already displayed text back into loa
   assert.equal(next.bodyPending,false);
   assert.equal(next.body,email.body);
 });
+
+test("promoting a queued background hydration reuses one request and moves it to foreground", async () => {
+  const cache = new MailHydrationCache(10, 100_000, 1);
+  const gate = deferred();
+  const started = [];
+  const active = cache.load(makeEmail(91), () => gate.promise);
+  await flush();
+  const loaders = [];
+  const background = [];
+  for (let id = 92; id <= 95; id++) {
+    const loader = async () => { started.push(id); return hydration(); };
+    loaders.push(loader);
+    background.push(cache.load(makeEmail(id), loader));
+  }
+  const promoted = cache.load(makeEmail(94), loaders[2], undefined, true);
+  assert.equal(promoted, background[2]);
+  const selected = cache.load(makeEmail(96), async () => { started.push(96); return hydration(); }, undefined, true);
+  assert.equal(cache.foregroundQueuedCount, 2);
+  assert.equal(cache.backgroundQueuedCount, 3);
+  gate.resolve(hydration());
+  await Promise.all([active, ...background, selected]);
+  assert.deepEqual(started, [96, 94, 92, 93, 95]);
+  assert.equal(cache.droppedBackgroundCount, 0);
+});
+
+test("invalidating queued background requests removes them immediately", async () => {
+  const cache = new MailHydrationCache(10, 100_000, 1);
+  const gate = deferred();
+  const active = cache.load(makeEmail(101), () => gate.promise);
+  await flush();
+  const calls = [];
+  const pending = [];
+  for (let id = 102; id <= 106; id++) {
+    pending.push(cache.load(makeEmail(id), async () => { calls.push(id); return hydration(); }));
+  }
+  assert.equal(cache.queuedCount, 5);
+  cache.invalidate(103);
+  cache.invalidate(105);
+  assert.equal(cache.queuedCount, 3);
+  assert.equal(cache.inflightCount, 4, "active request and remaining queued requests stay tracked");
+  gate.resolve(hydration());
+  const results = await Promise.all([active, ...pending]);
+  assert.deepEqual(calls, [102, 104, 106]);
+  assert.equal(results[2].stale, true);
+  assert.equal(results[4].stale, true);
+  assert.equal(cache.inflightCount, 0);
+});
+
+test("background queue length is bounded and dropped tasks never run", async () => {
+  const cache = new MailHydrationCache(100, 100_000, 1, 3);
+  const gate = deferred();
+  const active = cache.load(makeEmail(111), () => gate.promise);
+  await flush();
+  const started = [];
+  const pending = [];
+  for (let id = 112; id <= 117; id++) {
+    pending.push(cache.load(makeEmail(id), async () => { started.push(id); return hydration(); }));
+  }
+  assert.equal(cache.backgroundQueuedCount, 3);
+  assert.equal(cache.droppedBackgroundCount, 3);
+  gate.resolve(hydration());
+  const results = await Promise.all([active, ...pending]);
+  assert.deepEqual(started, [115, 116, 117]);
+  assert.equal(results[1].stale, true);
+  assert.equal(results[2].stale, true);
+  assert.equal(results[3].stale, true);
+  assert.equal(results[4].stale, false);
+  assert.equal(cache.queuedCount, 0);
+});
+
+test("continuous foreground work cannot starve the background queue", async () => {
+  const cache = new MailHydrationCache(100, 100_000, 1, 64, 2);
+  const gate = deferred();
+  const order = [];
+  const active = cache.load(makeEmail(121), async () => { await gate.promise; return hydration(); });
+  await flush();
+  const tasks = [];
+  for (let id = 122; id <= 125; id++) {
+    tasks.push(cache.load(makeEmail(id), async () => { order.push(`bg${id}`); return hydration(); }));
+  }
+  for (let id = 201; id <= 210; id++) {
+    tasks.push(cache.load(makeEmail(id), async () => { order.push(`fg${id}`); return hydration(); }, undefined, true));
+  }
+  gate.resolve();
+  await Promise.all([active, ...tasks]);
+  assert.deepEqual(order.slice(0, 9), [
+    "fg210", "fg209", "bg122", "fg208", "fg207", "bg123", "fg206", "fg205", "bg124",
+  ]);
+});
+
+test("a queued message changing location cancels its old queued task", async () => {
+  const cache = new MailHydrationCache(10, 100_000, 1);
+  const gate = deferred();
+  const active = cache.load(makeEmail(131), () => gate.promise);
+  await flush();
+  const old = makeEmail(132);
+  const oldCalls = [];
+  const stale = cache.load(old, async () => { oldCalls.push("old"); return hydration(); });
+  const moved = { ...old, remote: { ...old.remote, folder: "Archive" } };
+  const fresh = cache.load(moved, async () => { oldCalls.push("new"); return hydration({ text: "moved" }); });
+  assert.equal(cache.queuedCount, 1);
+  gate.resolve(hydration());
+  const [a, b, c] = await Promise.all([active, stale, fresh]);
+  assert.equal(a.stale, false);
+  assert.equal(b.stale, true);
+  assert.equal(c.stale, false);
+  assert.deepEqual(oldCalls, ["new"]);
+  assert.equal(cache.get(moved).text, "moved");
+});
