@@ -978,7 +978,7 @@ export default function MailPage() {
     ).then(result=>{
       if(result.stale)return;
       const current=emailsRef.current.find(item=>item.id===email.id);
-      if(current&&mailCacheKey(current)!==key)return;
+      if(!current||mailCacheKey(current)!==key)return;
       applyHydratedMail(email.id,key,result.data);
       if(!result.data.body_cached)void downloadMailBody(email,owner,key);
     }).catch(error=>{
@@ -1001,8 +1001,10 @@ export default function MailPage() {
     manualUnread.current=null;
     if(email.localDraft){setInitialDraft(email.localDraft);setComposeOpen(true);}
     setSelectedId(email.id);
-    loadMail(email);
-  }, [loadMail]);
+    // The selected-location effect handles a changed selection. Explicitly
+    // reload only when clicking the already selected message (manual retry).
+    if(selectedId===email.id)loadMail(email);
+  }, [loadMail,selectedId]);
 
   useEffect(() => {
     if (!selectedEmail?.unread || !session || manualUnread.current===selectedEmail.id) return;
