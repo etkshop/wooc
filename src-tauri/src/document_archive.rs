@@ -242,7 +242,7 @@ pub(super) fn pending_remote_jobs(db: &Connection, limit: usize) -> Result<Vec<A
 pub(super) fn claim_job(db: &Connection, job_id: i64) -> Result<bool, String> {
     let changed = db
         .execute(
-            "UPDATE document_archive_jobs SET status='running',attempts=attempts+1,error=NULL,updated_at=unixepoch() WHERE id=?1 AND status IN ('pending','failed') AND attempts<3",
+            "UPDATE document_archive_jobs SET status='running',attempts=attempts+1,error=NULL,updated_at=unixepoch() WHERE id=?1 AND status IN ('pending','failed') AND attempts<3 AND next_attempt_at<=unixepoch()",
             [job_id],
         )
         .map_err(|e| e.to_string())?;
