@@ -10,6 +10,7 @@ mod outbox;
 mod performance;
 mod search;
 mod secrets;
+use secrets::SecretStore;
 mod stage3;
 #[cfg(test)]
 mod perf_bench;
@@ -751,38 +752,11 @@ async fn send_smtp_message(
 
 #[tauri::command]
 fn store_smtp_password(account_key: String, password: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        security_framework::passwords::set_generic_password(
-            "Barabachka.SMTP",
-            &account_key,
-            password.as_bytes(),
-        )
-        .map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (account_key, password);
-        Err("SMTP password storage is unavailable on this platform".into())
-    }
+    secrets::KeychainStore.set("Barabachka.SMTP", &account_key, &password)
 }
 #[tauri::command]
 fn load_smtp_password(account_key: String) -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        match security_framework::passwords::get_generic_password("Barabachka.SMTP", &account_key) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            Err(e) if e.code() == -25300 => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = account_key;
-        Ok(None)
-    }
+    secrets::KeychainStore.get("Barabachka.SMTP", &account_key)
 }
 
 #[derive(Serialize)]
@@ -1018,25 +992,11 @@ pub fn run() {
                     wait_analysis(delay,&DOCUMENT_ANALYSIS_WAKE).await;
                 }
             });
-            let enrich_path = cache_path(app.handle()).map_err(std::io::Error::other)?;
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    let p = enrich_path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(db) = open_cache(&p) {
-                            let _ = enrich_clients(&db, &secrets::KeychainStore);
-                        }
-                    })
-                    .await;
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                }
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             crm_link_contact,
             crm_invoice_mail,
-            crm_enrich,
             crm_contact,
             crm::entities::crm_add_note,
             crm::assignment::crm_apply_assignment_rule,
@@ -4260,54 +4220,15 @@ fn cached_folders(
 
 #[tauri::command]
 fn store_password(login: String, password: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        security_framework::passwords::set_generic_password(
-            "Barabachka.IMAP",
-            &login,
-            password.as_bytes(),
-        )
-        .map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (login, password);
-        Err("Persistent credentials require macOS Keychain".into())
-    }
+    secrets::KeychainStore.set("Barabachka.IMAP", &login, &password)
 }
 #[tauri::command]
 fn load_password(login: String) -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        match security_framework::passwords::get_generic_password("Barabachka.IMAP", &login) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            Err(e) if e.code() == -25300 => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = login;
-        Ok(None)
-    }
+    secrets::KeychainStore.get("Barabachka.IMAP", &login)
 }
 #[tauri::command]
 fn forget_password(login: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        match security_framework::passwords::delete_generic_password("Barabachka.IMAP", &login) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25300 => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = login;
-        Ok(())
-    }
+    secrets::KeychainStore.delete("Barabachka.IMAP", &login)
 }
 
 #[tauri::command]
@@ -5002,10 +4923,77 @@ fn preview_file(filename: &str, content: &[u8]) -> Result<bool, String> {
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        let name: String = filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("attachment")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let name = if name.is_empty() || name == "." || name == ".." {
+            "attachment"
+        } else {
+            &name
+        };
+        // Opening an attachment must never execute scripts or binaries.
+        let extension = std::path::Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        const PREVIEWABLE: &[&str] = &[
+            "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "txt", "csv", "rtf",
+            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+        ];
+        if !PREVIEWABLE.contains(&extension.as_str()) {
+            return Err("Предпросмотр этого типа файла недоступен. Сохраните вложение.".into());
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("barabachka-preview-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(name);
+        let result = (|| -> Result<bool, String> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(content).map_err(|e| e.to_string())?;
+            drop(file);
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let mut wide_path: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().collect();
+            wide_path.push(0);
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    wide_path.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (result as isize) <= 32 {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err("Не удалось открыть предпросмотр".into());
+            }
+            Ok(true)
+        })();
+        result
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (filename, content);
-        Err("Preview requires macOS".into())
+        Err("Предпросмотр недоступен на этой платформе".into())
     }
 }
 
@@ -6218,86 +6206,6 @@ fn crm_contact(
         .map_err(|e| e.to_string())?;
     rows.map(|r| serde_json::from_str(&r.map_err(|e| e.to_string())?).map_err(|e| e.to_string()))
         .collect()
-}
-
-#[tauri::command(async)]
-fn crm_enrich(app_handle: tauri::AppHandle) -> Result<usize, String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    enrich_clients(&db, &secrets::KeychainStore)
-}
-fn enrich_clients(db: &Connection, store: &dyn secrets::SecretStore) -> Result<usize, String> {
-    let token = secrets::read_dadata_token(db, store)?
-        .ok_or_else(|| "Укажите ключ DaData в настройках".to_string())?;
-    if token.trim().is_empty() {
-        return Err("Укажите ключ DaData".into());
-    }
-    let mut stmt=db.prepare("SELECT inn FROM organizations WHERE name IS NULL AND NOT EXISTS(SELECT 1 FROM settings s WHERE s.key='dadata-attempt:'||organizations.inn AND CAST(s.payload AS INTEGER)>unixepoch()-86400) AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=organizations.id) LIMIT 30").map_err(|e|e.to_string())?;
-    let inns = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    drop(stmt);
-    let mut count = 0;
-    for inn in inns {
-        let body = serde_json::json!({"query":inn,"count":1}).to_string();
-        if !token.trim().chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err("Некорректный ключ DaData".into());
-        }
-        let curl = if cfg!(target_os = "macos") { "/usr/bin/curl" } else if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
-        let mut child = std::process::Command::new(curl)
-            .args([
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--max-time",
-                "15",
-                "--config",
-                "-",
-                "--data",
-                &body,
-                "https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        {
-            use std::io::Write;
-            let mut input = child.stdin.take().ok_or("DaData input unavailable")?;
-            write!(input,"header = \"Content-Type: application/json\"\nheader = \"Authorization: Token {}\"\n",token.trim()).map_err(|e|e.to_string())?;
-        }
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("Ошибка запроса DaData".into());
-        }
-        let v: serde_json::Value =
-            serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-        let d = &v["suggestions"][0]["data"];
-        if d["inn"].as_str() != Some(inn.as_str()) {
-            db.execute(
-                "INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,CAST(unixepoch() AS TEXT))",
-                [format!("dadata-attempt:{}", inn)],
-            )
-            .map_err(|e| e.to_string())?;
-            continue;
-        }
-        db.execute(
-            "UPDATE organizations SET name=?2,ogrn=?3,address=?4 WHERE inn=?1",
-            params![
-                inn,
-                d["name"]["short_with_opf"]
-                    .as_str()
-                    .or(v["suggestions"][0]["value"].as_str()),
-                d["ogrn"].as_str(),
-                d["address"]["value"].as_str()
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 #[tauri::command(async)]

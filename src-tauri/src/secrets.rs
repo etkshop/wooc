@@ -40,17 +40,135 @@ impl SecretStore for KeychainStore {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod windows_credentials {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_MAX_CREDENTIAL_BLOB_SIZE,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+
+    fn target_name(service: &str, account: &str) -> Result<Vec<u16>, String> {
+        if service.trim().is_empty() || account.trim().is_empty() {
+            return Err("Некорректное имя записи хранилища секретов".into());
+        }
+        let name = format!("Barabachka:{service}:{account}");
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        if wide.len() > 16_384 {
+            return Err("Слишком длинное имя записи хранилища секретов".into());
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn error_code() -> u32 {
+        unsafe { GetLastError() }
+    }
+
+    pub(super) fn get(service: &str, account: &str) -> Result<Option<String>, String> {
+        let target = target_name(service, account)?;
+        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+        let ok = unsafe {
+            CredReadW(
+                target.as_ptr(),
+                CRED_TYPE_GENERIC,
+                0,
+                &mut credential,
+            )
+        };
+        if ok == 0 {
+            let code = error_code();
+            return if code == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(format!("Windows Credential Manager: ошибка чтения ({code})"))
+            };
+        }
+        if credential.is_null() {
+            return Err("Windows Credential Manager: пустой ответ".into());
+        }
+        let result = (|| {
+            let entry = unsafe { &*credential };
+            if entry.CredentialBlobSize == 0 || entry.CredentialBlob.is_null() {
+                return Ok(String::new());
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(entry.CredentialBlob, entry.CredentialBlobSize as usize)
+            };
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| "Windows Credential Manager: повреждённое значение".to_string())
+        })();
+        unsafe { CredFree(credential as *const std::ffi::c_void) };
+        result.map(Some)
+    }
+
+    pub(super) fn set(service: &str, account: &str, value: &str) -> Result<(), String> {
+        let mut target = target_name(service, account)?;
+        let bytes = value.as_bytes();
+        if bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+            return Err("Слишком длинный секрет для Windows Credential Manager".into());
+        }
+        let mut user: Vec<u16> = account.encode_utf16().collect();
+        user.push(0);
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            CredentialBlobSize: bytes.len() as u32,
+            CredentialBlob: bytes.as_ptr() as *mut u8,
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: user.as_mut_ptr(),
+            ..Default::default()
+        };
+        let ok = unsafe { CredWriteW(&credential, 0) };
+        if ok == 0 {
+            let code = error_code();
+            return Err(format!("Windows Credential Manager: ошибка записи ({code})"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete(service: &str, account: &str) -> Result<(), String> {
+        let target = target_name(service, account)?;
+        let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            let code = error_code();
+            if code != ERROR_NOT_FOUND {
+                return Err(format!("Windows Credential Manager: ошибка удаления ({code})"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) struct KeychainStore;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+impl SecretStore for KeychainStore {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        windows_credentials::get(service, account)
+    }
+
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        windows_credentials::set(service, account, value)
+    }
+
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        windows_credentials::delete(service, account)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) struct KeychainStore;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl SecretStore for KeychainStore {
     fn get(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
 
     fn set(&self, _service: &str, _account: &str, _value: &str) -> Result<(), String> {
-        Err("Хранение секретов требует macOS Keychain".into())
+        Err("Хранение секретов требует системного хранилища (macOS Keychain или Windows Credential Manager)".into())
     }
 
     fn delete(&self, _service: &str, _account: &str) -> Result<(), String> {
