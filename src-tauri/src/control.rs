@@ -1385,9 +1385,26 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
 
 // A single snapshot per database; serialized rebuilds avoid concurrent full
 // calculations from the sidebar, filters and workspace.
-type CachedControl = (std::path::PathBuf, std::time::Instant, ControlSnapshot);
+type CachedControl = (std::path::PathBuf, std::time::Instant, std::sync::Arc<ControlSnapshot>);
 static CONTROL_CACHE: std::sync::Mutex<Option<CachedControl>> = std::sync::Mutex::new(None);
+static CONTROL_REBUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const CONTROL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn available_control_snapshot(path: &std::path::Path, filter: &ControlFilter) -> Result<Option<std::sync::Arc<ControlSnapshot>>, String> {
+    let cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    Ok(cache.as_ref().filter(|(key, at, _)| key.as_path() == path && !filter.refresh && (!filter.count_only || at.elapsed() < CONTROL_CACHE_TTL)).map(|(_, _, snapshot)| std::sync::Arc::clone(snapshot)))
+}
+
+fn get_control_snapshot(path: &std::path::Path, filter: &ControlFilter) -> Result<std::sync::Arc<ControlSnapshot>, String> {
+    // Serve the previous completed snapshot while a background rebuild is running.
+    if let Some(snapshot) = available_control_snapshot(path, filter)? { return Ok(snapshot); }
+    let _rebuild = CONTROL_REBUILD.lock().map_err(|e| e.to_string())?;
+    if let Some(snapshot) = available_control_snapshot(path, filter)? { return Ok(snapshot); }
+    let db = super::open_cache(path)?;
+    let snapshot = std::sync::Arc::new(build_control_snapshot(&db, unix_now())?);
+    *CONTROL_CACHE.lock().map_err(|e| e.to_string())? = Some((path.to_path_buf(), std::time::Instant::now(), std::sync::Arc::clone(&snapshot)));
+    Ok(snapshot)
+}
 
 pub(super) fn task_source_message(db: &Connection, id: &str) -> Result<Value, String> {
     let ids = BTreeSet::from([id.to_string()]);
@@ -1510,33 +1527,25 @@ pub(super) fn ai_analyze_case(db: &Connection, case_key: &str, force: bool, now:
 pub(super) fn control_list(filter: Option<ControlFilter>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let path = super::cache_path(&app_handle)?;
     let filter = filter.unwrap_or_default();
-    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
-    // Ordinary UI navigation uses the last available snapshot; the background
-    // count request checks its age. Explicit refresh always reads current data.
-    let fresh = cache.as_ref().is_some_and(|(key, at, _)| key == &path && !filter.refresh && (!filter.count_only || at.elapsed() < CONTROL_CACHE_TTL));
-    if !fresh {
-        let db = super::open_cache(&path)?;
-        let snapshot = build_control_snapshot(&db, unix_now())?;
-        *cache = Some((path, std::time::Instant::now(), snapshot));
-    }
-    filter_snapshot(&cache.as_ref().ok_or("Control snapshot unavailable")?.2, &filter)
+    let snapshot = get_control_snapshot(&path, &filter)?;
+    filter_snapshot(&snapshot, &filter)
 }
 
 #[tauri::command(async)]
 pub(super) fn control_update(case_key: String, action: String, snooze_until: Option<i64>, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    let _rebuild = CONTROL_REBUILD.lock().map_err(|e| e.to_string())?;
     let result = update_case(&db, &case_key, &action, snooze_until, note.as_deref(), unix_now());
-    *cache = None;
+    *CONTROL_CACHE.lock().map_err(|e| e.to_string())? = None;
     result
 }
 
 #[tauri::command(async)]
 pub(super) fn control_link_decision(case_key: String, organization_id: i64, decision: String, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    let _rebuild = CONTROL_REBUILD.lock().map_err(|e| e.to_string())?;
     let result = set_link_decision(&db, &case_key, organization_id, &decision, note.as_deref(), unix_now());
-    *cache = None;
+    *CONTROL_CACHE.lock().map_err(|e| e.to_string())? = None;
     result
 }
 
