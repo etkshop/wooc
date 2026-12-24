@@ -15,9 +15,9 @@ const unix=(v:string)=>v?Math.floor(new Date(v).getTime()/1000):null;
 const date=(v:number|null)=>v==null?"Без срока":new Date(v*1000).toLocaleString("ru-RU");
 const priorities:Record<string,string>={high:"Высокий",medium:"Средний",low:"Низкий"};
 const statuses:Record<string,string>={open:"В работе",done:"Выполнена",cancelled:"Отменена"};
-export default function TasksPanel({seed,onOpenMail,onOpenOrganization,onOpenCase}:{seed?:TaskSeed|null;onOpenMail:(login:string,header:unknown)=>void;onOpenOrganization:(id:number)=>void;onOpenCase:(key:string)=>void}){
+export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganization,onOpenCase}:{seed?:TaskSeed|null;initialStatus?:string;onOpenMail:(login:string,header:unknown)=>void;onOpenOrganization:(id:number)=>void;onOpenCase:(key:string)=>void}){
   const [data,setData]=useState<Result|null>(null);
-  const [status,setStatus]=useState("open");
+  const [status,setStatus]=useState(initialStatus??"open");
   const [query,setQuery]=useState("");
   const [search,setSearch]=useState("");
   const [org,setOrg]=useState("");
@@ -42,7 +42,7 @@ export default function TasksPanel({seed,onOpenMail,onOpenOrganization,onOpenCas
   },[status,search,org,manager,offset,revision]);
   const mutate=async(action:()=>Promise<unknown>,close=false)=>{
     if(pending.current)return;pending.current=true;setBusy(true);setError("");
-    try{await action();if(mounted.current){if(close)setDraft(null);setRevision(v=>v+1);}}
+    try{await action();if(mounted.current){if(close)setDraft(null);setRevision(v=>v+1);window.dispatchEvent(new Event("barabachka-tasks-changed"));}}
     catch(e){if(mounted.current)setError(String(e));}
     finally{pending.current=false;if(mounted.current)setBusy(false);}
   };
