@@ -36,7 +36,7 @@ import { useDialogs } from "./Dialogs";
 
 type StorageCategory={id:string;label:string;bytes:number};
 type StorageLogical={headers_bytes:number;bodies_bytes:number;eml_bytes:number;attachments_bytes:number;segments_bytes:number;drafts_outbox_bytes:number;settings_templates_bytes:number;total_bytes:number};
-type StorageUsage={database_bytes:number;wal_bytes:number;reusable_bytes:number;raw_bytes:number;attachment_bytes:number;reclaimable_messages:number;reclaimable_bytes:number;page_size:number;page_count:number;free_pages:number;dbstat_available:boolean;dbstat_message:string|null;physical_total_bytes:number;categories:StorageCategory[];logical:StorageLogical;reclaim_enabled:boolean;reclaim_reason:string};
+type StorageUsage={database_bytes:number;wal_bytes:number;reusable_bytes:number;raw_bytes:number;attachment_bytes:number;physical_tables_bytes:number;physical_indexes_bytes:number;mail_messages_table_bytes:number;mail_identity_index_bytes:number;document_archive_bytes:number;ai_cache_bytes:number;backups_bytes:number;backup_files:number;reclaimable_messages:number;reclaimable_bytes:number;page_size:number;page_count:number;free_pages:number;dbstat_available:boolean;dbstat_message:string|null;physical_total_bytes:number;categories:StorageCategory[];logical:StorageLogical;reclaim_enabled:boolean;reclaim_reason:string};
 type TableCount={table:string;rows:number};
 type KeyIssue={id:string;label:string;count:number};
 type StatusCount={status:string;count:number};
@@ -509,13 +509,14 @@ export default function SettingsModal({
       {usage&&<>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Физический объём</h4>
-        {([["Файл базы данных",usage.database_bytes],["Журнал WAL (отдельно)",usage.wal_bytes],["Страницы SQLite",usage.page_size*usage.page_count],["Свободные страницы SQLite",usage.reusable_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
+        {([["Файл базы данных",usage.database_bytes],["Журнал WAL (отдельно)",usage.wal_bytes],["Страницы SQLite",usage.page_size*usage.page_count],["Свободные страницы SQLite",usage.reusable_bytes],["Резервные копии (файлов: "+usage.backup_files+")",usage.backups_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
         <p className="mt-2 text-xs text-[var(--muted)]">Страниц: {usage.page_count}, свободных: {usage.free_pages}, размер страницы: {usage.page_size} Б. WAL учитывается отдельно и не входит в файл базы.</p>
        </div>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Разбивка по таблицам и индексам (dbstat)</h4>
         {usage.dbstat_available?<>
          {usage.categories.map(category=><div key={category.id} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{category.label}</span><span className="shrink-0">{formatBytes(category.bytes)}</span></div>)}
+         {([["Таблицы SQLite (физически)",usage.physical_tables_bytes],["Индексы SQLite (физически)",usage.physical_indexes_bytes],["Таблица mail_messages",usage.mail_messages_table_bytes],["Индекс идентичности оригиналов",usage.mail_identity_index_bytes],["document_archive",usage.document_archive_bytes],["AI-кэш и журнал",usage.ai_cache_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
          <p className="mt-2 text-xs text-[var(--muted)]">Физический объём страниц по категориям: {formatBytes(usage.physical_total_bytes)}. Каждая страница отнесена к одной категории; WAL не входит.</p>
         </>:<p role="status" className="text-xs text-[var(--warning)]">Разбивка по таблицам недоступна в этой сборке SQLite: {usage.dbstat_message??"модуль dbstat не отвечает"}. Нулевые значения не подставляются; физический объём и свободные страницы показаны выше.</p>}
        </div>

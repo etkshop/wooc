@@ -3466,6 +3466,16 @@ struct StorageLogical {
     total_bytes: i64,
 }
 
+#[derive(Default)]
+struct StorageBreakdown {
+    physical_tables_bytes: u64,
+    physical_indexes_bytes: u64,
+    mail_messages_table_bytes: u64,
+    mail_identity_index_bytes: u64,
+    document_archive_bytes: u64,
+    ai_cache_bytes: u64,
+}
+
 #[derive(Serialize)]
 struct StorageUsage {
     database_bytes: u64,
@@ -3473,6 +3483,14 @@ struct StorageUsage {
     reusable_bytes: u64,
     raw_bytes: i64,
     attachment_bytes: i64,
+    physical_tables_bytes: u64,
+    physical_indexes_bytes: u64,
+    mail_messages_table_bytes: u64,
+    mail_identity_index_bytes: u64,
+    document_archive_bytes: u64,
+    ai_cache_bytes: u64,
+    backups_bytes: u64,
+    backup_files: i64,
     reclaimable_messages: i64,
     reclaimable_bytes: i64,
     page_size: u64,
@@ -3562,6 +3580,8 @@ fn storage_category_id(table: &str) -> &'static str {
         | "invoice_revisions" | "invoice_items" | "invoice_sources" | "delivery_terms" => {
             "crm_documents"
         }
+        "document_archive" | "document_archive_links" | "document_archive_jobs" => "archive",
+        "ai_usage" | "ai_response_cache" | "ai_search_history" => "ai",
         _ => "service",
     }
 }
@@ -3577,6 +3597,8 @@ const STORAGE_CATEGORIES: &[(&str, &str)] = &[
     ("mime", "Структура MIME на сервере"),
     ("outbox", "Черновики и исходящие"),
     ("crm_documents", "CRM и документы"),
+    ("archive", "Офлайн-архив документов"),
+    ("ai", "AI-кэш и журнал запросов"),
     ("service", "Служебные таблицы и настройки"),
     ("free", "Свободные страницы SQLite"),
 ];
@@ -3585,7 +3607,7 @@ fn read_dbstat_categories(
     db: &Connection,
     page_size: u64,
     free_pages: u64,
-) -> Result<Vec<StorageCategory>, String> {
+) -> Result<(Vec<StorageCategory>, StorageBreakdown), String> {
     let mut stmt = db
         .prepare("SELECT name, pagetype, pgsize FROM dbstat")
         .map_err(|e| format!("Модуль dbstat недоступен в этой сборке SQLite: {e}"))?;
@@ -3599,22 +3621,31 @@ fn read_dbstat_categories(
         })
         .map_err(|e| format!("dbstat: {e}"))?;
     let mut schema = std::collections::HashMap::new();
+    let mut object_types = std::collections::HashMap::new();
     {
         let mut names = db
-            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type IN ('table','index')")
+            .prepare("SELECT name, tbl_name, type FROM sqlite_master WHERE type IN ('table','index')")
             .map_err(|e| e.to_string())?;
         let name_rows = names
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
         for row in name_rows {
-            let (name, table) = row.map_err(|e| e.to_string())?;
-            schema.insert(name, table);
+            let (name, table, kind) = row.map_err(|e| e.to_string())?;
+            schema.insert(name.clone(), table);
+            object_types.insert(name, kind);
         }
     }
     let mut totals: std::collections::HashMap<&'static str, u64> = STORAGE_CATEGORIES
         .iter()
         .map(|(id, _)| (*id, 0u64))
         .collect();
+    let mut breakdown = StorageBreakdown::default();
     let mut free_from_dbstat = 0u64;
     for row in rows {
         let (name, pagetype, pgsize) = row.map_err(|e| e.to_string())?;
@@ -3624,6 +3655,21 @@ fn read_dbstat_categories(
         if name.is_empty() || pagetype.eq_ignore_ascii_case("freelist") {
             free_from_dbstat = free_from_dbstat.saturating_add(bytes);
             continue;
+        }
+        let kind = object_types.get(&name).map(String::as_str).unwrap_or("");
+        if kind == "index" {
+            breakdown.physical_indexes_bytes = breakdown.physical_indexes_bytes.saturating_add(bytes);
+            if name == "mail_messages_identity" {
+                breakdown.mail_identity_index_bytes = breakdown.mail_identity_index_bytes.saturating_add(bytes);
+            }
+        } else if kind == "table" {
+            breakdown.physical_tables_bytes = breakdown.physical_tables_bytes.saturating_add(bytes);
+            match name.as_str() {
+                "mail_messages" => breakdown.mail_messages_table_bytes = breakdown.mail_messages_table_bytes.saturating_add(bytes),
+                "document_archive" => breakdown.document_archive_bytes = breakdown.document_archive_bytes.saturating_add(bytes),
+                "ai_usage" | "ai_response_cache" | "ai_search_history" => breakdown.ai_cache_bytes = breakdown.ai_cache_bytes.saturating_add(bytes),
+                _ => {}
+            }
         }
         let table = schema.get(&name).map(String::as_str).unwrap_or(name.as_str());
         let id = storage_category_id(table);
@@ -3635,14 +3681,44 @@ fn read_dbstat_categories(
         page_size.saturating_mul(free_pages)
     };
     *totals.entry("free").or_insert(0) += free_bytes;
-    Ok(STORAGE_CATEGORIES
+    let categories = STORAGE_CATEGORIES
         .iter()
         .map(|(id, label)| StorageCategory {
             id: (*id).to_string(),
             label: (*label).to_string(),
             bytes: *totals.get(id).unwrap_or(&0),
         })
-        .collect())
+        .collect();
+    Ok((categories, breakdown))
+}
+
+fn storage_backup_usage(path: &std::path::Path) -> (i64, u64) {
+    let mut files = 0i64;
+    let mut bytes = 0u64;
+    let mut add_file = |meta: std::fs::Metadata| {
+        if meta.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    };
+    if let Some(dir) = path.parent().map(|p| p.join("backups")) {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() { add_file(meta); }
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+                if name.starts_with("mail-cache.sqlite3.pre-v30-") && name.ends_with(".bak") {
+                    if let Ok(meta) = entry.metadata() { add_file(meta); }
+                }
+            }
+        }
+    }
+    (files, bytes)
 }
 
 fn storage_usage_at(path: &std::path::Path) -> Result<StorageUsage, String> {
@@ -3658,10 +3734,11 @@ fn storage_usage_at(path: &std::path::Path) -> Result<StorageUsage, String> {
         .map_err(|e| e.to_string())?;
     let logical = read_logical_usage(&db);
     let dbstat = read_dbstat_categories(&db, page_size, free);
-    let (dbstat_available, dbstat_message, categories) = match dbstat {
-        Ok(categories) => (true, None, categories),
-        Err(message) => (false, Some(message), Vec::new()),
+    let (dbstat_available, dbstat_message, categories, breakdown) = match dbstat {
+        Ok((categories, breakdown)) => (true, None, categories, breakdown),
+        Err(message) => (false, Some(message), Vec::new(), StorageBreakdown::default()),
     };
+    let (backup_files, backups_bytes) = storage_backup_usage(path);
     let physical_total_bytes = page_size.saturating_mul(page_count);
     let mut wal = path.as_os_str().to_os_string();
     wal.push("-wal");
@@ -3680,6 +3757,14 @@ fn storage_usage_at(path: &std::path::Path) -> Result<StorageUsage, String> {
                 "SELECT coalesce(sum(length(raw)),0) FROM mail_messages",
             )),
         attachment_bytes: logical.attachments_bytes,
+        physical_tables_bytes: breakdown.physical_tables_bytes,
+        physical_indexes_bytes: breakdown.physical_indexes_bytes,
+        mail_messages_table_bytes: breakdown.mail_messages_table_bytes,
+        mail_identity_index_bytes: breakdown.mail_identity_index_bytes,
+        document_archive_bytes: breakdown.document_archive_bytes,
+        ai_cache_bytes: breakdown.ai_cache_bytes,
+        backups_bytes,
+        backup_files,
         reclaimable_messages: 0,
         reclaimable_bytes: 0,
         page_size,
@@ -4097,6 +4182,21 @@ async fn compact_storage(app_handle: tauri::AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         if busy != 0 {
             return Err("Database busy; retry later".into());
+        }
+        let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(free) = mail_identity::available_space(dir) {
+            let required = file_bytes.saturating_add(64 * 1024 * 1024);
+            if free < required {
+                return Err(format!(
+                    "Недостаточно свободного места для уплотнения: нужно около {} МБ, доступно {} МБ",
+                    required / (1024 * 1024),
+                    free / (1024 * 1024)
+                ));
+            }
         }
         db.execute_batch("VACUUM").map_err(|e| e.to_string())?;
         let (busy, _, _): (i64, i64, i64) = db

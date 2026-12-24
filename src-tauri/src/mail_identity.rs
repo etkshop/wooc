@@ -95,7 +95,7 @@ fn main_database_path(db: &Connection) -> Option<std::path::PathBuf> {
 }
 
 /// Free bytes available on the filesystem of `path` (best effort, Unix only).
-fn available_space(path: &std::path::Path) -> Option<u64> {
+pub(super) fn available_space(path: &std::path::Path) -> Option<u64> {
     #[cfg(unix)]
     {
         let output = std::process::Command::new("df")

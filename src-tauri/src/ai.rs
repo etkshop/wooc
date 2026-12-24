@@ -15,6 +15,9 @@ const ZVENO_URL: &str = "https://api.zveno.ai/v1/chat/completions";
 const ZVENO_PROVIDER: &str = "zveno";
 const DEFAULT_FREE_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 const DEFAULT_ANALYTIC_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
+/// Confirmed free models. An arbitrary identifier placed in the free slot is not
+/// trusted unless it is listed here (fail-closed pricing).
+const FREE_MODEL_ALLOWLIST: &[&str] = &[DEFAULT_FREE_MODEL];
 const DEFAULT_CONTEXT_CHARS: usize = 12_000;
 const DEFAULT_MAX_RESPONSE_TOKENS: u32 = 700;
 const MAX_CONTEXT_CHARS: usize = 50_000;
@@ -67,16 +70,28 @@ fn load_ai_settings(db: &Connection) -> AiSettings {
     }
 }
 
+fn confirmed_free_model(model: &str) -> bool {
+    FREE_MODEL_ALLOWLIST.contains(&model)
+}
+
 /// Paid/analytical model is used only when explicitly allowed and data transfer
-/// consent is present; otherwise only the free model is selected.
+/// consent is present; otherwise only a confirmed free model is selected.
 fn select_model(settings: &AiSettings, prefer_analytic: bool) -> Result<(String, bool), String> {
+    if settings.model_free.contains(":online") || settings.model_analytic.contains(":online") {
+        return Err("Суффикс :online не разрешён в настройках моделей: веб-поиск включается только отдельным согласием.".into());
+    }
     let analytic = settings.provider == ZVENO_PROVIDER && prefer_analytic && settings.mode == "analytic"
         && settings.paid_allowed && settings.data_consent;
-    if analytic { return Ok((settings.model_analytic.clone(), true)); }
-    // Fail closed: the free slot must not silently point at the configured
-    // analytic/paid model when paid usage is not explicitly selected.
-    if settings.model_free == settings.model_analytic || settings.model_free == DEFAULT_ANALYTIC_MODEL {
-        return Err("Бесплатная модель совпадает с аналитической/платной. Укажите отдельную бесплатную модель или явно включите аналитический режим и разрешение платной модели.".into());
+    if analytic {
+        if settings.model_analytic == DEFAULT_FREE_MODEL || confirmed_free_model(&settings.model_analytic) {
+            return Ok((settings.model_analytic.clone(), false));
+        }
+        return Ok((settings.model_analytic.clone(), true));
+    }
+    // Fail closed: an arbitrary model in the free slot (including the paid
+    // analytic model) is never assumed free without a confirmed allowlist entry.
+    if !confirmed_free_model(&settings.model_free) {
+        return Err("Бесплатная модель не входит в подтверждённый список бесплатных моделей. Укажите разрешённую бесплатную модель или явно включите аналитический режим и разрешение платной модели.".into());
     }
     Ok((settings.model_free.clone(), false))
 }
@@ -1796,7 +1811,7 @@ pub(super) fn counterparty_web_search_with_transport(
     let system_prompt = format!("{COUNTERPARTY_WEB_SYSTEM_PROMPT}\nВерсия промпта: {COUNTERPARTY_WEB_PROMPT_VERSION}.");
     let input_hash = crate::ocr::sha256_hex(format!("counterparty-web-v1\n{max_results}\n{request_model}\n{system_prompt}\n{payload}").as_bytes());
     let cache_key = response_cache_key(settings.provider.as_str(), &request_model, "counterparty_web_search", &input_hash);
-    let is_free = model.contains(":free");
+    let is_free = confirmed_free_model(&model) && !paid_used;
     let cost_estimate = serde_json::json!({
         "estimatedCostRub": 1.8,
         "basis": if is_free { "fixed free-model web search price from Zveno.ai docs (1.8 RUB)" } else { "pricing.web_search estimate/reserve (1.8 RUB); actual provider cost may apply" },
@@ -2192,12 +2207,13 @@ mod zveno_tests {
         let paid_draft = generate_draft_with_transport(&db, &transport2, Some("test-token"), mail, "reply", "", true).unwrap();
         assert_eq!(paid_draft["model"], "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(paid_draft["paidModelUsed"], true);
-        // Custom model identifiers from settings are honored and validated.
+        // Arbitrary model identifiers in the free slot are rejected fail-closed.
         set_setting(&db, "ai-model-free", "catalog/custom-free:v2").unwrap();
         set_setting(&db, "ai-mode", "economy").unwrap();
         let transport3 = MockTransport::ok_chat(r#"{"subject":"S","body":"B."}"#);
-        let custom = generate_draft_with_transport(&db, &transport3, Some("test-token"), mail, "reply", "", true).unwrap();
-        assert_eq!(custom["model"], "catalog/custom-free:v2");
+        let custom = generate_draft_with_transport(&db, &transport3, Some("test-token"), mail, "reply", "", true).unwrap_err();
+        assert!(custom.contains("Бесплатная модель"), "{custom}");
+        assert_eq!(transport3.calls(), 0, "unconfirmed free model must not be called");
         // No auto-send records are created.
         assert_eq!(db.query_row("SELECT count(*) FROM outgoing_operations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(db.query_row("SELECT count(*) FROM outgoing_drafts", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
