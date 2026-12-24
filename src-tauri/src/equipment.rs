@@ -69,8 +69,14 @@ struct Group {
     review: bool,
     demand: BTreeMap<String, DemandMonth>,
     seen_lines: BTreeSet<String>,
+    alias: Option<String>,
 }
+#[cfg(test)]
 fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
+    collect_with_aliases(facts, filter, &BTreeMap::new())
+}
+
+fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTreeMap<String,String>) -> Result<Value, String> {
     let date = |v: &Option<String>| -> Result<Option<i64>, String> {
         v.as_deref().filter(|s| !s.is_empty()).map(|s| crate::commercial::date_to_unix_utc(s).ok_or_else(|| "Некорректная дата".to_string())).transpose()
     };
@@ -101,15 +107,20 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
             let currency=if invoice {field(fact,"currency")}else{""};
             let vat=if invoice {field(item,"vatRate")}else{""};
             if filter.currency.as_deref().is_some_and(|v| !v.is_empty() && v!=currency) || filter.vat_rate.as_deref().is_some_and(|v| !v.is_empty() && v!=vat) { continue; }
-            if !query.is_empty() && !normalized(&format!("{name} {article} {maker}")).contains(&query) { continue; }
+            
             // Keep name, article, manufacturer, raw description and attributes in
             // identity. Never strip voltage, punctuation or model suffixes.
             // Separate invoice and request observations rather than guessing aliases.
             let key=json!([kind,normalized(name),normalized(article),normalized(maker),u,currency,vat,
                 normalized(field(item,"rawDescription")),item.get("attributes"),if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
+            let identity=crate::ocr::sha256_hex(key.as_bytes());
+            let alias=aliases.get(&identity);
+            if !query.is_empty() && !normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query) { continue; }
+            // Manual labels are a non-destructive association, never a price merge.
             let entry=groups.entry(key.clone()).or_insert_with(|| Group {
                 name:name.into(),article:article.into(),manufacturer:maker.into(),unit:u.clone(),
                 currency:currency.into(),vat_rate:vat.into(),kind:kind.into(),
+                alias:alias.cloned(),
                 review:article.is_empty() || u.is_empty() || (!invoice && maker.is_empty()),..Default::default()
             });
             let ordinal=item["ordinal"].as_i64().unwrap_or(0);
@@ -156,7 +167,7 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
         let known=g.demand.values().map(|b|b.known).sum::<usize>();
         let unknown=g.demand.values().map(|b|b.unknown).sum::<usize>();
         json!({"key":crate::ocr::sha256_hex(key.as_bytes()),"name":g.name,"article":g.article,"manufacturer":g.manufacturer,"unit":g.unit,
-            "currency":g.currency,"vatRate":g.vat_rate,"documentType":g.kind,"requiresReview":g.review,
+            "currency":g.currency,"vatRate":g.vat_rate,"documentType":g.kind,"requiresReview":g.review,"manualGroup":g.alias,
             "documentCount":g.documents.len(),"observations":observations,"priceCount":n,"minMinor":sorted.first(),"maxMinor":sorted.last(),
             "medianMinor":median,"lastMinor":latest.map(|x|x.1),"lastDateUtc":latest.map(|x|x.0),"dynamics":dynamics,"sources":g.sources,
             "demand":demand,"requestedQuantityMicros":i64::try_from(quantity).ok().filter(|_|known>0),
@@ -173,7 +184,29 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
 pub(super) fn equipment_list(filter: Option<EquipmentFilter>, app_handle: tauri::AppHandle) -> Result<Value,String> {
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;
     let facts=crate::commercial::equipment_facts(&db)?;
-    collect(&facts,&filter.unwrap_or_default())
+    let aliases=load_aliases(&db)?;
+    collect_with_aliases(&facts,&filter.unwrap_or_default(),&aliases)
+}
+
+const ALIAS_SETTING: &str = "equipment-manual-groups-v1";
+fn load_aliases(db:&Connection)->Result<BTreeMap<String,String>,String>{
+    use rusqlite::OptionalExtension;
+    let raw:Option<String>=db.query_row("SELECT payload FROM settings WHERE key=?1",[ALIAS_SETTING],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    raw.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).unwrap_or_else(||Ok(BTreeMap::new()))
+}
+#[tauri::command(async)]
+pub(super) fn equipment_set_group(key:String,group:Option<String>,app_handle:tauri::AppHandle)->Result<(),String>{
+    if key.len()!=64 || !key.bytes().all(|b|b.is_ascii_hexdigit()) {return Err("Некорректный идентификатор позиции".into());}
+    let group=group.map(|s|s.trim().to_string()).filter(|s|!s.is_empty());
+    if group.as_ref().is_some_and(|s|s.chars().count()>120 || s.chars().any(char::is_control)){return Err("Название группы: до 120 символов".into());}
+    let mut db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    let mut aliases=load_aliases(&tx)?;
+    if let Some(label)=group {aliases.insert(key,label);}else{aliases.remove(&key);}
+    if aliases.len()>20000{return Err("Превышен лимит ручных групп".into());}
+    let payload=serde_json::to_string(&aliases).map_err(|e|e.to_string())?;
+    tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![ALIAS_SETTING,payload]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())
 }
 
 #[cfg(test)]
