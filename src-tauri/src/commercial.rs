@@ -1258,7 +1258,9 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
         let mut stmt = db.prepare("SELECT i.id,i.ordinal,i.raw_description,i.name,i.article,i.manufacturer,i.quantity,i.unit,i.attributes_json,i.confidence,(SELECT json_group_array(json_object('field',e.field,'blockId',e.block_id,'cellId',e.cell_id,'excerpt',e.excerpt)) FROM sales_item_evidence e WHERE e.item_id=i.id) FROM sales_request_items i WHERE i.request_id=?1 ORDER BY i.ordinal LIMIT 500").map_err(|e| e.to_string())?;
         let items = stmt.query_map([request_id], |r| Ok(json!({"id": r.get::<_,i64>(0)?, "ordinal": r.get::<_,i64>(1)?, "rawDescription": r.get::<_,String>(2)?, "name": r.get::<_,Option<String>>(3)?, "article": r.get::<_,Option<String>>(4)?, "manufacturer": r.get::<_,Option<String>>(5)?, "quantity": r.get::<_,Option<String>>(6)?, "unit": r.get::<_,Option<String>>(7)?, "attributes": serde_json::from_str::<Value>(&r.get::<_,String>(8)?).unwrap_or_else(|_| json!({})), "confidence": r.get::<_,Option<f64>>(9)?, "evidence": serde_json::from_str::<Value>(&r.get::<_,String>(10)?).unwrap_or_else(|_| json!([]))}))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
         let revisions: i64 = db.query_row("SELECT count(*) FROM sales_request_revisions WHERE request_id=?1", [request_id], |r| r.get(0)).unwrap_or(0);
-        return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "items": items, "revisionCount": revisions, "messages": messages, "documents": [], "note": "Исходные результаты и ручные правки сохранены в sales_request_revisions/sales_manual_edits"}));
+        let mut stmt = db.prepare("SELECT d.id,a.id,a.filename,a.mime_type FROM sales_requests r JOIN documents d ON d.id=r.document_id JOIN attachments a ON a.id=d.attachment_id WHERE r.id=?1").map_err(|e| e.to_string())?;
+        let docs = stmt.query_map([request_id], |r| Ok(json!({"documentId":r.get::<_,i64>(0)?,"attachmentId":r.get::<_,i64>(1)?,"filename":r.get::<_,String>(2)?,"mimeType":r.get::<_,String>(3)?}))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "items": items, "revisionCount": revisions, "messages": messages, "documents": docs, "note": "Исходные результаты и ручные правки сохранены в sales_request_revisions/sales_manual_edits"}));
     }
     if let Some(rest) = reference.strip_prefix("invoice:") {
         let mut parts = rest.split(':');
@@ -1295,8 +1297,8 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
         ).optional().map_err(|e| e.to_string())?;
         let mut docs = Vec::new();
         {
-            let mut stmt = db.prepare("SELECT d.id,a.filename,a.mime_type FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id WHERE r.invoice_id=?1 AND r.id IN (SELECT value FROM json_each(?2)) GROUP BY d.id").map_err(|e| e.to_string())?;
-            let rows = stmt.query_map(rusqlite::params![invoice_id, revision_ids_json], |r| Ok(json!({"documentId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?}))).map_err(|e| e.to_string())?;
+            let mut stmt = db.prepare("SELECT d.id,a.filename,a.mime_type,a.id FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id WHERE r.invoice_id=?1 AND r.id IN (SELECT value FROM json_each(?2)) GROUP BY d.id").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(rusqlite::params![invoice_id, revision_ids_json], |r| Ok(json!({"documentId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?, "attachmentId": r.get::<_,i64>(3)?}))).map_err(|e| e.to_string())?;
             for row in rows { docs.push(row.map_err(|e| e.to_string())?); }
         }
         let message_ids: Vec<String> = group.get("sourceMessages").and_then(|v| v.as_array())
@@ -1307,9 +1309,11 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
     }
     if let Some(rest) = reference.strip_prefix("document:") {
         let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
-        let doc: Option<String> = db.query_row("SELECT json_object('documentId',d.id,'filename',a.filename,'mimeType',a.mime_type,'size',coalesce(length(bc.content),length(a.content)),'classificationKind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256 LEFT JOIN document_classifications c ON c.document_id=d.id WHERE d.id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let doc: Option<String> = db.query_row("SELECT json_object('documentId',d.id,'attachmentId',a.id,'filename',a.filename,'mimeType',a.mime_type,'size',coalesce(length(bc.content),length(a.content)),'classificationKind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256 LEFT JOIN document_classifications c ON c.document_id=d.id WHERE d.id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
         let Some(fact) = doc else { return Err("Документ не найден".into()); };
-        return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "messages": messages, "documents": [], "revisions": []}));
+        let parsed = serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null);
+        let docs = vec![json!({"documentId":parsed["documentId"],"attachmentId":parsed["attachmentId"],"filename":parsed["filename"],"mimeType":parsed["mimeType"]})];
+        return Ok(json!({"reference": reference, "fact": parsed, "messages": messages, "documents": docs, "revisions": []}));
     }
     Err("Неизвестная ссылка drill-down".into())
 }
@@ -1595,6 +1599,8 @@ mod tests {
         assert_eq!(sales_drill["fact"]["customerName"], "Buyer A");
         assert_eq!(sales_drill["items"].as_array().unwrap().len(), 1);
         assert_eq!(sales_drill["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(sales_drill["documents"].as_array().unwrap().len(), 1);
+        assert!(sales_drill["documents"][0]["attachmentId"].as_i64().is_some());
         assert!(analytics(&db, &AnalyticsFilter { date_from: Some("bad".into()), ..Default::default() }).is_err());
     }
 
