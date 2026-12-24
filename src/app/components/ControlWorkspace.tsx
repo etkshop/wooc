@@ -188,13 +188,14 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     sort: filter.sort || "priority",
   }), [filter]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh=false) => {
     const request = ++requestRef.current;
     setLoading(true);
     setError("");
     try {
-      const next = await invoke<ControlData>("control_list", { filter: payload });
+      const next = await invoke<ControlData>("control_list", { filter: {...payload,refresh} });
       if (request === requestRef.current) setData(next);
+      if(refresh)window.dispatchEvent(new Event("barabachka-control-changed"));
     } catch (cause) {
       if (request === requestRef.current) setError(String(cause));
     } finally {
@@ -212,6 +213,12 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     if (ready && workspace==="control") void load();
     return () => { requestRef.current++; };
   }, [ready, load, workspace]);
+  useEffect(() => {
+    if (!ready || workspace!=="control") return;
+    const update=()=>void latestLoad.current();
+    window.addEventListener("barabachka-control-snapshot",update);
+    return ()=>window.removeEventListener("barabachka-control-snapshot",update);
+  }, [ready,workspace]);
 
   useEffect(() => {
     if (!ready || !focusCaseKey) return;
@@ -286,7 +293,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
         <button type="button" onClick={() => { setFilter(EMPTY_FILTER); aiRequestRef.current++; setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
-        <button type="button" disabled={loading} onClick={() => void load()} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
+        <button type="button" disabled={loading} onClick={() => void load(true)} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
       <p className="mt-1 text-xs text-[var(--muted)]">Проверьте найденные ситуации, свяжитесь с клиентом или отложите вопрос. Это подсказки по локальной переписке, а не подтверждённые долги.</p>
       <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
