@@ -6,7 +6,7 @@ import { createLatestRequestGuard } from "../customerProfileRequests";
 
 type Filters = { query: string; dateFrom: string; dateTo: string; organizationId: string; currency: string; vatRate: string };
 type Source = { reference: string; ordinal: number; dateUtc: number; organizationName: string | null; quantity: string | null; priceMinor: number | null };
-type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[]; demand: {month:string;requestCount:number;quantityMicros:number|null;knownQuantityLines:number;unknownQuantityLines:number}[]; requestedQuantityMicros:number|null; knownQuantityLines:number; unknownQuantityLines:number; seasonalityNote:string };
+type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; manualGroup: string|null; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[]; demand: {month:string;requestCount:number;quantityMicros:number|null;knownQuantityLines:number;unknownQuantityLines:number}[]; requestedQuantityMicros:number|null; knownQuantityLines:number; unknownQuantityLines:number; seasonalityNote:string };
 type Result = { rows: Row[]; total: number; skipped: number; note: string };
 type Organization = { id: number; name: string | null; inn: string };
 const EMPTY: Filters = {query:"",dateFrom:"",dateTo:"",organizationId:"",currency:"",vatRate:""};
@@ -28,6 +28,20 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
   const [error,setError]=useState("");
   const [selected,setSelected]=useState<string|null>(null);
   const guard=useRef(createLatestRequestGuard());
+  const [groupDraft,setGroupDraft]=useState("");
+  const [groupBusy,setGroupBusy]=useState(false);
+  const groupPending=useRef(false);
+  const mounted=useRef(false);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  const saveGroup=async(row:Row,group:string|null)=>{
+    if(groupPending.current)return;
+    groupPending.current=true;setGroupBusy(true);setError("");
+    try{
+      await invoke("equipment_set_group",{key:row.key,group});
+      if(mounted.current)setRevision(v=>v+1);
+    }catch(cause){if(mounted.current)setError(String(cause));}
+    finally{groupPending.current=false;if(mounted.current)setGroupBusy(false);}
+  };
   useEffect(()=>{
     const request=guard.current.begin();
     setLoading(true);setError("");setData(null);setSelected(null);
@@ -56,10 +70,11 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
       {error&&<p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
       {data&&<><p className="mb-2 text-xs text-[var(--muted)]">Позиций: {data.total} · пропущено строк без названия: {data.skipped}</p>
       <div className="space-y-2">{data.rows.map(row=><article key={row.key} className="rounded border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
-        <button type="button" className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={selected===row.key} onClick={()=>setSelected(old=>old===row.key?null:row.key)}>
+        <button type="button" className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={selected===row.key} onClick={()=>{setGroupDraft(row.manualGroup??"");setSelected(old=>old===row.key?null:row.key);}}>
           <span className="min-w-0"><span className="block break-words font-medium">{row.name}</span><span className="text-[var(--muted)]">{[row.article,row.manufacturer,row.unit,types[row.documentType],row.vatRate&&"НДС "+row.vatRate].filter(Boolean).join(" · ")}</span></span>
           <span className="shrink-0 text-right">{row.documentCount} док. · {selected===row.key?"−":"+"}</span>
         </button>
+        {row.manualGroup&&<p className="mt-1 text-[var(--muted)]">Ручная группа: {row.manualGroup}</p>}
         {row.requiresReview&&<p className="mt-1 text-[var(--muted)]">Неполная идентификация; не объединено с другими исполнениями.</p>}
         {row.priceCount>0&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">{[["Последняя",row.lastMinor],["Минимум",row.minMinor],["Медиана",row.medianMinor],["Максимум",row.maxMinor]].map(([label,value])=><div key={String(label)}><span className="block text-[var(--muted)]">{label}</span><strong>{money(value as number|null,row.currency)}</strong></div>)}</div>}
         {row.documentType==="request"&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
@@ -68,6 +83,12 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
           <div><span className="block text-[var(--muted)]">Строки без точного количества (с датой)</span><strong>{row.unknownQuantityLines}</strong></div>
         </div>}
         {selected===row.key&&<div className="mt-3 space-y-2 border-t border-[var(--border)] pt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex min-w-48 flex-1 items-center gap-2">Группа <input className={input+" min-w-0 flex-1"} maxLength={120} value={groupDraft} disabled={groupBusy} onChange={e=>setGroupDraft(e.target.value)} placeholder="Общее название оборудования"/></label>
+            <button type="button" className={button} disabled={groupBusy||!groupDraft.trim()} onClick={()=>void saveGroup(row,groupDraft)}>Сохранить</button>
+            {row.manualGroup&&<button type="button" className={button} disabled={groupBusy} onClick={()=>void saveGroup(row,null)}>Удалить связь</button>}
+            <p className="w-full text-[var(--muted)]">Одинаковое название группы связывает позиции для поиска. Цены, валюты, НДС и единицы не объединяются.</p>
+          </div>
           {row.dynamics.length>0&&<div><h3 className="mb-1 font-medium">Медиана по месяцам</h3><div className="flex flex-wrap gap-2">{row.dynamics.map(m=><span key={m.month} className="rounded border border-[var(--border)] px-2 py-1">{m.month}: {money(m.medianMinor,row.currency)} ({m.count})</span>)}</div></div>}
           {row.demand.length>0&&<div>
             <h3 className="mb-1 font-medium">Динамика спроса</h3>
