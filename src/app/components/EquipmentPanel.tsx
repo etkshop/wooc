@@ -6,13 +6,14 @@ import { createLatestRequestGuard } from "../customerProfileRequests";
 
 type Filters = { query: string; dateFrom: string; dateTo: string; organizationId: string; currency: string; vatRate: string };
 type Source = { reference: string; ordinal: number; dateUtc: number; organizationName: string | null; quantity: string | null; priceMinor: number | null };
-type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[] };
+type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[]; demand: {month:string;requestCount:number;quantityMicros:number|null;knownQuantityLines:number;unknownQuantityLines:number}[]; requestedQuantityMicros:number|null; knownQuantityLines:number; unknownQuantityLines:number; seasonalityNote:string };
 type Result = { rows: Row[]; total: number; skipped: number; note: string };
 type Organization = { id: number; name: string | null; inn: string };
 const EMPTY: Filters = {query:"",dateFrom:"",dateTo:"",organizationId:"",currency:"",vatRate:""};
 const PAGE=50;
 const types: Record<string,string> = {payment_invoice:"Счета",request:"Заявки",commercial_offer:"КП"};
 const money=(value:number|null,code:string)=>value==null?"—":(value/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
+const quantity=(v:number|null)=>v==null?"—":(v/1_000_000).toLocaleString("ru-RU",{maximumFractionDigits:6});
 const date=(v:number|null)=>v && v>0?new Date(v*1000).toLocaleDateString("ru-RU",{timeZone:"UTC"}):"—";
 const input="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs";
 const button="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50";
@@ -61,8 +62,22 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
         </button>
         {row.requiresReview&&<p className="mt-1 text-[var(--muted)]">Неполная идентификация; не объединено с другими исполнениями.</p>}
         {row.priceCount>0&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">{[["Последняя",row.lastMinor],["Минимум",row.minMinor],["Медиана",row.medianMinor],["Максимум",row.maxMinor]].map(([label,value])=><div key={String(label)}><span className="block text-[var(--muted)]">{label}</span><strong>{money(value as number|null,row.currency)}</strong></div>)}</div>}
+        {row.documentType==="request"&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
+          <div><span className="block text-[var(--muted)]">Заявки</span><strong>{row.documentCount}</strong></div>
+          <div><span className="block text-[var(--muted)]">Запрошено (с известным количеством и датой)</span><strong>{quantity(row.requestedQuantityMicros)} {row.unit}</strong></div>
+          <div><span className="block text-[var(--muted)]">Строки без точного количества (с датой)</span><strong>{row.unknownQuantityLines}</strong></div>
+        </div>}
         {selected===row.key&&<div className="mt-3 space-y-2 border-t border-[var(--border)] pt-2">
           {row.dynamics.length>0&&<div><h3 className="mb-1 font-medium">Медиана по месяцам</h3><div className="flex flex-wrap gap-2">{row.dynamics.map(m=><span key={m.month} className="rounded border border-[var(--border)] px-2 py-1">{m.month}: {money(m.medianMinor,row.currency)} ({m.count})</span>)}</div></div>}
+          {row.demand.length>0&&<div>
+            <h3 className="mb-1 font-medium">Динамика спроса</h3>
+            <div className="space-y-1">{row.demand.map(m=><div key={m.month} className="flex items-center gap-2">
+              <span className="w-16 shrink-0">{m.month}</span>
+              <div className="h-2 flex-1 overflow-hidden rounded bg-[var(--border)]"><div className="h-full rounded bg-[var(--accent)]" style={{width:Math.max(3,100*m.requestCount/Math.max(1,...row.demand.map(d=>d.requestCount)))+"%"}}/></div>
+              <span className="w-28 shrink-0 text-right">{m.requestCount} заяв. · {quantity(m.quantityMicros)} {row.unit}</span>
+            </div>)}</div>
+            <p className="mt-1 text-[var(--muted)]">{row.seasonalityNote}</p>
+          </div>}
           <h3 className="font-medium">Источники ({row.sources.length} из {row.observations})</h3>
           {row.sources.map((source,index)=><button type="button" key={source.reference+":"+source.ordinal+":"+index} className="block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]" onClick={()=>onOpenSource(source.reference)}>{date(source.dateUtc)} · {source.organizationName??"Клиент не определён"} · {source.quantity??"—"} {row.unit} · {money(source.priceMinor,row.currency)} <span className="text-[var(--muted)]">{source.reference}</span></button>)}
         </div>}
