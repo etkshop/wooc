@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import TasksPanel, { type TaskSeed } from "./TasksPanel";
+import { Check, Clock, ChevronDown, Mail, SlidersHorizontal, Plus } from "lucide-react";
+import TasksPanel, { TaskModal, type TaskSeed } from "./TasksPanel";
 
 type Account = { host: string; port: number; login: string };
 type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
@@ -85,6 +86,12 @@ const TABS: { key: string; label: string }[] = [
   { key: "requests", label: "Заявки" },
   { key: "discussions", label: "Открытые вопросы" },
 ];
+const NEXT_ACTION:Record<string,{title:string;description:string;action:string}>={
+  no_outgoing_response_after_request:{title:"Ответить на заявку",description:"В локальной переписке не найден ответ на заявку.",action:"Открыть заявку"},
+  client_message_without_reply:{title:"Ответить клиенту",description:"Последнее письмо клиента осталось без найденного ответа.",action:"Открыть письмо"},
+  no_incoming_after_invoice:{title:"Уточнить судьбу счёта",description:"После отправки счёта не найден ответ клиента. Оплата неизвестна.",action:"Открыть переписку"},
+  no_incoming_after_outgoing_document:{title:"Уточнить реакцию клиента",description:"После отправки документа не найден ответ клиента.",action:"Открыть переписку"},
+};
 const PRIORITY_LABEL: Record<string, string> = { high: "Высокий", medium: "Средний", low: "Низкий" };
 const PRIORITY_CLASS: Record<string, string> = {
   high: "border-[var(--error)] text-[var(--error)]",
@@ -119,6 +126,9 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     }catch(cause){if(mounted.current)setObligations({caseKey,loading:false,error:String(cause)});}
     finally{obligationsPending.current=false;}
   };
+  const [modalTask,setModalTask]=useState<TaskSeed|null>(null);
+  const [expanded,setExpanded]=useState<string|null>(null);
+  const [advanced,setAdvanced]=useState(false);
   const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(initialTaskSeed??null);
   const [taskEditorKey,setTaskEditorKey]=useState(0);
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
@@ -242,12 +252,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   };
 
   const createTask=(item:ControlCase)=>{
-    setTaskSeed({title:item.title.slice(0,300),organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId:item.primaryMessage?.messageId??null,sourceCaseKey:item.caseKey,priority:item.priority.level});
-    setTaskEditorKey(v=>v+1);setWorkspace("tasks");
+    setModalTask({title:((NEXT_ACTION[item.reasonCode]?.title??"Проверить вопрос")+": "+item.title).slice(0,300),organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId:item.primaryMessage?.messageId??null,sourceCaseKey:item.caseKey,priority:item.priority.level});
   };
   const acceptObligation=(item:ControlCase,candidate:{title:string;quote:string},sourceMessageId:string)=>{
-    setTaskSeed({title:candidate.title,organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId,sourceCaseKey:item.caseKey,priority:item.priority.level,note:"Цитата для проверки:\n"+candidate.quote});
-    setTaskEditorKey(v=>v+1);setWorkspace("tasks");
+    setModalTask({title:candidate.title,organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId,sourceCaseKey:item.caseKey,priority:item.priority.level,note:"Цитата для проверки:\n"+candidate.quote});
   };
   const openCase=(key:string)=>{
     setFilter({...EMPTY_FILTER,status:"all",query:key});setWorkspace("control");
@@ -257,20 +265,21 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
 
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Контроль счетов и заявок">
     <nav className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5" aria-label="Рабочее пространство контроля">
-      <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Коммерческие вопросы</button>
+      <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Контроль работы</button>
       <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи</button>
     </nav>
     {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
-        <h1 className="mr-1 text-base font-semibold">Контроль</h1>
+        <h1 className="mr-auto text-base font-semibold">Требуют внимания</h1>
         <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
         <button type="button" onClick={() => { setFilter(EMPTY_FILTER); aiRequestRef.current++; setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
         <button type="button" disabled={loading} onClick={() => void load()} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+      <p className="mt-1 text-xs text-[var(--muted)]">Проверьте найденные ситуации, свяжитесь с клиентом или отложите вопрос. Это подсказки по локальной переписке, а не подтверждённые долги.</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
         <select aria-label="Статус" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.status} onChange={e => setFilter(old => ({ ...old, status: e.target.value }))}>
           <option value="active">В работе</option>
           <option value="snoozed">Отложенные</option>
@@ -281,7 +290,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           <option value="">Все менеджеры</option>
           {(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}
         </select>
-        <select aria-label="Организация" className="max-w-52 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.organizationId} onChange={e => setFilter(old => ({ ...old, organizationId: e.target.value }))}>
+        <input type="search" aria-label="Поиск по контролю" placeholder="Поиск: организация, номер, причина…" className="min-w-40 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.query} onChange={e => setFilter(old => ({ ...old, query: e.target.value }))} />
+      </div>
+      <div className="mt-2"><button type="button" aria-expanded={advanced} onClick={()=>setAdvanced(v=>!v)} className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-[var(--hover)]"><SlidersHorizontal size={14}/> Дополнительные фильтры{(filter.organizationId||filter.accountKey||filter.currency||filter.dateFrom||filter.dateTo||filter.sort!=="priority")?" · активны":""}<ChevronDown size={12}/></button></div>
+      {advanced&&<div className="mt-2 flex flex-wrap items-center gap-2 text-xs">        <select aria-label="Организация" className="max-w-52 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.organizationId} onChange={e => setFilter(old => ({ ...old, organizationId: e.target.value }))}>
           <option value="">Все организации</option>
           {(data?.filterOptions.organizations ?? []).map(org => <option key={org.id} value={org.id}>{org.name ?? `ИНН ${org.inn}`}</option>)}
         </select>
@@ -301,13 +313,12 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           <option value="date">По дате</option>
           <option value="organization">По организации</option>
         </select>
-        <input type="search" aria-label="Поиск по контролю" placeholder="Поиск: организация, номер, причина…" className="min-w-40 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.query} onChange={e => setFilter(old => ({ ...old, query: e.target.value }))} />
-      </div>
-      {data && <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
+</div>}
+      {data && <details className="mt-2 text-[11px] text-[var(--muted)]"><summary className="cursor-pointer">Охват анализа и статистика</summary><div className="mt-1 flex flex-wrap gap-2">
         <span>В работе: {tabs.all ?? 0} · счетов: {tabs.invoices ?? 0} · заявок: {tabs.requests ?? 0} · открытых вопросов: {tabs.discussions ?? 0}</span>
         {confirmedTotals.map(([code, total]) => <span key={code} className="rounded border border-[var(--border)] px-1.5 py-0.5">Подтверждённые счета ({code}): {money(total)} · не выручка</span>)}
         {data.summary.coverage?.invoices && <span>Покрытие базы: счета {data.summary.coverage.invoices.includedFacts ?? 0}/{data.summary.coverage.invoices.canonicalFacts ?? 0}, коммерческие документы {data.summary.coverage.salesFacts?.includedFacts ?? 0}/{data.summary.coverage.salesFacts?.canonicalFacts ?? 0}</span>}
-      </div>}
+      </div></details>}
       {error && <p role="alert" className="mt-2 text-xs text-[var(--error)]">{error}</p>}
     </header>
 
@@ -320,13 +331,18 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           const ai = aiState?.caseKey === item.caseKey ? aiState : null;
           const aiMeta = ai?.data?.result ?? null;
           const aiReport = aiMeta?.report ?? null;
+          const next=NEXT_ACTION[item.reasonCode]??{title:"Проверить вопрос",description:item.reason,action:"Открыть письмо"};
+          const source=item.latestMessage??item.primaryMessage;
+          const isActive=item.status==="active"||item.status==="reopened";
+          const isExpanded=expanded===item.caseKey||ai!==null||obligations?.caseKey===item.caseKey;
           return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
             <div className="flex flex-wrap items-start gap-2">
               <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_CLASS[item.priority.level] ?? ""}`} title={item.priority.reasons.join("; ")}>{PRIORITY_LABEL[item.priority.level] ?? item.priority.level}</span>
               <div className="min-w-0 flex-1">
-                <h2 className="truncate text-sm font-medium">{item.title}</h2>
+                <h2 className="break-words text-sm font-semibold">{next.title}</h2>
+                <p className="mt-1 break-words text-xs">{item.title}</p>
                 <p className="mt-0.5 text-[11px] text-[var(--muted)]">
-                  {item.organizationName ?? (item.organizationId != null ? `Организация #${item.organizationId}` : "Организация не определена")}{item.organizationInn ? ` · ИНН ${item.organizationInn}` : ""} · {LINK_LABEL[item.organizationLinkStatus] ?? item.organizationLinkStatus}
+                  {item.organizationName ?? (item.organizationId != null ? `Организация #${item.organizationId}` : "Организация не определена")}{!item.organizationLinkConfirmed?" · связь требует проверки":""}
                   {item.managerName ? ` · менеджер: ${item.managerName}` : " · менеджер не назначен"}
                 </p>
               </div>
@@ -334,7 +350,17 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               <span className="shrink-0 text-xs font-medium">{item.daysWaiting} дн. ожидания</span>
             </div>
 
-            <p className="mt-2 text-xs text-[var(--text-secondary)]">{item.reason}</p>
+            <p className="mt-2 text-xs text-[var(--text-secondary)]">{next.description}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {source&&<button type="button" onClick={()=>onOpenMail(source.login,source.header)} className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Mail size={14}/>{next.action}</button>}
+              {isActive?<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"done")} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Check size={14}/>Готово</button>:<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"restart")} className="rounded border border-[var(--border)] px-2 py-1.5 text-xs">Вернуть в работу</button>}
+              {isActive&&<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"snooze",Math.floor(Date.now()/1000)+86400)} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)]"><Clock size={14}/>На завтра</button>}
+              <button type="button" onClick={()=>createTask(item)} className="inline-flex items-center gap-1.5 rounded px-2 py-1.5 text-xs hover:bg-[var(--hover)]"><Plus size={14}/>Задача</button>
+              <button type="button" aria-expanded={isExpanded} onClick={()=>{if(isExpanded){setExpanded(null);setAiState(null);setObligations(null);aiRequestRef.current++;}else setExpanded(item.caseKey);}} className="ml-auto inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">Подробнее<ChevronDown size={14} className={isExpanded?"rotate-180":""}/></button>
+            </div>
+            {isExpanded&&<div className="mt-3 border-t border-[var(--border)] pt-2">
+            <p className="text-xs text-[var(--muted)]">{item.reason}</p>
+            <p className="mt-1 text-xs text-[var(--muted)]">{item.organizationInn?`ИНН ${item.organizationInn} · `:""}{LINK_LABEL[item.organizationLinkStatus]??item.organizationLinkStatus}</p>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
               {item.baseDate && <span>Событие: {item.baseDate}</span>}
               {item.dueDate && <span className={item.dueState === "overdue" ? "text-[var(--error)]" : item.dueState === "soon" ? "text-[var(--warning)]" : ""}>Срок поставки: {item.dueDate}{item.dueState === "overdue" ? " (прошёл)" : ""}</span>}
@@ -354,19 +380,19 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               {item.primaryMessage && <button type="button" onClick={() => onOpenMail(item.primaryMessage!.login, item.primaryMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Письмо</button>}
-              {item.conversation.latestMessage && <button type="button" onClick={() => onOpenMail(item.conversation.latestMessage!.login, item.conversation.latestMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Разговор</button>}
+              {item.conversation.latestMessage && <button type="button" onClick={() => onOpenMail(item.conversation.latestMessage!.login, item.conversation.latestMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Последнее письмо</button>}
               {item.documents.slice(0, 3).map(doc => <button key={`${doc.documentId}-${doc.attachmentId}`} type="button" disabled={!doc.header} onClick={() => { if (doc.header) onOpenDocument(doc.login, doc.header, doc.attachmentId); }} className="max-w-44 truncate rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50" title={`Документ: ${doc.filename}`}>Документ: {doc.filename}</button>)}
               {item.organizationId != null && <button type="button" onClick={() => onOpenOrganization(item.organizationId!)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Организация</button>}
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
               <button type="button" disabled={obligations?.loading} onClick={()=>void extractObligations(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">AI-обязательства</button>
-              <button type="button" onClick={()=>createTask(item)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">+ Задача</button>
+
               <span className="mx-1 h-4 w-px bg-[var(--border)]" />
-              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "done")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Обработано</button>
+
               <select aria-label="Срок отложения" className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-1 text-[11px]" value={days} onChange={e => setSnoozeDays(old => ({ ...old, [item.caseKey]: Number(e.target.value) }))}>
                 {[3, 7, 14, 30].map(value => <option key={value} value={value}>{value} дн.</option>)}
               </select>
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "snooze", Math.floor(Date.now() / 1000) + days * 86400)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Отложить</button>
-              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "restart")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Вернуть в работу</button>
+
             </div>
             <p className="mt-1.5 text-[10px] text-[var(--muted)]">{item.noteDisclaimer}</p>
 
@@ -397,10 +423,12 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
                 {aiReport.priorityReason && <p className="text-[var(--muted)]">Обоснование приоритета: {aiReport.priorityReason}</p>}
               </div>}
             </div>}
+            </div>}
           </article>;
         })}
       </div>}
     </div>
     </>}
+    {modalTask&&<TaskModal seed={modalTask} onClose={()=>setModalTask(null)} onSaved={()=>setModalTask(null)}/>}
   </section>;
 }
