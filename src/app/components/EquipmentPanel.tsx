@@ -1,0 +1,75 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { createLatestRequestGuard } from "../customerProfileRequests";
+
+type Filters = { query: string; dateFrom: string; dateTo: string; organizationId: string; currency: string; vatRate: string };
+type Source = { reference: string; ordinal: number; dateUtc: number; organizationName: string | null; quantity: string | null; priceMinor: number | null };
+type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[] };
+type Result = { rows: Row[]; total: number; skipped: number; note: string };
+type Organization = { id: number; name: string | null; inn: string };
+const EMPTY: Filters = {query:"",dateFrom:"",dateTo:"",organizationId:"",currency:"",vatRate:""};
+const PAGE=50;
+const types: Record<string,string> = {payment_invoice:"Счета",request:"Заявки",commercial_offer:"КП"};
+const money=(value:number|null,code:string)=>value==null?"—":(value/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
+const date=(v:number|null)=>v && v>0?new Date(v*1000).toLocaleDateString("ru-RU",{timeZone:"UTC"}):"—";
+const input="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs";
+const button="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50";
+
+export default function EquipmentPanel({organizations,onOpenSource}:{organizations:Organization[];onOpenSource:(reference:string)=>void}) {
+  const [draft,setDraft]=useState<Filters>(EMPTY);
+  const [filter,setFilter]=useState<Filters>(EMPTY);
+  const [offset,setOffset]=useState(0);
+  const [revision,setRevision]=useState(0);
+  const [data,setData]=useState<Result|null>(null);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState("");
+  const [selected,setSelected]=useState<string|null>(null);
+  const guard=useRef(createLatestRequestGuard());
+  useEffect(()=>{
+    const request=guard.current.begin();
+    setLoading(true);setError("");setData(null);setSelected(null);
+    void invoke<Result>("equipment_list",{filter:{...filter,organizationId:filter.organizationId?Number(filter.organizationId):null,offset,limit:PAGE}})
+      .then(result=>{if(guard.current.isCurrent(request))setData(result);})
+      .catch(cause=>{if(guard.current.isCurrent(request))setError(String(cause));})
+      .finally(()=>{if(guard.current.isCurrent(request))setLoading(false);});
+    return ()=>guard.current.cancel();
+  },[filter,offset,revision]);
+  const change=(key:keyof Filters,value:string)=>setDraft(old=>({...old,[key]:value}));
+  return <section className="flex min-h-0 flex-1 flex-col" aria-label="Оборудование и цены">
+    <form className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] p-3" onSubmit={e=>{e.preventDefault();setOffset(0);setFilter({...draft});}}>
+      <input className={input+" min-w-48 flex-1"} aria-label="Поиск оборудования" placeholder="Название, артикул, производитель" value={draft.query} onChange={e=>change("query",e.target.value)}/>
+      <label className="text-xs">С <input type="date" className={input} value={draft.dateFrom} onChange={e=>change("dateFrom",e.target.value)}/></label>
+      <label className="text-xs">По <input type="date" className={input} value={draft.dateTo} onChange={e=>change("dateTo",e.target.value)}/></label>
+      <select aria-label="Клиент" className={input+" max-w-48"} value={draft.organizationId} onChange={e=>change("organizationId",e.target.value)}><option value="">Все клиенты</option>{organizations.map(org=><option key={org.id} value={org.id}>{org.name??org.inn}</option>)}</select>
+      <input aria-label="Валюта" placeholder="Валюта" className={input+" w-20"} maxLength={3} value={draft.currency} onChange={e=>change("currency",e.target.value.toUpperCase())}/>
+      <input aria-label="Ставка НДС" placeholder="НДС, % " className={input+" w-20"} value={draft.vatRate} onChange={e=>change("vatRate",e.target.value)}/>
+      <button type="submit" className={button} disabled={loading}>Найти</button>
+      <button type="button" className={button} onClick={()=>{setDraft(EMPTY);setFilter({...EMPTY});setOffset(0);}}>Сбросить</button>
+      <button type="button" className={button} disabled={loading} onClick={()=>setRevision(v=>v+1)}>Обновить</button>
+    </form>
+    <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <p className="mb-2 text-xs text-[var(--muted)]">{data?.note??"История предложений по локальным документам. Не текущие цены и не закупочная стоимость."}</p>
+      {loading&&<p role="status" className="text-xs">Загрузка оборудования…</p>}
+      {error&&<p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
+      {data&&<><p className="mb-2 text-xs text-[var(--muted)]">Позиций: {data.total} · пропущено строк без названия: {data.skipped}</p>
+      <div className="space-y-2">{data.rows.map(row=><article key={row.key} className="rounded border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
+        <button type="button" className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={selected===row.key} onClick={()=>setSelected(old=>old===row.key?null:row.key)}>
+          <span className="min-w-0"><span className="block break-words font-medium">{row.name}</span><span className="text-[var(--muted)]">{[row.article,row.manufacturer,row.unit,types[row.documentType],row.vatRate&&"НДС "+row.vatRate].filter(Boolean).join(" · ")}</span></span>
+          <span className="shrink-0 text-right">{row.documentCount} док. · {selected===row.key?"−":"+"}</span>
+        </button>
+        {row.requiresReview&&<p className="mt-1 text-[var(--muted)]">Неполная идентификация; не объединено с другими исполнениями.</p>}
+        {row.priceCount>0&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">{[["Последняя",row.lastMinor],["Минимум",row.minMinor],["Медиана",row.medianMinor],["Максимум",row.maxMinor]].map(([label,value])=><div key={String(label)}><span className="block text-[var(--muted)]">{label}</span><strong>{money(value as number|null,row.currency)}</strong></div>)}</div>}
+        {selected===row.key&&<div className="mt-3 space-y-2 border-t border-[var(--border)] pt-2">
+          {row.dynamics.length>0&&<div><h3 className="mb-1 font-medium">Медиана по месяцам</h3><div className="flex flex-wrap gap-2">{row.dynamics.map(m=><span key={m.month} className="rounded border border-[var(--border)] px-2 py-1">{m.month}: {money(m.medianMinor,row.currency)} ({m.count})</span>)}</div></div>}
+          <h3 className="font-medium">Источники ({row.sources.length} из {row.observations})</h3>
+          {row.sources.map((source,index)=><button type="button" key={source.reference+":"+source.ordinal+":"+index} className="block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]" onClick={()=>onOpenSource(source.reference)}>{date(source.dateUtc)} · {source.organizationName??"Клиент не определён"} · {source.quantity??"—"} {row.unit} · {money(source.priceMinor,row.currency)} <span className="text-[var(--muted)]">{source.reference}</span></button>)}
+        </div>}
+      </article>)}</div>
+      {!data.rows.length&&<p className="text-xs text-[var(--muted)]">Нет подходящих позиций.</p>}
+      <div className="mt-3 flex items-center justify-between"><button type="button" className={button} disabled={offset===0||loading} onClick={()=>setOffset(v=>Math.max(0,v-PAGE))}>Назад</button><span className="text-xs">{data.total?offset+1:0}–{Math.min(offset+PAGE,data.total)} / {data.total}</span><button type="button" className={button} disabled={offset+PAGE>=data.total||loading} onClick={()=>setOffset(v=>v+PAGE)}>Далее</button></div>
+      </>}
+    </div>
+  </section>;
+}
