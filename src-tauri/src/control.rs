@@ -1299,6 +1299,12 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     }))
 }
 
+pub(super) fn task_source_message(db: &Connection, id: &str) -> Result<Value, String> {
+    let ids = BTreeSet::from([id.to_string()]);
+    let messages = load_messages(db, &ids)?;
+    Ok(messages.get(id).map(Msg::public).unwrap_or(Value::Null))
+}
+
 fn find_case(db: &Connection, case_key: &str, now: i64) -> Result<(RawContext, Case), String> {
     let ctx = load_context(db)?;
     let raw = build_raw_cases(db, &ctx, now)?;
