@@ -108,6 +108,17 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   onFocusHandled?: () => void;
 }) {
   const [workspace,setWorkspace]=useState<"control"|"tasks">(initialTaskSeed||initialTaskStatus?"tasks":"control");
+  const [obligations,setObligations]=useState<{caseKey:string;loading:boolean;error?:string;sourceMessageId?:string;candidates?:{title:string;quote:string}[]}|null>(null);
+  const obligationsPending=useRef(false);
+  const extractObligations=async(caseKey:string)=>{
+    if(obligationsPending.current)return;
+    obligationsPending.current=true;setObligations({caseKey,loading:true});
+    try{
+      const data=await invoke<{sourceMessageId:string;candidates:{title:string;quote:string}[]}>("control_task_obligations",{caseKey});
+      if(mounted.current)setObligations({caseKey,loading:false,...data});
+    }catch(cause){if(mounted.current)setObligations({caseKey,loading:false,error:String(cause)});}
+    finally{obligationsPending.current=false;}
+  };
   const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(initialTaskSeed??null);
   const [taskEditorKey,setTaskEditorKey]=useState(0);
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
@@ -234,6 +245,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setTaskSeed({title:item.title.slice(0,300),organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId:item.primaryMessage?.messageId??null,sourceCaseKey:item.caseKey,priority:item.priority.level});
     setTaskEditorKey(v=>v+1);setWorkspace("tasks");
   };
+  const acceptObligation=(item:ControlCase,candidate:{title:string;quote:string},sourceMessageId:string)=>{
+    setTaskSeed({title:candidate.title,organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId,sourceCaseKey:item.caseKey,priority:item.priority.level,note:"Цитата для проверки:\n"+candidate.quote});
+    setTaskEditorKey(v=>v+1);setWorkspace("tasks");
+  };
   const openCase=(key:string)=>{
     setFilter({...EMPTY_FILTER,status:"all",query:key});setWorkspace("control");
   };
@@ -343,6 +358,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               {item.documents.slice(0, 3).map(doc => <button key={`${doc.documentId}-${doc.attachmentId}`} type="button" disabled={!doc.header} onClick={() => { if (doc.header) onOpenDocument(doc.login, doc.header, doc.attachmentId); }} className="max-w-44 truncate rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50" title={`Документ: ${doc.filename}`}>Документ: {doc.filename}</button>)}
               {item.organizationId != null && <button type="button" onClick={() => onOpenOrganization(item.organizationId!)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Организация</button>}
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
+              <button type="button" disabled={obligations?.loading} onClick={()=>void extractObligations(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">AI-обязательства</button>
               <button type="button" onClick={()=>createTask(item)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">+ Задача</button>
               <span className="mx-1 h-4 w-px bg-[var(--border)]" />
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "done")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Обработано</button>
@@ -354,6 +370,13 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
             </div>
             <p className="mt-1.5 text-[10px] text-[var(--muted)]">{item.noteDisclaimer}</p>
 
+            {obligations?.caseKey===item.caseKey&&<section className="mt-2 space-y-2 rounded border border-[var(--border)] p-2 text-xs">
+              <strong>Возможные обязательства · проверьте оригинал письма</strong>
+              {obligations.loading&&<p>Анализ последнего исходящего письма…</p>}
+              {obligations.error&&<p role="alert" className="text-[var(--error)]">{obligations.error}</p>}
+              {obligations.candidates?.length===0&&<p className="text-[var(--muted)]">Явные обязательства не найдены в переданном тексте.</p>}
+              {obligations.candidates?.map((candidate,i)=><div key={i} className="space-y-1 border-t border-[var(--border)] pt-2"><p className="font-medium">{candidate.title}</p><p className="whitespace-pre-wrap text-[var(--muted)]">{candidate.quote}</p><button type="button" disabled={!obligations.sourceMessageId} className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>acceptObligation(item,candidate,obligations.sourceMessageId!)}>Проверить и создать задачу</button></div>)}
+            </section>}
             {ai && <div className="mt-2 rounded border border-[var(--border)] bg-[var(--input)] p-2 text-[11px]" aria-label="AI-разбор выбранного обсуждения">
               {ai.error && <p role="alert" className="text-[var(--error)]">{ai.error}</p>}
               {ai.loading && <p role="status" className="text-[var(--muted)]">AI анализирует только выбранный кейс и ограниченные сообщения…</p>}
