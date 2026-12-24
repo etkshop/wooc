@@ -1315,6 +1315,7 @@ pub fn run() {
             customer::customer_ai_summary,
             equipment::equipment_list,
             equipment::equipment_set_group,
+            equipment::equipment_request_history,
             document_archive::document_archive_status,
             document_archive::document_archive_for_message,
             document_archive::document_archive_read,
