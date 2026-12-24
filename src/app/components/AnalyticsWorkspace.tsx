@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createLatestRequestGuard } from "../customerProfileRequests";
+import EquipmentPanel from "./EquipmentPanel";
 
 type Account = { host: string; port: number; login: string };
 type AnalyticsFilter = { dateFrom: string; dateTo: string; accountKey: string; managerId: string; organizationId: string; documentType: string; currency: string };
@@ -74,6 +75,7 @@ function DynamicsChart({ data, currencyFilter, onSelect }: { data: Bucket[]; cur
 }
 
 export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
+  const [tab, setTab] = useState<"analytics" | "equipment">("analytics");
   const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -155,6 +157,10 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
   const invoiceCurrencies = Object.entries(metrics?.issuedInvoices.totalsByCurrency ?? {});
 
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Коммерческая аналитика">
+    <nav aria-label="Разделы аналитики" className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
+      {([["analytics", "Коммерческая аналитика"], ["equipment", "Оборудование и цены"]] as const).map(([key,label]) => <button key={key} type="button" aria-pressed={tab===key} onClick={()=>{closeDrilldown();setTab(key);}} className={`rounded px-3 py-1.5 text-xs ${tab===key?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>{label}</button>)}
+    </nav>
+    {tab==="equipment" ? <EquipmentPanel organizations={data?.filterOptions.organizations??[]} onOpenSource={reference=>void openDrilldown(reference)}/> : <>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="mr-2 text-base font-semibold">Аналитика</h1>
@@ -234,6 +240,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
       </div>}
     </div>
 
+    </>}
     {drilldown && <div className="fixed inset-0 z-[85] flex items-center justify-center bg-black/30 p-4" role="dialog" aria-modal="true" aria-label="Детализация коммерческого факта">
       <section className="flex max-h-[85vh] w-[min(680px,95vw)] flex-col rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs shadow-[var(--elevation)]">
         <header className="flex items-center justify-between gap-2 border-b border-[var(--border)] p-3"><h2 className="min-w-0 truncate text-sm font-semibold">Детализация · {drilldown.data?.reference ?? "загрузка"}</h2><button type="button" onClick={closeDrilldown} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]">Закрыть</button></header>
