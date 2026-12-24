@@ -97,16 +97,17 @@ const LINK_LABEL: Record<string, string> = { known: "организация из
 const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
 
-export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed }: {
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed, initialTaskStatus }: {
   accounts: Account[];
   onOpenMail: (login: string, header: unknown) => void;
   onOpenDocument: (login: string, header: unknown, attachmentId: number) => void;
   onOpenOrganization: (id: number) => void;
   initialTaskSeed?: TaskSeed | null;
+  initialTaskStatus?: string;
   focusCaseKey?: string | null;
   onFocusHandled?: () => void;
 }) {
-  const [workspace,setWorkspace]=useState<"control"|"tasks">(initialTaskSeed?"tasks":"control");
+  const [workspace,setWorkspace]=useState<"control"|"tasks">(initialTaskSeed||initialTaskStatus?"tasks":"control");
   const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(initialTaskSeed??null);
   const [taskEditorKey,setTaskEditorKey]=useState(0);
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
@@ -244,7 +245,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
       <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Коммерческие вопросы</button>
       <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи</button>
     </nav>
-    {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
+    {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="mr-1 text-base font-semibold">Контроль</h1>
