@@ -1,6 +1,7 @@
 //! Permanent, deduplicated offline archive of important commercial documents.
 //! Only folders explicitly configured with mode=commercial are scanned; no
 //! background download happens by default and no real account is used in tests.
+use crate::blob_content;
 use crate::ocr::sha256_hex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -105,11 +106,11 @@ fn store_archive(
     link: &ArchiveLink,
 ) -> Result<i64, String> {
     if content.len() > MAX_BYTES { return Err("Документ превышает лимит офлайн-архива 16 МиБ".into()); }
-    let hash = sha256_hex(content);
     let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let hash = blob_content::store_blob(&tx, content)?;
     tx.execute(
-        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,content,status,last_verified_at) VALUES(?1,?2,?3,?4,?5,'available',unixepoch())",
-        params![hash, filename, mime_type, content.len() as i64, content],
+        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,status,last_verified_at) VALUES(?1,?2,?3,?4,'available',unixepoch())",
+        params![hash, filename, mime_type, content.len() as i64],
     ).map_err(|e| e.to_string())?;
     let archive_id: i64 = tx
         .query_row("SELECT id FROM document_archive WHERE sha256=?1", [&hash], |r| r.get(0))
@@ -148,12 +149,13 @@ pub(super) fn scan_and_archive_local(db: &Connection) -> Result<usize, String> {
         let local: Vec<(i64, i64, String, String, Vec<u8>, String, u32, u32)> = {
             let mut stmt = db
                 .prepare(
-                    "SELECT a.id,d.id,a.filename,a.mime_type,a.content,l.message_id,l.validity,l.uid
+                    "SELECT a.id,d.id,a.filename,a.mime_type,coalesce(bc.content,a.content),l.message_id,l.validity,l.uid
                      FROM attachments a JOIN documents d ON d.attachment_id=a.id
+                     LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256
                      JOIN mail_locations l ON l.message_id=a.message_id
                      JOIN settings s ON s.key='processing-folders'
                      JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2
-                     WHERE l.account=?1 AND l.folder=?2 AND length(a.content)<=?3
+                     WHERE l.account=?1 AND l.folder=?2 AND coalesce(length(bc.content),length(a.content))<=?3
                      ORDER BY a.id LIMIT ?4",
                 )
                 .map_err(|e| e.to_string())?;
@@ -235,7 +237,7 @@ pub(super) fn scan_and_archive_local(db: &Connection) -> Result<usize, String> {
     }
     // Periodic verification marks missing content; never deletes archive entries.
     if db.query_row("SELECT EXISTS(SELECT 1 FROM document_archive WHERE last_verified_at<unixepoch()-86400)", [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
-        db.execute("UPDATE document_archive SET status=CASE WHEN length(content)=size AND length(content)>0 THEN 'available' ELSE 'missing' END,last_verified_at=unixepoch()", []).map_err(|e| e.to_string())?;
+        db.execute("UPDATE document_archive SET status=CASE WHEN (SELECT length(bc.content) FROM blob_content bc WHERE bc.sha256=document_archive.sha256)=size AND size>0 THEN 'available' ELSE 'missing' END,last_verified_at=unixepoch()", []).map_err(|e| e.to_string())?;
     }
     let _ = now;
     Ok(archived)
@@ -324,18 +326,18 @@ pub(super) fn complete_job(db: &mut Connection, job: &ArchiveJob, content: &[u8]
         fail_job(db, job.id, "Документ превышает лимит офлайн-архива")?;
         return Err("Документ превышает лимит офлайн-архива 16 МиБ".into());
     }
-    let hash = sha256_hex(content);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let owns: bool = tx
         .query_row("SELECT EXISTS(SELECT 1 FROM document_archive_jobs WHERE id=?1 AND status='running')", [job.id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     if !owns { return Ok(0); }
+    let hash = blob_content::store_blob(&tx, content)?;
     tx.execute(
-        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,content,status,last_verified_at) VALUES(?1,?2,?3,?4,?5,'available',unixepoch())",
-        params![hash, job.filename, job.mime_type, content.len() as i64, content],
+        "INSERT OR IGNORE INTO document_archive(sha256,filename,mime_type,size,status,last_verified_at) VALUES(?1,?2,?3,?4,'available',unixepoch())",
+        params![hash, job.filename, job.mime_type, content.len() as i64],
     ).map_err(|e| e.to_string())?;
     let (archive_id, stored_hash, stored_size, stored_len): (i64, String, i64, i64) = tx.query_row(
-        "SELECT id,sha256,size,length(content) FROM document_archive WHERE sha256=?1",
+        "SELECT a.id,a.sha256,a.size,length(bc.content) FROM document_archive a LEFT JOIN blob_content bc ON bc.sha256=a.sha256 WHERE a.sha256=?1",
         [&hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).map_err(|e| e.to_string())?;
     if stored_hash != hash || stored_size != content.len() as i64 || stored_len != stored_size {
@@ -399,16 +401,16 @@ where
 }
 
 pub(super) fn verify_integrity(db: &Connection) -> Result<serde_json::Value, String> {
-    let mut stmt = db.prepare("SELECT id,sha256,size,content FROM document_archive").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?, r.get::<_,Vec<u8>>(3)?))).map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare("SELECT a.id,a.sha256,a.size,bc.content FROM document_archive a LEFT JOIN blob_content bc ON bc.sha256=a.sha256").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?, r.get::<_,Option<Vec<u8>>>(3)?))).map_err(|e| e.to_string())?;
     let mut checked = 0usize;
     let mut bad_hashes = 0usize;
     let mut bad_sizes = 0usize;
     for row in rows {
         let (id, hash, size, content) = row.map_err(|e| e.to_string())?;
         checked += 1;
-        let hash_ok = sha256_hex(&content) == hash;
-        let size_ok = content.len() as i64 == size && size > 0;
+        let hash_ok = content.as_deref().map(|bytes| sha256_hex(bytes) == hash).unwrap_or(false);
+        let size_ok = content.as_deref().map(|bytes| bytes.len() as i64 == size && size > 0).unwrap_or(false);
         if !hash_ok { bad_hashes += 1; }
         if !size_ok { bad_sizes += 1; }
         if !hash_ok || !size_ok {
@@ -428,8 +430,8 @@ pub(super) fn status(db: &Connection) -> Result<ArchiveStats, String> {
     Ok(ArchiveStats {
         archives: count("SELECT count(*) FROM document_archive")?,
         total_bytes: count("SELECT coalesce(sum(size),0) FROM document_archive")?,
-        available: count("SELECT count(*) FROM document_archive WHERE status='available' AND length(content)=size AND size>0")?,
-        missing: count("SELECT count(*) FROM document_archive WHERE status='missing' OR length(content)<>size OR size=0")?,
+        available: count("SELECT count(*) FROM document_archive a JOIN blob_content b ON b.sha256=a.sha256 WHERE a.status='available' AND length(b.content)=a.size AND a.size>0")?,
+        missing: count("SELECT count(*) FROM document_archive a LEFT JOIN blob_content b ON b.sha256=a.sha256 WHERE a.status='missing' OR b.sha256 IS NULL OR length(b.content)<>a.size OR a.size=0")?,
         links: count("SELECT count(*) FROM document_archive_links")?,
         pending_jobs: count("SELECT count(*) FROM document_archive_jobs WHERE status IN ('pending','running')")?,
         failed_jobs: count("SELECT count(*) FROM document_archive_jobs WHERE status='failed'")?,
@@ -443,8 +445,13 @@ pub(super) fn archive_content(db: &Connection, archive_id: i64) -> Result<(Strin
         .optional()
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Документ не найден в офлайн-архиве".to_string())?;
-    let content: Vec<u8> = db.query_row("SELECT content FROM document_archive WHERE id=?1", [archive_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let content: Option<Vec<u8>> = db
+        .query_row("SELECT b.content FROM document_archive a JOIN blob_content b ON b.sha256=a.sha256 WHERE a.id=?1", [archive_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+        .flatten();
     let hash: String = db.query_row("SELECT sha256 FROM document_archive WHERE id=?1", [archive_id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let Some(content) = content else { return Err("Содержимое офлайн-архива повреждено".into()); };
     if content.len() as i64 != size || content.is_empty() || sha256_hex(&content) != hash {
         return Err("Содержимое офлайн-архива повреждено".into());
     }
@@ -620,7 +627,7 @@ mod tests {
         assert_eq!(report["badHashes"], 0);
         assert_eq!(report["orphanLinks"], 0);
         // Corrupt stored bytes: read and verification fail closed.
-        db.execute("UPDATE document_archive SET content=x'00' WHERE id=?1", [archive_id]).unwrap();
+        db.execute("UPDATE blob_content SET content=x'00' WHERE sha256=(SELECT sha256 FROM document_archive WHERE id=?1)", [archive_id]).unwrap();
         assert!(verify_integrity(&db).unwrap()["badHashes"].as_u64() >= Some(1));
         assert!(archive_content(&db, archive_id).is_err());
     }

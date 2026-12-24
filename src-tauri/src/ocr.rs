@@ -630,12 +630,13 @@ fn process_candidates(
         let mut stmt = db
             .prepare(
                 "SELECT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id
+                 LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256
                  JOIN mail_locations l ON l.message_id=a.message_id
                  LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
                  JOIN settings s ON s.key='processing-folders'
                  JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
                  WHERE coalesce(json_extract(f.value,'$.mode'),'process')='process'
-                   AND length(a.content)<=?4
+                   AND coalesce(length(bc.content),length(a.content))<=?4
                    AND (lower(a.mime_type) LIKE 'image/%' OR lower(a.filename) LIKE '%.png' OR lower(a.filename) LIKE '%.jpg' OR lower(a.filename) LIKE '%.jpeg' OR lower(a.filename) LIKE '%.tif' OR lower(a.filename) LIKE '%.tiff'
                         OR (lower(a.filename) LIKE '%.pdf' AND EXISTS(SELECT 1 FROM document_extractions e JOIN document_blocks b ON b.extraction_id=e.id WHERE e.document_id=d.id AND e.status='completed' AND b.kind='ocr-required')))
                    AND NOT EXISTS(SELECT 1 FROM ocr_runs r WHERE r.document_id=d.id AND r.engine=?1 AND r.version=?2 AND r.language=?3
@@ -655,7 +656,7 @@ fn process_candidates(
         }
         let (filename, mime, content): (String, String, Option<Vec<u8>>) = db
             .query_row(
-                "SELECT a.filename,a.mime_type,CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
+                "SELECT a.filename,a.mime_type,CASE WHEN coalesce(length(bc.content),length(a.content))<=?2 THEN coalesce(bc.content,a.content) ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256 WHERE d.id=?1",
                 params![document_id, MAX_IMAGE_BYTES as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

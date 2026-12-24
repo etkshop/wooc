@@ -79,7 +79,8 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
             let db = crate::ai::migrate(db)?;
             let db = crate::document_archive::migrate_identity(db)?;
             let db = crate::commercial::migrate(db)?;
-            crate::mail_identity::migrate(db)
+            let db = crate::mail_identity::migrate(db)?;
+            crate::blob_content::migrate(db)
         }
         Err(e) => {
             let _ = db.execute_batch("ROLLBACK;");

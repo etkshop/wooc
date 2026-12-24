@@ -191,7 +191,7 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
     for id in ids {
         if message_id.is_none() && super::mail_sync::background_yield() { break; }
         let (name, bytes): (String, Option<Vec<u8>>) = db.query_row(
-            "SELECT a.filename, CASE WHEN length(a.content)<=?2 THEN a.content ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE d.id=?1",
+            "SELECT a.filename, CASE WHEN coalesce(length(b.content),length(a.content))<=?2 THEN coalesce(b.content,a.content) ELSE NULL END FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE d.id=?1",
             params![id,MAX_BYTES as i64], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e| e.to_string())?;
         let pdf = name.to_ascii_lowercase().ends_with(".pdf");
         let docx = name.to_ascii_lowercase().ends_with(".docx");
@@ -353,6 +353,10 @@ mod tests {
         ).unwrap();
         db.execute_batch(include_str!("../migrations/0002_mail_identity.sql")).unwrap();
         db.execute_batch(include_str!("../migrations/0003_document_analysis.sql")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE blob_content(sha256 TEXT PRIMARY KEY NOT NULL, size INTEGER NOT NULL CHECK(size>=0), content BLOB NOT NULL);
+             ALTER TABLE attachments ADD COLUMN blob_sha256 TEXT;"
+        ).unwrap();
         db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m1','account',x'00')", []).unwrap();
         db.execute(
             "INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES('account','INBOX',1,1,'m1')",

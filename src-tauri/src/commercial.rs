@@ -1270,7 +1270,7 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
     }
     if let Some(rest) = reference.strip_prefix("document:") {
         let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
-        let doc: Option<String> = db.query_row("SELECT json_object('documentId',d.id,'filename',a.filename,'mimeType',a.mime_type,'size',length(a.content),'classificationKind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN document_classifications c ON c.document_id=d.id WHERE d.id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+        let doc: Option<String> = db.query_row("SELECT json_object('documentId',d.id,'filename',a.filename,'mimeType',a.mime_type,'size',coalesce(length(bc.content),length(a.content)),'classificationKind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM documents d JOIN attachments a ON a.id=d.attachment_id LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256 LEFT JOIN document_classifications c ON c.document_id=d.id WHERE d.id=?1", [document_id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
         let Some(fact) = doc else { return Err("Документ не найден".into()); };
         return Ok(json!({"reference": reference, "fact": serde_json::from_str::<Value>(&fact).unwrap_or(Value::Null), "messages": messages, "documents": [], "revisions": []}));
     }

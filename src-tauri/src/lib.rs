@@ -1,4 +1,5 @@
 mod ai;
+mod blob_content;
 mod commercial;
 mod control;
 mod counterparty;
@@ -2492,6 +2493,7 @@ fn open_mail_read_cache(path: &std::path::Path) -> Result<Connection, String> {
 fn finish_cache_migrations(db: Connection) -> Result<Connection, String> {
     let db = commercial::migrate(db)?;
     let db = mail_identity::migrate(db)?;
+    let db = blob_content::migrate(db)?;
     crm::ensure_stage41(db)
 }
 
@@ -2517,7 +2519,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 {
+    if version == 29 || version == 30 || version == 31 {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2565,7 +2567,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate_identity(db)?;
         return finish_cache_migrations(db);
     }
-    if version > 30 {
+    if version > 31 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2573,7 +2575,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 {
+    if version == 29 || version == 30 || version == 31 {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2621,7 +2623,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate_identity(db)?;
         return finish_cache_migrations(db);
     }
-    if version > 30 {
+    if version > 31 {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -3581,6 +3583,7 @@ fn storage_category_id(table: &str) -> &'static str {
             "crm_documents"
         }
         "document_archive" | "document_archive_links" | "document_archive_jobs" => "archive",
+        "blob_content" => "blobs",
         "ai_usage" | "ai_response_cache" | "ai_search_history" => "ai",
         _ => "service",
     }
@@ -3598,6 +3601,7 @@ const STORAGE_CATEGORIES: &[(&str, &str)] = &[
     ("outbox", "Черновики и исходящие"),
     ("crm_documents", "CRM и документы"),
     ("archive", "Офлайн-архив документов"),
+    ("blobs", "Общие бинарные данные вложений и архива"),
     ("ai", "AI-кэш и журнал запросов"),
     ("service", "Служебные таблицы и настройки"),
     ("free", "Свободные страницы SQLite"),
@@ -4066,7 +4070,7 @@ fn storage_diagnostics_at(path: &std::path::Path) -> Result<StorageDiagnostics, 
         attachments: scalar_i64(&db, "SELECT count(*) FROM attachments"),
         attachments_bytes: scalar_i64(
             &db,
-            "SELECT coalesce(sum(length(content)),0) FROM attachments",
+            "SELECT coalesce(sum(coalesce(length(b.content),length(a.content))),0) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256",
         ),
         orphan_attachments: scalar_i64(
             &db,
@@ -4759,7 +4763,7 @@ fn contact_history_attachments(
     let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
     // Prefer indexed MIME metadata; local fallback is used only without a remote structure.
     // Without MIME disposition/CID metadata, exclude images conservatively.
-    let mut local_stmt=db.prepare("SELECT a.id,a.filename,a.mime_type,length(a.content) FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND lower(a.mime_type) NOT LIKE 'image/%' AND NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1') ORDER BY a.part_path").map_err(|e|e.to_string())?;
+    let mut local_stmt=db.prepare("SELECT a.id,a.filename,a.mime_type,coalesce(length(b.content),length(a.content)) FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND lower(a.mime_type) NOT LIKE 'image/%' AND NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1') ORDER BY a.part_path").map_err(|e|e.to_string())?;
     let mut result = Vec::new();
     for location in locations.into_iter().take(100) {
         let Some(account) = accounts.iter().find(|a| a.login == location.login) else {
@@ -5060,8 +5064,14 @@ fn decode_attachment(part:&mailparse::ParsedMail<'_>,path:&str,filename:&str)->R
     })
 }
 fn insert_attachment(tx:&rusqlite::Transaction<'_>,id:&str,attachment:&DecodedAttachment)->Result<(),String>{
-    tx.execute("INSERT OR IGNORE INTO attachments(message_id,part_path,filename,mime_type,content) VALUES (?1,?2,?3,?4,?5)",
-        params![id,attachment.path,attachment.filename,attachment.mime_type,attachment.bytes]).map_err(|e|e.to_string())?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id=?1 AND part_path=?2)",
+        params![id,attachment.path], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if exists { return Ok(()); }
+    let hash = blob_content::store_blob(tx, &attachment.bytes)?;
+    tx.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content,blob_sha256) VALUES (?1,?2,?3,?4,NULL,?5)",
+        params![id,attachment.path,attachment.filename,attachment.mime_type,hash]).map_err(|e|e.to_string())?;
     Ok(())
 }
 fn process_mime(db: &mut Connection, id: &str) -> Result<(), String> {
@@ -5212,7 +5222,7 @@ fn list_attachments_at(
                 }
             }
         }
-        let mut stmt = db.prepare("SELECT id,filename,mime_type,length(content),part_path FROM attachments WHERE message_id=?1 ORDER BY part_path").map_err(|e| e.to_string())?;
+        let mut stmt = db.prepare("SELECT a.id,a.filename,a.mime_type,coalesce(length(b.content),length(a.content)),a.part_path FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.message_id=?1 ORDER BY a.part_path").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([id.as_str()], |r| {
                 Ok((
@@ -5606,7 +5616,7 @@ async fn preview_attachment_bytes(
     tokio::task::spawn_blocking(move || {
         let db = open_cache(&cache_path(&app_handle)?)?;
         db.query_row(
-            "SELECT content FROM attachments WHERE id=?1 AND length(content)<=16777216 AND lower(mime_type) IN ('application/pdf','image/png','image/jpeg','image/gif','image/webp')",
+            "SELECT coalesce(b.content,a.content) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.id=?1 AND coalesce(length(b.content),length(a.content))<=16777216 AND lower(a.mime_type) IN ('application/pdf','image/png','image/jpeg','image/gif','image/webp')",
             [id], |r| r.get::<_,Vec<u8>>(0)
         ).map_err(|e|e.to_string())
     }).await.map_err(|e|e.to_string())?
@@ -5622,7 +5632,7 @@ async fn export_attachment(
         let db = open_cache(&cache_path(&app_handle)?)?;
         let (filename, content): (String, Vec<u8>) = db
             .query_row(
-                "SELECT filename,content FROM attachments WHERE id=?1",
+                "SELECT a.filename,coalesce(b.content,a.content) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.id=?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -6288,7 +6298,7 @@ mod persistent_processing_tests {
         );
         assert_eq!(
             db.query_row(
-                "SELECT content FROM attachments WHERE message_id=?1",
+                "SELECT coalesce(b.content,a.content) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.message_id=?1",
                 [&id],
                 |r| r.get::<_, Vec<u8>>(0)
             )
@@ -6331,7 +6341,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 30),
+                ("storage_migrations", 31),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -6347,7 +6357,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                30
+                31
                 );
             assert_eq!(
                 db.query_row(
@@ -6587,7 +6597,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 30);
+        assert_eq!(count("storage_migrations"), 31);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -6614,7 +6624,7 @@ mod persistent_processing_tests {
         assert_eq!(count("attachments"), 1);
         assert_eq!(count("documents"), 1);
         let bytes: Vec<u8> = db
-            .query_row("SELECT content FROM attachments", [], |r| r.get(0))
+            .query_row("SELECT coalesce(b.content,a.content) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256", [], |r| r.get(0))
             .unwrap();
         assert_eq!(bytes, b"abc");
         let attempts: i64 = db
@@ -7134,7 +7144,7 @@ mod hydration_tests {
         process_mime(&mut db,&id).unwrap();
         process_mime(&mut db,&id).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM attachments",[],|r|r.get::<_,i64>(0)).unwrap(),2);
-        assert_eq!(db.query_row("SELECT content FROM attachments WHERE filename='photo.png'",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),b"def");
+        assert_eq!(db.query_row("SELECT coalesce(b.content,a.content) FROM attachments a LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.filename='photo.png'",[],|r|r.get::<_,Vec<u8>>(0)).unwrap(),b"def");
         let metadata=|db:&Connection|db.query_row("SELECT inline_image_paths FROM mail_mime_display_index WHERE message_id=?1",[&id],|r|r.get::<_,String>(0)).unwrap();
         assert_eq!(serde_json::from_str::<HashSet<String>>(&metadata(&db)).unwrap(),HashSet::from(["1.1".to_string()]));
         let first=hydrate_mail_at(&path,account,"INBOX",1,7).unwrap();
@@ -7446,7 +7456,7 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 30);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 31);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -7500,7 +7510,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            30
+            31
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
