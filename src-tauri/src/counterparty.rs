@@ -299,7 +299,7 @@ fn web_items(value: Option<&Value>, allowed: &BTreeMap<String, String>, default_
             "title": if title.is_empty() { Value::Null } else { json!(title) },
             "description": if description.is_empty() { Value::Null } else { json!(description) },
             "date": date, "amount": number_json(amount), "currency": item.get("currency").and_then(opt_str).unwrap_or_else(|| "RUB".into()),
-            "severity": severity, "confirmed": true, "sourceIds": ids,
+            "severity": severity, "confirmed": false, "verification": "public_source_claim", "sourceIds": ids,
         }));
     }
     let _ = default_ids;
@@ -350,9 +350,9 @@ fn parse_web_result(outcome: &Value, org: &OrgRow, inn_valid: &str, ogrn_valid: 
     }
     facts.used = true;
     let mut dropped = 0usize;
-    // Legal block: scalar fields use the provider's confirmed annotations (or matched legal.sourceUrls).
+    // Legal fields require explicit field-level sourceUrls; unrelated report links must not confirm them.
     let legal_raw = report.get("legal").cloned().unwrap_or_else(|| json!({}));
-    let legal_ids = allowed_source_ids(&legal_raw, &allowed, &default_ids);
+    let legal_ids = allowed_source_ids(&legal_raw, &allowed, &[]);
     if !legal_ids.is_empty() {
         let mut okved = Vec::new();
         if let Some(arr) = legal_raw.get("okved").and_then(|v| v.as_array()) {
@@ -369,6 +369,9 @@ fn parse_web_result(outcome: &Value, org: &OrgRow, inn_valid: &str, ogrn_valid: 
             "okved": okved,
             "employees": legal_raw.get("employees").and_then(number_value).map(|v| number_json(Some(v))).unwrap_or(Value::Null),
             "description": legal_raw.get("description").and_then(opt_str),
+            "origin": "web_source_claim",
+            "confirmed": false,
+            "verification": "public_source_claim",
             "sourceIds": legal_ids,
         });
     }
@@ -388,7 +391,7 @@ fn parse_web_result(outcome: &Value, org: &OrgRow, inn_valid: &str, ogrn_valid: 
                 "year": year, "revenue": number_json(revenue), "profit": number_json(profit), "expense": number_json(expense),
                 "assets": number_json(assets), "employees": number_json(employees),
                 "currency": item.get("currency").and_then(opt_str).unwrap_or_else(|| "RUB".into()),
-                "origin": "web", "sourceIds": ids,
+                "origin": "web", "confirmed": false, "verification": "public_source_claim", "sourceIds": ids,
             }));
         }
     }
@@ -539,7 +542,7 @@ fn build_risks(
         .or_else(|| web.legal.get("status").and_then(|v| v.as_str()));
     match status {
         Some(s) if s.eq_ignore_ascii_case("ACTIVE") => {}
-        Some(s) => risks.push(json!({"code": "legal_status_not_active", "title": "Организация не в статусе ACTIVE", "description": format!("Статус по доступным данным: {s}. Требуется дополнительная проверка."), "severity": if ["LIQUIDATED", "BANKRUPT"].iter().any(|x| s.eq_ignore_ascii_case(x)) { "high" } else { "medium" }, "confirmed": true, "sourceIds": if dadata.is_some() { json!(["s-dadata"]) } else { web.legal.get("sourceIds").cloned().unwrap_or_else(|| json!([])) }})),
+        Some(s) => risks.push(json!({"code": "legal_status_not_active", "title": "Организация не в статусе ACTIVE", "description": format!("Статус по доступным данным: {s}. Требуется дополнительная проверка."), "severity": if ["LIQUIDATED", "BANKRUPT"].iter().any(|x| s.eq_ignore_ascii_case(x)) { "high" } else { "medium" }, "confirmed": dadata.is_some(), "verification": if dadata.is_some() { "dadata" } else { "public_source_claim" }, "sourceIds": if dadata.is_some() { json!(["s-dadata"]) } else { web.legal.get("sourceIds").cloned().unwrap_or_else(|| json!([])) }})),
         None => missing.push("Статус организации в доступных источниках не найден.".to_string()),
     }
     if dadata.is_none() { missing.push("Сохранённые данные DaData по точному ИНН/ОГРН не найдены.".to_string()); }
@@ -567,12 +570,12 @@ fn build_risks(
     } else {
         missing.push("Финансовые показатели по годам не найдены в доступных источниках.".to_string());
     }
-    for item in &web.courts { risks.push(json!({"code": "court_case", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Судебный спор"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о судебном споре в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("unknown"), "confirmed": true, "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
-    for item in &web.bankruptcy { risks.push(json!({"code": "bankruptcy", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Сведения о банкротстве"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о банкротстве/процедуре в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("high"), "confirmed": true, "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
-    for item in &web.unreliable { risks.push(json!({"code": "unreliable_info", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Недостоверные сведения"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о недостоверности в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("high"), "confirmed": true, "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
-    for item in &web.risks { risks.push(json!({"code": item.get("code").and_then(|v| v.as_str()).unwrap_or("web_risk"), "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Фактор риска из веб-источника"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or(""), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("unknown"), "confirmed": true, "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
+    for item in &web.courts { risks.push(json!({"code": "court_case", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Судебный спор"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о судебном споре в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("unknown"), "confirmed": false, "verification": "public_source_claim", "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
+    for item in &web.bankruptcy { risks.push(json!({"code": "bankruptcy", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Сведения о банкротстве"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о банкротстве/процедуре в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("high"), "confirmed": false, "verification": "public_source_claim", "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
+    for item in &web.unreliable { risks.push(json!({"code": "unreliable_info", "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Недостоверные сведения"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or("Есть сведения о недостоверности в публичном источнике."), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("high"), "confirmed": false, "verification": "public_source_claim", "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
+    for item in &web.risks { risks.push(json!({"code": item.get("code").and_then(|v| v.as_str()).unwrap_or("web_risk"), "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("Фактор риска из веб-источника"), "description": item.get("description").and_then(|v| v.as_str()).unwrap_or(""), "severity": item.get("severity").and_then(|v| v.as_str()).unwrap_or("unknown"), "confirmed": false, "verification": "public_source_claim", "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([])), "external": true})); }
     if risks.is_empty() {
-        risks.push(json!({"code": "no_risk_found", "title": "Явных факторов риска в найденных сведениях не обнаружено", "description": "Отсутствие найденных сведений не означает отсутствие риска: проверьте первоисточники и актуальность данных.", "severity": "unknown", "confirmed": true, "sourceIds": []}));
+        risks.push(json!({"code": "no_risk_found", "title": "Явных факторов риска в найденных сведениях не обнаружено", "description": "Отсутствие найденных сведений не означает отсутствие риска: проверьте первоисточники и актуальность данных.", "severity": "unknown", "confirmed": false, "verification": "negative_search_result", "sourceIds": []}));
     }
     let _ = limitations;
     (risks, missing.into_iter().map(|m| json!(m)).collect(), contradictions)
@@ -610,6 +613,20 @@ fn build_report(
             if !legal_source_ids.iter().any(|i| i == x) { legal_source_ids.push(x.to_string()); }
         }
     }
+    let mut web_derived_fields: Vec<String> = Vec::new();
+    let mut web_missing = |name: &str, d_value: Option<&Value>, w_value: Option<&Value>| {
+        let d_missing = d_value.map(|v| v.is_null() || v.as_str() == Some("")).unwrap_or(true);
+        let w_present = w_value.map(|v| !v.is_null() && v.as_str() != Some("")).unwrap_or(false);
+        if d_missing && w_present && !web_legal.get("sourceIds").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+            web_derived_fields.push(name.to_string());
+        }
+    };
+    web_missing("status", d_legal.get("status"), web_legal.get("status"));
+    web_missing("registrationDate", d_legal.get("registrationDate"), web_legal.get("registrationDate"));
+    web_missing("director", d_legal.get("director"), web_legal.get("director"));
+    web_missing("employees", d_legal.get("employees"), web_legal.get("employees"));
+    web_missing("description", None, web_legal.get("description"));
+    let legal_origin = if dadata.is_some() { "dadata" } else if web_legal.get("sourceIds").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) { "web_source_claim" } else { "unknown" };
     let mut legal = json!({
         "status": d_legal.get("status").and_then(|v| v.as_str()).or_else(|| web_legal.get("status").and_then(|v| v.as_str())),
         "registrationDate": d_legal.get("registrationDate").and_then(|v| v.as_str()).or_else(|| web_legal.get("registrationDate").and_then(|v| v.as_str())),
@@ -621,24 +638,44 @@ fn build_report(
         "address": d_legal.get("address").cloned().unwrap_or(Value::Null),
         "website": d_legal.get("website").cloned().or_else(|| org.website.clone().map(Value::String)).unwrap_or(Value::Null),
         "description": web_legal.get("description").cloned().unwrap_or(Value::Null),
+        "origin": legal_origin,
+        "confirmed": dadata.is_some(),
+        "webDerivedFields": web_derived_fields,
         "sourceIds": legal_source_ids,
     });
     let d_okved = d_legal.get("okved").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let w_okved = web_legal.get("okved").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let okved = if d_okved.is_empty() { w_okved } else if w_okved.is_empty() { d_okved } else {
-        let mut combined = d_okved; for item in w_okved { if !combined.iter().any(|x| x.get("code") == item.get("code")) { combined.push(item); } } combined
+    let okved = if d_okved.is_empty() { w_okved.clone() } else if w_okved.is_empty() { d_okved.clone() } else {
+        let mut combined = d_okved.clone(); for item in &w_okved { if !combined.iter().any(|x| x.get("code") == item.get("code")) { combined.push(item.clone()); } } combined
     };
     if let Some(obj) = legal.as_object_mut() { obj.insert("okved".into(), Value::Array(okved.clone())); }
     let (risks, missing, contradictions) = build_risks(org, inn_valid, ogrn_valid, &dadata, &web, &finance, stale_dadata, &limitations);
-    // Commercial analysis: confirmed facts vs hypotheses.
+    // Confirmed commercial facts come only from DaData; web legal fields are source claims.
     let mut confirmed_facts = Vec::new();
-    if let Some(status) = legal.get("status").and_then(|v| v.as_str()) { confirmed_facts.push(json!({"text": format!("Статус: {status}"), "sourceIds": legal.get("sourceIds")})); }
-    if let Some(date) = legal.get("registrationDate").and_then(|v| v.as_str()) { confirmed_facts.push(json!({"text": format!("Дата регистрации: {date}"), "sourceIds": legal.get("sourceIds")})); }
-    if let Some(okveds) = legal.get("okved").and_then(|v| v.as_array()) {
-        for item in okveds.iter().take(5) {
+    if dadata.is_some() {
+        if let Some(status) = d_legal.get("status").and_then(|v| v.as_str()) { confirmed_facts.push(json!({"text": format!("Статус: {status}"), "sourceIds": ["s-dadata"]})); }
+        if let Some(date) = d_legal.get("registrationDate").and_then(|v| v.as_str()) { confirmed_facts.push(json!({"text": format!("Дата регистрации: {date}"), "sourceIds": ["s-dadata"]})); }
+        for item in d_okved.iter().take(5) {
             let code = item.get("code").and_then(|v| v.as_str()).unwrap_or("");
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if !code.is_empty() { confirmed_facts.push(json!({"text": format!("ОКВЭД {code}{}", if name.is_empty() { String::new() } else { format!(" — {name}") }), "sourceIds": legal.get("sourceIds")})); }
+            if !code.is_empty() { confirmed_facts.push(json!({"text": format!("ОКВЭД {code}{}", if name.is_empty() { String::new() } else { format!(" — {name}") }), "sourceIds": ["s-dadata"]})); }
+        }
+    }
+    let mut web_legal_claims: Vec<Value> = Vec::new();
+    if let Some(ids) = web_legal.get("sourceIds").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        let claim = |label: &str, value: Option<&Value>| -> Option<Value> {
+            let text = value.and_then(|v| if let Some(s) = v.as_str() { Some(s.to_string()) } else if !v.is_null() { Some(v.to_string()) } else { None })?;
+            if text.trim().is_empty() { return None; }
+            Some(json!({"text": format!("{label}: {text}"), "basis": "сведения из публичного источника (не подтверждено DaData)", "confirmed": false, "provenance": "public_source_claim", "sourceIds": ids}))
+        };
+        if d_legal.get("status").and_then(|v| v.as_str()).is_none() { if let Some(item) = claim("Статус (веб-источник)", web_legal.get("status")) { web_legal_claims.push(item); } }
+        if d_legal.get("registrationDate").and_then(|v| v.as_str()).is_none() { if let Some(item) = claim("Дата регистрации (веб-источник)", web_legal.get("registrationDate")) { web_legal_claims.push(item); } }
+        if d_legal.get("director").and_then(|v| v.as_str()).is_none() { if let Some(item) = claim("Руководитель (веб-источник)", web_legal.get("director")) { web_legal_claims.push(item); } }
+        for item in w_okved.iter().take(5) {
+            let code = item.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            if code.is_empty() || d_okved.iter().any(|x| x.get("code").and_then(|v| v.as_str()) == Some(code)) { continue; }
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            web_legal_claims.push(json!({"text": format!("ОКВЭД {code}{} (веб-источник)", if name.is_empty() { String::new() } else { format!(" — {name}") }), "basis": "сведения из публичного источника (не подтверждено DaData)", "confirmed": false, "provenance": "public_source_claim", "sourceIds": ids}));
         }
     }
     let (mut equipment_needs, mut cooperation, _) = activity_hypotheses(&okved);
@@ -653,6 +690,7 @@ fn build_report(
         }
     }
     let mut hypotheses: Vec<Value> = equipment_needs.iter().chain(cooperation.iter()).map(|item| json!({"text": item.get("text").cloned().unwrap_or(Value::Null), "basis": item.get("basis").cloned().unwrap_or(Value::Null), "confirmed": false, "sourceIds": item.get("sourceIds").cloned().unwrap_or_else(|| json!([]))})).collect();
+    hypotheses.extend(web_legal_claims);
     for text in web.commercial.get("hypotheses").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).take(8) {
         if !text.trim().is_empty() { hypotheses.push(json!({"text": text.chars().take(500).collect::<String>(), "basis": "AI-гипотеза по веб-источникам", "confirmed": false})); }
     }
@@ -914,7 +952,7 @@ mod tests {
     fn web_content(identity_inn: &str) -> Value {
         json!({
             "identity": {"inn": identity_inn, "ogrn": "1027700132195", "name": "ООО Тестовый Завод"},
-            "legal": {"status":"ACTIVE","registrationDate":"2015-03-10","director":"Иванов Иван Иванович","okved":[{"code":"28.22","name":"Производство подъёмно-транспортного оборудования"}],"employees":150,"description":"Производитель подъёмного оборудования."},
+            "legal": {"status":"ACTIVE","registrationDate":"2015-03-10","director":"Иванов Иван Иванович","okved":[{"code":"28.22","name":"Производство подъёмно-транспортного оборудования"}],"employees":150,"description":"Производитель подъёмного оборудования.","sourceUrls":["https://egrul.nalog.ru/company/7707083893"]},
             "finance": [
                 {"year":2023,"revenue":100000000,"profit":5000000,"expense":85000000,"employees":130,"currency":"RUB","sourceUrls":["https://bo.nalog.ru/company/7707083893"]},
                 {"year":2024,"revenue":120000000,"profit":12000000,"expense":90000000,"assets":200000000,"employees":150,"currency":"RUB","sourceUrls":["https://bo.nalog.ru/company/7707083893"]},
@@ -1017,15 +1055,20 @@ mod tests {
         assert_eq!(report["ai"]["webSearchCost"]["maxResults"], 3);
         assert_eq!(report["ai"]["usage"]["totalTokens"], 200);
         assert!(report["facts"]["legal"]["description"].as_str().unwrap().contains("подъёмного"));
+        assert_eq!(report["facts"]["legal"]["origin"], "dadata");
+        assert_eq!(report["facts"]["legal"]["confirmed"], true);
+        assert!(report["facts"]["legal"]["webDerivedFields"].as_array().unwrap().iter().any(|f| f == "description"));
         let finance = report["facts"]["finance"].as_array().unwrap();
         assert_eq!(finance.len(), 2, "unconfirmed web row must be dropped");
         assert_eq!(finance[1]["year"], 2024);
         assert_eq!(finance[1]["revenue"], 120000000.0);
+        assert_eq!(finance[1]["confirmed"], false);
+        assert_eq!(finance[1]["verification"], "public_source_claim");
         let calc = report["facts"]["calculations"].as_array().unwrap();
         assert_eq!(calc[1]["year"], 2024);
         assert_eq!(calc[1]["revenueGrowthPercent"], 20.0);
         assert_eq!(calc[1]["profitMarginPercent"], 10.0);
-        assert!(report["facts"]["risks"].as_array().unwrap().iter().any(|r| r["code"] == "court_case" && r["sourceIds"].as_array().unwrap().iter().any(|s| s == "s-web-3")));
+        assert!(report["facts"]["risks"].as_array().unwrap().iter().any(|r| r["code"] == "court_case" && r["sourceIds"].as_array().unwrap().iter().any(|s| s == "s-web-3") && r["confirmed"] == false && r["verification"] == "public_source_claim"));
         assert!(report["limitations"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Отклонено внешних утверждений")));
         let urls: Vec<&str> = report["sources"].as_array().unwrap().iter().filter_map(|s| s["url"].as_str()).collect();
         assert!(urls.contains(&"https://egrul.nalog.ru/company/7707083893"));
