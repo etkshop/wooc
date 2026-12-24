@@ -79,7 +79,8 @@ type AiResult = {
   };
 };
 
-const EMPTY_FILTER: FilterState = { tab: "all", status: "active", accountKey: "", managerId: "", organizationId: "", currency: "", dateFrom: "", dateTo: "", query: "", sort: "priority" };
+const PERSONAL_MANAGERS = "mine-and-common";
+const EMPTY_FILTER: FilterState = { tab: "all", status: "active", accountKey: "", managerId: PERSONAL_MANAGERS, organizationId: "", currency: "", dateFrom: "", dateTo: "", query: "", sort: "priority" };
 const TABS: { key: string; label: string }[] = [
   { key: "all", label: "Все" },
   { key: "invoices", label: "Счета" },
@@ -153,7 +154,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
         try {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            setFilter({ ...EMPTY_FILTER, ...Object.fromEntries(Object.entries(parsed).filter(([key]) => key in EMPTY_FILTER).map(([key, value]) => [key, typeof value === "string" ? value : ""])) });
+            const saved = Object.fromEntries(Object.entries(parsed).filter(([key]) => key in EMPTY_FILTER).map(([key, value]) => [key, typeof value === "string" ? value : ""]));
+            // Old installations defaulted to all managers. Adopt the personal scope once.
+            if(parsed.version!==2 && !saved.managerId) saved.managerId=PERSONAL_MANAGERS;
+            setFilter({ ...EMPTY_FILTER, ...saved });
           }
         } catch { /* ignore malformed saved filters */ }
       }
@@ -163,15 +167,16 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   }, []);
 
   useEffect(() => {
-    if (!ready) return;
-    void invoke("save_setting", { key: "control-filters", payload: JSON.stringify(filter) }).catch(() => {});
+    if (!ready || /^(request_no_response|invoice_reaction|open_discussion):/.test(filter.query)) return;
+    void invoke("save_setting", { key: "control-filters", payload: JSON.stringify({...filter,version:2}) }).catch(() => {});
   }, [filter, ready]);
 
   const payload = useMemo(() => ({
     tab: filter.tab === "all" ? null : filter.tab,
     status: filter.status || "active",
     accountKey: filter.accountKey || null,
-    managerId: filter.managerId ? Number(filter.managerId) : null,
+    managerId: filter.managerId && filter.managerId!==PERSONAL_MANAGERS ? Number(filter.managerId) : null,
+    managerNames: filter.managerId===PERSONAL_MANAGERS ? ["Шевченко","Общие"] : null,
     organizationId: filter.organizationId ? Number(filter.organizationId) : null,
     currency: filter.currency || null,
     dateFrom: filter.dateFrom || null,
@@ -208,7 +213,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   useEffect(() => {
     if (!ready || !focusCaseKey) return;
     setWorkspace("control");
-    setFilter({ ...EMPTY_FILTER, tab: "all", status: "all", sort: "priority", query: focusCaseKey });
+    setFilter({ ...EMPTY_FILTER, tab: "all", status: "all", sort: "priority", managerId: "", query: focusCaseKey });
     onFocusHandled?.();
     // Only react to a newly supplied focus target.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -258,7 +263,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setModalTask({title:candidate.title,organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId,sourceCaseKey:item.caseKey,priority:item.priority.level,note:"Цитата для проверки:\n"+candidate.quote});
   };
   const openCase=(key:string)=>{
-    setFilter({...EMPTY_FILTER,status:"all",query:key});setWorkspace("control");
+    setFilter({...EMPTY_FILTER,status:"all",managerId:"",query:key});setWorkspace("control");
   };
   const tabs = data?.summary.tabs ?? {};
   const confirmedTotals = Object.entries(data?.summary.confirmedInvoicesByCurrency ?? {});
@@ -287,6 +292,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           <option value="all">Все статусы</option>
         </select>
         <select aria-label="Менеджер" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.managerId} onChange={e => setFilter(old => ({ ...old, managerId: e.target.value }))}>
+          <option value={PERSONAL_MANAGERS}>Шевченко и Общие</option>
           <option value="">Все менеджеры</option>
           {(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}
         </select>
@@ -332,7 +338,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           const aiMeta = ai?.data?.result ?? null;
           const aiReport = aiMeta?.report ?? null;
           const next=NEXT_ACTION[item.reasonCode]??{title:"Проверить вопрос",description:item.reason,action:"Открыть письмо"};
-          const source=item.latestMessage??item.primaryMessage;
+          const source=item.reasonCode==="no_outgoing_response_after_request"?(item.primaryMessage??item.latestMessage):(item.latestMessage??item.primaryMessage);
           const isActive=item.status==="active"||item.status==="reopened";
           const isExpanded=expanded===item.caseKey||ai!==null||obligations?.caseKey===item.caseKey;
           return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -351,6 +357,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
             </div>
 
             <p className="mt-2 text-xs text-[var(--text-secondary)]">{next.description}</p>
+            <p className="mt-1 text-[11px] text-[var(--muted)]">Причина приоритета: {item.priority.reasons.join(" · ") || "Не определена"}</p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               {source&&<button type="button" onClick={()=>onOpenMail(source.login,source.header)} className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Mail size={14}/>{next.action}</button>}
               {isActive?<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"done")} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Check size={14}/>Готово</button>:<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"restart")} className="rounded border border-[var(--border)] px-2 py-1.5 text-xs">Вернуть в работу</button>}
