@@ -15,6 +15,67 @@ const unix=(v:string)=>v?Math.floor(new Date(v).getTime()/1000):null;
 const date=(v:number|null)=>v==null?"Без срока":new Date(v*1000).toLocaleString("ru-RU");
 const priorities:Record<string,string>={high:"Высокий",medium:"Средний",low:"Низкий"};
 const statuses:Record<string,string>={open:"В работе",done:"Выполнена",cancelled:"Отменена"};
+
+function TaskEditor({draft,options,busy,update,save,onCancel}:{draft:Draft;options:Pick<Result,"organizations"|"managers">|null;busy:boolean;update:(key:keyof Draft,value:string)=>void;save:()=>void;onCancel:()=>void}){
+  return <form className="space-y-3 text-sm" onSubmit={e=>{e.preventDefault();save();}}>
+        <h3 id="task-editor-title" className="text-base font-semibold">{draft.id?"Редактирование задачи":"Новая задача"}</h3>
+        <input aria-label="Название задачи" required maxLength={300} value={draft.title} onChange={e=>update("title",e.target.value)} autoFocus className={input+" w-full"} placeholder="Что нужно сделать?"/>
+        <textarea aria-label="Заметка" maxLength={8000} value={draft.note} onChange={e=>update("note",e.target.value)} rows={2} className={input+" w-full resize-y"} placeholder="Условия и комментарии"/>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <label>Организация<select className={input+" block w-full"} value={draft.organizationId} onChange={e=>update("organizationId",e.target.value)}><option value="">Не выбрана</option>{options?.organizations.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
+          <label>Ответственный<select className={input+" block w-full"} value={draft.managerId} onChange={e=>update("managerId",e.target.value)}><option value="">Не назначен</option>{options?.managers.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
+          <label>Срок<input type="datetime-local" className={input+" block w-full"} value={draft.dueAt} onChange={e=>update("dueAt",e.target.value)}/></label>
+          <label>Напомнить<input type="datetime-local" className={input+" block w-full"} value={draft.remindAt} onChange={e=>update("remindAt",e.target.value)}/></label>
+          <label>Приоритет<select className={input+" block w-full"} value={draft.priority} onChange={e=>update("priority",e.target.value)}>{Object.entries(priorities).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></label>
+        </div>
+        {(draft.sourceCaseKey||draft.sourceMessageId)&&<p className="text-[var(--muted)]">Связь с исходным вопросом или письмом сохранится.</p>}
+        <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3"><button type="submit" className={btn+" bg-[var(--accent)] text-[var(--on-accent)]"} disabled={busy||!draft.title.trim()||!options}>Сохранить</button><button type="button" className={btn} disabled={busy} onClick={onCancel}>Отмена</button></div>
+      </form>;
+}
+
+function draftFromSeed(seed:TaskSeed):Draft{
+  return {...blank,...seed,organizationId:seed.organizationId?String(seed.organizationId):"",managerId:seed.managerId?String(seed.managerId):"",sourceMessageId:seed.sourceMessageId??null,sourceCaseKey:seed.sourceCaseKey??null,priority:seed.priority??"medium"};
+}
+function taskPayload(draft:Draft){
+  const dueAt=unix(draft.dueAt),remindAt=unix(draft.remindAt);
+  if((dueAt!==null&&!Number.isFinite(dueAt))||(remindAt!==null&&!Number.isFinite(remindAt)))throw Error("Проверьте сроки.");
+  return {...draft,organizationId:draft.organizationId?Number(draft.organizationId):null,managerId:draft.managerId?Number(draft.managerId):null,dueAt,remindAt};
+}
+
+export function TaskModal({seed,onClose,onSaved}:{seed:TaskSeed;onClose:()=>void;onSaved:()=>void}){
+  const [draft,setDraft]=useState(()=>draftFromSeed(seed));
+  const [options,setOptions]=useState<Pick<Result,"organizations"|"managers">|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [revision,setRevision]=useState(0);
+  const pending=useRef(false);
+  const dialog=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{
+    const el=dialog.current;if(el&&!el.open)el.showModal();
+    return()=>{if(el?.open)el.close();};
+  },[]);
+  useEffect(()=>{
+    let active=true;setError("");
+    void invoke<Result>("tasks_list",{filter:{status:"open",limit:1}}).then(v=>{if(active)setOptions(v);}).catch(e=>{if(active)setError(String(e));});
+    return()=>{active=false;};
+  },[revision]);
+  const save=async()=>{
+    if(pending.current||!options||!draft.title.trim())return;
+    pending.current=true;setBusy(true);setError("");
+    try{await invoke("tasks_save",{task:taskPayload(draft)});}
+    catch(e){setError(String(e));setBusy(false);pending.current=false;return;}
+    pending.current=false;
+    window.dispatchEvent(new Event("barabachka-tasks-changed"));onSaved();
+  };
+  return <dialog ref={dialog} aria-labelledby="task-editor-title" className="m-auto max-h-[85vh] w-[min(480px,calc(100vw-32px))] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 text-[var(--text)] shadow-2xl backdrop:bg-black/25" onCancel={e=>{e.preventDefault();if(!pending.current)onClose();}} >
+    {!options&&!error&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">Загрузка организаций и менеджеров…</p>}
+    {error&&<div role="alert" className="mb-2 text-xs text-[var(--error)]">{error}{!options&&<button type="button" className={btn+" ml-2"} onClick={()=>setRevision(v=>v+1)}>Повторить</button>}</div>}
+    <fieldset disabled={busy} className="min-w-0 border-0 p-0">
+      <TaskEditor draft={draft} options={options} busy={busy} update={(key,value)=>setDraft(old=>({...old,[key]:value}))} save={()=>void save()} onCancel={onClose}/>
+    </fieldset>
+  </dialog>;
+}
+
 export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganization,onOpenCase}:{seed?:TaskSeed|null;initialStatus?:string;onOpenMail:(login:string,header:unknown)=>void;onOpenOrganization:(id:number)=>void;onOpenCase:(key:string)=>void}){
   const [data,setData]=useState<Result|null>(null);
   const [status,setStatus]=useState(initialStatus??"open");
@@ -24,7 +85,7 @@ export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganiza
   const [manager,setManager]=useState("");
   const [offset,setOffset]=useState(0);
   const [revision,setRevision]=useState(0);
-  const [draft,setDraft]=useState<Draft|null>(()=>seed?{...blank,...seed,organizationId:seed.organizationId?String(seed.organizationId):"",managerId:seed.managerId?String(seed.managerId):"",sourceMessageId:seed.sourceMessageId??null,sourceCaseKey:seed.sourceCaseKey??null,priority:seed.priority??"medium"}:null);
+  const [draft,setDraft]=useState<Draft|null>(()=>seed?draftFromSeed(seed):null);
   const [loading,setLoading]=useState(true);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -48,9 +109,7 @@ export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganiza
   };
   const save=()=>{
     if(!draft)return;
-    const dueAt=unix(draft.dueAt),remindAt=unix(draft.remindAt);
-    if((dueAt!==null&&!Number.isFinite(dueAt))||(remindAt!==null&&!Number.isFinite(remindAt))){setError("Проверьте сроки.");return;}
-    void mutate(()=>invoke("tasks_save",{task:{...draft,organizationId:draft.organizationId?Number(draft.organizationId):null,managerId:draft.managerId?Number(draft.managerId):null,dueAt,remindAt}}),true);
+    try{const task=taskPayload(draft);void mutate(()=>invoke("tasks_save",{task}),true);}catch(e){setError(String(e));}
   };
   const edit=(t:Task)=>setDraft({id:t.id,title:t.title,note:t.note,organizationId:t.organizationId==null?"":String(t.organizationId),managerId:t.managerId==null?"":String(t.managerId),sourceMessageId:t.sourceMessageId,sourceCaseKey:t.sourceCaseKey,dueAt:local(t.dueAt),remindAt:local(t.remindAt),priority:t.priority});
   const update=(key:keyof Draft,value:string)=>setDraft(old=>old?{...old,[key]:value}:old);
@@ -68,20 +127,7 @@ export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganiza
     </div>
     <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
       {error&&<p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
-      {draft&&<form className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-xs" onSubmit={e=>{e.preventDefault();save();}}>
-        <h3 className="font-medium">{draft.id?"Редактирование задачи":"Новая задача"}</h3>
-        <input aria-label="Название задачи" required maxLength={300} value={draft.title} onChange={e=>update("title",e.target.value)} className={input+" w-full"} placeholder="Что нужно сделать?"/>
-        <textarea aria-label="Заметка" maxLength={8000} value={draft.note} onChange={e=>update("note",e.target.value)} className={input+" min-h-16 w-full"} placeholder="Условия и комментарии"/>
-        <div className="grid gap-2 md:grid-cols-2">
-          <label>Организация<select className={input+" block w-full"} value={draft.organizationId} onChange={e=>update("organizationId",e.target.value)}><option value="">Не выбрана</option>{data?.organizations.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-          <label>Ответственный<select className={input+" block w-full"} value={draft.managerId} onChange={e=>update("managerId",e.target.value)}><option value="">Не назначен</option>{data?.managers.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></label>
-          <label>Срок<input type="datetime-local" className={input+" block w-full"} value={draft.dueAt} onChange={e=>update("dueAt",e.target.value)}/></label>
-          <label>Напомнить<input type="datetime-local" className={input+" block w-full"} value={draft.remindAt} onChange={e=>update("remindAt",e.target.value)}/></label>
-          <label>Приоритет<select className={input+" block w-full"} value={draft.priority} onChange={e=>update("priority",e.target.value)}>{Object.entries(priorities).map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></label>
-        </div>
-        {(draft.sourceCaseKey||draft.sourceMessageId)&&<p className="text-[var(--muted)]">Связь с исходным вопросом или письмом сохранится.</p>}
-        <div className="flex gap-2"><button type="submit" className={btn+" bg-[var(--accent)] text-[var(--on-accent)]"} disabled={busy||!draft.title.trim()}>Сохранить</button><button type="button" className={btn} disabled={busy} onClick={()=>setDraft(null)}>Отмена</button></div>
-      </form>}
+      {draft&&<div className="max-w-xl rounded-lg border border-[var(--border)] bg-[var(--surface)] p-4"><TaskEditor draft={draft} options={data} busy={busy} update={update} save={save} onCancel={()=>setDraft(null)}/></div>}
       {loading&&<p role="status" className="text-xs text-[var(--muted)]">Загрузка задач…</p>}
       {data?.rows.map(t=><article key={t.id} className="space-y-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
         <div className="flex flex-wrap items-center gap-2"><strong className="mr-auto break-words">{t.title}</strong><span className={t.overdue?"text-[var(--error)]":"text-[var(--muted)]"}>{t.overdue?"Просрочена":statuses[t.status]}</span><span>{priorities[t.priority]}</span></div>
