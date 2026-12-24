@@ -1323,6 +1323,7 @@ pub fn run() {
             tasks::tasks_action,
             tasks::tasks_summary,
             tasks::tasks_source,
+            tasks::tasks_mail_seed,
             document_archive::document_archive_status,
             document_archive::document_archive_for_message,
             document_archive::document_archive_read,
