@@ -365,7 +365,7 @@ fn pending_outgoing_operations(app: &tauri::AppHandle) -> Result<Vec<String>, St
     pending_outgoing_operations_at(&db)
 }
 fn pending_outgoing_operations_at(db: &Connection) -> Result<Vec<String>, String> {
-    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.operation_id=o.operation_id AND (e.validity IS NULL OR e.validity=l.validity)))) AND (o.status='accepted' OR o.created_at < unixepoch()-60) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
+    let mut stmt=db.prepare("SELECT o.operation_id FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE (o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.operation_id=o.operation_id AND (e.validity IS NULL OR e.validity=l.validity)))) AND coalesce(s.next_attempt,0)<=unixepoch() ORDER BY coalesce(s.next_attempt,0),o.created_at LIMIT 10").map_err(|e|e.to_string())?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
@@ -374,7 +374,7 @@ fn pending_outgoing_operations_at(db: &Connection) -> Result<Vec<String>, String
 }
 fn schedule_outgoing_retry(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
     let db = open_cache(&cache_path(app)?)?;
-    db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,unixepoch()+60,1) ON CONFLICT(operation_id) DO UPDATE SET attempts=attempts+1,next_attempt=unixepoch()+min(3600,60*(1 << min(attempts,6)))",params![id]).map_err(|e|e.to_string())?;
+    db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,unixepoch()+15,1) ON CONFLICT(operation_id) DO UPDATE SET attempts=attempts+1,next_attempt=unixepoch()+min(3600,15*(1 << min(attempts,8)))",params![id]).map_err(|e|e.to_string())?;
     Ok(())
 }
 async fn outgoing_sync_worker(app: tauri::AppHandle) {
@@ -393,7 +393,14 @@ async fn outgoing_sync_worker(app: tauri::AppHandle) {
             }
             Err(e) => log::warn!("Outgoing queue: {}", e),
         }
-        tokio::select! {_=outbox::SENT.notified()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
+        let delay = match cache_path(&app).and_then(|path| open_mail_read_cache(&path)) {
+            Ok(db) => db.query_row("SELECT min(coalesce(s.next_attempt,0)) FROM outgoing_operations o LEFT JOIN outgoing_sync_schedule s USING(operation_id) WHERE o.status IN ('accepted','append_pending') OR (o.status='synced' AND NOT EXISTS(SELECT 1 FROM sent_links l LEFT JOIN mailbox_epochs e ON e.account=l.account AND e.folder=l.folder WHERE l.operation_id=o.operation_id AND (e.validity IS NULL OR e.validity=l.validity)))", [], |r| r.get::<_,Option<i64>>(0)).ok().flatten().map(|due| {
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0);
+                due.saturating_sub(now).clamp(1,30) as u64
+            }).unwrap_or(30),
+            Err(_) => 30,
+        };
+        tokio::select! {_=outbox::SENT.notified()=>{},_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
     }
 }
 
@@ -451,7 +458,8 @@ fn effective_sent_mode(config: &serde_json::Value) -> &str {
     }
 }
 
-const SENT_AUTO_GRACE_SECS: i64 = 300;
+// Give server-side automatic saving a short opportunity before APPEND.
+const SENT_AUTO_GRACE_SECS: i64 = 15;
 
 // Called only after a successful, unambiguous search found no matching copy.
 // Persist the first negative observation across restarts. A different folder
@@ -480,7 +488,7 @@ fn auto_sent_append_ready(
     let deadline = first.saturating_add(SENT_AUTO_GRACE_SECS);
     if now < deadline {
         // Do not let an old exponential backoff postpone the grace-period check.
-        db.execute("UPDATE outgoing_sync_schedule SET next_attempt=min(next_attempt,?2) WHERE operation_id=?1",params![operation_id,deadline]).map_err(|e| e.to_string())?;
+        db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,?2,0) ON CONFLICT(operation_id) DO UPDATE SET next_attempt=min(next_attempt,excluded.next_attempt)",params![operation_id,deadline]).map_err(|e| e.to_string())?;
         return Ok(false);
     }
     Ok(true)
@@ -553,6 +561,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         )
     };
     let mut appended=false;
+    let mut waiting_for_auto=false;
     let found=tokio::time::timeout(Duration::from_secs(60),async {
     let _slot=mail_sync::permit(&serde_json::json!([host,port,login]).to_string(),mail_sync::Lane::Maintenance).await?;
         let tcp=TcpStream::connect((host.as_str(),port)).await.map_err(|e|e.to_string())?;
@@ -608,6 +617,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                     let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).map_err(|e| e.to_string())?;
                     auto_sent_append_ready(&db,&operation_id,&sent[0],validity,now)?
                 };
+                if !ready { waiting_for_auto=true; }
                 ready && claim_sent_append(&db,&operation_id)?
             };
             if claimed {
@@ -618,6 +628,8 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
                 }
                 appended=true;
                 let _=app_handle.emit("outgoing-operation-changed",&operation_id);
+                let refreshed=session.examine(&sent[0]).await.map_err(|e|e.to_string())?.uid_validity.ok_or("Missing UIDVALIDITY")?;
+                if refreshed!=validity {return Err("UIDVALIDITY changed after APPEND; retry Sent reconciliation".into());}
                 continue;
             }
         }
@@ -643,7 +655,7 @@ async fn reconcile_sent_message_inner(operation_id:String,app_handle:tauri::AppH
         Ok("synced".into())
     } else {
         let db = open_cache(&path)?;
-        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if appended {"IMAP: сервер принял копию через APPEND; ожидается сверка Message-ID"} else if status=="append_pending" {"IMAP: результат предыдущего APPEND ожидает сверки; повторное сохранение заблокировано"} else if save_mode=="client" || allow_append {"IMAP: копия пока не подтверждена; проверьте статус"} else if save_mode=="auto" {"IMAP: копия не найдена. Автоматический режим повторно проверит папку после паузы и сохранит копию при её отсутствии."} else {"IMAP: копия не найдена в папке отправленных. Выбран режим «Почтовый сервер сохраняет сам». Выберите автоматический режим или сохранение клиентом в настройках SMTP."}]).map_err(|e|e.to_string())?;
+        db.execute("UPDATE outgoing_operations SET error=?2 WHERE operation_id=?1 AND status IN ('accepted','append_pending')",params![operation_id,if waiting_for_auto {None} else if appended {Some("IMAP: сервер принял копию через APPEND; ожидается сверка Message-ID")} else if status=="append_pending" {Some("IMAP: результат предыдущего APPEND ожидает сверки; повторное сохранение заблокировано")} else if save_mode=="client" || allow_append {Some("IMAP: копия пока не подтверждена; проверьте статус")} else if save_mode=="auto" {Some("IMAP: копия не найдена после автоматической проверки; ожидается повторная сверка.")} else {Some("IMAP: копия не найдена в папке отправленных. Выбран режим «Почтовый сервер сохраняет сам». Выберите автоматический режим или сохранение клиентом в настройках SMTP.")}]).map_err(|e|e.to_string())?;
         let _=app_handle.emit("outgoing-operation-changed",&operation_id);
         db.query_row(
             "SELECT status FROM outgoing_operations WHERE operation_id=?1",
@@ -6916,9 +6928,9 @@ mod stage3_outgoing_tests {
         db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES('auto-test',10000,7)",[]).unwrap();
         assert!(!auto_sent_append_ready(&db,"auto-test","Sent",1,1000).unwrap());
         let next:i64=db.query_row("SELECT next_attempt FROM outgoing_sync_schedule WHERE operation_id='auto-test'",[],|r|r.get(0)).unwrap();
-        assert_eq!(next,1300);
-        assert!(!auto_sent_append_ready(&db,"auto-test","Sent",1,1299).unwrap());
-        assert!(auto_sent_append_ready(&db,"auto-test","Sent",1,1300).unwrap());
+        assert_eq!(next,1000+SENT_AUTO_GRACE_SECS);
+        assert!(!auto_sent_append_ready(&db,"auto-test","Sent",1,1000+SENT_AUTO_GRACE_SECS-1).unwrap());
+        assert!(auto_sent_append_ready(&db,"auto-test","Sent",1,1000+SENT_AUTO_GRACE_SECS).unwrap());
         assert!(!auto_sent_append_ready(&db,"auto-test","Sent",2,1300).unwrap());
         assert!(!auto_sent_append_ready(&db,"auto-test","Other Sent",2,1600).unwrap());
         assert!(auto_sent_append_ready(&db,"auto-test","Other Sent",2,1900).unwrap());
