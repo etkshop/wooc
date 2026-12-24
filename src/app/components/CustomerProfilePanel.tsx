@@ -86,11 +86,12 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   const [error, setError] = useState("");
   const requestRef = useRef(createLatestRequestGuard());
   const aiRef = useRef(createLatestRequestGuard());
+  const aiInFlight = useRef(false);
   const [ai, setAi] = useState<{ loading: boolean; error: string; data: AiReportResponse | null } | null>(null);
 
   const load = useCallback(async (org: number, reset: boolean) => {
     const request = requestRef.current.begin();
-    if (reset) { setProfile(null); setLoading(true); }
+    if (reset) { aiRef.current.cancel(); aiInFlight.current = false; setAi(null); setProfile(null); setLoading(true); }
     setError("");
     try {
       const next = await invoke<Profile>("customer_profile", { organizationId: org });
@@ -107,23 +108,33 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   }, [onError]);
 
   useEffect(() => {
+    aiInFlight.current = false;
     setAi(null);
     void load(orgId, true);
-    return () => { requestRef.current.cancel(); aiRef.current.cancel(); };
+    return () => {
+      requestRef.current.cancel();
+      aiRef.current.cancel();
+      aiInFlight.current = false;
+    };
   }, [orgId, load]);
 
   const runAiSummary = async () => {
-    if (ai?.loading) return;
+    if (ai?.loading || aiInFlight.current) return;
     const org = orgId;
     const request = aiRef.current.begin();
+    aiInFlight.current = true;
     setAi({ loading: true, error: "", data: null });
     try {
       const result = await invoke<AiReportResponse>("customer_ai_summary", { organizationId: org, force: false });
       if (aiRef.current.isCurrent(request) && org === orgId) {
+        aiInFlight.current = false;
         setAi({ loading: false, error: "", data: result });
       }
     } catch (cause) {
-      if (aiRef.current.isCurrent(request)) setAi({ loading: false, error: String(cause), data: null });
+      if (aiRef.current.isCurrent(request)) {
+        aiInFlight.current = false;
+        setAi({ loading: false, error: String(cause), data: null });
+      }
     }
   };
 

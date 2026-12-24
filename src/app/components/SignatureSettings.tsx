@@ -21,8 +21,10 @@ export default function SignatureSettings({ accountKey, login, onDirtyChange, on
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const dirty = !!editing && JSON.stringify(editing) !== baseline;
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const dirtyRef = useRef(onDirtyChange);
+  dirtyRef.current = onDirtyChange;
+  useEffect(() => { dirtyRef.current?.(dirty); }, [dirty]);
+  useEffect(() => () => { dirtyRef.current?.(false); }, []);
 
   async function load(selectFirst = false) {
     try {

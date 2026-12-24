@@ -73,8 +73,10 @@ export function RulesPanel({ labels, folders, selectedIds = [], onChanged, onDir
   }
   useEffect(() => { setError(""); setNotice(""); setPreview(null); void load(); }, []);
   const dirty = !!editing && JSON.stringify(editing) !== baseline;
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const dirtyRef = useRef(onDirtyChange);
+  dirtyRef.current = onDirtyChange;
+  useEffect(() => { dirtyRef.current?.(dirty); }, [dirty]);
+  useEffect(() => () => { dirtyRef.current?.(false); }, []);
 
   const sorted = useMemo(() => [...rules].sort((a, b) => a.priority - b.priority || (a.id ?? 0) - (b.id ?? 0)), [rules]);
   const patch = (next: Partial<MailRule>) => { if (editing) setEditing({ ...editing, ...next }); };

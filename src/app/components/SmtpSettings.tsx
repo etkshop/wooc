@@ -14,8 +14,9 @@ export default function SmtpSettings({account,folders,showSignatures=true,onDirt
  const [notice,setNotice]=useState("");
  const [error,setError]=useState("");
  const dirty=ready&&(JSON.stringify(config)!==baseline||password.length>0);
- useEffect(()=>{onDirtyChange?.(dirty);},[dirty,onDirtyChange]);
- useEffect(()=>()=>onDirtyChange?.(false),[onDirtyChange]);
+ const dirtyRef=useRef(onDirtyChange);dirtyRef.current=onDirtyChange;
+ useEffect(()=>{dirtyRef.current?.(dirty);},[dirty]);
+ useEffect(()=>()=>{dirtyRef.current?.(false);},[]);
  useEffect(()=>{let active=true;setReady(false);setError("");setNotice("");setPassword("");void invoke<string|null>("load_setting",{key}).then(raw=>{if(active){const loaded:Config=raw?JSON.parse(raw):{host:"",port:465,login:account.login,security:"tls"};setConfig(loaded);setBaseline(JSON.stringify(loaded));setReady(true);}}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;};},[key,account.login]);
  const valid=!!config.host.trim()&&!!config.login.trim()&&Number.isInteger(config.port)&&config.port>0&&config.port<=65535;
  const field="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm";

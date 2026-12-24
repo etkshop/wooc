@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { createLatestRequestGuard } from "../customerProfileRequests";
 
 type Account = { host: string; port: number; login: string };
 type AnalyticsFilter = { dateFrom: string; dateTo: string; accountKey: string; managerId: string; organizationId: string; documentType: string; currency: string };
@@ -84,6 +85,10 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
   const [aiError, setAiError] = useState("");
   const [aiReport, setAiReport] = useState<AiReport | null>(null);
   const [aiNotice, setAiNotice] = useState("");
+  const loadGuard = useRef(createLatestRequestGuard());
+  const drillGuard = useRef(createLatestRequestGuard());
+  const aiGuard = useRef(createLatestRequestGuard());
+  useEffect(() => () => { loadGuard.current.cancel(); drillGuard.current.cancel(); aiGuard.current.cancel(); }, []);
 
   useEffect(() => { let active = true; void invoke<string | null>("load_setting", { key: "analytics-filters" }).then(raw => { if (!active) return; if (raw) { try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === "object") setFilter({ ...EMPTY_FILTER, ...Object.fromEntries(Object.entries(parsed).filter(([k]) => k in EMPTY_FILTER).map(([k, v]) => [k, typeof v === "string" ? v : ""])) }); } catch {} } setReady(true); }).catch(() => setReady(true)); return () => { active = false; }; }, []);
 
@@ -91,30 +96,54 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
 
   useEffect(() => { if (!ready) return; void invoke("save_setting", { key: "analytics-filters", payload: JSON.stringify(filter) }).catch(() => {}); }, [filter, ready]);
 
+  useEffect(() => {
+    aiGuard.current.cancel();
+    setAiReport(null); setAiNotice(""); setAiError(""); setAiLoading(false);
+  }, [payload]);
+
   const load = useCallback(async () => {
+    const request = loadGuard.current.begin();
     setLoading(true); setError("");
-    try { setData(await invoke<AnalyticsData>("commercial_analytics", { filter: payload })); }
-    catch (cause) { setError(String(cause)); }
-    finally { setLoading(false); }
+    try {
+      const next = await invoke<AnalyticsData>("commercial_analytics", { filter: payload });
+      if (loadGuard.current.isCurrent(request)) setData(next);
+    } catch (cause) {
+      if (loadGuard.current.isCurrent(request)) setError(String(cause));
+    } finally {
+      if (loadGuard.current.isCurrent(request)) setLoading(false);
+    }
   }, [payload]);
 
   useEffect(() => { if (ready) void load(); }, [ready, load]);
 
+  const closeDrilldown = () => { drillGuard.current.cancel(); setDrilldown(null); };
+
   const openDrilldown = async (reference: string) => {
+    const request = drillGuard.current.begin();
     setDrilldown({ loading: true, error: "", data: null });
-    try { setDrilldown({ loading: false, error: "", data: await invoke<Drilldown>("commercial_analytics_drilldown", { reference }) }); }
-    catch (cause) { setDrilldown({ loading: false, error: String(cause), data: null }); }
+    try {
+      const data = await invoke<Drilldown>("commercial_analytics_drilldown", { reference });
+      if (drillGuard.current.isCurrent(request)) setDrilldown({ loading: false, error: "", data });
+    } catch (cause) {
+      if (drillGuard.current.isCurrent(request)) setDrilldown({ loading: false, error: String(cause), data: null });
+    }
   };
 
   const generateReport = async () => {
+    if (aiLoading) return;
+    const request = aiGuard.current.begin();
     setAiLoading(true); setAiError(""); setAiNotice("");
     try {
       const result = await invoke<{ report: AiReport }>("commercial_ai_report", { filter: payload, force: false });
+      if (!aiGuard.current.isCurrent(request)) return;
       const report = result.report;
       setAiReport(report);
       setAiNotice(`Отчёт сформирован: ${report.provider} · ${report.model}${report.cached ? " · из кеша" : ""}${report.paidModelUsed ? " · аналитическая модель" : ""}. Переданы только агрегаты; проверьте выводы.`);
-    } catch (cause) { setAiError(String(cause)); }
-    finally { setAiLoading(false); }
+    } catch (cause) {
+      if (aiGuard.current.isCurrent(request)) setAiError(String(cause));
+    } finally {
+      if (aiGuard.current.isCurrent(request)) setAiLoading(false);
+    }
   };
 
   const visibleFacts = useMemo(() => {
@@ -212,7 +241,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
 
     {drilldown && <div className="fixed inset-0 z-[85] flex items-center justify-center bg-black/30 p-4" role="dialog" aria-modal="true" aria-label="Детализация коммерческого факта">
       <section className="flex max-h-[85vh] w-[min(680px,95vw)] flex-col rounded-lg border border-[var(--border)] bg-[var(--surface)] text-xs shadow-[var(--elevation)]">
-        <header className="flex items-center justify-between gap-2 border-b border-[var(--border)] p-3"><h2 className="min-w-0 truncate text-sm font-semibold">Детализация · {drilldown.data?.reference ?? "загрузка"}</h2><button type="button" onClick={() => setDrilldown(null)} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]">Закрыть</button></header>
+        <header className="flex items-center justify-between gap-2 border-b border-[var(--border)] p-3"><h2 className="min-w-0 truncate text-sm font-semibold">Детализация · {drilldown.data?.reference ?? "загрузка"}</h2><button type="button" onClick={() => closeDrilldown()} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]">Закрыть</button></header>
         <div className="min-h-0 flex-1 overflow-y-auto p-3">
           {drilldown.loading && <p className="text-[var(--muted)]">Загрузка…</p>}
           {drilldown.error && <p role="alert" className="text-[var(--error)]">{drilldown.error}</p>}
@@ -222,7 +251,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
             {(drilldown.data.items?.length ?? 0) > 0 && <div><div className="mb-1 font-medium">Позиции ({drilldown.data.items!.length})</div>{drilldown.data.items!.map((item, index) => <div key={index} className="mb-1 rounded border border-[var(--border)] p-2 text-[11px]"><span className="font-medium">{String(item.name ?? item.rawDescription ?? "")}</span>{item.quantity != null && <span> · {String(item.quantity)} {String(item.unit ?? "")}</span>}{item.totalMinor != null && <span> · {String(item.totalMinor)} minor</span>}</div>)}</div>}
             {(drilldown.data.revisions?.length ?? 0) > 0 && <div><div className="mb-1 font-medium">Версии ({drilldown.data.revisions!.length})</div>{drilldown.data.revisions!.map((revision, index) => <div key={index} className="mb-1 rounded border border-[var(--border)] p-2 text-[11px]">{String(revision.invoiceDate ?? "")} · {String(revision.currency ?? "")} · {String(revision.totalMinor ?? "")} minor{revision.revisionId ? ` · revision ${String(revision.revisionId)}` : ""}</div>)}</div>}
             {(drilldown.data.documents?.length ?? 0) > 0 && <div><div className="mb-1 font-medium">Исходные документы ({drilldown.data.documents!.length})</div>{drilldown.data.documents!.map((doc, index) => <div key={index} className="mb-1 rounded border border-[var(--border)] p-2 text-[11px]"><span className="font-medium">{String(doc.filename ?? "Документ")}</span><span className="ml-2 text-[var(--muted)]">{String(doc.mimeType ?? "")}{doc.documentId != null ? ` · document ${String(doc.documentId)}` : ""}</span></div>)}</div>}
-            {(drilldown.data.messages?.length ?? 0) > 0 && <div><div className="mb-1 font-medium">Исходные письма ({drilldown.data.messages!.length})</div>{drilldown.data.messages!.map((message, index) => <button key={index} type="button" onClick={() => { onOpenMail(message.login, message.header); setDrilldown(null); }} className="mb-1 block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]"><span className="font-medium">{String((message.header as Record<string, unknown>)?.subject ?? "Письмо")}</span><span className="ml-2 text-[var(--muted)]">{message.login}</span></button>)}</div>}
+            {(drilldown.data.messages?.length ?? 0) > 0 && <div><div className="mb-1 font-medium">Исходные письма ({drilldown.data.messages!.length})</div>{drilldown.data.messages!.map((message, index) => <button key={index} type="button" onClick={() => { onOpenMail(message.login, message.header); closeDrilldown(); }} className="mb-1 block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]"><span className="font-medium">{String((message.header as Record<string, unknown>)?.subject ?? "Письмо")}</span><span className="ml-2 text-[var(--muted)]">{message.login}</span></button>)}</div>}
           </div>}
         </div>
       </section>

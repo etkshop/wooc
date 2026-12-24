@@ -28,8 +28,10 @@ export function TemplatesPanel({ onChanged, onDirtyChange, onRegisterSave }: { o
   }
   useEffect(() => { void load(); setError(""); setNotice(""); }, []);
   const dirty = !!editing && JSON.stringify(editing) !== baseline;
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
-  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+  const dirtyRef = useRef(onDirtyChange);
+  dirtyRef.current = onDirtyChange;
+  useEffect(() => { dirtyRef.current?.(dirty); }, [dirty]);
+  useEffect(() => () => { dirtyRef.current?.(false); }, []);
   const categories = useMemo(() => Array.from(new Set(items.map(i => i.category).filter(Boolean))), [items]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

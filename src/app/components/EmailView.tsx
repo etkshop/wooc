@@ -391,16 +391,18 @@ function EmailViewImpl({
   const [aiAnalysisState,setAiAnalysis]=useState<{identity:string|null;loading:boolean;error:string;data:Record<string,unknown>|null}|null>(null);
   const aiAnalysis=aiAnalysisState?.identity===viewIdentity?aiAnalysisState:null;
   const aiRequest=useRef(0);
-  useEffect(()=>{aiRequest.current++;setOcrState(null);setDocIntelState(null);setAiAnalysis(null);return()=>{aiRequest.current++;};},[viewIdentity]);
+  const aiInFlight=useRef(false);
+  useEffect(()=>{aiRequest.current++;aiInFlight.current=false;setOcrState(null);setDocIntelState(null);setAiAnalysis(null);return()=>{aiRequest.current++;aiInFlight.current=false;};},[viewIdentity]);
   const runAiAnalysis=async(force=false)=>{
-    if(!email||aiAnalysis?.loading)return;
+    if(!email||aiAnalysis?.loading||aiInFlight.current)return;
     const request=++aiRequest.current;
+    aiInFlight.current=true;
     const identity=viewIdentity;
     setAiAnalysis({identity,loading:true,error:"",data:null});
     try{
       const data=await invoke<Record<string,unknown>>("ai_analyze_mail",{mailId:email.id,style:null,force});
-      if(request===aiRequest.current)setAiAnalysis({identity,loading:false,error:"",data});
-    }catch(error){if(request===aiRequest.current)setAiAnalysis({identity,loading:false,error:String(error),data:null});}
+      if(request===aiRequest.current){aiInFlight.current=false;setAiAnalysis({identity,loading:false,error:"",data});}
+    }catch(error){if(request===aiRequest.current){aiInFlight.current=false;setAiAnalysis({identity,loading:false,error:String(error),data:null});}}
   };
   const openDocIntel=async(file:NonNullable<Email["attachments"]>[number])=>{
     if(file.id===null)return;

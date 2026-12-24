@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { createLatestRequestGuard } from "../customerProfileRequests";
 
 type Account = { host: string; port: number; login: string };
 type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
@@ -113,6 +114,8 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   const [snoozeDays, setSnoozeDays] = useState<Record<string, number>>({});
   const [aiState, setAiState] = useState<{ caseKey: string; loading: boolean; error: string; data: AiResult | null } | null>(null);
   const requestRef = useRef(0);
+  const aiGuard = useRef(createLatestRequestGuard());
+  useEffect(() => () => { requestRef.current += 1; aiGuard.current.cancel(); }, []);
 
   useEffect(() => {
     let active = true;
@@ -149,19 +152,22 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     sort: filter.sort || "priority",
   }), [filter]);
 
-  const load = useCallback(async () => {
+  const payloadRef = useRef(payload);
+  payloadRef.current = payload;
+  const loadWith = useCallback(async (filters: typeof payload) => {
     const request = ++requestRef.current;
     setLoading(true);
     setError("");
     try {
-      const next = await invoke<ControlData>("control_list", { filter: payload });
+      const next = await invoke<ControlData>("control_list", { filter: filters });
       if (request === requestRef.current) setData(next);
     } catch (cause) {
       if (request === requestRef.current) setError(String(cause));
     } finally {
       if (request === requestRef.current) setLoading(false);
     }
-  }, [payload]);
+  }, []);
+  const load = useCallback(() => loadWith(payload), [loadWith, payload]);
 
   useEffect(() => { if (ready) void load(); }, [ready, load]);
 
@@ -179,7 +185,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setError("");
     try {
       await invoke("control_update", { caseKey, action, snoozeUntil: snoozeUntil ?? null, note: null });
-      await load();
+      await loadWith(payloadRef.current);
     } catch (cause) { setError(String(cause)); }
     finally { setBusyKey(""); }
   };
@@ -190,19 +196,20 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setError("");
     try {
       await invoke("control_link_decision", { caseKey, organizationId, decision, note: null });
-      await load();
+      await loadWith(payloadRef.current);
     } catch (cause) { setError(String(cause)); }
     finally { setBusyKey(""); }
   };
 
   const analyze = async (caseKey: string) => {
     if (aiState?.loading) return;
+    const request = aiGuard.current.begin();
     setAiState({ caseKey, loading: true, error: "", data: null });
     try {
       const result = await invoke<AiResult>("control_ai_analyze", { caseKey, force: false });
-      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: "", data: result } : old);
+      if (aiGuard.current.isCurrent(request)) setAiState({ caseKey, loading: false, error: "", data: result });
     } catch (cause) {
-      setAiState(old => old && old.caseKey === caseKey ? { caseKey, loading: false, error: String(cause), data: null } : old);
+      if (aiGuard.current.isCurrent(request)) setAiState({ caseKey, loading: false, error: String(cause), data: null });
     }
   };
 
@@ -216,7 +223,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
         <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
-        <button type="button" onClick={() => { setFilter(EMPTY_FILTER); setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
+        <button type="button" onClick={() => { aiGuard.current.cancel(); setAiState(null); setFilter(EMPTY_FILTER); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
         <button type="button" disabled={loading} onClick={() => void load()} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
