@@ -277,7 +277,7 @@ export default function MailPage() {
   const [controlCount,setControlCount]=useState<number|null>(null);
   useEffect(()=>{
     if(initializing||!connected){setControlCount(null);return;}
-    let active=true,busy=false,dirty=false;
+    let active=true,busy=false,dirty=false,forceRefresh=false;
     let timer:number|undefined;
     const refresh=async()=>{
       if(!active)return;
@@ -288,9 +288,10 @@ export default function MailPage() {
         let manager="mine-and-common";
         if(raw){try{const saved=JSON.parse(raw);if(typeof saved?.managerId==="string"&&(saved.version===2||saved.managerId))manager=saved.managerId;}catch{/* use default */}}
         const managerId=/^\d+$/.test(manager)?Number(manager):null;
-        const filter={status:"active",countOnly:true,managerId,managerNames:manager==="mine-and-common"?["Шевченко","Общие"]:null};
+        const force=forceRefresh;forceRefresh=false;
+        const filter={status:"active",countOnly:true,refresh:force,managerId,managerNames:manager==="mine-and-common"?["Шевченко","Общие"]:null};
         const result=await invoke<{count:number}>("control_list",{filter});
-        if(active)setControlCount(result.count);
+        if(active){setControlCount(result.count);window.dispatchEvent(new Event("barabachka-control-snapshot"));}
       }catch(error){if(active)console.error("Control count unavailable",error);}
       finally{busy=false;if(active&&dirty){dirty=false;schedule();}}
     };
@@ -302,11 +303,12 @@ export default function MailPage() {
     };
     window.addEventListener("barabachka-control-changed",acceptCount);
     window.addEventListener("focus",schedule);
-    const interval=window.setInterval(()=>{if(document.visibilityState==="visible")schedule();},180000);
-    let off:(()=>void)|undefined;
-    void listen("smtp-accepted",schedule).then(fn=>{if(active)off=fn;else fn();}).catch(console.error);
+    const interval=window.setInterval(()=>{if(document.visibilityState==="visible"){forceRefresh=true;schedule();}},180000);
+    const offs:(()=>void)[]=[];
+    const invalidate=()=>{forceRefresh=true;schedule();};
+    for(const event of ["smtp-accepted","crm-client-resolved"]){void listen(event,invalidate).then(fn=>{if(active)offs.push(fn);else fn();}).catch(console.error);}
     schedule();
-    return()=>{active=false;off?.();if(timer!==undefined)window.clearTimeout(timer);window.clearInterval(interval);window.removeEventListener("barabachka-control-changed",acceptCount);window.removeEventListener("focus",schedule);};
+    return()=>{active=false;offs.forEach(off=>off());if(timer!==undefined)window.clearTimeout(timer);window.clearInterval(interval);window.removeEventListener("barabachka-control-changed",acceptCount);window.removeEventListener("focus",schedule);};
   },[initializing,connected]);
   const [taskSummary,setTaskSummary]=useState<{open:number;overdue:number;reminders:number}|null>(null);
   const [taskNotice,setTaskNotice]=useState(0);
