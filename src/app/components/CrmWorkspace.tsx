@@ -285,6 +285,25 @@ function OrgDocumentsBox({ id, accounts, convert, onSelectEmail }: { id: number;
   </div>;
 }
 
+function OrganizationTasks({id,onCreateTask,onOpenControl}:{id:number;onCreateTask?:()=>void;onOpenControl?:(key?:string)=>void}){
+  const [data,setData]=useState<{total:number;rows:{id:number;title:string;status:string;dueAt:number|null;overdue:boolean;sourceCaseKey:string|null;managerName:string|null}[]}|null>(null);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    let active=true;setData(null);setError("");
+    const load=()=>void invoke<NonNullable<typeof data>>("tasks_list",{filter:{organizationId:id,status:"open",limit:10}}).then(v=>{if(active)setData(v);}).catch(e=>{if(active)setError(String(e));});
+    load();window.addEventListener("barabachka-tasks-changed",load);
+    return()=>{active=false;window.removeEventListener("barabachka-tasks-changed",load);};
+  },[id]);
+  return <section className="space-y-2 rounded border border-[var(--border)] p-2" aria-label="Задачи организации">
+    <div className="flex items-center justify-between gap-2"><strong>Активные задачи {data? "("+data.total+")":""}</strong>{onCreateTask&&<button type="button" className={btn} onClick={onCreateTask}>+ Задача</button>}</div>
+    {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
+    {!data&&!error&&<p className="text-[var(--muted)]">Загрузка…</p>}
+    {data?.rows.map(t=><div key={t.id} className="flex items-start gap-2 border-t border-[var(--border)] pt-1.5"><div className="min-w-0 flex-1"><div className="break-words font-medium">{t.title}</div><div className={t.overdue?"text-[var(--error)]":"text-[var(--muted)]"}>{t.dueAt?new Date(t.dueAt*1000).toLocaleString("ru-RU"):"Без срока"} · {t.managerName??"Не назначен"}</div></div>{t.sourceCaseKey&&onOpenControl&&<button type="button" className={btn} onClick={()=>onOpenControl(t.sourceCaseKey!)}>Вопрос</button>}</div>)}
+    {data?.total===0&&<p className="text-[var(--muted)]">Нет активных задач</p>}
+    {data&&data.total>data.rows.length&&<p className="text-[var(--muted)]">Первые {data.rows.length} из {data.total}. Полный список в разделе задач.</p>}
+  </section>;
+}
+
 function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
@@ -369,6 +388,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           {detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress}</div></div>}
           {detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
         </div>
+        <OrganizationTasks key={detail.id} id={detail.id} onCreateTask={onCreateTask&&!detail.archivedAt?()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null}):undefined} onOpenControl={onOpenControl}/>
         <CustomerProfilePanel
           orgId={detail.id}
           onOpenMail={(login, header) => onOpenMail ? onOpenMail(login, header) : onSelectEmail?.(convert(header, login))}
