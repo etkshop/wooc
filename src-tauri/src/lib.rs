@@ -1310,6 +1310,7 @@ pub fn run() {
             control::control_update,
             control::control_link_decision,
             control::control_ai_analyze,
+            control::control_task_obligations,
             counterparty::counterparty_get_report,
             counterparty::counterparty_check,
             customer::customer_profile,
