@@ -275,6 +275,16 @@ export default function MailPage() {
   const [initialTaskSeed,setInitialTaskSeed]=useState<TaskSeed|null>(null);
   const [initialTaskStatus,setInitialTaskStatus]=useState<string|undefined>();
   const [taskSummary,setTaskSummary]=useState<{open:number;overdue:number;reminders:number}|null>(null);
+  const [taskNotice,setTaskNotice]=useState(0);
+  const lastReminderCount=useRef(0);
+  useEffect(()=>{
+    if(!taskSummary)return;
+    const count=taskSummary.reminders;
+    if(count>lastReminderCount.current)setTaskNotice(count);
+    else if(count===0)setTaskNotice(0);
+    else setTaskNotice(old=>Math.min(old,count));
+    lastReminderCount.current=count;
+  },[taskSummary]);
   useEffect(()=>{
     if(initializing||!connected){setTaskSummary(null);return;}
     let active=true,busy=false,again=false;
@@ -2002,6 +2012,11 @@ export default function MailPage() {
         </div>
       </div>
 
+      {taskNotice>0&&!composeOpen&&!settingsOpen&&!connectOpen&&<aside role="status" className="fixed bottom-4 right-4 z-40 flex max-w-sm items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-xs shadow-lg">
+        <div className="min-w-0"><strong className="block text-sm">Наступил срок напоминания</strong><span className="text-[var(--muted)]">Ожидают внимания: {taskNotice}</span></div>
+        <button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>{setTaskNotice(0);openTaskList("reminders");}}>Открыть</button>
+        <button type="button" aria-label="Скрыть уведомление" className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setTaskNotice(0)}>×</button>
+      </aside>}
       {journalOpen&&<OutgoingJournal onClose={()=>setJournalOpen(false)}/>}
       <AiSearchPanel open={aiSearchOpen} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onClose={()=>setAiSearchOpen(false)} onOpenEmail={openAiSearchEmail}/>
       <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} workspaceWidth={contactWidth} workspacePinned={contactPinned} onWorkspaceSettings={applyWorkspaceSettings} onWorkspaceReset={resetPanelLayout} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onDeleteLabel={deleteLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
