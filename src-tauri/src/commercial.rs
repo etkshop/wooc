@@ -37,14 +37,21 @@ fn account_login(account_key: &str) -> Option<String> {
     serde_json::from_str::<Value>(account_key).ok().and_then(|v| v.get(2).and_then(|x| x.as_str()).map(str::to_string))
 }
 
-fn direction_for_message(account_key: &str, raw: &[u8]) -> &'static str {
+/// Direction is derived only from confirmed sender metadata in stored headers.
+/// Missing metadata yields "unknown" instead of loading/parsing the full EML.
+fn direction_from_senders<'a>(
+    account_key: &str,
+    addresses: impl IntoIterator<Item = &'a str>,
+) -> &'static str {
     let Some(login) = account_login(account_key) else { return "unknown"; };
-    let Ok(mail) = mailparse::parse_mail(raw) else { return "unknown"; };
-    use mailparse::MailHeaderMap;
-    let from = mail.headers.get_first_value("From").unwrap_or_default();
-    let senders = crate::parse_participant_addresses(&from);
-    if senders.is_empty() { return "unknown"; }
-    if senders.iter().any(|sender| sender.eq_ignore_ascii_case(&login)) { "outgoing_confirmed" } else { "incoming" }
+    let mut any = false;
+    for address in addresses {
+        let address = address.trim();
+        if address.is_empty() { continue; }
+        any = true;
+        if address.eq_ignore_ascii_case(&login) { return "outgoing_confirmed"; }
+    }
+    if any { "incoming" } else { "unknown" }
 }
 
 #[derive(Clone)]
@@ -67,7 +74,7 @@ struct InvoiceRevisionRow {
     fingerprint: String,
     source_message_id: Option<String>,
     source_account: Option<String>,
-    source_raw: Option<Vec<u8>>,
+    source_addresses: Option<String>,
     attachment_id: Option<i64>,
 }
 
@@ -75,7 +82,10 @@ fn load_invoice_rows(db: &Connection) -> Result<Vec<InvoiceRevisionRow>, String>
     let mut stmt = db.prepare(
         "SELECT i.id,i.number,i.supplier_id,o.name,o.inn,r.id,r.buyer_id,b.inn,b.name,r.buyer_kpp,r.supplier_kpp,
                 r.invoice_date,r.currency,r.total_minor,r.vat_minor,r.content_fingerprint,r.supplier_inn,
-                s.message_id,m.account,m.raw,s.attachment_id
+                s.message_id,m.account,s.attachment_id,
+                (SELECT group_concat(CASE WHEN trim(coalesce(json_extract(h.payload,'$.address'),''))='' THEN NULL ELSE trim(json_extract(h.payload,'$.address')) END, char(31))
+                 FROM mail_locations l JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
+                 WHERE l.message_id=s.message_id AND l.account=m.account)
          FROM invoices i
          JOIN invoice_revisions r ON r.invoice_id=i.id
          JOIN organizations o ON o.id=i.supplier_id
@@ -89,7 +99,7 @@ fn load_invoice_rows(db: &Connection) -> Result<Vec<InvoiceRevisionRow>, String>
         revision_id: r.get(5)?, buyer_id: r.get(6)?, buyer_inn: r.get(7)?, buyer_name: r.get(8)?,
         buyer_kpp: r.get(9)?, supplier_kpp: r.get(10)?, invoice_date: r.get(11)?, currency: r.get(12)?,
         total_minor: r.get(13)?, vat_minor: r.get(14)?, fingerprint: r.get(15)?,
-        source_message_id: r.get(17)?, source_account: r.get(18)?, source_raw: r.get(19)?, attachment_id: r.get(20)?,
+        source_message_id: r.get(17)?, source_account: r.get(18)?, attachment_id: r.get(19)?, source_addresses: r.get(20)?,
     })).map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
@@ -134,8 +144,8 @@ pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Val
         if !account.is_empty() { group.accounts.insert(account.clone()); }
         if let Some(message) = row.source_message_id {
             group.source_messages.insert(message);
-            if let (Some(acc), Some(raw)) = (row.source_account.as_deref(), row.source_raw.as_deref()) {
-                group.directions.insert(direction_for_message(acc, raw).to_string());
+            if let (Some(acc), Some(addrs)) = (row.source_account.as_deref(), row.source_addresses.as_deref()) {
+                group.directions.insert(direction_from_senders(acc, addrs.split('\u{1f}')).to_string());
             } else { group.directions.insert("unknown".to_string()); }
         }
         if let Some(attachment_id) = row.attachment_id { group.attachments.insert(attachment_id); }
@@ -251,21 +261,18 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
         "SELECT r.id,r.document_id,r.status,r.customer_name,r.external_number,r.requested_delivery_date,r.comment,
                 c.kind,c.confidence,c.status,c.fields_json,c.extraction_id,
                 (SELECT count(*) FROM sales_manual_edits m WHERE m.document_id=r.document_id),
-                (SELECT count(*) FROM sales_request_sources s WHERE s.request_id=r.id),
-                (SELECT group_concat(DISTINCT l.account) FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id WHERE s.request_id=r.id),
-                (SELECT group_concat(DISTINCT m.raw) FROM sales_request_sources s JOIN mail_messages m ON m.id=s.message_id WHERE s.request_id=r.id)
+                (SELECT count(*) FROM sales_request_sources s WHERE s.request_id=r.id)
          FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id ORDER BY r.id",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<String>>(3)?, r.get::<_,Option<String>>(4)?,
         r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?, r.get::<_,Option<f64>>(8)?,
         r.get::<_,Option<String>>(9)?, r.get::<_,Option<String>>(10)?, r.get::<_,Option<i64>>(11)?, r.get::<_,i64>(12)?, r.get::<_,i64>(13)?,
-        r.get::<_,Option<String>>(14)?, r.get::<_,Option<String>>(15)?,
     ))).map_err(|e| e.to_string())?;
     let mut facts = Vec::new();
     let mut review = Vec::new();
     for row in rows {
-        let (request_id, document_id, req_status, customer, number, delivery, comment, kind, confidence, class_status, fields_json, _extraction, manual_edits, source_count, accounts_joined, raws_joined) = row.map_err(|e| e.to_string())?;
+        let (request_id, document_id, req_status, customer, number, delivery, comment, kind, confidence, class_status, fields_json, _extraction, manual_edits, source_count) = row.map_err(|e| e.to_string())?;
         let kind = kind.unwrap_or_else(|| "unknown".into());
         let doc_type = classification_kind(db, document_id, &kind)?;
         let fields: Vec<Value> = fields_json.as_deref().and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()).unwrap_or_default();
@@ -275,12 +282,23 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
         let mut source_accounts: BTreeSet<String> = BTreeSet::new();
         let mut date_utc: i64 = 0;
         {
-            let _ = (accounts_joined.as_deref(), raws_joined.as_deref());
-            let mut src_stmt = db.prepare("SELECT l.account,m.raw,m.id,coalesce(lm.date_utc,0) FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN mail_messages m ON m.id=s.message_id LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid WHERE s.request_id=?1").map_err(|e| e.to_string())?;
-            let src_rows = src_stmt.query_map([request_id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Vec<u8>>(1)?, r.get::<_,String>(2)?, r.get::<_,i64>(3)?))).map_err(|e| e.to_string())?;
+            let mut src_stmt = db.prepare("SELECT l.account,
+                    (SELECT group_concat(CASE WHEN trim(coalesce(json_extract(h.payload,'$.address'),''))='' THEN NULL ELSE trim(json_extract(h.payload,'$.address')) END, char(31))
+                     FROM headers h WHERE h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid),
+                    m.id,coalesce(lm.date_utc,0)
+                 FROM sales_request_sources s
+                 JOIN mail_locations l ON l.message_id=s.message_id
+                 JOIN mail_messages m ON m.id=s.message_id
+                 LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
+                 WHERE s.request_id=?1").map_err(|e| e.to_string())?;
+            let src_rows = src_stmt.query_map([request_id], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,String>(2)?, r.get::<_,i64>(3)?))).map_err(|e| e.to_string())?;
             for src in src_rows {
-                let (account, raw, message_id, date) = src.map_err(|e| e.to_string())?;
-                directions.insert(direction_for_message(&account, &raw).to_string());
+                let (account, addresses, message_id, date) = src.map_err(|e| e.to_string())?;
+                let direction = match addresses.as_deref() {
+                    Some(addrs) => direction_from_senders(&account, addrs.split('\u{1f}')),
+                    None => "unknown",
+                };
+                directions.insert(direction.to_string());
                 source_messages.insert(message_id);
                 source_accounts.insert(account);
                 date_utc = date_utc.max(date);
@@ -383,7 +401,70 @@ fn document_review_items(db: &Connection) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+struct CoverageInput {
+    invoice_total: usize,
+    included_invoices: usize,
+    invoice_currencies: BTreeMap<String, i64>,
+    sales_total: usize,
+    included_sales: usize,
+    review_queue_count: usize,
+}
+
+fn summarize_canonical(invoices: &[Value], sales: &[Value], review_queue_count: usize) -> CoverageInput {
+    let mut invoice_currencies: BTreeMap<String, i64> = BTreeMap::new();
+    let mut included_invoices = 0;
+    for fact in invoices {
+        if fact.get("included").and_then(|v| v.as_bool()) == Some(true) {
+            included_invoices += 1;
+            let currency = fact.get("currency").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
+            let total = fact.get("totalMinor").and_then(|v| v.as_i64()).unwrap_or(0);
+            *invoice_currencies.entry(currency).or_insert(0) += total;
+        }
+    }
+    let included_sales = sales.iter().filter(|f| f.get("included").and_then(|v| v.as_bool()) == Some(true)).count();
+    CoverageInput {
+        invoice_total: invoices.len(),
+        included_invoices,
+        invoice_currencies,
+        sales_total: sales.len(),
+        included_sales,
+        review_queue_count,
+    }
+}
+
+fn summarize_facts(facts: &[AnalyticsFact], review_queue_count: usize) -> CoverageInput {
+    let mut invoice_currencies: BTreeMap<String, i64> = BTreeMap::new();
+    let mut invoice_total = 0;
+    let mut included_invoices = 0;
+    let mut sales_total = 0;
+    let mut included_sales = 0;
+    for fact in facts {
+        if fact.is_invoice {
+            invoice_total += 1;
+            if fact.included {
+                included_invoices += 1;
+                *invoice_currencies.entry(fact.currency.clone()).or_insert(0) += fact.total_minor;
+            }
+        } else {
+            sales_total += 1;
+            if fact.included { included_sales += 1; }
+        }
+    }
+    CoverageInput {
+        invoice_total,
+        included_invoices,
+        invoice_currencies,
+        sales_total,
+        included_sales,
+        review_queue_count,
+    }
+}
+
 pub(super) fn coverage(db: &Connection) -> Result<Value, String> {
+    coverage_with(db, None)
+}
+
+fn coverage_with(db: &Connection, precomputed: Option<&CoverageInput>) -> Result<Value, String> {
     let scalar = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
     let period: (Option<i64>, Option<i64>) = db.query_row("SELECT min(date_utc),max(date_utc) FROM local_mail", [], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
     let mut folders = Vec::new();
@@ -419,22 +500,21 @@ pub(super) fn coverage(db: &Connection) -> Result<Value, String> {
         let rows = stmt.query_map([], |r| Ok(json!({"kind": r.get::<_,String>(0)?, "status": r.get::<_,String>(1)?, "count": r.get::<_,i64>(2)?}))).map_err(|e| e.to_string())?;
         for row in rows { classification_kinds.push(row.map_err(|e| e.to_string())?); }
     }
-    let (invoices, invoice_review) = canonical_invoices(db)?;
-    let (sales, sales_review) = canonical_sales(db)?;
-    let document_review = document_review_items(db)?;
-    let invoice_currencies: BTreeMap<String, i64> = {
-        let mut map = BTreeMap::new();
-        for fact in &invoices {
-            if fact.get("included").and_then(|v| v.as_bool()) == Some(true) {
-                let currency = fact.get("currency").and_then(|v| v.as_str()).unwrap_or("UNKNOWN").to_string();
-                let total = fact.get("totalMinor").and_then(|v| v.as_i64()).unwrap_or(0);
-                *map.entry(currency).or_insert(0) += total;
-            }
+    let computed;
+    let summary = match precomputed {
+        Some(summary) => summary,
+        None => {
+            let (invoices, invoice_review) = canonical_invoices(db)?;
+            let (sales, sales_review) = canonical_sales(db)?;
+            let document_review = document_review_items(db)?;
+            computed = summarize_canonical(
+                &invoices,
+                &sales,
+                invoice_review.len() + sales_review.len() + document_review.len(),
+            );
+            &computed
         }
-        map
     };
-    let included_invoices = invoices.iter().filter(|f| f.get("included").and_then(|v| v.as_bool()) == Some(true)).count();
-    let included_sales = sales.iter().filter(|f| f.get("included").and_then(|v| v.as_bool()) == Some(true)).count();
     Ok(json!({
         "period": match period { (Some(from), Some(to)) => json!({"from":from,"to":to}), _ => Value::Null },
         "accountsFolders": folders,
@@ -450,16 +530,16 @@ pub(super) fn coverage(db: &Connection) -> Result<Value, String> {
         "salesManualEdits": scalar("SELECT count(*) FROM sales_manual_edits"),
         "documentClassifications": scalar("SELECT count(*) FROM document_classifications"),
         "invoices": {
-            "canonicalFacts": invoices.len(), "includedFacts": included_invoices,
+            "canonicalFacts": summary.invoice_total, "includedFacts": summary.included_invoices,
             "rawInvoices": scalar("SELECT count(*) FROM invoices"),
             "revisions": scalar("SELECT count(*) FROM invoice_revisions"),
             "items": scalar("SELECT count(*) FROM invoice_items"),
             "sources": scalar("SELECT count(*) FROM invoice_sources"),
-            "totalsByCurrencyMinor": invoice_currencies,
+            "totalsByCurrencyMinor": summary.invoice_currencies.clone(),
             "isRevenue": false,
         },
-        "salesFacts": {"canonicalFacts": sales.len(), "includedFacts": included_sales},
-        "reviewQueueCount": invoice_review.len() + sales_review.len() + document_review.len(),
+        "salesFacts": {"canonicalFacts": summary.sales_total, "includedFacts": summary.included_sales},
+        "reviewQueueCount": summary.review_queue_count,
         "crmVerifiedMailLinks": scalar("SELECT count(*) FROM crm_verified_mail_links"),
         "crmVerifiedContactLinks": scalar("SELECT count(*) FROM crm_verified_contact_links"),
         "missing": {
@@ -477,13 +557,19 @@ pub(super) fn read_model(db: &Connection, limit: i64) -> Result<Value, String> {
     let limit = limit.clamp(1, 2000) as usize;
     let (mut invoices, invoice_review) = canonical_invoices(db)?;
     let (mut sales, sales_review) = canonical_sales(db)?;
+    let document_review = document_review_items(db)?;
+    let coverage_input = summarize_canonical(
+        &invoices,
+        &sales,
+        invoice_review.len() + sales_review.len() + document_review.len(),
+    );
     let invoice_total = invoices.len();
     let sales_total = sales.len();
     invoices.truncate(limit);
     sales.truncate(limit);
     let mut review = invoice_review;
     review.extend(sales_review);
-    review.extend(document_review_items(db)?);
+    review.extend(document_review);
     let review_total = review.len();
     review.truncate(limit);
     Ok(json!({
@@ -491,7 +577,7 @@ pub(super) fn read_model(db: &Connection, limit: i64) -> Result<Value, String> {
         "salesDocuments": sales,
         "reviewQueue": review,
         "truncated": {"invoices": invoice_total > invoices.len(), "salesDocuments": sales_total > sales.len(), "reviewQueue": review_total > review.len()},
-        "coverage": coverage(db)?,
+        "coverage": coverage_with(db, Some(&coverage_input))?,
     }))
 }
 
@@ -673,9 +759,13 @@ fn sales_request_org_map(db: &Connection) -> BTreeMap<i64, i64> {
     map
 }
 
-fn enrich_facts(db: &Connection) -> Result<(Vec<AnalyticsFact>, Vec<Value>, Vec<Value>), String> {
-    let (invoices, invoice_review) = canonical_invoices(db)?;
-    let (sales, sales_review) = canonical_sales(db)?;
+fn enrich_facts(
+    db: &Connection,
+    invoices: Vec<Value>,
+    invoice_review: Vec<Value>,
+    sales: Vec<Value>,
+    sales_review: Vec<Value>,
+) -> Result<(Vec<AnalyticsFact>, Vec<Value>), String> {
     let mut review = invoice_review;
     review.extend(sales_review);
     let (orgs, by_inn, _options) = load_org_catalog(db);
@@ -763,7 +853,7 @@ fn enrich_facts(db: &Connection) -> Result<(Vec<AnalyticsFact>, Vec<Value>, Vec<
             value: fact,
         });
     }
-    Ok((facts, review, Vec::new()))
+    Ok((facts, review))
 }
 
 fn matches_filter(fact: &AnalyticsFact, filter: &AnalyticsFilter) -> bool {
@@ -933,9 +1023,12 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
     if let (Some(from), Some(to)) = (from_filter, to_filter) {
         if from > to { return Err("Дата начала периода позже даты окончания".into()); }
     }
-    let (facts, mut review, _) = enrich_facts(db)?;
+    let (invoices, invoice_review) = canonical_invoices(db)?;
+    let (sales, sales_review) = canonical_sales(db)?;
+    let (facts, mut review) = enrich_facts(db, invoices, invoice_review, sales, sales_review)?;
     let mut document_review = document_review_items(db)?;
     review.append(&mut document_review);
+    let coverage_input = summarize_facts(&facts, review.len());
     let in_range = |fact: &AnalyticsFact| {
         if let Some(from) = from_filter { if fact.date < from { return false; } }
         if let Some(to) = to_filter { if fact.date > to { return false; } }
@@ -1004,7 +1097,7 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
         "undatedFacts": included.iter().filter(|f| f.date == 0).count(),
         "reviewQueueCount": review_total,
         "reviewQueue": review,
-        "coverage": coverage(db)?,
+        "coverage": coverage_with(db, Some(&coverage_input))?,
         "note": "Суммы выставленных счетов — не выручка; валюты не смешиваются; версии и копии не суммируются.",
     });
     let mut metrics_json = current_metrics.json();
@@ -1188,7 +1281,7 @@ mod tests {
         let uid: u32 = if from == account { 1 } else { 2 };
         let raw = format!("From: {from}\r\nTo: {account}\r\nSubject: Invoice\r\n\r\nBody").into_bytes();
         db.execute("INSERT OR IGNORE INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)", params![msg_id, account_key, raw]).unwrap();
-        db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Sent',1,?2,'{}',unixepoch())", params![account_key, uid]).unwrap();
+        db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Sent',1,?2,?3,unixepoch())", params![account_key, uid, serde_json::json!({"address": from, "sender": from}).to_string()]).unwrap();
         db.execute("INSERT OR IGNORE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'Sent',1,?2,?3)", params![account_key, uid, msg_id]).unwrap();
         db.execute("INSERT OR IGNORE INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,'Sent',1,?2,'Sent',0,unixepoch())", params![account_key, uid]).unwrap();
         db.execute("INSERT OR IGNORE INTO attachments(id,message_id,part_path,filename,mime_type,content) VALUES(1,?1,'1','invoice.pdf','application/pdf',x'00')", [&msg_id]).unwrap();
@@ -1262,6 +1355,7 @@ mod tests {
         insert_invoice(&db4, 1, "4001", 1, 1, 2, "2026-01-01", "RUB", 10000, "a1", &ma, 1, Some("7707083893"));
         let account_b = serde_json::json!(["imap.example.test", 993, "bob@example.test"]).to_string();
         db4.execute("INSERT INTO mail_messages(id,account,raw) VALUES('m-b',?1,?2)", params![account_b, b"From: bob@example.test\r\nTo: bob@example.test\r\n\r\nBody"]).unwrap();
+        db4.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Sent',1,1,?2,unixepoch())", params![account_b, serde_json::json!({"address":"bob@example.test"}).to_string()]).unwrap();
         db4.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'Sent',1,1,'m-b')", [&account_b]).unwrap();
         db4.execute("INSERT INTO attachments(id,message_id,part_path,filename,mime_type,content) VALUES(2,'m-b','1','invoice.pdf','application/pdf',x'00')", []).unwrap();
         insert_invoice(&db4, 1, "4001", 1, 2, 2, "2026-01-01", "RUB", 30000, "a2", "m-b", 2, Some("7707083893"));

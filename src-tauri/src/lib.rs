@@ -12,6 +12,7 @@ mod identification;
 mod inn;
 mod invoice_parser;
 mod local;
+mod mail_identity;
 mod mail_sync;
 mod ocr;
 mod outbox;
@@ -2488,12 +2489,19 @@ fn open_mail_read_cache(path: &std::path::Path) -> Result<Connection, String> {
     Ok(db)
 }
 
+fn finish_cache_migrations(db: Connection) -> Result<Connection, String> {
+    let db = commercial::migrate(db)?;
+    let db = mail_identity::migrate(db)?;
+    crm::ensure_stage41(db)
+}
+
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
+    mail_identity::register_hash_function(&db)?;
     // SQLite lower() only folds ASCII; Cyrillic filters need Unicode case folding.
     db.create_scalar_function(
         "barabachka_lower",
@@ -2509,42 +2517,36 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 {
-        return crm::ensure_stage41(db);
+    if version == 29 || version == 30 {
+        return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 26 {
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 25 {
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 24 {
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
@@ -2552,8 +2554,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 20 {
         let db = ocr::migrate(db)?;
@@ -2562,10 +2563,9 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
-    if version > 29 {
+    if version > 30 {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2573,42 +2573,36 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 {
-        return crm::ensure_stage41(db);
+    if version == 29 || version == 30 {
+        return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 26 {
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 25 {
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 24 {
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 23 {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 22 {
         let db = document_archive::migrate(db)?;
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 21 {
         let db = document_intel::migrate(db)?;
@@ -2616,8 +2610,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
     if version == 20 {
         let db = ocr::migrate(db)?;
@@ -2626,10 +2619,9 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_intel::migrate_review(db)?;
         let db = ai::migrate(db)?;
         let db = document_archive::migrate_identity(db)?;
-        let db = commercial::migrate(db)?;
-        return crm::ensure_stage41(db);
+        return finish_cache_migrations(db);
     }
-    if version > 29 {
+    if version > 30 {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -5555,12 +5547,32 @@ fn reconcile_pending_original(
     uid: u32,
     raw: &[u8],
 ) -> Result<bool, String> {
-    use rusqlite::OptionalExtension;
     let mut db = open_cache(path)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let id:Option<String>=tx.query_row("SELECT p.message_id FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2 AND m.account=p.account AND m.raw=?3 LIMIT 1",params![account,folder,raw],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    let hash = ocr::sha256_hex(raw);
+    let id: Option<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT p.message_id, m.raw FROM pending_mail_moves p JOIN mail_messages m ON m.id=p.message_id WHERE p.account=?1 AND p.target_folder=?2 AND m.account=p.account AND m.content_hash=?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![account, folder, hash], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut found = None;
+        while let Some(row) = rows.next() {
+            let (candidate_id, candidate_raw) = row.map_err(|e| e.to_string())?;
+            if candidate_raw.as_slice() == raw {
+                found = Some(candidate_id);
+                break;
+            }
+        }
+        found
+    };
     if let Some(id) = id {
         tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
 
@@ -5623,18 +5635,7 @@ fn save_raw(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT OR IGNORE INTO mail_messages(account,raw) VALUES (?1,?2)",
-        params![account, raw],
-    )
-    .map_err(|e| e.to_string())?;
-    let id: String = tx
-        .query_row(
-            "SELECT id FROM mail_messages WHERE account=?1 AND raw=?2",
-            params![account, raw],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
+    let id = mail_identity::find_or_insert_message(&tx, account, raw)?;
     tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
 
     tx.execute(
@@ -6230,7 +6231,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 29),
+                ("storage_migrations", 30),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -6246,7 +6247,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                    29
+                30
                 );
             assert_eq!(
                 db.query_row(
@@ -6486,7 +6487,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 29);
+        assert_eq!(count("storage_migrations"), 30);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
@@ -7345,7 +7346,7 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 29);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 30);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -7399,7 +7400,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            29
+            30
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
@@ -7487,6 +7488,7 @@ mod storage_diagnostic_tests {
         drop(open_cache(&path).unwrap());
         {
             let raw = Connection::open(&path).unwrap();
+            crate::mail_identity::register_hash_function(&raw).unwrap();
             raw.execute_batch(
                 "PRAGMA foreign_keys=OFF;
                  INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"one\"}',0);
