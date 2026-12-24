@@ -12,7 +12,6 @@ import {
   Settings,
   SquarePen,
   Mail,
-  PanelLeftOpen,
   FolderPlus,
   Tag,
   Pencil,
@@ -22,6 +21,7 @@ import {
   FilePenLine,
   Activity,
   ClipboardCheck,
+  ClipboardList,
   RefreshCw,
   Search,
   X,
@@ -286,26 +286,20 @@ export default function Sidebar({
     try{await onUpdateLabel?.({...l,name,color});}catch(e){await dialogs.alert({title:"Не удалось изменить метку",message:String(e),tone:"error"});}
   }
 
-  if(collapsed)return <aside aria-label="Быстрая навигация" className="mail-navigation flex h-full flex-col items-center gap-2 bg-[var(--sidebar)] py-3">
-    <button title="Показать папки и письма" aria-label="Показать папки и письма" onClick={onExpandWorkspace} className="rounded-lg p-2 hover:bg-[var(--hover)]"><PanelLeftOpen size={20}/></button>
+  const rail = <div role="navigation" aria-label="Быстрая навигация" className={`flex h-full w-11 shrink-0 flex-col items-center gap-2 py-3 ${collapsed?"":"border-r border-[var(--border)]"}`}>
+    <button title="Почта" aria-label="Почта" aria-current={!crmOpen&&!analyticsOpen&&!controlOpen?"page":undefined} onClick={()=>{if(collapsed)onExpandWorkspace?.();else onFolderChange("all-inbox");}} className={`rounded-lg p-2 ${!crmOpen&&!analyticsOpen&&!controlOpen?"bg-[var(--selected)] text-[var(--text)]":"hover:bg-[var(--hover)]"}`}><Mail size={20}/></button>
     <button title="Написать" aria-label="Написать" onClick={onCompose} disabled={!connected} className="rounded-lg p-2 hover:bg-[var(--hover)] disabled:opacity-40"><SquarePen size={20}/></button>
     {onOpenCrm&&<button title="CRM" aria-label="Открыть CRM" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm()} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
     {onOpenAnalytics&&<button title="Аналитика" aria-label="Открыть аналитику" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
-    {onOpenControl&&<button title="Контроль" aria-label="Открыть контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
-    {onOpenTasks&&taskSummary&&<button type="button" title={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} aria-label={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} onClick={()=>onOpenTasks(taskSummary.reminders>0?"reminders":taskSummary.overdue>0?"overdue":"open")} className={`relative rounded-lg p-2 hover:bg-[var(--hover)] ${taskSummary.overdue>0?"text-[var(--danger)]":"text-[var(--muted)]"}`}><ClipboardCheck size={19}/>{taskSummary.open>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-white">{taskSummary.open>99?"99+":taskSummary.open}</span>}{(taskSummary.reminders>0||taskSummary.overdue>0)&&<span className="absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full bg-red-500" aria-hidden="true"/>}</button>}
+    {onOpenControl&&<button title="Контроль" aria-label="Открыть контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardList size={19}/></button>}
+    {onOpenTasks&&<button type="button" title={taskSummary?`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`:"Задачи"} aria-label="Задачи" onClick={()=>onOpenTasks((taskSummary?.reminders??0)>0?"reminders":(taskSummary?.overdue??0)>0?"overdue":"open")} className={`relative rounded-lg p-2 hover:bg-[var(--hover)] ${(taskSummary?.overdue??0)>0?"text-[var(--danger)]":"text-[var(--muted)]"}`}><ClipboardCheck size={19}/>{(taskSummary?.open??0)>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-white">{(taskSummary?.open??0)>99?"99+":(taskSummary?.open??0)}</span>}{((taskSummary?.reminders??0)>0||(taskSummary?.overdue??0)>0)&&<span className="absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full bg-red-500" aria-hidden="true"/>}</button>}
     <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
-  </aside>;
+  </div>;
+  if(collapsed)return <aside className="mail-navigation h-full bg-[var(--sidebar)]">{rail}</aside>;
   return (
     <aside className="mail-navigation flex h-full min-w-0 bg-[var(--sidebar)]">
-      <div className="flex w-11 shrink-0 flex-col items-center gap-2 border-r border-[var(--border)] py-3">
-        <button title="Почта" aria-label="Почта" aria-current={!crmOpen&&!analyticsOpen&&!controlOpen?"page":undefined} onClick={()=>onFolderChange("all-inbox")} className={`rounded-lg p-2 ${!crmOpen&&!analyticsOpen&&!controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Mail size={19}/></button>
-        {onOpenCrm&&<button title="Организации и контакты" aria-label="Организации и контакты" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm({tab:"orgs"})} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
-        {onOpenAnalytics&&<button title="Аналитика" aria-label="Аналитика" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
-        {onOpenControl&&<button title="Контроль" aria-label="Контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
-    {onOpenTasks&&taskSummary&&<button type="button" title={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} aria-label={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} onClick={()=>onOpenTasks(taskSummary.reminders>0?"reminders":taskSummary.overdue>0?"overdue":"open")} className={`relative rounded-lg p-2 hover:bg-[var(--hover)] ${taskSummary.overdue>0?"text-[var(--danger)]":"text-[var(--muted)]"}`}><ClipboardCheck size={19}/>{taskSummary.open>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-white">{taskSummary.open>99?"99+":taskSummary.open}</span>}{(taskSummary.reminders>0||taskSummary.overdue>0)&&<span className="absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full bg-red-500" aria-hidden="true"/>}</button>}
-        <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Settings size={19}/></button>
-      </div>
+      {rail}
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex h-11 shrink-0 items-center gap-1 px-3">
           <span className="text-sm font-semibold">Почта</span>
