@@ -285,7 +285,7 @@ function OrgDocumentsBox({ id, accounts, convert, onSelectEmail }: { id: number;
   </div>;
 }
 
-function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onChanged: () => void; onError: (s: string) => void }) {
+function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -333,6 +333,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
       <button type="button" title="Закрыть карточку" aria-label="Закрыть карточку" className={btn} onClick={onBack}><X size={13}/></button>
       <div className="min-w-0 flex-1"><div className="break-words text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
+      {onCreateTask && !detail.archivedAt && <button type="button" className={btn} onClick={()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null})}>+ Задача</button>}
       <button type="button" title="Проверить контрагента" aria-label="Проверить контрагента" className={btn} onClick={() => { setEditing(false); setSub("check"); }}><ShieldCheck size={13} />Проверить контрагента</button>
       <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
@@ -778,7 +779,7 @@ function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accou
   </div>;
 }
 
-export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onClose?: () => void }) {
+export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onClose?: () => void }) {
   const dialogs = useDialogs();
   const startTab = state?.tab ?? initialTab;
   const [tab, setTab] = useState<Tab>(startTab);
@@ -876,7 +877,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
           <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={setSelectedOrgId} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onChanged={() => void loadList(false)} onError={setError} />
+            <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "contacts" && <div className="flex min-h-0 flex-1">
