@@ -1378,7 +1378,7 @@ fn filter_snapshot(snapshot: &ControlSnapshot, filter: &ControlFilter) -> Result
     }))
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> Result<Value, String> {
     filter_snapshot(&build_control_snapshot(db, now)?, filter)
 }
@@ -1511,7 +1511,9 @@ pub(super) fn control_list(filter: Option<ControlFilter>, app_handle: tauri::App
     let path = super::cache_path(&app_handle)?;
     let filter = filter.unwrap_or_default();
     let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
-    let fresh = cache.as_ref().is_some_and(|(key, at, _)| key == &path && at.elapsed() < CONTROL_CACHE_TTL && (!filter.refresh || at.elapsed() < std::time::Duration::from_secs(1)));
+    // Ordinary UI navigation uses the last available snapshot; the background
+    // count request checks its age. Explicit refresh always reads current data.
+    let fresh = cache.as_ref().is_some_and(|(key, at, _)| key == &path && !filter.refresh && (!filter.count_only || at.elapsed() < CONTROL_CACHE_TTL));
     if !fresh {
         let db = super::open_cache(&path)?;
         let snapshot = build_control_snapshot(&db, unix_now())?;
@@ -1729,8 +1731,14 @@ mod tests {
             assert_eq!(still_open(&db), !matches!(status, "accepted" | "append_pending" | "synced"), "{status}");
         }
         db.execute("DELETE FROM outgoing_operations WHERE operation_id='control-reply'", []).unwrap();
-        let count = list_cases(&db, &ControlFilter { count_only: true, ..Default::default() }, now).unwrap();
+        let snapshot = build_control_snapshot(&db, now).unwrap();
+        let count = filter_snapshot(&snapshot, &ControlFilter { count_only: true, ..Default::default() }).unwrap();
         assert_eq!(count["count"].as_u64().unwrap() as usize, cases.len());
+        let reopened_view = filter_snapshot(&snapshot, &ControlFilter::default()).unwrap();
+        assert_eq!(reopened_view["cases"], active["cases"]);
+        assert_eq!(reopened_view["now"], now);
+        let requests = filter_snapshot(&snapshot, &ControlFilter { tab: Some("requests".into()), ..Default::default() }).unwrap();
+        assert!(requests["cases"].as_array().unwrap().iter().all(|c| c["tab"] == "requests"));
         let mine = list_cases(&db, &ControlFilter { manager_names: Some(vec!["иван менеджер".into()]), ..Default::default() }, now).unwrap();
         let mine_cases = mine["cases"].as_array().unwrap();
         assert!(!mine_cases.is_empty());
