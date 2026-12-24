@@ -15,6 +15,7 @@ pub(super) struct ControlFilter {
     pub account_key: Option<String>,
     pub manager_id: Option<i64>,
     pub manager_names: Option<Vec<String>>,
+    pub count_only: bool,
     pub organization_id: Option<i64>,
     pub currency: Option<String>,
     pub date_from: Option<String>,
@@ -621,8 +622,61 @@ fn fingerprint(parts: &[String]) -> String {
     crate::ocr::sha256_hex(parts.join("\n").as_bytes())
 }
 
+// The local SMTP journal is authoritative before IMAP has a Sent copy.
+// Match confirmed replies by account, message reference and original sender.
+// Read only the header prefix, never decode MIME attachments here.
+fn confirmed_local_request_replies(db: &Connection, facts: &[FactDoc], messages: &BTreeMap<String, Msg>) -> Result<BTreeSet<String>, String> {
+    use mailparse::MailHeaderMap;
+    let mut targets: BTreeMap<(String, String), Vec<(&str, i64, Vec<String>)>> = BTreeMap::new();
+    let mut earliest = i64::MAX;
+    for fact in facts.iter().filter(|f| f.kind == "request" && f.direction == "incoming") {
+        for msg in fact.source_messages.iter().filter_map(|id| messages.get(id)).filter(|m| m.incoming) {
+            let date = if msg.date_utc > 0 { msg.date_utc } else { fact.date_utc };
+            if date <= 0 { continue; }
+            let Some(header_id) = msg.header.get("message_id").and_then(Value::as_str) else { continue; };
+            let mut senders = crate::parse_participant_addresses(&msg.address);
+            if senders.is_empty() { senders = crate::parse_participant_addresses(&msg.sender); }
+            if senders.is_empty() { continue; }
+            for id in crate::thread_ids(header_id) {
+                targets.entry((format!("smtp:{}", msg.account_key), id)).or_default().push((fact.reference.as_str(), date, senders.clone()));
+                earliest = earliest.min(date);
+            }
+        }
+    }
+    let mut answered = BTreeSet::new();
+    if targets.is_empty() { return Ok(answered); }
+    let mut stmt = db.prepare(
+        "SELECT account_key,created_at,substr(raw,1,65536) FROM outgoing_operations
+         WHERE status IN ('accepted','append_pending','synced') AND created_at>=?1"
+    ).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([earliest], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (account, sent_at, raw) = row.map_err(|e| e.to_string())?;
+        let Ok((headers, _)) = mailparse::parse_headers(&raw) else { continue; };
+        let mut recipients = Vec::new();
+        for field in ["To", "Cc", "Bcc"] {
+            for value in headers.get_all_values(field) { recipients.extend(crate::parse_participant_addresses(&value)); }
+        }
+        let mut refs = BTreeSet::new();
+        for field in ["In-Reply-To", "References"] {
+            for value in headers.get_all_values(field) { refs.extend(crate::thread_ids(&value)); }
+        }
+        for reference in refs {
+            if let Some(matches) = targets.get(&(account.clone(), reference)) {
+                for (fact, date, senders) in matches {
+                    if sent_at > *date && senders.iter().any(|sender| recipients.iter().any(|to| to.eq_ignore_ascii_case(sender))) {
+                        answered.insert((*fact).to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(answered)
+}
+
 struct RawContext {
     catalog: OrgCatalog,
+    local_answered_requests: BTreeSet<String>,
     facts: Vec<FactDoc>,
     messages: BTreeMap<String, Msg>,
     org_messages: BTreeMap<i64, BTreeSet<String>>,
@@ -706,7 +760,8 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
             thread_key_by_msg.entry(msg.message_id.clone()).or_insert(root);
         }
     }
-    Ok(RawContext { catalog, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
+    let local_answered_requests = confirmed_local_request_replies(db, &facts, &messages)?;
+    Ok(RawContext { catalog, local_answered_requests, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
 }
 
 fn confirmed_invoices(ctx: &RawContext, fact_indices: &[usize]) -> Vec<ConfirmedInvoice> {
@@ -837,7 +892,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             let other = &ctx.facts[*i];
             other.kind != "request" && other.date_utc > fact.date_utc
         })).unwrap_or(false);
-        if answered_by_message || answered_by_thread_doc || answered_by_org_doc { continue; }
+        if answered_by_message || answered_by_thread_doc || answered_by_org_doc || ctx.local_answered_requests.contains(&fact.reference) { continue; }
         let mut candidates = fact.candidate_orgs.clone();
         let mut org_id = fact.org_id;
         if org_id.is_none() {
@@ -1285,6 +1340,7 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     let raw = build_raw_cases(db, &ctx, now)?;
     let all = apply_decisions(db, &ctx, raw, now)?;
     let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
+    if filter.count_only { return Ok(json!({"count": status_base.len()})); }
     let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
     sort_cases(&mut filtered, filter.sort.as_deref());
     let scoped: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).collect();
@@ -1622,6 +1678,18 @@ mod tests {
         assert_eq!(req_case["primaryMessage"]["messageId"], "m-req1");
         assert!(req_case["primaryMessage"]["header"]["local_id"].as_i64().unwrap() > 0);
         assert_eq!(req_case["primaryMessage"]["header"]["local_folder"], "INBOX");
+        // A reply exists only in the SMTP journal, not in IMAP.
+        let raw = b"From: alex@example.test\r\nTo: client@b.example.test\r\nMessage-ID: <local-reply@example.test>\r\nIn-Reply-To: <req1@example.test>\r\nReferences: <req1@example.test>\r\nSubject: Re: request\r\n\r\nReply";
+        let smtp_key = format!("smtp:{account}");
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('control-reply',?1,?2,'uncertain',?3)", params![smtp_key, &raw[..], at("2026-02-03", 11)]).unwrap();
+        let still_open = |db: &Connection| list_cases(db, &ControlFilter::default(), now).unwrap()["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1");
+        for status in ["queued", "sending", "failed", "uncertain", "accepted", "append_pending", "synced"] {
+            db.execute("UPDATE outgoing_operations SET status=?1 WHERE operation_id='control-reply'", [status]).unwrap();
+            assert_eq!(still_open(&db), !matches!(status, "accepted" | "append_pending" | "synced"), "{status}");
+        }
+        db.execute("DELETE FROM outgoing_operations WHERE operation_id='control-reply'", []).unwrap();
+        let count = list_cases(&db, &ControlFilter { count_only: true, ..Default::default() }, now).unwrap();
+        assert_eq!(count["count"].as_u64().unwrap() as usize, cases.len());
         let mine = list_cases(&db, &ControlFilter { manager_names: Some(vec!["иван менеджер".into()]), ..Default::default() }, now).unwrap();
         let mine_cases = mine["cases"].as_array().unwrap();
         assert!(!mine_cases.is_empty());
