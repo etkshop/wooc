@@ -128,6 +128,17 @@ fn summary(db:&Connection,at:i64)->Result<Value,String>{
     db.query_row("SELECT count(CASE WHEN status='open' THEN 1 END),count(CASE WHEN status='open' AND due_at<?1 THEN 1 END),count(CASE WHEN status='open' AND reminder_ack_at IS NULL AND remind_at<=?1 THEN 1 END) FROM work_tasks",[at],|r|Ok(json!({"open":r.get::<_,i64>(0)?,"overdue":r.get::<_,i64>(1)?,"reminders":r.get::<_,i64>(2)?}))).map_err(err)
 }
 #[tauri::command(async)]
+pub(super) fn tasks_mail_seed(local_id:i64,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let message:Option<String>=db.query_row("SELECT l.message_id FROM local_mail m JOIN mail_locations l ON l.account=m.account AND l.folder=m.folder AND l.validity=m.validity AND l.uid=m.uid WHERE m.id=?1",[local_id],|r|r.get(0)).optional().map_err(err)?;
+    let Some(message)=message else{return Err("Письмо ещё не сохранено в локальном архиве. Откройте его и повторите.".into());};
+    let mut stmt=db.prepare("SELECT DISTINCT o.id,o.manager_id FROM organization_messages om JOIN organizations o ON o.id=om.organization_id WHERE om.message_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND o.inn<>'0000000000'").map_err(err)?;
+    let orgs=stmt.query_map([&message],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?))).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+    let (org,manager)=if orgs.len()==1{(Some(orgs[0].0),orgs[0].1)}else{(None,None)};
+    Ok(json!({"sourceMessageId":message,"organizationId":org,"managerId":manager}))
+}
+
+#[tauri::command(async)]
 pub(super) fn tasks_list(filter:Option<TaskFilter>,app_handle:tauri::AppHandle)->Result<Value,String>{
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;list(&db,&filter.unwrap_or_default(),now())
 }
