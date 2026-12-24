@@ -213,6 +213,60 @@ pub(super) fn equipment_list(filter: Option<EquipmentFilter>, app_handle: tauri:
     collect_with_aliases(&facts,&filter.unwrap_or_default(),&aliases)
 }
 
+// A request hint is a historical candidate, not an assertion of interchangeable equipment.
+fn request_history(db:&Connection,attachment_id:i64)->Result<Value,String>{
+    use rusqlite::OptionalExtension;
+    let document_id:Option<i64>=db.query_row("SELECT id FROM documents WHERE attachment_id=?1",[attachment_id],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    let Some(document_id)=document_id else{return Err("Документ не найден".into());};
+    let facts=crate::commercial::equipment_facts(db)?;
+    let request=facts.iter().find(|f|f["documentId"].as_i64()==Some(document_id) && field(f,"documentType")=="request" && field(f,"direction")=="incoming" && field(f,"classificationStatus")!="rejected" && field(f,"status")!="rejected");
+    let Some(request)=request else{return Ok(json!({"items":[],"note":"Входящая заявка не определена по локальным данным."}));};
+    // Require one linked, active CRM organization; never trust a guessed INN
+    // or a customer name alone.
+    let mut stmt=db.prepare("SELECT DISTINCT o.id FROM sales_request_sources s JOIN organization_messages m ON m.message_id=s.message_id JOIN organizations o ON o.id=m.organization_id WHERE s.request_id=?1 AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND o.inn<>'0000000000'").map_err(|e|e.to_string())?;
+    let ids=stmt.query_map([request["requestId"].as_i64().unwrap_or(0)],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    let org=if ids.len()==1 && request["organizationId"].as_i64()==Some(ids[0]) {Some(ids[0])}else{None};
+    let request_date=request["dateUtc"].as_i64().unwrap_or(0);
+    if request_date<=0{return Ok(json!({"items":[],"note":"Дата заявки не подтверждена; историю до заявки определить нельзя."}));}
+    let aliases=load_aliases(db)?;
+    let history:Vec<Value>=facts.into_iter().filter(|f|f["dateUtc"].as_i64().is_some_and(|d|d>0 && d<=request_date)).collect();
+    // Request items are taken from the current persisted document detail, not
+    // from an arbitrary client-supplied query or from an email quote.
+    let detail=crate::document_intel::document_detail(db,attachment_id)?;
+    let mut result=Vec::new();
+    let items=detail["items"].as_array().cloned().unwrap_or_default();
+    for item in items.iter().take(30){
+        let name=field(item,"name");let article=field(item,"article");let maker=field(item,"manufacturer");let u=unit(field(item,"unit"));
+        if name.trim().is_empty() || u.is_empty(){continue;}
+        let filter=EquipmentFilter{query:if article.trim().is_empty(){name.into()}else{article.into()},organization_id:org,limit:Some(200),..Default::default()};
+        let rows=collect_with_aliases(&history,&filter,&aliases)?;
+        let mut candidates=Vec::new();
+        if let Some(rows)=rows["rows"].as_array(){
+            for row in rows{
+                if row["priceCount"].as_u64().unwrap_or(0)==0 || field(row,"unit")!=u {continue;}
+                let name_match=normalized(name)==normalized(field(row,"name"));
+                let code_match=!article.trim().is_empty() && normalized(article)==normalized(field(row,"article"));
+                if !name_match && !code_match{continue;}
+                if !maker.is_empty() && !field(row,"manufacturer").is_empty() && normalized(maker)!=normalized(field(row,"manufacturer")){continue;}
+                let matching=name_match && code_match;
+                let mut candidate=row.clone();
+                candidate["matchKind"]=json!(if matching{"name_and_article"}else if name_match{"name_only"}else{"article_only"});
+                candidates.push(candidate);
+            }
+        }
+        candidates.sort_by(|a,b| (field(b,"matchKind")=="name_and_article").cmp(&(field(a,"matchKind")=="name_and_article")).then_with(||b["lastDateUtc"].as_i64().cmp(&a["lastDateUtc"].as_i64())));
+        candidates.truncate(5);
+        result.push(json!({"itemId":item["id"],"name":name,"candidates":candidates}));
+    }
+    Ok(json!({"items":result,"organizationId":org,"note":if org.is_some(){"История по связанной организации до даты заявки. Сверьте исполнение, НДС и единицу; цена не является текущей."}else{"Клиент однозначно не связан: показаны общие исторические кандидаты, не цены этого клиента."}}))
+}
+
+#[tauri::command(async)]
+pub(super) fn equipment_request_history(attachment_id:i64,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    request_history(&db,attachment_id)
+}
+
 const ALIAS_SETTING: &str = "equipment-manual-groups-v1";
 fn load_aliases(db:&Connection)->Result<BTreeMap<String,String>,String>{
     use rusqlite::OptionalExtension;
