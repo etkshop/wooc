@@ -162,13 +162,26 @@ pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Val
             set.insert(identity);
         }
     }
+    let mut group_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for group in groups.values() { *group_counts.entry(group.invoice_id).or_default() += 1; }
     let mut facts = Vec::new();
     let mut review = Vec::new();
     for group in groups.values() {
-        let latest_rev_id = group.revisions.keys().max().copied().unwrap_or(0);
+        // Newest document date wins; revision id is only a tiebreaker. An older
+        // revision imported later must not replace a newer revision.
+        let latest_rev_id = group.revisions.iter()
+            .max_by(|(id_a, (date_a, ..)), (id_b, (date_b, ..))| date_a.cmp(date_b).then(id_a.cmp(id_b)))
+            .map(|(id, _)| *id).unwrap_or(0);
         let (latest_date, latest_total, latest_vat, _latest_fp) = group.revisions.get(&latest_rev_id).cloned().unwrap_or_default();
         let source_account = group.accounts.iter().next().cloned().unwrap_or_default();
         let group_year: String = group.invoice_date.chars().take(4).collect();
+        let reference = if group_counts.get(&group.invoice_id).copied().unwrap_or(0) > 1 {
+            let account_hash = crate::ocr::sha256_hex(source_account.as_bytes());
+            let currency = if group.currency.is_empty() { "UNKNOWN".to_string() } else { group.currency.replace(':', "_") };
+            format!("invoice:{}:{}:{}:{}:{}:{}", group.invoice_id, group.number, group_year, group.buyer_id, currency, &account_hash[..8])
+        } else {
+            format!("invoice:{}:{}", group.invoice_id, group.number)
+        };
         let collision_key = (source_account.clone(), group.number.clone(), group_year.clone());
         let collision = collisions.get(&collision_key).map(|set| set.len() > 1).unwrap_or(false);
         let mut reasons: Vec<String> = Vec::new();
@@ -200,7 +213,7 @@ pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Val
             "number": group.number,
             "invoiceDate": latest_date,
             "dateUtc": latest_date.get(..).and_then(date_to_unix_utc).unwrap_or(0),
-            "reference": format!("invoice:{}:{}", group.invoice_id, group.number),
+            "reference": reference,
             "year": group.invoice_date.chars().take(4).collect::<String>(),
             "currency": if group.currency.is_empty() { "UNKNOWN" } else { &group.currency },
             "totalMinor": latest_total,
@@ -226,7 +239,7 @@ pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Val
         if !included || collision {
             review.push(json!({
                 "kind": if collision { "invoice_number_collision" } else { "invoice_incomplete_or_unconfirmed" },
-                "reference": format!("invoice:{}:{}", group.invoice_id, group.number),
+                "reference": reference,
                 "reasons": reasons,
                 "number": group.number, "buyerInn": group.buyer_inn, "accountKey": source_account,
             }));
@@ -1171,6 +1184,10 @@ fn messages_for_reference(db: &Connection, reference: &str) -> Result<Vec<Value>
         let rows = stmt.query_map([document_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     } else { Vec::new() };
+    messages_for_ids(db, message_ids)
+}
+
+fn messages_for_ids(db: &Connection, message_ids: Vec<String>) -> Result<Vec<Value>, String> {
     let mut messages = Vec::new();
     for message_id in message_ids.into_iter().take(20) {
         let row: Option<(String, String)> = db.query_row(
@@ -1189,7 +1206,11 @@ fn messages_for_reference(db: &Connection, reference: &str) -> Result<Vec<Value>
 
 pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, String> {
     let reference = reference.trim();
-    let messages = messages_for_reference(db, reference)?;
+    let messages = if reference.starts_with("invoice:") {
+        Vec::new()
+    } else {
+        messages_for_reference(db, reference)?
+    };
     if let Some(rest) = reference.strip_prefix("sales_request:") {
         let request_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
         let row: Option<String> = db.query_row(
@@ -1206,25 +1227,46 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
         let mut parts = rest.split(':');
         let invoice_id: i64 = parts.next().unwrap_or("").parse().map_err(|_| "Некорректная ссылка".to_string())?;
         let number = parts.next().unwrap_or("");
+        let (facts, _) = canonical_invoices(db)?;
+        let Some(group) = facts.iter().find(|f| f.get("reference").and_then(|v| v.as_str()) == Some(reference)) else {
+            let groups_for_invoice = facts.iter().filter(|f| f.get("invoiceId").and_then(|v| v.as_i64()) == Some(invoice_id)).count();
+            if groups_for_invoice > 1 {
+                return Err("Ссылка на счёт неоднозначна: у номера несколько канонических групп. Откройте счёт из аналитики заново.".into());
+            }
+            return Err("Счёт не найден среди канонических групп".into());
+        };
+        let latest_rev_id = group.get("latestRevisionId").and_then(|v| v.as_i64()).unwrap_or(0);
+        let revision_ids: Vec<i64> = group.get("versions").and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.get("revisionId").and_then(|x| x.as_i64())).collect())
+            .unwrap_or_default();
+        let revision_ids_json = serde_json::to_string(&revision_ids).map_err(|e| e.to_string())?;
         let mut revisions = Vec::new();
-        let mut stmt = db.prepare("SELECT r.id,r.invoice_date,r.currency,r.total_minor,r.vat_minor,r.content_fingerprint,r.buyer_kpp,r.supplier_kpp,r.supplier_inn,o.name,o.inn FROM invoice_revisions r JOIN organizations o ON o.id=r.buyer_id WHERE r.invoice_id=?1 ORDER BY r.id").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([invoice_id], |r| Ok(json!({"revisionId": r.get::<_,i64>(0)?, "invoiceDate": r.get::<_,String>(1)?, "currency": r.get::<_,String>(2)?, "totalMinor": r.get::<_,i64>(3)?, "vatMinor": r.get::<_,Option<i64>>(4)?, "fingerprint": r.get::<_,String>(5)?, "buyerKpp": r.get::<_,Option<String>>(6)?, "supplierKpp": r.get::<_,Option<String>>(7)?, "supplierInn": r.get::<_,Option<String>>(8)?, "buyerName": r.get::<_,Option<String>>(9)?, "buyerInn": r.get::<_,String>(10)?}))).map_err(|e| e.to_string())?;
-        for row in rows { revisions.push(row.map_err(|e| e.to_string())?); }
+        {
+            let mut stmt = db.prepare("SELECT r.id,r.invoice_date,r.currency,r.total_minor,r.vat_minor,r.content_fingerprint,r.buyer_kpp,r.supplier_kpp,r.supplier_inn,o.name,o.inn FROM invoice_revisions r JOIN organizations o ON o.id=r.buyer_id WHERE r.invoice_id=?1 AND r.id IN (SELECT value FROM json_each(?2)) ORDER BY r.invoice_date,r.id").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(rusqlite::params![invoice_id, revision_ids_json], |r| Ok(json!({"revisionId": r.get::<_,i64>(0)?, "invoiceDate": r.get::<_,String>(1)?, "currency": r.get::<_,String>(2)?, "totalMinor": r.get::<_,i64>(3)?, "vatMinor": r.get::<_,Option<i64>>(4)?, "fingerprint": r.get::<_,String>(5)?, "buyerKpp": r.get::<_,Option<String>>(6)?, "supplierKpp": r.get::<_,Option<String>>(7)?, "supplierInn": r.get::<_,Option<String>>(8)?, "buyerName": r.get::<_,Option<String>>(9)?, "buyerInn": r.get::<_,String>(10)?}))).map_err(|e| e.to_string())?;
+            for row in rows { revisions.push(row.map_err(|e| e.to_string())?); }
+        }
         let mut items = Vec::new();
-        if let Some(rev_id) = revisions.last().and_then(|r| r["revisionId"].as_i64()) {
+        if latest_rev_id > 0 {
             let mut stmt = db.prepare("SELECT ordinal,code,name,quantity,unit,unit_price,total_minor,vat_rate,vat_minor FROM invoice_items WHERE revision_id=?1 ORDER BY ordinal").map_err(|e| e.to_string())?;
-            let rows = stmt.query_map([rev_id], |r| Ok(json!({"ordinal": r.get::<_,i64>(0)?, "code": r.get::<_,Option<String>>(1)?, "name": r.get::<_,String>(2)?, "quantity": r.get::<_,String>(3)?, "unit": r.get::<_,Option<String>>(4)?, "unitPrice": r.get::<_,Option<String>>(5)?, "totalMinor": r.get::<_,i64>(6)?, "vatRate": r.get::<_,Option<String>>(7)?, "vatMinor": r.get::<_,Option<i64>>(8)?}))).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([latest_rev_id], |r| Ok(json!({"ordinal": r.get::<_,i64>(0)?, "code": r.get::<_,Option<String>>(1)?, "name": r.get::<_,String>(2)?, "quantity": r.get::<_,String>(3)?, "unit": r.get::<_,Option<String>>(4)?, "unitPrice": r.get::<_,Option<String>>(5)?, "totalMinor": r.get::<_,i64>(6)?, "vatRate": r.get::<_,Option<String>>(7)?, "vatMinor": r.get::<_,Option<i64>>(8)?}))).map_err(|e| e.to_string())?;
             for row in rows { items.push(row.map_err(|e| e.to_string())?); }
         }
         let fact: Option<String> = db.query_row(
-            "SELECT json_object('invoiceId',i.id,'number',i.number,'supplierId',i.supplier_id,'supplier',o.name,'supplierNamespace','internal_supplier_namespace','latestRevisionId',r.id,'invoiceDate',r.invoice_date,'currency',r.currency,'totalMinor',r.total_minor,'vatMinor',r.vat_minor,'buyer',b.name,'buyerInn',b.inn,'buyerKpp',r.buyer_kpp,'supplierKpp',r.supplier_kpp,'supplierInn',r.supplier_inn) FROM invoices i JOIN invoice_revisions r ON r.invoice_id=i.id AND r.id=(SELECT max(id) FROM invoice_revisions WHERE invoice_id=i.id) JOIN organizations o ON o.id=i.supplier_id JOIN organizations b ON b.id=r.buyer_id WHERE i.id=?1",
-            [invoice_id], |r| r.get(0),
+            "SELECT json_object('invoiceId',i.id,'number',i.number,'supplierId',i.supplier_id,'supplier',o.name,'supplierNamespace','internal_supplier_namespace','latestRevisionId',r.id,'invoiceDate',r.invoice_date,'currency',r.currency,'totalMinor',r.total_minor,'vatMinor',r.vat_minor,'buyer',b.name,'buyerInn',b.inn,'buyerKpp',r.buyer_kpp,'supplierKpp',r.supplier_kpp,'supplierInn',r.supplier_inn) FROM invoices i JOIN invoice_revisions r ON r.invoice_id=i.id AND r.id=?2 JOIN organizations o ON o.id=i.supplier_id JOIN organizations b ON b.id=r.buyer_id WHERE i.id=?1",
+            rusqlite::params![invoice_id, latest_rev_id], |r| r.get(0),
         ).optional().map_err(|e| e.to_string())?;
         let mut docs = Vec::new();
-        let mut stmt = db.prepare("SELECT d.id,a.filename,a.mime_type FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id WHERE r.invoice_id=?1 GROUP BY d.id").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map([invoice_id], |r| Ok(json!({"documentId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?}))).map_err(|e| e.to_string())?;
-        for row in rows { docs.push(row.map_err(|e| e.to_string())?); }
-        return Ok(json!({"reference": reference, "fact": fact.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revisions": revisions, "items": items, "messages": messages, "documents": docs, "note": format!("Номер: {number}. Версии не суммируются; выставленные суммы не являются выручкой.")}));
+        {
+            let mut stmt = db.prepare("SELECT d.id,a.filename,a.mime_type FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN documents d ON d.attachment_id=s.attachment_id JOIN attachments a ON a.id=s.attachment_id WHERE r.invoice_id=?1 AND r.id IN (SELECT value FROM json_each(?2)) GROUP BY d.id").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(rusqlite::params![invoice_id, revision_ids_json], |r| Ok(json!({"documentId": r.get::<_,i64>(0)?, "filename": r.get::<_,String>(1)?, "mimeType": r.get::<_,String>(2)?}))).map_err(|e| e.to_string())?;
+            for row in rows { docs.push(row.map_err(|e| e.to_string())?); }
+        }
+        let message_ids: Vec<String> = group.get("sourceMessages").and_then(|v| v.as_array())
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let messages = messages_for_ids(db, message_ids)?;
+        return Ok(json!({"reference": reference, "fact": fact.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revisions": revisions, "items": items, "messages": messages, "documents": docs, "note": format!("Номер: {number}. Показана только выбранная каноническая группа; версии не суммируются; выставленные суммы не являются выручкой.")}));
     }
     if let Some(rest) = reference.strip_prefix("document:") {
         let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
@@ -1363,6 +1405,46 @@ mod tests {
         assert_eq!(facts4.len(), 2, "accounts are not merged");
         let accounts: BTreeSet<String> = facts4.iter().filter_map(|f| f["accountKey"].as_str().map(str::to_string)).collect();
         assert_eq!(accounts, BTreeSet::from(["[\"imap.example.test\",993,\"alex@example.test\"]".to_string(), account_b]));
+    }
+
+    #[test]
+    fn invoice_groups_are_addressable_and_latest_revision_uses_document_date() {
+        let db = memory();
+        let m = seed_base(&db, "alex@example.test", "alex@example.test");
+        seed_orgs(&db);
+        // Same invoice_id with two canonical groups (different years/buyers).
+        insert_invoice(&db, 1, "1001", 1, 1, 2, "2025-03-01", "RUB", 100000, "fp1", &m, 1, Some("7707083893"));
+        insert_invoice(&db, 1, "1001", 1, 2, 3, "2026-03-01", "RUB", 200000, "fp2", &m, 1, Some("7707083893"));
+        let (facts, _) = canonical_invoices(&db).unwrap();
+        assert_eq!(facts.len(), 2);
+        let refs: BTreeSet<String> = facts.iter().filter_map(|f| f["reference"].as_str().map(str::to_string)).collect();
+        assert_eq!(refs.len(), 2, "ambiguous invoice groups must have distinct references: {refs:?}");
+        let ref_2025 = facts.iter().find(|f| f["year"] == "2025").unwrap()["reference"].as_str().unwrap().to_string();
+        let ref_2026 = facts.iter().find(|f| f["year"] == "2026").unwrap()["reference"].as_str().unwrap().to_string();
+        assert!(ref_2025.starts_with("invoice:1:1001:2025:2:RUB:"));
+        let d25 = drilldown(&db, &ref_2025).unwrap();
+        let d26 = drilldown(&db, &ref_2026).unwrap();
+        assert_eq!(d25["fact"]["totalMinor"], 100000);
+        assert_eq!(d26["fact"]["totalMinor"], 200000);
+        assert_eq!(d25["revisions"].as_array().unwrap().len(), 1);
+        assert_eq!(d26["revisions"].as_array().unwrap().len(), 1);
+        assert!(drilldown(&db, "invoice:1:1001").is_err(), "legacy ambiguous reference must not guess a group");
+
+        // Older revision imported later (higher id) must not replace newer document date.
+        let db2 = memory();
+        let m2 = seed_base(&db2, "alex@example.test", "alex@example.test");
+        seed_orgs(&db2);
+        insert_invoice(&db2, 2, "2002", 1, 10, 2, "2026-03-01", "RUB", 300000, "new", &m2, 1, Some("7707083893"));
+        insert_invoice(&db2, 2, "2002", 1, 11, 2, "2026-01-15", "RUB", 100000, "old-imported-later", &m2, 1, Some("7707083893"));
+        let (facts2, _) = canonical_invoices(&db2).unwrap();
+        assert_eq!(facts2.len(), 1);
+        assert_eq!(facts2[0]["latestRevisionId"], 10);
+        assert_eq!(facts2[0]["totalMinor"], 300000);
+        let reference = facts2[0]["reference"].as_str().unwrap();
+        let detail = drilldown(&db2, reference).unwrap();
+        assert_eq!(detail["fact"]["latestRevisionId"], 10);
+        assert_eq!(detail["revisions"].as_array().unwrap().len(), 2);
+        assert!(detail["items"].as_array().unwrap().iter().all(|i| i["totalMinor"] == 300000));
     }
 
     #[test]
