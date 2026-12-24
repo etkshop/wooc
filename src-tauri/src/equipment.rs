@@ -38,6 +38,28 @@ fn price_minor(s: &str) -> Option<i64> {
     a.parse::<i64>().ok()?.checked_mul(100)?.checked_add(fraction)
 }
 
+// Legacy document_intel "price" can mean a line total. Only an explicitly
+// reviewed per-unit amount, currency and VAT basis may enter offer history.
+fn verified_offer_price(fact:&Value,item:&Value)->Option<(i64,String,String)>{
+    if field(fact,"classificationStatus")!="verified" {return None;}
+    let attrs=item.get("attributes")?;
+    let evidence=item.get("evidence")?.as_array()?;
+    if !evidence.iter().any(|e|field(e,"field")=="manual:attributes"){return None;}
+    let price=price_minor(field(attrs,"unitPrice"))?;
+    let currency=field(attrs,"currency").trim().to_ascii_uppercase();
+    if !matches!(currency.as_str(),"RUB"|"USD"|"EUR"|"CNY"|"KZT"){return None;}
+    let vat=field(attrs,"vatRate").trim();
+    let basis=field(attrs,"vatBasis");
+    if !matches!(basis,"included"|"excluded"|"exempt"){return None;}
+    if basis=="exempt" {
+        if vat!="без НДС" {return None;}
+    } else {
+        let rate=vat.strip_suffix('%')?.parse::<u8>().ok()?;
+        if rate>100{return None;}
+    }
+    Some((price,currency,format!("{vat} / {}",match basis{"included"=>"включён","excluded"=>"сверх цены",_=>"освобождение"})))
+}
+
 // Quantities use fixed-point millionths; never combine different units.
 fn quantity_micros(s: &str) -> Option<i64> {
     let clean = s.trim().replace(',', ".");
@@ -104,15 +126,18 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
             let article=field(item,if invoice {"code"}else{"article"});
             let maker=field(item,"manufacturer");
             let u=unit(field(item,"unit"));
-            let currency=if invoice {field(fact,"currency")}else{""};
-            let vat=if invoice {field(item,"vatRate")}else{""};
+            let offer_price=if kind=="commercial_offer" && !u.is_empty(){verified_offer_price(fact,item)}else{None};
+            let currency=if invoice {field(fact,"currency")}else{offer_price.as_ref().map(|p|p.1.as_str()).unwrap_or("")};
+            let vat=if invoice {field(item,"vatRate")}else{offer_price.as_ref().map(|p|p.2.as_str()).unwrap_or("")};
             if filter.currency.as_deref().is_some_and(|v| !v.is_empty() && v!=currency) || filter.vat_rate.as_deref().is_some_and(|v| !v.is_empty() && v!=vat) { continue; }
             
             // Keep name, article, manufacturer, raw description and attributes in
             // identity. Never strip voltage, punctuation or model suffixes.
             // Separate invoice and request observations rather than guessing aliases.
             let key=json!([kind,normalized(name),normalized(article),normalized(maker),u,currency,vat,
-                normalized(field(item,"rawDescription")),item.get("attributes"),if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
+                if kind=="commercial_offer" && offer_price.is_some(){normalized(name)}else{normalized(field(item,"rawDescription"))},
+                if offer_price.is_some(){let mut attrs=item["attributes"].clone();if let Some(obj)=attrs.as_object_mut(){for k in ["price","unitPrice","currency","vatRate","vatBasis"]{obj.remove(k);}}attrs}else{item["attributes"].clone()},
+                if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
             let identity=crate::ocr::sha256_hex(key.as_bytes());
             let alias=aliases.get(&identity);
             if !query.is_empty() && !normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query) { continue; }
@@ -140,7 +165,7 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
                     None=>bucket.unknown+=1,
                 }
             }
-            let price=if invoice && !currency.is_empty() && currency!="UNKNOWN" && !vat.is_empty() && !u.is_empty() {price_minor(field(item,"unitPrice"))}else{None};
+            let price=if invoice && !currency.is_empty() && currency!="UNKNOWN" && !vat.is_empty() && !u.is_empty() {price_minor(field(item,"unitPrice"))}else{offer_price.as_ref().map(|p|p.0)};
             if let Some(p)=price { entry.prices.push((date,p,reference.into(),ordinal)); }
             entry.sources.push(json!({"reference":reference,"ordinal":ordinal,"dateUtc":date,"organizationId":org,
                 "organizationName":fact["organizationName"],"quantity":item["quantity"],"priceMinor":price,
@@ -177,7 +202,7 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
     rows.sort_by(|a,b|b["documentCount"].as_u64().cmp(&a["documentCount"].as_u64()).then_with(||field(a,"name").cmp(field(b,"name"))).then_with(||field(a,"key").cmp(field(b,"key"))));
     let total=rows.len();let limit=filter.limit.unwrap_or(50).clamp(1,200);
     Ok(json!({"rows":rows.into_iter().skip(filter.offset).take(limit).collect::<Vec<_>>(),"total":total,"skipped":skipped,
-        "isRevenue":false,"note":"Исторические цены выставленных счетов, не текущие и не закупочные. КП и заявки — отдельные наблюдения без недостоверных цен. Медиана округлена вниз до минимальной денежной единицы."}))
+        "isRevenue":false,"note":"Исторические цены выставленных счетов и вручную проверенных КП, не текущие и не закупочные. Счета и КП учитываются отдельно; неоднозначные суммы КП исключены. Медиана округлена вниз до минимальной денежной единицы."}))
 }
 
 #[tauri::command(async)]
@@ -220,6 +245,16 @@ mod tests {
         assert_eq!(price_minor("-1"),None);
         assert_eq!(unit("ШТ."),"шт");
         assert_ne!(unit("компл"),unit("шт"));
+    }
+    #[test]
+    fn offer_prices_require_explicit_manual_unit_price_currency_and_vat_basis(){
+        let fact=json!({"classificationStatus":"verified"});
+        let mut item=json!({"attributes":{"price":"1200","currency":"RUB","vatRate":"20%","vatBasis":"included"},"evidence":[{"field":"manual:attributes"}]});
+        assert!(verified_offer_price(&fact,&item).is_none());
+        item["attributes"]["unitPrice"]=json!("12.50");
+        assert_eq!(verified_offer_price(&fact,&item),Some((1250,"RUB".into(),"20% / включён".into())));
+        item["evidence"]=json!([]);
+        assert!(verified_offer_price(&fact,&item).is_none());
     }
     #[test]
     fn demand_counts_documents_and_exact_compatible_quantities() {
