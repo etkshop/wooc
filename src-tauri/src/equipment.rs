@@ -1,0 +1,160 @@
+//! Conservative local equipment history over the canonical commercial read model.
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct EquipmentFilter {
+    query: String,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    organization_id: Option<i64>,
+    currency: Option<String>,
+    vat_rate: Option<String>,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+fn normalized(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+fn unit(s: &str) -> String {
+    match normalized(s).as_str() {
+        "шт" | "шт." | "штука" | "штук" => "шт".into(),
+        other => other.to_string(),
+    }
+}
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+// invoice_parser stores decimal MAJOR units as TEXT. Never parse through f64.
+fn price_minor(s: &str) -> Option<i64> {
+    let clean = s.trim().replace(',', ".");
+    let (a,b) = clean.split_once('.').unwrap_or((&clean, ""));
+    if a.is_empty() || b.len()>2 || !a.bytes().chain(b.bytes()).all(|v| v.is_ascii_digit()) { return None; }
+    let fraction = match b.len() { 0 => 0, 1 => b.parse::<i64>().ok()?.checked_mul(10)?, _ => b.parse().ok()? };
+    a.parse::<i64>().ok()?.checked_mul(100)?.checked_add(fraction)
+}
+
+#[derive(Default)]
+struct Group {
+    name: String,
+    article: String,
+    manufacturer: String,
+    unit: String,
+    currency: String,
+    vat_rate: String,
+    kind: String,
+    prices: Vec<(i64, i64, String, i64)>,
+    documents: BTreeSet<String>,
+    sources: Vec<Value>,
+    review: bool,
+}
+fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
+    let date = |v: &Option<String>| -> Result<Option<i64>, String> {
+        v.as_deref().filter(|s| !s.is_empty()).map(|s| crate::commercial::date_to_unix_utc(s).ok_or_else(|| "Некорректная дата".to_string())).transpose()
+    };
+    let from = date(&filter.date_from)?;
+    let to = date(&filter.date_to)?.map(|v| v+86399);
+    if matches!((from,to),(Some(a),Some(b)) if a>b) { return Err("Начало периода позже окончания".into()); }
+    let query = normalized(&filter.query);
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut skipped = 0usize;
+    for fact in facts {
+        if fact["included"].as_bool()!=Some(true) { continue; }
+        let kind=field(fact,"documentType");
+        let invoice=kind=="payment_invoice";
+        if !(invoice && field(fact,"direction")=="outgoing_confirmed" || kind=="request" && field(fact,"direction")=="incoming" || kind=="commercial_offer" && field(fact,"direction")=="outgoing_confirmed") { continue; }
+        let date=fact["dateUtc"].as_i64().unwrap_or(0);
+        if from.is_some_and(|v| date<v) || to.is_some_and(|v| date>v) { continue; }
+        let org=fact["organizationId"].as_i64();
+        if filter.organization_id.is_some() && filter.organization_id!=org { continue; }
+        let reference=field(fact,"reference");
+        if reference.is_empty() { continue; }
+        let Some(items)=fact["items"].as_array() else { continue; };
+        for item in items {
+            let name=if field(item,"name").trim().is_empty(){field(item,"rawDescription")}else{field(item,"name")};
+            if name.trim().is_empty() { skipped+=1; continue; }
+            let article=field(item,if invoice {"code"}else{"article"});
+            let maker=field(item,"manufacturer");
+            let u=unit(field(item,"unit"));
+            let currency=if invoice {field(fact,"currency")}else{""};
+            let vat=if invoice {field(item,"vatRate")}else{""};
+            if filter.currency.as_deref().is_some_and(|v| !v.is_empty() && v!=currency) || filter.vat_rate.as_deref().is_some_and(|v| !v.is_empty() && v!=vat) { continue; }
+            if !query.is_empty() && !normalized(&format!("{name} {article} {maker}")).contains(&query) { continue; }
+            // Keep name, article, manufacturer, raw description and attributes in
+            // identity. Never strip voltage, punctuation or model suffixes.
+            // Separate invoice and request observations rather than guessing aliases.
+            let key=json!([kind,normalized(name),normalized(article),normalized(maker),u,currency,vat,
+                normalized(field(item,"rawDescription")),item.get("attributes"),if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
+            let entry=groups.entry(key.clone()).or_insert_with(|| Group {
+                name:name.into(),article:article.into(),manufacturer:maker.into(),unit:u.clone(),
+                currency:currency.into(),vat_rate:vat.into(),kind:kind.into(),
+                review:article.is_empty() || u.is_empty() || (!invoice && maker.is_empty()),..Default::default()
+            });
+            entry.documents.insert(reference.into());
+            let ordinal=item["ordinal"].as_i64().unwrap_or(0);
+            let price=if invoice && !currency.is_empty() && currency!="UNKNOWN" && !vat.is_empty() && !u.is_empty() {price_minor(field(item,"unitPrice"))}else{None};
+            if let Some(p)=price { entry.prices.push((date,p,reference.into(),ordinal)); }
+            entry.sources.push(json!({"reference":reference,"ordinal":ordinal,"dateUtc":date,"organizationId":org,
+                "organizationName":fact["organizationName"],"quantity":item["quantity"],"priceMinor":price,
+                "evidence":item.get("evidence"),"documentType":kind}));
+        }
+    }
+    let mut rows:Vec<Value>=groups.into_iter().map(|(key,mut g)|{
+        g.prices.sort();
+        let latest=g.prices.last().filter(|x| x.0>0);
+        let mut sorted:Vec<i64>=g.prices.iter().map(|x|x.1).collect();sorted.sort_unstable();
+        let n=sorted.len();
+        let median=if n==0 {None}else{Some(((sorted[(n-1)/2] as i128+sorted[n/2] as i128)/2) as i64)};
+        let mut months:BTreeMap<String,Vec<i64>>=BTreeMap::new();
+        for (date,price,_,_) in &g.prices { if *date>0 {let d=crate::commercial::date_from_unix_utc(*date);months.entry(d.chars().take(7).collect()).or_default().push(*price);} }
+        let dynamics:Vec<Value>=months.into_iter().map(|(month,mut p)|{p.sort_unstable();let n=p.len();json!({"month":month,"count":n,"medianMinor":((p[(n-1)/2] as i128+p[n/2] as i128)/2) as i64})}).collect();
+        g.sources.sort_by(|a,b| b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64()));
+        let observations=g.sources.len();g.sources.truncate(50);
+        json!({"key":crate::ocr::sha256_hex(key.as_bytes()),"name":g.name,"article":g.article,"manufacturer":g.manufacturer,"unit":g.unit,
+            "currency":g.currency,"vatRate":g.vat_rate,"documentType":g.kind,"requiresReview":g.review,
+            "documentCount":g.documents.len(),"observations":observations,"priceCount":n,"minMinor":sorted.first(),"maxMinor":sorted.last(),
+            "medianMinor":median,"lastMinor":latest.map(|x|x.1),"lastDateUtc":latest.map(|x|x.0),"dynamics":dynamics,"sources":g.sources})
+    }).collect();
+    rows.sort_by(|a,b|b["documentCount"].as_u64().cmp(&a["documentCount"].as_u64()).then_with(||field(a,"name").cmp(field(b,"name"))).then_with(||field(a,"key").cmp(field(b,"key"))));
+    let total=rows.len();let limit=filter.limit.unwrap_or(50).clamp(1,200);
+    Ok(json!({"rows":rows.into_iter().skip(filter.offset).take(limit).collect::<Vec<_>>(),"total":total,"skipped":skipped,
+        "isRevenue":false,"note":"Исторические цены выставленных счетов, не текущие и не закупочные. КП и заявки — отдельные наблюдения без недостоверных цен. Медиана округлена вниз до минимальной денежной единицы."}))
+}
+
+#[tauri::command(async)]
+pub(super) fn equipment_list(filter: Option<EquipmentFilter>, app_handle: tauri::AppHandle) -> Result<Value,String> {
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let facts=crate::commercial::equipment_facts(&db)?;
+    collect(&facts,&filter.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_decimal_and_units() {
+        assert_eq!(price_minor("12.34"),Some(1234));
+        assert_eq!(price_minor("12,3"),Some(1230));
+        assert_eq!(price_minor("12.345"),None);
+        assert_eq!(price_minor("-1"),None);
+        assert_eq!(unit("ШТ."),"шт");
+        assert_ne!(unit("компл"),unit("шт"));
+    }
+    #[test]
+    fn distinct_variants_currency_and_vat_are_not_merged() {
+        let invoice=|reference:&str,name:&str,currency:&str,vat:&str,price:&str|json!({
+            "included":true,"documentType":"payment_invoice","direction":"outgoing_confirmed","reference":reference,
+            "currency":currency,"dateUtc":1700000000,"organizationId":1,
+            "items":[{"name":name,"code":"A","unit":"шт","vatRate":vat,"unitPrice":price,"ordinal":1}]
+        });
+        let facts=vec![invoice("1","Мотор 220В","RUB","20%","10"),invoice("2","Мотор 220В","RUB","20%","20"),invoice("3","Мотор 380В","RUB","20%","30"),invoice("4","Мотор 220В","USD","20%","40"),invoice("5","Мотор 220В","RUB","0%","50")];
+        let result=collect(&facts,&EquipmentFilter::default()).unwrap();
+        assert_eq!(result["total"],4);
+        assert_eq!(result["rows"][0]["medianMinor"],1500);
+        assert_eq!(result["rows"][0]["documentCount"],2);
+    }
+}
