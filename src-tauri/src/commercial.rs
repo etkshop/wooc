@@ -761,7 +761,7 @@ fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String
     let mut orgs = BTreeMap::new();
     let mut by_inn = BTreeMap::new();
     let mut options = Vec::new();
-    if let Ok(mut stmt) = db.prepare("SELECT o.id,o.inn,o.name,o.manager_id,m.name FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL ORDER BY o.name,o.id") {
+    if let Ok(mut stmt) = db.prepare("SELECT o.id,o.inn,o.name,o.manager_id,m.name FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id) ORDER BY o.name,o.id") {
         if let Ok(rows) = stmt.query_map([], |r| Ok((
             r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<i64>>(3)?, r.get::<_,Option<String>>(4)?,
         ))) {
@@ -779,12 +779,12 @@ fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String
     (orgs, by_inn, options)
 }
 
-fn sales_request_org_map(db: &Connection) -> BTreeMap<i64, i64> {
+fn sales_request_org_map(db: &Connection) -> BTreeMap<i64, BTreeSet<i64>> {
     let mut map = BTreeMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT request_id,min(organization_id),count(DISTINCT organization_id) FROM (SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN crm_verified_message_links v ON v.message_id=s.message_id UNION SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid JOIN crm_verified_mail_links v ON v.local_id=lm.id) GROUP BY request_id") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?))) {
-            for (request_id, org_id, count) in rows.flatten() {
-                if count == 1 { map.insert(request_id, org_id); }
+    if let Ok(mut stmt) = db.prepare("SELECT request_id,organization_id FROM (SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN crm_verified_message_links v ON v.message_id=s.message_id UNION SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid JOIN crm_verified_mail_links v ON v.local_id=lm.id)") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))) {
+            for (request_id, org_id) in rows.flatten() {
+                map.entry(request_id).or_insert_with(BTreeSet::new).insert(org_id);
             }
         }
     }
@@ -850,7 +850,7 @@ fn enrich_facts(
                 }
             }
         }
-        if let Some(id) = request_id.and_then(|id| request_org.get(&id).copied()).filter(|id| orgs.contains_key(id)) { candidates.insert(id); }
+        if let Some(ids) = request_id.and_then(|id| request_org.get(&id)) { candidates.extend(ids.iter().copied().filter(|id| orgs.contains_key(id))); }
         let org_id = if candidates.len() == 1 { candidates.iter().next().copied() } else { None };
         let org = org_id.and_then(|id| orgs.get(&id));
         let included = fact.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1553,6 +1553,9 @@ mod tests {
         let proposals = analytics(&db, &AnalyticsFilter { document_type: Some("proposal".into()), ..Default::default() }).unwrap();
         assert_eq!(proposals["metrics"]["issuedInvoices"]["count"], 3);
         assert_eq!(proposals["metrics"]["requests"], 0);
+        let personal = analytics(&db, &AnalyticsFilter { manager_names: Some(vec!["иван менеджер".into()]), ..Default::default() }).unwrap();
+        assert_eq!(personal["metrics"]["issuedInvoices"]["count"], 2);
+        assert_eq!(personal["metrics"]["organizationsCount"], 1);
         assert!(all["dynamics"].as_array().unwrap().len() >= 2);
         assert!(all["byManager"].as_array().unwrap().iter().any(|m| m["managerName"] == "Иван Менеджер" && m["invoiceCount"] == 2));
         assert_eq!(all["topOrganizations"].as_array().unwrap()[0]["organizationId"], 2);
