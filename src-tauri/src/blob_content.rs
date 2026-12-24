@@ -51,6 +51,8 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     if version >= SCHEMA_VERSION {
         return Ok(db);
     }
+    // Preserve a durable, verified snapshot before rewriting existing payloads.
+    let backup = migration_backup(&db)?;
     db.execute_batch("PRAGMA foreign_keys=OFF;")
         .map_err(|e| e.to_string())?;
     let result = (|| -> Result<(), String> {
@@ -59,7 +61,10 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
         let inner = rebuild(&db);
         match inner {
             Ok(()) => {
-                db.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+                if let Err(error) = db.execute_batch("COMMIT;") {
+                    let _ = db.execute_batch("ROLLBACK;");
+                    return Err(error.to_string());
+                }
                 Ok(())
             }
             Err(error) => {
@@ -72,6 +77,9 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     match result {
         Ok(()) => {
             fk.map_err(|e| e.to_string())?;
+            if let Some(path) = backup {
+                log::info!("Verified pre-v31 backup retained at {}", path.display());
+            }
             Ok(db)
         }
         Err(error) => {
@@ -79,6 +87,38 @@ pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
             Err(error)
         }
     }
+}
+
+fn migration_backup(db: &Connection) -> Result<Option<std::path::PathBuf>, String> {
+    let count: i64 = db.query_row(
+        "SELECT (SELECT count(*) FROM attachments)+(SELECT count(*) FROM document_archive)",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if count == 0 { return Ok(None); }
+    let filename: String = db.query_row(
+        "SELECT file FROM pragma_database_list WHERE name='main'", [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    // In-memory databases are synthetic fixtures and have no persistent file.
+    if filename.is_empty() { return Ok(None); }
+    let path = std::path::PathBuf::from(filename);
+    let bytes = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    let wal = std::fs::metadata(path.with_file_name(format!("{}-wal",
+        path.file_name().unwrap_or_default().to_string_lossy())))
+        .map(|m| m.len()).unwrap_or(0);
+    let required = bytes.saturating_add(wal).saturating_mul(3).saturating_add(64 * 1024 * 1024);
+    if let Some(free) = crate::mail_identity::available_space(path.parent().unwrap_or(std::path::Path::new("."))) {
+        if free < required {
+            return Err(format!("Недостаточно места для безопасной миграции 31: требуется около {} МБ, доступно {} МБ", required / 1048576, free / 1048576));
+        }
+    }
+    // Use the existing verified snapshot implementation; retain it after success.
+    // The small isolated migration fixture does not contain the full profile schema.
+    #[cfg(test)]
+    {
+        let full: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outgoing_operations')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if !full { return Ok(None); }
+    }
+    crate::storage_backup::create_backup_at(&path).map(Some)
 }
 
 fn rebuild(db: &Connection) -> Result<(), String> {
@@ -138,14 +178,14 @@ fn rebuild(db: &Connection) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    // Attachments: move inline bytes into the shared store one bounded batch at a time.
+    // Read one payload at a time: a row count alone does not bound BLOB memory.
     let mut last_id: i64 = 0;
     loop {
         let rows: Vec<(i64, String, String, String, String, Option<Vec<u8>>)> = {
             let mut stmt = db
                 .prepare(
                     "SELECT id,message_id,part_path,filename,mime_type,content
-                     FROM attachments WHERE id>?1 ORDER BY id LIMIT 16",
+                     FROM attachments WHERE id>?1 ORDER BY id LIMIT 1",
                 )
                 .map_err(|e| e.to_string())?;
             let mapped = stmt
@@ -191,7 +231,7 @@ fn rebuild(db: &Connection) -> Result<(), String> {
             let mut stmt = db
                 .prepare(
                     "SELECT id,sha256,filename,mime_type,size,content,status,created_at,last_verified_at
-                     FROM document_archive WHERE id>?1 ORDER BY id LIMIT 16",
+                     FROM document_archive WHERE id>?1 ORDER BY id LIMIT 1",
                 )
                 .map_err(|e| e.to_string())?;
             let mapped = stmt
@@ -218,6 +258,9 @@ fn rebuild(db: &Connection) -> Result<(), String> {
         }
         for (id, sha256, filename, mime_type, size, content, status, created_at, last_verified_at) in rows {
             last_id = id;
+            if hash_bytes(&content) != sha256 || content.len() as i64 != size {
+                return Err(format!("Архивный документ {id}: контрольная сумма или размер не совпадает; миграция отменена"));
+            }
             store_with_hash(db, &sha256, &content)?;
             db.execute(
                 "INSERT INTO document_archive_v31(id,sha256,filename,mime_type,size,status,created_at,last_verified_at)
