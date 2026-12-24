@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import TasksPanel, { type TaskSeed } from "./TasksPanel";
 
 type Account = { host: string; port: number; login: string };
 type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
@@ -104,6 +105,9 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   focusCaseKey?: string | null;
   onFocusHandled?: () => void;
 }) {
+  const [workspace,setWorkspace]=useState<"control"|"tasks">("control");
+  const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(null);
+  const [taskEditorKey,setTaskEditorKey]=useState(0);
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -174,12 +178,13 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     return () => { mounted.current = false; requestRef.current++; aiRequestRef.current++; };
   }, []);
   useEffect(() => {
-    if (ready) void load();
+    if (ready && workspace==="control") void load();
     return () => { requestRef.current++; };
-  }, [ready, load]);
+  }, [ready, load, workspace]);
 
   useEffect(() => {
     if (!ready || !focusCaseKey) return;
+    setWorkspace("control");
     setFilter({ ...EMPTY_FILTER, tab: "all", status: "all", sort: "priority", query: focusCaseKey });
     onFocusHandled?.();
     // Only react to a newly supplied focus target.
@@ -223,10 +228,22 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     } finally { aiPending.current = false; }
   };
 
+  const createTask=(item:ControlCase)=>{
+    setTaskSeed({title:item.title.slice(0,300),organizationId:item.organizationLinkConfirmed?item.organizationId:null,managerId:item.organizationLinkConfirmed?item.managerId:null,sourceMessageId:item.primaryMessage?.messageId??null,sourceCaseKey:item.caseKey,priority:item.priority.level});
+    setTaskEditorKey(v=>v+1);setWorkspace("tasks");
+  };
+  const openCase=(key:string)=>{
+    setFilter({...EMPTY_FILTER,status:"all",query:key});setWorkspace("control");
+  };
   const tabs = data?.summary.tabs ?? {};
   const confirmedTotals = Object.entries(data?.summary.confirmedInvoicesByCurrency ?? {});
 
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Контроль счетов и заявок">
+    <nav className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5" aria-label="Рабочее пространство контроля">
+      <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Коммерческие вопросы</button>
+      <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи</button>
+    </nav>
+    {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="mr-1 text-base font-semibold">Контроль</h1>
@@ -324,6 +341,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               {item.documents.slice(0, 3).map(doc => <button key={`${doc.documentId}-${doc.attachmentId}`} type="button" disabled={!doc.header} onClick={() => { if (doc.header) onOpenDocument(doc.login, doc.header, doc.attachmentId); }} className="max-w-44 truncate rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50" title={`Документ: ${doc.filename}`}>Документ: {doc.filename}</button>)}
               {item.organizationId != null && <button type="button" onClick={() => onOpenOrganization(item.organizationId!)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Организация</button>}
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
+              <button type="button" onClick={()=>createTask(item)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">+ Задача</button>
               <span className="mx-1 h-4 w-px bg-[var(--border)]" />
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "done")} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Обработано</button>
               <select aria-label="Срок отложения" className="rounded border border-[var(--border)] bg-[var(--input)] px-1.5 py-1 text-[11px]" value={days} onChange={e => setSnoozeDays(old => ({ ...old, [item.caseKey]: Number(e.target.value) }))}>
@@ -358,5 +376,6 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
         })}
       </div>}
     </div>
+    </>}
   </section>;
 }
