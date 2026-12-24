@@ -1272,6 +1272,7 @@ pub fn run() {
             storage_backup::storage_backup_status,
             storage_backup::storage_prepare_restore,
             storage_backup::storage_cancel_restore,
+            storage_backup::storage_delete_backup,
             search_cache,
             search_cache_page,
             contact_history_page,
@@ -3572,7 +3573,7 @@ fn read_logical_usage(db: &Connection) -> StorageLogical {
         headers_bytes: len("headers", "payload"),
         bodies_bytes: len("bodies", "payload"),
         eml_bytes: len("raw_messages", "raw") + len("mail_messages", "raw"),
-        attachments_bytes: len("attachments", "content"),
+        attachments_bytes: len("attachments", "content") + if table_exists(db, "blob_content") { sum_length(db, "SELECT coalesce(sum(size),0) FROM blob_content") } else { len("document_archive", "content") },
         segments_bytes: len("mail_body_segments", "payload"),
         drafts_outbox_bytes: len("outgoing_drafts", "payload") + len("outgoing_operations", "raw"),
         settings_templates_bytes: len("settings", "payload")
@@ -4227,7 +4228,7 @@ async fn compact_storage(app_handle: tauri::AppHandle) -> Result<(), String> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         if let Some(free) = mail_identity::available_space(dir) {
-            let required = file_bytes.saturating_add(64 * 1024 * 1024);
+            let required = file_bytes.saturating_mul(2).saturating_add(64 * 1024 * 1024);
             if free < required {
                 return Err(format!(
                     "Недостаточно свободного места для уплотнения: нужно около {} МБ, доступно {} МБ",
