@@ -293,7 +293,7 @@ export default function MailPage() {
       if(busy){again=true;return;}
       busy=true;
       try{const next=await invoke<{open:number;overdue:number;reminders:number}>("tasks_summary");if(active)setTaskSummary(next);}
-      catch{if(active)setTaskSummary(null);}
+      catch(error){if(active)console.error("Task summary unavailable",error);}
       finally{busy=false;if(again&&active){again=false;void refresh();}}
     };
     const tick=()=>void refresh();
@@ -790,7 +790,7 @@ export default function MailPage() {
       .sort((a, b) => timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0));
   }, [emails, folder, debouncedSearch, session, pageLocations, remoteFolders, filtersActive]);
 
-  const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)),[filteredEmails,pageEnabled,pageLocations,filtersActive]);
+  const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)||e.id===selectedId),[filteredEmails,pageEnabled,pageLocations,filtersActive,selectedId]);
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
   const labelIdsSig = useMemo(()=>[...new Set([...visibleEmails.filter(e=>e.id>0).map(e=>e.id),...(selectedId&&selectedId>0?[selectedId]:[])])].join(","),[visibleEmails,selectedId]);
   useEffect(()=>{
@@ -1053,11 +1053,26 @@ export default function MailPage() {
   },[selectedLoadKey,loadMail]);
 
   const openAiSearchEmail = useCallback((login: string, header: unknown) => {
-    const converted = fromHeader(header as IncomingHeader, login, ((header as IncomingHeader).local_id ?? 0));
+    const h = header as Partial<IncomingHeader> | null;
+    const owner = savedAccounts.find(a=>a.login===login);
+    if(!owner||!h||typeof h.folder!=="string"||!Number.isInteger(h.uid)||!Number.isInteger(h.validity)||typeof h.sender!=="string"||typeof h.date!=="string"){
+      void dialogs.alert({title:"Не удалось открыть письмо",message:"В локальном архиве нет доступного заголовка или почтового аккаунта этого письма.",tone:"error"});
+      return;
+    }
+    const localId=typeof h.local_id==="number"&&h.local_id>0?h.local_id:undefined;
+    const existing=emailsRef.current.find(e=>e.account===login&&e.remote?.folder===h.folder&&e.remote?.uid===h.uid&&e.remote?.validity===h.validity);
+    const converted=existing??fromHeader(h as IncomingHeader,login,localId??--nextId.current);
+    const location=h.local_folder||converted.localFolder||h.folder;
+    const target:Folder=location.toUpperCase()==="INBOX"?`account:${login}`:`mailbox:${JSON.stringify([login,location])}`;
+    setSession(owner);
+    setFolder(target);
+    setSearch("");setDebouncedSearch("");setFilters({...EMPTY_SEARCH_FILTERS,labels:[]});setActiveLabelId(null);setSearchNotice("");
+    setSelectedIds([]);manualUnread.current=null;
+    setMailView("mail");
     setEmails(old => old.some(item => item.id === converted.id) ? old : [converted, ...old]);
     setSelectedId(converted.id);
     setAiSearchOpen(false);
-  }, []);
+  }, [savedAccounts,dialogs]);
   const handleSelect = useCallback((email: Email) => {
     manualUnread.current=null;
     if(email.localDraft){setInitialDraft(email.localDraft);setComposeOpen(true);}
