@@ -40,7 +40,7 @@ const FIELD_LABELS: Record<string, string> = {
 };
 
 type FieldDraft = { field: string; value: string };
-type ItemDraft = { id: number; name: string; article: string; manufacturer: string; quantity: string; unit: string; price: string };
+type ItemDraft = { id: number; name: string; article: string; manufacturer: string; quantity: string; unit: string; price: string; unitPrice: string; currency: string; vatRate: string; vatBasis: string; priceConfirmed: boolean };
 
 export default function DocumentIntelPanel({
   attachmentId, filename, loading, error, data, onData, onClose, onError, onOpenMail,
@@ -77,6 +77,11 @@ export default function DocumentIntelPanel({
         id: item.id, name: item.name ?? "", article: item.article ?? "", manufacturer: item.manufacturer ?? "",
         quantity: item.quantity ?? "", unit: item.unit ?? "",
         price: item.attributes?.price != null ? String(item.attributes.price) : "",
+        unitPrice: String(item.attributes?.unitPrice ?? ""),
+        currency: String(item.attributes?.currency ?? ""),
+        vatRate: String(item.attributes?.vatRate ?? ""),
+        vatBasis: String(item.attributes?.vatBasis ?? ""),
+        priceConfirmed: false,
       })),
       addField: "", addValue: "",
     });
@@ -104,12 +109,28 @@ export default function DocumentIntelPanel({
       const original = originalItems.get(draft.id);
       if (!original) continue;
       const origPrice = original.attributes?.price != null ? String(original.attributes.price) : "";
+      const offer = data.classification.kind==="commercial_offer";
+      const priceChanged = offer && (draft.unitPrice!==String(original.attributes?.unitPrice??"") || draft.currency!==String(original.attributes?.currency??"") || draft.vatRate!==String(original.attributes?.vatRate??"") || draft.vatBasis!==String(original.attributes?.vatBasis??"") || draft.priceConfirmed);
+      const identityChanged = draft.name !== (original.name??"") || draft.article !== (original.article??"") || draft.manufacturer !== (original.manufacturer??"") || draft.unit !== (original.unit??"");
+      if (offer && draft.priceConfirmed && (!/^\d+(?:[.,]\d{1,2})?$/.test(draft.unitPrice.trim()) || !draft.unit.trim() || !["RUB","USD","EUR","CNY","KZT"].includes(draft.currency) || !["included","excluded","exempt"].includes(draft.vatBasis) || (draft.vatBasis==="exempt" ? draft.vatRate!=="без НДС" : !/^\d{1,2}%$|^100%$/.test(draft.vatRate)))) {
+        onError("Укажите подтверждённую цену за единицу, единицу измерения, валюту и корректный НДС."); return;
+      }
       const changed = draft.name !== (original.name ?? "") || draft.article !== (original.article ?? "")
         || draft.manufacturer !== (original.manufacturer ?? "") || draft.quantity !== (original.quantity ?? "")
-        || draft.unit !== (original.unit ?? "") || draft.price !== origPrice;
+        || draft.unit !== (original.unit ?? "") || draft.price !== origPrice || priceChanged;
       if (!changed) continue;
       const attrs = { ...(original.attributes ?? {}) };
       if (draft.price.trim()) attrs.price = draft.price.trim(); else delete attrs.price;
+      if (offer && (priceChanged || identityChanged)) {
+        for (const k of ["unitPrice","currency","vatRate","vatBasis","priceConfirmed"]) delete attrs[k];
+        if (draft.priceConfirmed) {
+          attrs.unitPrice=draft.unitPrice.trim();
+          attrs.currency=draft.currency;
+          attrs.vatRate=draft.vatRate;
+          attrs.vatBasis=draft.vatBasis;
+          attrs.priceConfirmed=true;
+        }
+      }
       items.push({
         id: draft.id, name: draft.name, article: draft.article, manufacturer: draft.manufacturer,
         quantity: draft.quantity, unit: draft.unit, attributes: attrs,
@@ -177,7 +198,8 @@ export default function DocumentIntelPanel({
               {item.quantity && <span>{item.quantity}{item.unit ? " " + item.unit : ""}</span>}
               {item.article && <span className="text-[var(--muted)]">арт. {item.article}</span>}
               {item.manufacturer && <span className="text-[var(--muted)]">{item.manufacturer}</span>}
-              {item.attributes?.price != null && <span className="text-[var(--muted)]">цена {String(item.attributes.price)}</span>}
+              {item.attributes?.price != null && <span className="text-[var(--muted)]">исходная сумма/цена {String(item.attributes.price)}</span>}
+              {data.classification?.kind==="commercial_offer" && item.attributes?.priceConfirmed===true && <span className="text-[var(--success)]">Подтверждена цена за единицу: {String(item.attributes.unitPrice)} {String(item.attributes.currency)} · {String(item.attributes.vatRate)}</span>}
             </div>
             {item.evidence?.filter(evidence => evidence.excerpt).slice(0, 3).map((evidence, index) => <p key={index} className="mt-1 truncate text-[11px] text-[var(--muted)]">{evidence.excerpt}</p>)}
           </div>)}
@@ -219,6 +241,17 @@ export default function DocumentIntelPanel({
                 <label>Единица<input className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs text-[var(--text)]" value={item.unit} onChange={event => setEditing(old => old ? { ...old, items: old.items.map((it, i) => i === index ? { ...it, unit: event.target.value } : it) } : old)} /></label>
                 <label className="col-span-2">Цена / условие<input className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs text-[var(--text)]" value={item.price} onChange={event => setEditing(old => old ? { ...old, items: old.items.map((it, i) => i === index ? { ...it, price: event.target.value } : it) } : old)} /></label>
               </div>
+              {data.classification?.kind==="commercial_offer" && <div className="mt-2 space-y-2 border-t border-[var(--border)] pt-2">
+                <p className="font-medium">Цена КП для исторической аналитики</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <label>Цена за единицу<input inputMode="decimal" className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={item.unitPrice} onChange={e=>setEditing(old=>old?{...old,items:old.items.map((it,i)=>i===index?{...it,unitPrice:e.target.value,priceConfirmed:false}:it)}:old)}/></label>
+                  <label>Валюта<select className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={item.currency} onChange={e=>setEditing(old=>old?{...old,items:old.items.map((it,i)=>i===index?{...it,currency:e.target.value,priceConfirmed:false}:it)}:old)}><option value="">Не выбрана</option>{["RUB","USD","EUR","CNY","KZT"].map(v=><option key={v}>{v}</option>)}</select></label>
+                  <label>НДС<input placeholder="20% или без НДС" className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={item.vatRate} onChange={e=>setEditing(old=>old?{...old,items:old.items.map((it,i)=>i===index?{...it,vatRate:e.target.value,priceConfirmed:false}:it)}:old)}/></label>
+                  <label>Учёт НДС<select className="mt-0.5 w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={item.vatBasis} onChange={e=>setEditing(old=>old?{...old,items:old.items.map((it,i)=>i===index?{...it,vatBasis:e.target.value,priceConfirmed:false}:it)}:old)}><option value="">Не определён</option><option value="included">Включён</option><option value="excluded">Сверх цены</option><option value="exempt">Без НДС</option></select></label>
+                </div>
+                <label className="flex items-start gap-2"><input type="checkbox" checked={item.priceConfirmed} onChange={e=>setEditing(old=>old?{...old,items:old.items.map((it,i)=>i===index?{...it,priceConfirmed:e.target.checked}:it)}:old)}/>Сверил цену за единицу, валюту, НДС и исполнение с оригиналом КП.</label>
+                <p className="text-[var(--muted)]">Неподтверждённая сумма не попадёт в историю цен. При изменении цены или исполнения подтвердите её заново.</p>
+              </div>}
             </div>)}
           </div>
         </div>}
