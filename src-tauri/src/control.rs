@@ -858,7 +858,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         };
         let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
         let (priority, due_state) = priority_for("request_no_response", days, fact.due_date.as_deref(), now);
-        let primary = pick_primary_message(&scope, false).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
+        let primary = fact.source_messages.iter().filter_map(|id| ctx.messages.get(id)).filter(|msg| msg.incoming).max_by_key(|msg| msg.date_utc).cloned().or_else(|| fact.source_messages.iter().find_map(|id| ctx.messages.get(id)).cloned()).or_else(|| pick_primary_message(&scope, false));
         let latest = latest_of(&scope).cloned();
         let mut parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
         if let Some(org) = org_id {
@@ -1215,7 +1215,7 @@ fn sort_cases(cases: &mut [Case], sort: Option<&str>) {
     });
 }
 
-fn summary_json(ctx: &RawContext, all_cases: &[Case], filtered: &[Case]) -> Value {
+fn summary_json(ctx: &RawContext, all_cases: &[&Case], filtered: &[Case]) -> Value {
     let mut tabs = BTreeMap::from([("all".to_string(), 0i64), ("invoices".to_string(), 0i64), ("requests".to_string(), 0i64), ("discussions".to_string(), 0i64)]);
     let mut statuses = BTreeMap::from([("active".to_string(), 0i64), ("snoozed".to_string(), 0i64), ("done".to_string(), 0i64), ("reopened".to_string(), 0i64)]);
     for case in all_cases {
@@ -1287,7 +1287,7 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
     let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
     sort_cases(&mut filtered, filter.sort.as_deref());
-    let scoped: Vec<Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).cloned().collect();
+    let scoped: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).collect();
     let summary = summary_json(&ctx, &scoped, &filtered);
     let mut summary = summary;
     if let Some(obj) = summary.as_object_mut() { obj.insert("coverage".into(), coverage(db)?); }
@@ -1544,6 +1544,17 @@ mod tests {
     fn at(day: &str, hour: i64) -> i64 { date(day) + hour * 3600 }
 
     #[test]
+    fn waiting_priority_thresholds_are_explained() {
+        let now = at("2026-02-20", 12);
+        for (days, expected) in [(0, "low"), (6, "low"), (7, "medium"), (13, "medium"), (14, "high")] {
+            let (priority, _) = priority_for("request_no_response", days, None, now);
+            assert_eq!(priority["level"], expected);
+            assert!(!priority["reasons"].as_array().unwrap().is_empty());
+        }
+        assert_eq!(priority_for("request_no_response", 0, Some("2026-02-19"), now).0["level"], "high");
+    }
+
+    #[test]
     fn control_cases_reactions_threads_ambiguity_statuses_ai_and_currencies() {
         let db = memory();
         seed_orgs(&db);
@@ -1608,6 +1619,15 @@ mod tests {
         assert_eq!(req_case["daysWaiting"], 17);
         assert!(req_case["totalsByCurrency"].as_object().unwrap().is_empty());
         assert_eq!(req_case["documents"][0]["attachmentId"], 3);
+        assert_eq!(req_case["primaryMessage"]["messageId"], "m-req1");
+        assert!(req_case["primaryMessage"]["header"]["local_id"].as_i64().unwrap() > 0);
+        assert_eq!(req_case["primaryMessage"]["header"]["local_folder"], "INBOX");
+        let mine = list_cases(&db, &ControlFilter { manager_names: Some(vec!["иван менеджер".into()]), ..Default::default() }, now).unwrap();
+        let mine_cases = mine["cases"].as_array().unwrap();
+        assert!(!mine_cases.is_empty());
+        assert!(mine_cases.iter().all(|c| c["managerName"] == "Иван Менеджер"));
+        assert_eq!(mine["summary"]["tabs"]["all"].as_u64().unwrap() as usize, mine_cases.len());
+        assert_eq!(mine["summary"]["tabs"]["requests"], 0);
 
         let amb_key = "request_no_response:sales_request:2";
         let amb = find(amb_key).expect("ambiguous request");
