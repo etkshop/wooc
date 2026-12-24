@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import RequestPriceHistory from "./RequestPriceHistory";
 
 export type DocumentIntelField = { field: string; value: string; excerpt?: string; manual?: boolean; originalValue?: string };
 export type DocumentIntelItem = {
@@ -42,7 +43,7 @@ type FieldDraft = { field: string; value: string };
 type ItemDraft = { id: number; name: string; article: string; manufacturer: string; quantity: string; unit: string; price: string };
 
 export default function DocumentIntelPanel({
-  attachmentId, filename, loading, error, data, onData, onClose, onError,
+  attachmentId, filename, loading, error, data, onData, onClose, onError, onOpenMail,
 }: {
   attachmentId: number;
   filename: string;
@@ -52,6 +53,7 @@ export default function DocumentIntelPanel({
   onData: (data: DocumentIntelData) => void;
   onClose: () => void;
   onError: (message: string) => void;
+  onOpenMail?: (login: string, header: unknown) => void;
 }) {
   const [editing, setEditing] = useState<{ fields: FieldDraft[]; items: ItemDraft[]; addField: string; addValue: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -180,6 +182,7 @@ export default function DocumentIntelPanel({
             {item.evidence?.filter(evidence => evidence.excerpt).slice(0, 3).map((evidence, index) => <p key={index} className="mt-1 truncate text-[11px] text-[var(--muted)]">{evidence.excerpt}</p>)}
           </div>)}
         </div>}
+        {data.classification.kind==="request" && data.classification.status!=="rejected" && data.items.length>0 && <RequestPriceHistory key={attachmentId+":"+JSON.stringify(data.items)} attachmentId={attachmentId} onOpenMail={onOpenMail}/>}
         {(data.revisions?.length ?? 0) > 0 && <details className="mt-3">
           <summary className="cursor-pointer text-[var(--muted)]">История изменений ({data.revisions!.length})</summary>
           <ul className="mt-1 space-y-1 text-[11px] text-[var(--muted)]">
