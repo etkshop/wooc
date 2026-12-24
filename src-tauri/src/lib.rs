@@ -377,7 +377,19 @@ fn schedule_outgoing_retry(app: &tauri::AppHandle, id: &str) -> Result<(), Strin
     db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,unixepoch()+15,1) ON CONFLICT(operation_id) DO UPDATE SET attempts=attempts+1,next_attempt=unixepoch()+min(3600,15*(1 << min(attempts,8)))",params![id]).map_err(|e|e.to_string())?;
     Ok(())
 }
+// Upgrade already waiting operations without resetting the backoff for actual
+// IMAP failures or re-enabling an ambiguous APPEND.
+fn expedite_auto_sent_checks(db: &Connection) -> Result<(), String> {
+    db.execute("UPDATE outgoing_sync_schedule SET next_attempt=min(next_attempt,unixepoch()+?1)
+        WHERE operation_id IN (SELECT o.operation_id FROM outgoing_operations o JOIN settings s ON s.key='sent-auto-missing:'||o.operation_id
+        WHERE o.status='accepted' AND (o.error IS NULL OR o.error LIKE 'IMAP: копия не найдена. Автоматический режим%'))",
+        [SENT_AUTO_GRACE_SECS]).map_err(|e|e.to_string())?;
+    Ok(())
+}
 async fn outgoing_sync_worker(app: tauri::AppHandle) {
+    if let Err(e)=cache_path(&app).and_then(|path|open_cache(&path)).and_then(|db|expedite_auto_sent_checks(&db)) {
+        log::warn!("Sent schedule upgrade: {}",e);
+    }
     loop {
         match pending_outgoing_operations(&app) {
             Ok(ids) => {
@@ -6939,6 +6951,21 @@ mod stage3_outgoing_tests {
         link_verified_sent(&db,"auto-test","test","Other Sent",2,42).unwrap();
         let marker:i64=db.query_row("SELECT count(*) FROM settings WHERE key='sent-auto-missing:auto-test'",[],|r|r.get(0)).unwrap();
         assert_eq!(marker,0);
+    }
+
+    #[test]
+    fn sent_upgrade_expedites_old_auto_wait_but_not_ambiguous_append() {
+        let db=open_cache(std::path::Path::new(":memory:")).unwrap();
+        for (id,status,error) in [("wait","accepted",None),("pending","append_pending",None),("failed","accepted",Some("IMAP: connection lost"))] {
+            db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,error) VALUES(?1,'smtp:test',x'00',?2,?3)",params![id,status,error]).unwrap();
+            db.execute("INSERT INTO settings(key,payload) VALUES(?1,'[]')",[format!("sent-auto-missing:{id}")]).unwrap();
+            db.execute("INSERT INTO outgoing_sync_schedule(operation_id,next_attempt,attempts) VALUES(?1,unixepoch()+3600,6)",[id]).unwrap();
+        }
+        expedite_auto_sent_checks(&db).unwrap();
+        let delta=|id:&str|db.query_row("SELECT next_attempt-unixepoch() FROM outgoing_sync_schedule WHERE operation_id=?1",[id],|r|r.get::<_,i64>(0)).unwrap();
+        assert!(delta("wait")<=SENT_AUTO_GRACE_SECS);
+        assert!(delta("pending")>300);
+        assert!(delta("failed")>300);
     }
 
     #[test]
