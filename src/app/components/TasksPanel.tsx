@@ -3,7 +3,7 @@ import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {createLatestRequestGuard} from "../customerProfileRequests";
 
-export type TaskSeed={title:string;organizationId?:number|null;managerId?:number|null;sourceMessageId?:string|null;sourceCaseKey?:string|null;priority?:string};
+export type TaskSeed={title:string;note?:string;organizationId?:number|null;managerId?:number|null;sourceMessageId?:string|null;sourceCaseKey?:string|null;priority?:string};
 type Task={id:number;title:string;note:string;organizationId:number|null;organizationName:string|null;managerId:number|null;managerName:string|null;sourceMessageId:string|null;sourceCaseKey:string|null;dueAt:number|null;remindAt:number|null;status:string;priority:string;overdue:boolean;reminderDue:boolean};
 type Result={rows:Task[];total:number;summary:{open:number;overdue:number;reminders:number};organizations:{id:number;name:string}[];managers:{id:number;name:string}[]};
 type Draft={id:number|null;title:string;note:string;organizationId:string;managerId:string;sourceMessageId:string|null;sourceCaseKey:string|null;dueAt:string;remindAt:string;priority:string};
