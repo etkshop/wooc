@@ -43,6 +43,7 @@ fn price_minor(s: &str) -> Option<i64> {
 fn verified_offer_price(fact:&Value,item:&Value)->Option<(i64,String,String)>{
     if field(fact,"classificationStatus")!="verified" {return None;}
     let attrs=item.get("attributes")?;
+    if attrs["priceConfirmed"].as_bool()!=Some(true){return None;}
     let evidence=item.get("evidence")?.as_array()?;
     if !evidence.iter().any(|e|field(e,"field")=="manual:attributes"){return None;}
     let price=price_minor(field(attrs,"unitPrice"))?;
@@ -267,6 +268,36 @@ pub(super) fn equipment_request_history(attachment_id:i64,app_handle:tauri::AppH
     request_history(&db,attachment_id)
 }
 
+/// Recompute trusted aggregates locally; never accept arbitrary AI input from UI.
+fn report_input(result:&Value)->Value {
+    let rows:Vec<Value>=result["rows"].as_array().into_iter().flatten().take(6).map(|row|{
+        let clip=|k:&str,n:usize|field(row,k).chars().take(n).collect::<String>();
+        json!({"name":clip("name",120),"article":clip("article",60),"manufacturer":clip("manufacturer",60),
+            "unit":clip("unit",24),"currency":clip("currency",8),"vatRate":clip("vatRate",40),"documentType":row["documentType"],
+            "documentCount":row["documentCount"],"priceCount":row["priceCount"],"minMinor":row["minMinor"],
+            "maxMinor":row["maxMinor"],"medianMinor":row["medianMinor"],"lastMinor":row["lastMinor"],
+            "knownQuantityLines":row["knownQuantityLines"],"unknownQuantityLines":row["unknownQuantityLines"],
+            "requestedQuantityMicros":row["requestedQuantityMicros"],"requiresReview":row["requiresReview"],
+            "demand":row["demand"].as_array().into_iter().flatten().rev().take(6).map(|m|json!({"month":m["month"],"requestCount":m["requestCount"]})).collect::<Vec<_>>(),
+            "priceDynamics":row["dynamics"].as_array().into_iter().flatten().rev().take(6).map(|m|json!({"month":m["month"],"count":m["count"],"medianMinor":m["medianMinor"]})).collect::<Vec<_>>()})
+    }).collect();
+    json!({"totalGroups":result["total"],"selectedGroups":rows.len(),"rows":rows,
+        "amountUnit":"integer minor units","quantityUnit":"millionths of displayed unit",
+        "scope":"Ограниченная выборка, цены исторические, не выручка; полнота архива не гарантирована."})
+}
+#[tauri::command(async)]
+pub(super) fn equipment_ai_report(filter:Option<EquipmentFilter>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let facts=crate::commercial::equipment_facts(&db)?;
+    let aliases=load_aliases(&db)?;
+    let mut filter=filter.unwrap_or_default();
+    filter.limit=Some(6);
+    let result=collect_with_aliases(&facts,&filter,&aliases)?;
+    let input=report_input(&result);
+    if input["selectedGroups"].as_u64()==Some(0){return Err("Нет позиций для AI-анализа.".into());}
+    crate::ai::equipment_report_with_transport(&db,&crate::ai::CurlTransport,None,&input)
+}
+
 const ALIAS_SETTING: &str = "equipment-manual-groups-v1";
 fn load_aliases(db:&Connection)->Result<BTreeMap<String,String>,String>{
     use rusqlite::OptionalExtension;
@@ -292,6 +323,13 @@ pub(super) fn equipment_set_group(key:String,group:Option<String>,app_handle:tau
 mod tests {
     use super::*;
     #[test]
+    fn report_payload_excludes_sources_and_customer_details(){
+        let input=report_input(&json!({"total":1,"rows":[{"name":"Мотор","sources":[{"organizationName":"SECRET","reference":"PRIVATE"}],"manualGroup":"SECRET","currency":"RUB","priceCount":2}]}));
+        let text=input.to_string();
+        assert!(!text.contains("SECRET") && !text.contains("PRIVATE"));
+        assert_eq!(input["selectedGroups"],1);
+    }
+    #[test]
     fn exact_decimal_and_units() {
         assert_eq!(price_minor("12.34"),Some(1234));
         assert_eq!(price_minor("12,3"),Some(1230));
@@ -306,6 +344,7 @@ mod tests {
         let mut item=json!({"attributes":{"price":"1200","currency":"RUB","vatRate":"20%","vatBasis":"included"},"evidence":[{"field":"manual:attributes"}]});
         assert!(verified_offer_price(&fact,&item).is_none());
         item["attributes"]["unitPrice"]=json!("12.50");
+        item["attributes"]["priceConfirmed"]=json!(true);
         assert_eq!(verified_offer_price(&fact,&item),Some((1250,"RUB".into(),"20% / включён".into())));
         item["evidence"]=json!([]);
         assert!(verified_offer_price(&fact,&item).is_none());
