@@ -1440,6 +1440,24 @@ pub(super) fn control_ai_analyze(case_key: String, force: Option<bool>, app_hand
     ai_analyze_case(&db, &case_key, force.unwrap_or(false), unix_now())
 }
 
+#[tauri::command(async)]
+pub(super) fn control_task_obligations(case_key:String,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let (_,case)=find_case(&db,&case_key,unix_now())?;
+    let latest=case.messages.iter().max_by_key(|m|m.date_utc).ok_or("Нет сообщений")?;
+    if latest.date_utc<=0 || !latest.outgoing || case.messages.iter().any(|m|m.date_utc==latest.date_utc&&m.message_id!=latest.message_id){
+        return Err("Последнее сообщение не является однозначно определённым исходящим. Проверьте переписку вручную.".into());
+    }
+    let raw:Option<String>=db.query_row("SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",params![latest.account_key,latest.folder,latest.validity,latest.uid],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+    let body=raw.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v|v["text"].as_str().map(str::to_string)).unwrap_or_default();
+    let text=super::split_mail_text(&body).into_iter().filter(|s|s.kind=="body").map(|s|s.text).collect::<Vec<_>>().join("\n");
+    if text.trim().is_empty(){return Err("Нет локального текста последнего письма. Откройте его и повторите.".into());}
+    let input=json!({"text":text.chars().take(5000).collect::<String>()});
+    let mut result=crate::ai::task_obligations_with_transport(&db,&crate::ai::CurlTransport,&input)?;
+    result["sourceMessageId"]=json!(latest.message_id);
+    Ok(result)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
