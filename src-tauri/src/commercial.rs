@@ -640,6 +640,7 @@ pub(super) struct AnalyticsFilter {
     pub date_to: Option<String>,
     pub account_key: Option<String>,
     pub manager_id: Option<i64>,
+    pub manager_names: Option<Vec<String>>,
     pub organization_id: Option<i64>,
     pub document_type: Option<String>,
     pub currency: Option<String>,
@@ -739,6 +740,23 @@ impl RangeMetrics {
     }
 }
 
+// Never promote a free-form extraction or an obviously sentence-like CRM
+// name to a customer label. Keep the CRM identity available via its INN.
+fn analytics_org_name(name: Option<String>, inn: &str) -> Option<String> {
+    let name = name.unwrap_or_default();
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    let looks_like_text = trimmed.chars().count() > 180
+        || lower.starts_with("на электронной торговой площадке")
+        || lower.starts_with("гарантирует")
+        || lower.starts_with("отправление ")
+        || lower.contains("запрещенных к пересылке")
+        || trimmed.contains('\n') || trimmed.contains('\r');
+    if trimmed.is_empty() || looks_like_text {
+        if inn.is_empty() { None } else { Some(format!("ИНН {inn} · название требует проверки")) }
+    } else { Some(trimmed.to_string()) }
+}
+
 fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String, i64>, Vec<Value>) {
     let mut orgs = BTreeMap::new();
     let mut by_inn = BTreeMap::new();
@@ -750,6 +768,7 @@ fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String
             for row in rows.flatten() {
                 let (id, inn, name, manager_id, manager_name) = row;
                 if inn != "0000000000" {
+                    let name = analytics_org_name(name, &inn);
                     by_inn.entry(inn.clone()).or_insert(id);
                     options.push(json!({"id": id, "name": name, "inn": inn, "managerId": manager_id, "managerName": manager_name}));
                     orgs.insert(id, OrgInfo { name, inn, manager_id, manager_name });
@@ -762,7 +781,7 @@ fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String
 
 fn sales_request_org_map(db: &Connection) -> BTreeMap<i64, i64> {
     let mut map = BTreeMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT request_id, min(organization_id), count(DISTINCT organization_id) FROM sales_request_sources s JOIN organization_messages om ON om.message_id=s.message_id GROUP BY request_id") {
+    if let Ok(mut stmt) = db.prepare("SELECT request_id,min(organization_id),count(DISTINCT organization_id) FROM (SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN crm_verified_message_links v ON v.message_id=s.message_id UNION SELECT s.request_id,v.organization_id FROM sales_request_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid JOIN crm_verified_mail_links v ON v.local_id=lm.id) GROUP BY request_id") {
         if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?))) {
             for (request_id, org_id, count) in rows.flatten() {
                 if count == 1 { map.insert(request_id, org_id); }
@@ -785,13 +804,11 @@ fn enrich_facts(
     let request_org = sales_request_org_map(db);
     let mut facts = Vec::new();
     for mut fact in invoices {
-        let buyer_id = fact.pointer("/buyer/id").and_then(|v| v.as_i64());
+        let buyer_id = fact.pointer("/buyer/id").and_then(|v| v.as_i64()).filter(|id| orgs.contains_key(id));
         let org = buyer_id.and_then(|id| orgs.get(&id));
         let included = fact.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
-        let buyer_name_fallback = fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string);
-        let buyer_inn_fallback = fact.pointer("/buyer/inn").and_then(|v| v.as_str()).map(str::to_string);
-        let organization_name = org.and_then(|o| o.name.clone()).or_else(|| buyer_name_fallback.clone());
-        let organization_inn = buyer_inn_fallback.clone();
+        let organization_name = org.and_then(|o| o.name.clone());
+        let organization_inn = org.map(|o| o.inn.clone());
         if let Some(obj) = fact.as_object_mut() {
             obj.insert("organizationId".into(), json!(buyer_id));
             obj.insert("organizationName".into(), json!(organization_name.clone()));
@@ -810,8 +827,8 @@ fn enrich_facts(
             document_type: doc_type,
             currency,
             organization_id: buyer_id,
-            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string)),
-            organization_inn: fact.pointer("/buyer/inn").and_then(|v| v.as_str()).map(str::to_string),
+            organization_name,
+            organization_inn,
             manager_id: org.and_then(|o| o.manager_id),
             manager_name: org.and_then(|o| o.manager_name.clone()),
             account_keys: fact.get("accountKey").and_then(|v| v.as_str()).map(|s| vec![s.to_string()]).unwrap_or_default(),
@@ -821,24 +838,24 @@ fn enrich_facts(
     }
     for mut fact in sales {
         let request_id = fact.get("requestId").and_then(|v| v.as_i64());
-        let mut org_id = None;
+        let mut candidates = BTreeSet::new();
         if let Some(fields) = fact.get("fields").and_then(|v| v.as_array()) {
             for field in fields {
                 if matches!(field.get("field").and_then(|v| v.as_str()), Some("inn" | "inns")) {
                     if let Some(value) = field.get("value").and_then(|v| v.as_str()) {
                         for digits in value.split(',').map(str::trim) {
-                            if let Some(id) = by_inn.get(digits) { org_id = Some(*id); break; }
+                            if let Some(id) = by_inn.get(digits) { candidates.insert(*id); }
                         }
                     }
-                    if org_id.is_some() { break; }
                 }
             }
         }
-        if org_id.is_none() { if let Some(id) = request_id.and_then(|id| request_org.get(&id).copied()) { org_id = Some(id); } }
+        if let Some(id) = request_id.and_then(|id| request_org.get(&id).copied()).filter(|id| orgs.contains_key(id)) { candidates.insert(id); }
+        let org_id = if candidates.len() == 1 { candidates.iter().next().copied() } else { None };
         let org = org_id.and_then(|id| orgs.get(&id));
         let included = fact.get("included").and_then(|v| v.as_bool()).unwrap_or(false);
         let doc_type = fact.get("documentType").and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-        let sales_org_name = org.and_then(|o| o.name.clone()).or_else(|| fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string));
+        let sales_org_name = org.and_then(|o| o.name.clone());
         let sales_org_inn = org.map(|o| o.inn.clone());
         if let Some(obj) = fact.as_object_mut() {
             obj.insert("organizationId".into(), json!(org_id));
@@ -857,7 +874,7 @@ fn enrich_facts(
             document_type: doc_type,
             currency: String::new(),
             organization_id: org_id,
-            organization_name: org.and_then(|o| o.name.clone()).or_else(|| fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string)),
+            organization_name: sales_org_name,
             organization_inn: org.map(|o| o.inn.clone()),
             manager_id: org.and_then(|o| o.manager_id),
             manager_name: org.and_then(|o| o.manager_name.clone()),
@@ -882,9 +899,11 @@ fn matches_filter(fact: &AnalyticsFact, filter: &AnalyticsFilter) -> bool {
         if !fact.account_keys.iter().any(|key| key == account) { return false; }
     }
     if let Some(manager) = filter.manager_id { if fact.manager_id != Some(manager) { return false; } }
+    if let Some(names) = &filter.manager_names { if !fact.manager_name.as_deref().is_some_and(|name| names.iter().any(|allowed| name.trim().to_lowercase() == allowed.trim().to_lowercase())) { return false; } }
     if let Some(org) = filter.organization_id { if fact.organization_id != Some(org) { return false; } }
     if let Some(doc_type) = filter.document_type.as_deref().filter(|v| !v.is_empty()) {
-        if fact.document_type != doc_type { return false; }
+        if doc_type == "proposal" { if !matches!(fact.document_type.as_str(), "payment_invoice" | "commercial_offer") { return false; } }
+        else if fact.document_type != doc_type { return false; }
     }
     if let Some(currency) = filter.currency.as_deref().filter(|v| !v.is_empty()) {
         if !fact.is_invoice || fact.currency != currency { return false; }
@@ -982,7 +1001,7 @@ fn build_distributions(facts: &[&AnalyticsFact], top_limit: usize, primary_curre
         }
         match fact.document_type.as_str() { "commercial_offer" => manager.offers += 1, "request" => manager.requests += 1, _ => {} }
         if let Some(org) = fact.organization_id { manager.organizations.insert(org); }
-        let org_key = fact.organization_id.unwrap_or(0);
+        let Some(org_key) = fact.organization_id else { continue; };
         let org = orgs.entry(org_key).or_insert_with(|| OrgAgg { id: org_key, name: fact.organization_name.clone(), inn: fact.organization_inn.clone(), ..Default::default() });
         if org.name.is_none() { org.name = fact.organization_name.clone(); }
         if fact.is_invoice && !fact.invoice_factura {
@@ -1046,7 +1065,16 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
     }
     let (invoices, invoice_review) = canonical_invoices(db)?;
     let (sales, sales_review) = canonical_sales(db)?;
-    let (facts, mut review) = enrich_facts(db, invoices, invoice_review, sales, sales_review)?;
+    let (mut facts, mut review) = enrich_facts(db, invoices, invoice_review, sales, sales_review)?;
+    // Incoming supplier offers and outgoing requests are not customer demand or our proposals.
+    for fact in &mut facts {
+        let direction = fact.value["direction"].as_str().unwrap_or("");
+        let wrong_direction = match fact.document_type.as_str() { "request" => direction != "incoming", "commercial_offer" => direction != "outgoing_confirmed", _ => false };
+        if fact.included && wrong_direction {
+            fact.included = false;
+            review.push(json!({"kind":"direction_mismatch","reference":fact.reference,"reasons":["Направление документа не соответствует коммерческому показателю"]}));
+        }
+    }
     let mut document_review = document_review_items(db)?;
     review.append(&mut document_review);
     let coverage_input = summarize_facts(&facts, review.len());
@@ -1093,7 +1121,7 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
         Some((from, to)) => build_dynamics(&included, from, to),
         None => json!([]),
     };
-    let (manager_rows, top_organizations) = build_distributions(&included, 12, filter.currency.as_deref());
+    let (manager_rows, top_organizations) = build_distributions(&included, usize::MAX, filter.currency.as_deref());
     let mut fact_rows: Vec<Value> = included.iter().map(|fact| fact_summary(fact)).collect();
     fact_rows.sort_by(|a, b| b["dateUtc"].as_i64().unwrap_or(0).cmp(&a["dateUtc"].as_i64().unwrap_or(0)));
     let facts_total = fact_rows.len();
@@ -1143,6 +1171,7 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
         "topOrganizations": top_organizations,
         "facts": fact_rows,
         "factsTotal": facts_total,
+        "unlinkedFacts": included.iter().filter(|f| f.organization_id.is_none()).count(),
         "quality": quality,
         "filterOptions": {
             "accounts": account_keys,
@@ -1519,6 +1548,11 @@ mod tests {
         assert_eq!(all["metrics"]["issuedInvoices"]["totalsByCurrency"]["USD"]["totalMinor"], 5000);
         assert_eq!(all["metrics"]["organizationsCount"], 2);
         assert_eq!(all["metrics"]["requests"], 1);
+        assert_eq!(all["topOrganizations"].as_array().unwrap().len(), all["metrics"]["organizationsCount"].as_u64().unwrap() as usize);
+        assert_eq!(analytics_org_name(Some("гарантирует, что отправление".into()), "123").as_deref(), Some("ИНН 123 · название требует проверки"));
+        let proposals = analytics(&db, &AnalyticsFilter { document_type: Some("proposal".into()), ..Default::default() }).unwrap();
+        assert_eq!(proposals["metrics"]["issuedInvoices"]["count"], 3);
+        assert_eq!(proposals["metrics"]["requests"], 0);
         assert!(all["dynamics"].as_array().unwrap().len() >= 2);
         assert!(all["byManager"].as_array().unwrap().iter().any(|m| m["managerName"] == "Иван Менеджер" && m["invoiceCount"] == 2));
         assert_eq!(all["topOrganizations"].as_array().unwrap()[0]["organizationId"], 2);
