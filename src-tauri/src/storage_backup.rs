@@ -130,6 +130,7 @@ fn read_only(path: &Path) -> Result<Connection, String> {
     regular_file(path)?;
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
+    crate::mail_identity::register_hash_function(&db)?;
     db.create_scalar_function(
         "barabachka_lower", 1,
         rusqlite::functions::FunctionFlags::SQLITE_UTF8 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
@@ -401,7 +402,8 @@ mod tests {
         let db = crate::open_cache(&live).unwrap();
         db.execute("INSERT INTO settings(key,payload) VALUES('backup-test','old')", []).unwrap();
         db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('test-message','a',x'0102ff')", []).unwrap();
-        db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('test-message','1','a.pdf','application/pdf',x'ff0102')", []).unwrap();
+        let hash = crate::blob_content::store_blob(&db, &[255,1,2]).unwrap();
+        db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,blob_sha256) VALUES('test-message','1','a.pdf','application/pdf',?1),('test-message','2','copy.pdf','application/pdf',?1)", [&hash]).unwrap();
         db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('q','a',x'01','queued'),('s','a',x'02','sending'),('a','a',x'03','accepted')", []).unwrap();
         let backup = create_backup_at(&live).unwrap();
         assert_eq!(validate(&backup).unwrap(), MAX_SCHEMA_VERSION);
@@ -415,7 +417,10 @@ mod tests {
         apply_pending(&live).unwrap();
         let restored = crate::open_cache(&live).unwrap();
         assert_eq!(restored.query_row("SELECT payload FROM settings WHERE key='backup-test'", [], |r| r.get::<_,String>(0)).unwrap(), "old");
-        assert_eq!(restored.query_row("SELECT content FROM attachments WHERE message_id='test-message'", [], |r| r.get::<_,Vec<u8>>(0)).unwrap(), vec![255,1,2]);
+        assert_eq!(restored.query_row("SELECT b.content FROM attachments a JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE a.message_id='test-message' AND a.part_path='1'", [], |r| r.get::<_,Vec<u8>>(0)).unwrap(), vec![255,1,2]);
+        assert_eq!(restored.query_row("SELECT count(*) FROM attachments WHERE message_id='test-message' AND blob_sha256 IS NOT NULL AND content IS NULL", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
+        assert_eq!(restored.query_row("SELECT count(*) FROM blob_content WHERE sha256=?1", [&hash], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(restored.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_,i64>(0)).unwrap(), 0);
         assert_eq!(restored.query_row("SELECT count(*) FROM outgoing_operations WHERE status='uncertain'", [], |r| r.get::<_,i64>(0)).unwrap(), 2);
         assert_eq!(restored.query_row("SELECT status FROM outgoing_operations WHERE operation_id='a'", [], |r| r.get::<_,String>(0)).unwrap(), "accepted");
         assert!(crate::pending_outgoing_operations_at(&restored).unwrap().is_empty());
