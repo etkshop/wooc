@@ -208,7 +208,7 @@ export default function SettingsModal({
 
  const refreshUsage=async()=>{setUsageLoading(true);setUsageError("");try{setUsage(await invoke<StorageUsage>("storage_usage"));}catch{setUsageError("Не удалось получить статистику хранилища");}finally{setUsageLoading(false);}};
  const refreshDiagnostics=async()=>{setDiagnosticsLoading(true);setDiagnosticsError("");try{setDiagnostics(await invoke<StorageDiagnostics>("storage_diagnostics"));}catch(e){setDiagnosticsError("Не удалось выполнить диагностику: "+String(e));}finally{setDiagnosticsLoading(false);}};
- const compact=async()=>{setCompacting(true);setUsageError("");setCompactNotice("");try{await invoke("compact_storage");setCompactNotice("Сжатие базы завершено");await refreshUsage();}catch{setUsageError("Не удалось завершить сжатие. Проверьте свободное место и повторите позже.");}finally{setCompacting(false);}};
+ const compact=async()=>{setCompacting(true);setUsageError("");setCompactNotice("");try{await invoke("compact_storage");setCompactNotice("Сжатие базы завершено");await refreshUsage();}catch(e){setUsageError("Не удалось завершить уплотнение: "+String(e));}finally{setCompacting(false);}};
 
  useEffect(()=>{if(!open)return;let activeFlag=true;setReady(false);setError("");setArchiveNotice("");void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setSelected(rows);setSavedProcessing(rows);setReady(true);}}).catch(()=>{if(activeFlag)setError("Не удалось загрузить настройки обработки");});void invoke<string|null>("load_setting",{key:"document-archive-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setArchiveFolders(Array.isArray(rows)?rows:[]);}}).catch(()=>{});return()=>{activeFlag=false;};},[open]);
  const saveProcessing=async():Promise<boolean>=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});onProcessingSaved(selected);setSavedProcessing(selected);return true;}catch{setError("Не удалось сохранить настройки");return false;}finally{setSaving(false);}};
@@ -507,8 +507,16 @@ export default function SettingsModal({
      {section==="storage"&&<div>
       <h3 className="text-base font-semibold">Хранилище</h3>
       <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Локальная база SQLite. Статистика не изменяет письма на сервере.</p>
-      <StorageBackupPanel formatBytes={formatBytes} />
-      {usage&&<>
+      {usage&&<div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
+        <div className="grid grid-cols-2 gap-3"><div><p className="text-xs text-[var(--muted)]">Занято базой и копиями</p><p className="text-xl font-semibold">{formatBytes(usage.database_bytes+usage.wal_bytes+usage.backups_bytes)}</p></div><div><p className="text-xs text-[var(--muted)]">Можно освободить</p><p className="text-xl font-semibold text-[var(--success)]">{formatBytes(usage.reusable_bytes+usage.backups_bytes)}</p></div></div>
+        <div className="my-3 flex h-3 overflow-hidden rounded-full bg-[var(--hover)]" aria-hidden="true">
+          {[[Math.max(0,usage.database_bytes-usage.reusable_bytes)+usage.wal_bytes,"var(--accent)"],[usage.reusable_bytes,"#eab308"],[usage.backups_bytes,"#94a3b8"]].map(([bytes,color],i)=><div key={i} style={{width:100*Number(bytes)/Math.max(1,usage.database_bytes+usage.wal_bytes+usage.backups_bytes)+"%",background:String(color)}}/>)}
+        </div>
+        <div className="space-y-1 text-xs">{[["Рабочие данные",Math.max(0,usage.database_bytes-usage.reusable_bytes)+usage.wal_bytes],["Свободные страницы",usage.reusable_bytes],["Резервные копии",usage.backups_bytes]].map(([label,bytes])=><div key={label} className="flex justify-between"><span>{label}</span><span>{formatBytes(Number(bytes))}</span></div>)}</div>
+        <button type="button" disabled={usageLoading||compacting||usage.reusable_bytes===0} onClick={()=>setCompactConfirm(true)} className={primary+" mt-3"}>{compacting?"Уплотнение…":"Уплотнить базу · до "+formatBytes(usage.reusable_bytes)}</button>
+      </div>}
+      <StorageBackupPanel formatBytes={formatBytes} onChanged={()=>void refreshUsage()} />
+      {usage&&<details className="mb-3"><summary className="cursor-pointer py-2 text-sm font-medium">Подробная статистика SQLite</summary>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Физический объём</h4>
         {([["Файл базы данных",usage.database_bytes],["Журнал WAL (отдельно)",usage.wal_bytes],["Страницы SQLite",usage.page_size*usage.page_count],["Свободные страницы SQLite",usage.reusable_bytes],["Резервные копии (файлов: "+usage.backup_files+")",usage.backups_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
@@ -524,20 +532,19 @@ export default function SettingsModal({
        </div>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Логический объём данных</h4>
-        {([["Заголовки и локальный индекс",usage.logical.headers_bytes],["Текст и HTML писем",usage.logical.bodies_bytes],["Оригиналы EML",usage.logical.eml_bytes],["Вложения",usage.logical.attachments_bytes],["Сегменты писем и цитаты",usage.logical.segments_bytes],["Черновики и исходящие",usage.logical.drafts_outbox_bytes],["Настройки, шаблоны, подписи, правила",usage.logical.settings_templates_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
+        {([["Заголовки и локальный индекс",usage.logical.headers_bytes],["Текст и HTML писем",usage.logical.bodies_bytes],["Оригиналы EML",usage.logical.eml_bytes],["Вложения и общие бинарные данные",usage.logical.attachments_bytes],["Сегменты писем и цитаты",usage.logical.segments_bytes],["Черновики и исходящие",usage.logical.drafts_outbox_bytes],["Настройки, шаблоны, подписи, правила",usage.logical.settings_templates_bytes]] as const).map(([label,bytes])=><div key={label} className="flex justify-between gap-3 border-b border-[var(--border)] py-2 text-sm"><span>{label}</span><span className="shrink-0">{formatBytes(bytes)}</span></div>)}
         <div className="flex justify-between gap-3 py-2 text-sm font-medium"><span>Итого логический объём</span><span className="shrink-0">{formatBytes(usage.logical.total_bytes)}</span></div>
-        <p className="mt-2 text-xs text-[var(--muted)]">Логический объём — суммарный размер содержимого полей без страниц SQLite, индексов и служебных накладных расходов.</p>
+        <p className="mt-2 text-xs text-[var(--muted)]">Логический объём — выбранные поля и уникальные бинарные данные без страниц SQLite, индексов и служебных накладных расходов.</p>
        </div>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Очистка локальных копий</h4>
         <p className="text-xs text-[var(--muted)]">{usage.reclaim_reason}</p>
         <button type="button" disabled className="mt-3 cursor-not-allowed rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs opacity-50">Очистка отключена</button>
        </div>
-      </>}
+      </details>}
       {usageError&&<p role="alert" className="mt-3 text-xs text-[var(--error)]">{usageError}</p>}
       <div className="mt-4 flex flex-wrap gap-2">
        <button type="button" disabled={usageLoading||compacting} onClick={()=>void refreshUsage()} className={primary}>{usageLoading?"Загрузка…":"Обновить статистику"}</button>
-       <button type="button" disabled={usageLoading||compacting||!usage} onClick={()=>setCompactConfirm(true)} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{compacting?"Сжатие…":"Сжать базу"}</button>
       </div>
       {compactConfirm&&<div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border)] p-3 text-xs">Сжатие освобождает неиспользуемые страницы, не удаляя письма и файлы. Может потребоваться дополнительное свободное место на диске. Сжатие выполняется только по явному действию.<div className="mt-3 flex gap-3"><button type="button" disabled={compacting} onClick={()=>{setCompactConfirm(false);void compact();}} className="text-[var(--accent)]">Подтвердить</button><button type="button" onClick={()=>setCompactConfirm(false)}>Отмена</button></div></div>}
       {compactNotice&&<p role="status" className="mt-3 text-xs text-[var(--text)]">{compactNotice}</p>}
