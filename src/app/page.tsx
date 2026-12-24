@@ -1052,6 +1052,7 @@ export default function MailPage() {
     if(current)loadMail(current);
   },[selectedLoadKey,loadMail]);
 
+  const [mailRevealKey,setMailRevealKey]=useState(0);
   const openAiSearchEmail = useCallback((login: string, header: unknown) => {
     const h = header as Partial<IncomingHeader> | null;
     const owner = savedAccounts.find(a=>a.login===login);
@@ -1061,16 +1062,17 @@ export default function MailPage() {
     }
     const localId=typeof h.local_id==="number"&&h.local_id>0?h.local_id:undefined;
     const existing=emailsRef.current.find(e=>e.account===login&&e.remote?.folder===h.folder&&e.remote?.uid===h.uid&&e.remote?.validity===h.validity);
-    const converted=existing??fromHeader(h as IncomingHeader,login,localId??--nextId.current);
-    const location=h.local_folder||converted.localFolder||h.folder;
+    const location=h.local_folder||existing?.localFolder||h.folder;
+    const incoming=fromHeader({...h,local_folder:location} as IncomingHeader,login,localId??existing?.id??--nextId.current);
+    const converted=existing?{...existing,...incoming,body:existing.body,html:existing.html,segments:existing.segments,bodyPending:existing.bodyPending,attachments:existing.attachments,attachmentError:existing.attachmentError,attachment:existing.attachment??incoming.attachment}:incoming;
     const target:Folder=location.toUpperCase()==="INBOX"?`account:${login}`:`mailbox:${JSON.stringify([login,location])}`;
     setSession(owner);
     setFolder(target);
     setSearch("");setDebouncedSearch("");setFilters({...EMPTY_SEARCH_FILTERS,labels:[]});setActiveLabelId(null);setSearchNotice("");
     setSelectedIds([]);manualUnread.current=null;
-    setMailView("mail");
-    setEmails(old => old.some(item => item.id === converted.id) ? old : [converted, ...old]);
-    setSelectedId(converted.id);
+    setMailView("mail");setReadingFocus(false);
+    setEmails(old => [converted,...old.filter(item=>item.id!==converted.id&&item.id!==existing?.id)]);
+    setSelectedId(converted.id);setMailRevealKey(v=>v+1);
     setAiSearchOpen(false);
   }, [savedAccounts,dialogs]);
   const handleSelect = useCallback((email: Email) => {
@@ -1917,6 +1919,8 @@ export default function MailPage() {
                   onMove={handleMove}
                   folder={folder}
                   selectedId={selectedId}
+                  outsidePageId={pageEnabled&&!filtersActive&&selectedId!==null&&!pageLocations.has(selectedId)?selectedId:null}
+                  revealKey={mailRevealKey}
                   search={search}
                   onSearch={setSearch}
                   onSelect={handleSelect}
@@ -1989,10 +1993,9 @@ export default function MailPage() {
                   onOpenRules={openRulesSettings}
                 />
                 </div>
-                {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
+                {selectedEmail&&<div className={`shrink-0 border-t border-[var(--border)] bg-[var(--surface)] ${inlineDraft?"max-h-[38%] overflow-y-auto p-2":"px-2 py-1"}`}>
                   {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail)}>{inlineCopyBusy?"Проверяется…":"Проверить статус"}</button>}{inlineStatusFor(selectedEmail.id)==="accepted"&&<button type="button" className="ml-2 rounded border border-[var(--border)] px-2 py-1 text-[var(--accent)] disabled:opacity-50" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail,true)}>Сохранить копию на сервере</button>}{(inlineError||inlineOperationError(selectedEmail.id))&&<p className="mt-1 text-[var(--muted)]">{inlineError||inlineOperationError(selectedEmail.id)}</p>}</div>}
-                  <button type="button" className="mb-2 mr-2 rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]" disabled={mailTaskLoading} onClick={()=>void createMailTask(selectedEmail)}>{mailTaskLoading?"Подготовка…":"+ Задача"}</button>
-                  {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<InlineReply
+                  {!inlineDraft?<div className="flex items-center gap-2"><button type="button" className="rounded px-2 py-1 text-xs hover:bg-[var(--hover)]" disabled={mailTaskLoading} onClick={()=>void createMailTask(selectedEmail)}>{mailTaskLoading?"Подготовка…":"+ Задача"}</button><button className="rounded border border-[var(--border)] px-2.5 py-1 text-xs text-[var(--text)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button></div>:<InlineReply
                     draft={inlineDraft}
                     accounts={panelAccounts}
                     account={inlineAccount}
