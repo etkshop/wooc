@@ -6,6 +6,7 @@ import OutgoingJournal from "./components/OutgoingJournal";
 import AiSearchPanel from "./components/AiSearchPanel";
 import AnalyticsWorkspace from "./components/AnalyticsWorkspace";
 import ControlWorkspace from "./components/ControlWorkspace";
+import type { TaskSeed } from "./components/TasksPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
 import { useMailPages } from "./useMailPages";
@@ -271,6 +272,9 @@ export default function MailPage() {
   const [crmOpen,setCrmOpen]=useState(false);
   const [analyticsOpen,setAnalyticsOpen]=useState(false);
   const [controlOpen,setControlOpen]=useState(false);
+  const [initialTaskSeed,setInitialTaskSeed]=useState<TaskSeed|null>(null);
+  const [taskNavigationKey,setTaskNavigationKey]=useState(0);
+  const taskMailPending=useRef(false);
   const [controlFocusCaseKey,setControlFocusCaseKey]=useState<string|null>(null);
   const [controlFocusAttachment,setControlFocusAttachment]=useState<number|null>(null);
   const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
@@ -281,7 +285,20 @@ export default function MailPage() {
     setCrmOpen(true);
   },[]);
   const openAnalytics=useCallback(()=>{setCrmOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
-  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
+  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
+  const openTaskEditor=useCallback((seed:TaskSeed)=>{
+    setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);
+    setControlFocusCaseKey(null);setInitialTaskSeed(seed);setTaskNavigationKey(v=>v+1);setControlOpen(true);
+  },[]);
+  const createMailTask=async(email:Email)=>{
+    if(taskMailPending.current)return;
+    taskMailPending.current=true;
+    try{
+      const seed=await invoke<Omit<TaskSeed,"title">>("tasks_mail_seed",{localId:email.id});
+      openTaskEditor({...seed,title:("Обработать: "+email.subject).slice(0,300)});
+    }catch(cause){window.alert(String(cause));}
+    finally{taskMailPending.current=false;}
+  };
   const [crmHits,setCrmHits]=useState<{orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]}>({orgs:[],contacts:[]});
   const [searchSources,setSearchSources]=useState<SearchDocumentSource[]>([]);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
@@ -1773,6 +1790,8 @@ export default function MailPage() {
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
                 <ControlWorkspace
+                  key={taskNavigationKey}
+                  initialTaskSeed={initialTaskSeed}
                   accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))}
                   onOpenMail={(login,header)=>{setControlOpen(false);openAiSearchEmail(login,header);}}
                   onOpenDocument={(login,header,attachmentId)=>{setControlOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}}
@@ -1797,7 +1816,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}} onOpenControl={caseKey=>openControl(caseKey)}/>
+                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}} onOpenControl={caseKey=>openControl(caseKey)} onCreateTask={openTaskEditor}/>
               </div>
             </div>
           ) : (
@@ -1920,6 +1939,7 @@ export default function MailPage() {
                 </div>
                 {selectedEmail&&<div className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] p-3">
                   {inlineStatusFor(selectedEmail.id)&&<div className="mb-2 text-xs" role="status">{inlineStatusFor(selectedEmail.id)==="synced"?"Отправлено · копия синхронизирована":["accepted","append_pending"].includes(inlineStatusFor(selectedEmail.id))?"Отправлено (SMTP принято) · копия ожидает IMAP":inlineStatusFor(selectedEmail.id)==="queued"?"В очереди отправки":inlineStatusFor(selectedEmail.id)==="sending"?"Отправляется":inlineStatusFor(selectedEmail.id)==="failed"?"SMTP отклонил письмо. См. журнал отправки.":"Результат отправки не подтверждён. Не отправляйте повторно."}{inlineStatusFor(selectedEmail.id)!=="synced"&&<button className="ml-2 underline" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail)}>{inlineCopyBusy?"Проверяется…":"Проверить статус"}</button>}{inlineStatusFor(selectedEmail.id)==="accepted"&&<button type="button" className="ml-2 rounded border border-[var(--border)] px-2 py-1 text-[var(--accent)] disabled:opacity-50" disabled={inlineCopyBusy!==null} onClick={()=>void checkInline(selectedEmail,true)}>Сохранить копию на сервере</button>}{(inlineError||inlineOperationError(selectedEmail.id))&&<p className="mt-1 text-[var(--muted)]">{inlineError||inlineOperationError(selectedEmail.id)}</p>}</div>}
+                  <button type="button" className="mb-2 mr-2 rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]" onClick={()=>void createMailTask(selectedEmail)}>+ Задача</button>
                   {!inlineDraft?<button className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>handleReply(selectedEmail,"reply")}>Ответить</button>:<InlineReply
                     draft={inlineDraft}
                     accounts={panelAccounts}
