@@ -506,9 +506,16 @@ function EmailViewImpl({
       if(pending!==null)return;
       pending=requestAnimationFrame(()=>{
         pending=null;
-        const body=frame.contentDocument?.body;
-        if(!body)return;
-        const height=Math.max(80,Math.ceil(body.getBoundingClientRect().height),body.scrollHeight);
+        const doc=frame.contentDocument;
+        const body=doc?.body;
+        if(!doc||!body)return;
+        const bounds=body.getBoundingClientRect();
+        const range=doc.createRange();
+        range.selectNodeContents(body);
+        const content=range.getBoundingClientRect();
+        const root=doc.documentElement;
+        const overflow=root.scrollHeight>root.clientHeight?root.scrollHeight:0;
+        const height=Math.max(80,Math.ceil(bounds.height),body.scrollHeight,Math.ceil(content.bottom-bounds.top)+4,overflow);
         setHtmlHeight(old=>old===height?old:height);
       });
     };
@@ -846,12 +853,13 @@ function EmailViewImpl({
               <span className="shrink-0 text-xs text-[var(--muted)]">{email.date}</span>
               {detailsOpen?<ChevronUp size={14} className="shrink-0 text-[var(--muted)]"/>:<ChevronDown size={14} className="shrink-0 text-[var(--muted)]"/>}
             </button>
-            {detailsOpen&&<dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-[var(--radius-sm)] bg-[var(--list)] p-2 text-xs">
+            <p className="mt-1 truncate pl-[46px] text-[11px] text-[var(--muted)]" title={[email.account,folderDisplayName(email.localFolder??email.remote?.folder??email.folder)].filter(Boolean).join(" · ")}>{[email.account,folderDisplayName(email.localFolder??email.remote?.folder??email.folder)].filter(Boolean).join(" · ")}</p>
+             {detailsOpen&&<dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-[var(--radius-sm)] bg-[var(--list)] p-2 text-xs">
               <dt className="text-[var(--muted)]">От</dt><dd className="break-all text-[var(--text)]">{email.sender} &lt;{email.address}&gt;</dd>
               {email.to&&email.to.length>0&&<><dt className="text-[var(--muted)]">Кому</dt><dd className="break-all text-[var(--text)]">{email.to.join(", ")}</dd></>}
               {email.cc&&email.cc.length>0&&<><dt className="text-[var(--muted)]">Копия</dt><dd className="break-all text-[var(--text)]">{email.cc.join(", ")}</dd></>}
               <dt className="text-[var(--muted)]">Дата</dt><dd className="text-[var(--text)]">{email.date}</dd>
-              <dt className="text-[var(--muted)]">Папка</dt><dd className="text-[var(--text)]">{folderDisplayName(email.remote?.folder??email.folder)}</dd>
+              <dt className="text-[var(--muted)]">Папка</dt><dd className="text-[var(--text)]">{folderDisplayName(email.localFolder??email.remote?.folder??email.folder)}</dd>
             </dl>}
           </div>
           </>}
@@ -862,33 +870,7 @@ function EmailViewImpl({
             {email.html && (!textMode || !email.body.trim()) ? <><iframe ref={htmlFrame} key={email.id} title="HTML письма" sandbox="allow-same-origin" referrerPolicy="no-referrer" scrolling="no" style={{height:htmlHeight}} className="block w-full rounded bg-[var(--background)]" srcDoc={mailHtmlDocument} /></> : (()=>{const body=email.body||(email.bodyPending?"Загрузка письма…":"Текстовая версия отсутствует");return <div className="whitespace-pre-wrap">{body}</div>;})()}
           </div>
 
-          <div className={`${compact?"hidden":"flex"} flex-wrap gap-2 border-t border-[var(--border)] pt-4`}>
-            <button
-              onClick={() => onReply(email, "reply")}
-              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--text)] hover:bg-[var(--hover)]"
-            >
-              <Reply size={16} />
-              Ответить
-            </button>
-
-            <button
-              onClick={() => onReply(email, "forward")}
-              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-4 py-2.5 text-sm text-[var(--text)] hover:bg-[var(--hover)]"
-            >
-              <Forward size={16} />
-              Переслать
-            </button>
-
-            <button
-              title={isSpam ? "Вернуть во входящие" : "Отметить как спам"}
-              onClick={() => onMove(email.id, isSpam ? "inbox" : "spam")}
-              className="flex items-center gap-2 rounded-lg border border-[var(--border)] px-3 text-sm text-[var(--muted)] hover:bg-[var(--hover)]"
-            >
-              {isSpam ? <ShieldCheck size={17} /> : <ShieldAlert size={17} />}
-              {isSpam ? "Не спам — вернуть" : "Спам"}
-            </button>
-          </div>
-        </article>
+          </article>
       </div>
     </section>
   );
