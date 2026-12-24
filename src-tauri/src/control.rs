@@ -1,7 +1,7 @@
 //! Stage 9.2: invoice/request follow-up control built over the canonical
 //! commercial read-model, existing CRM links and mail thread/document IDs.
 //! No parallel commercial catalog or CRM is created here.
-use crate::commercial::{canonical_invoices, canonical_sales, coverage, date_from_unix_utc, date_to_unix_utc};
+use crate::commercial::{canonical_invoices, canonical_sales, date_from_unix_utc, date_to_unix_utc};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ pub(super) struct ControlFilter {
     pub manager_id: Option<i64>,
     pub manager_names: Option<Vec<String>>,
     pub count_only: bool,
+    pub refresh: bool,
     pub organization_id: Option<i64>,
     pub currency: Option<String>,
     pub date_from: Option<String>,
@@ -676,6 +677,7 @@ fn confirmed_local_request_replies(db: &Connection, facts: &[FactDoc], messages:
 
 struct RawContext {
     catalog: OrgCatalog,
+    control_coverage: Value,
     local_answered_requests: BTreeSet<String>,
     facts: Vec<FactDoc>,
     messages: BTreeMap<String, Msg>,
@@ -692,6 +694,12 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
     let catalog = load_org_catalog(db)?;
     let (invoice_facts, _) = canonical_invoices(db)?;
     let (sales_facts, _) = canonical_sales(db)?;
+    // The control screen only displays canonical/included counts. Reuse the
+    // canonical read-model instead of scanning the entire mail archive again.
+    let control_coverage = json!({
+        "invoices": {"canonicalFacts": invoice_facts.len(), "includedFacts": invoice_facts.iter().filter(|v| v["included"].as_bool() == Some(true)).count()},
+        "salesFacts": {"canonicalFacts": sales_facts.len(), "includedFacts": sales_facts.iter().filter(|v| v["included"].as_bool() == Some(true)).count()},
+    });
     let mut facts = invoice_fact_docs(&invoice_facts);
     facts.extend(sales_fact_docs(&sales_facts, &catalog));
     let mut seed_ids: BTreeSet<String> = BTreeSet::new();
@@ -761,7 +769,7 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
         }
     }
     let local_answered_requests = confirmed_local_request_replies(db, &facts, &messages)?;
-    Ok(RawContext { catalog, local_answered_requests, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
+    Ok(RawContext { catalog, control_coverage, local_answered_requests, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
 }
 
 fn confirmed_invoices(ctx: &RawContext, fact_indices: &[usize]) -> Vec<ConfirmedInvoice> {
@@ -1270,7 +1278,7 @@ fn sort_cases(cases: &mut [Case], sort: Option<&str>) {
     });
 }
 
-fn summary_json(ctx: &RawContext, all_cases: &[&Case], filtered: &[Case]) -> Value {
+fn summary_json(all_cases: &[&Case], filtered: &[Case], coverage: &Value) -> Value {
     let mut tabs = BTreeMap::from([("all".to_string(), 0i64), ("invoices".to_string(), 0i64), ("requests".to_string(), 0i64), ("discussions".to_string(), 0i64)]);
     let mut statuses = BTreeMap::from([("active".to_string(), 0i64), ("snoozed".to_string(), 0i64), ("done".to_string(), 0i64), ("reopened".to_string(), 0i64)]);
     for case in all_cases {
@@ -1298,13 +1306,8 @@ fn summary_json(ctx: &RawContext, all_cases: &[&Case], filtered: &[Case]) -> Val
         "amountUnit": "integer_minor_units",
         "isRevenue": false,
         "filteredCount": filtered.len(),
-        "coverage": coverage_for_quality(ctx),
+        "coverage": coverage,
     })
-}
-
-fn coverage_for_quality(_ctx: &RawContext) -> Value {
-    // Filled by list_cases with the real coverage command; placeholder keeps summary fn pure.
-    Value::Null
 }
 
 fn filter_options(db: &Connection, ctx: &RawContext) -> Result<Value, String> {
@@ -1324,7 +1327,24 @@ fn filter_options(db: &Connection, ctx: &RawContext) -> Result<Value, String> {
     Ok(json!({"accounts": accounts, "managers": managers, "organizations": organizations, "currencies": currencies}))
 }
 
-pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> Result<Value, String> {
+// Retain the derived cases, not the full mail/thread working set, in memory.
+struct ControlSnapshot {
+    now: i64,
+    catalog: OrgCatalog,
+    all: Vec<Case>,
+    options: Value,
+    coverage: Value,
+}
+
+fn build_control_snapshot(db: &Connection, now: i64) -> Result<ControlSnapshot, String> {
+    let ctx = load_context(db)?;
+    let raw = build_raw_cases(db, &ctx, now)?;
+    let all = apply_decisions(db, &ctx, raw, now)?;
+    let options = filter_options(db, &ctx)?;
+    Ok(ControlSnapshot { now, catalog: ctx.catalog, all, options, coverage: ctx.control_coverage })
+}
+
+fn filter_snapshot(snapshot: &ControlSnapshot, filter: &ControlFilter) -> Result<Value, String> {
     let date_from = match filter.date_from.as_deref().filter(|v| !v.trim().is_empty()) {
         Some(value) => Some(date_to_unix_utc(value).ok_or_else(|| "Некорректная дата начала периода".to_string())?),
         None => None,
@@ -1336,24 +1356,20 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     if let (Some(from), Some(to)) = (date_from, date_to) {
         if from > to { return Err("Дата начала периода позже даты окончания".into()); }
     }
-    let ctx = load_context(db)?;
-    let raw = build_raw_cases(db, &ctx, now)?;
-    let all = apply_decisions(db, &ctx, raw, now)?;
+    let all = &snapshot.all;
     let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
     if filter.count_only { return Ok(json!({"count": status_base.len()})); }
     let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
     sort_cases(&mut filtered, filter.sort.as_deref());
     let scoped: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).collect();
-    let summary = summary_json(&ctx, &scoped, &filtered);
-    let mut summary = summary;
-    if let Some(obj) = summary.as_object_mut() { obj.insert("coverage".into(), coverage(db)?); }
-    let cases: Vec<Value> = filtered.iter().map(|c| c.to_json(&ctx.catalog)).collect();
+    let summary = summary_json(&scoped, &filtered, &snapshot.coverage);
+    let cases: Vec<Value> = filtered.iter().map(|c| c.to_json(&snapshot.catalog)).collect();
     Ok(json!({
         "filter": filter,
-        "now": now,
+        "now": snapshot.now,
         "summary": summary,
         "cases": cases,
-        "filterOptions": filter_options(db, &ctx)?,
+        "filterOptions": snapshot.options,
         "counts": {
             "totalDerived": all.len(),
             "returned": filtered.len(),
@@ -1361,6 +1377,17 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
         "note": "Локальный контроль по существующим коммерческим документам, CRM-связям и тредам писем. Отсутствие ответа не означает отсутствие оплаты; счета не являются выручкой; AI-результаты не меняют статусы автоматически.",
     }))
 }
+
+#[cfg(test)]
+pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> Result<Value, String> {
+    filter_snapshot(&build_control_snapshot(db, now)?, filter)
+}
+
+// A single snapshot per database; serialized rebuilds avoid concurrent full
+// calculations from the sidebar, filters and workspace.
+type CachedControl = (std::path::PathBuf, std::time::Instant, ControlSnapshot);
+static CONTROL_CACHE: std::sync::Mutex<Option<CachedControl>> = std::sync::Mutex::new(None);
+const CONTROL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
 
 pub(super) fn task_source_message(db: &Connection, id: &str) -> Result<Value, String> {
     let ids = BTreeSet::from([id.to_string()]);
@@ -1481,20 +1508,34 @@ pub(super) fn ai_analyze_case(db: &Connection, case_key: &str, force: bool, now:
 
 #[tauri::command(async)]
 pub(super) fn control_list(filter: Option<ControlFilter>, app_handle: tauri::AppHandle) -> Result<Value, String> {
-    let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    list_cases(&db, &filter.unwrap_or_default(), unix_now())
+    let path = super::cache_path(&app_handle)?;
+    let filter = filter.unwrap_or_default();
+    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    let fresh = cache.as_ref().is_some_and(|(key, at, _)| key == &path && at.elapsed() < CONTROL_CACHE_TTL && (!filter.refresh || at.elapsed() < std::time::Duration::from_secs(1)));
+    if !fresh {
+        let db = super::open_cache(&path)?;
+        let snapshot = build_control_snapshot(&db, unix_now())?;
+        *cache = Some((path, std::time::Instant::now(), snapshot));
+    }
+    filter_snapshot(&cache.as_ref().ok_or("Control snapshot unavailable")?.2, &filter)
 }
 
 #[tauri::command(async)]
 pub(super) fn control_update(case_key: String, action: String, snooze_until: Option<i64>, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    update_case(&db, &case_key, &action, snooze_until, note.as_deref(), unix_now())
+    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    let result = update_case(&db, &case_key, &action, snooze_until, note.as_deref(), unix_now());
+    *cache = None;
+    result
 }
 
 #[tauri::command(async)]
 pub(super) fn control_link_decision(case_key: String, organization_id: i64, decision: String, note: Option<String>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    set_link_decision(&db, &case_key, organization_id, &decision, note.as_deref(), unix_now())
+    let mut cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
+    let result = set_link_decision(&db, &case_key, organization_id, &decision, note.as_deref(), unix_now());
+    *cache = None;
+    result
 }
 
 #[tauri::command(async)]
