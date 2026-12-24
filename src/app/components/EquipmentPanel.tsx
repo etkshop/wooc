@@ -8,6 +8,7 @@ type Filters = { query: string; dateFrom: string; dateTo: string; organizationId
 type Source = { reference: string; ordinal: number; dateUtc: number; organizationName: string | null; quantity: string | null; priceMinor: number | null };
 type Row = { key: string; name: string; article: string; manufacturer: string; unit: string; currency: string; vatRate: string; documentType: string; requiresReview: boolean; manualGroup: string|null; documentCount: number; observations: number; priceCount: number; minMinor: number | null; maxMinor: number | null; medianMinor: number | null; lastMinor: number | null; lastDateUtc: number | null; dynamics: {month: string; count: number; medianMinor: number}[]; sources: Source[]; demand: {month:string;requestCount:number;quantityMicros:number|null;knownQuantityLines:number;unknownQuantityLines:number}[]; requestedQuantityMicros:number|null; knownQuantityLines:number; unknownQuantityLines:number; seasonalityNote:string };
 type Result = { rows: Row[]; total: number; skipped: number; note: string };
+type AiReport = { model:string; cached:boolean; report:{summary:string;hypotheses:string[];recommendations:string[];limitations:string[]} };
 type Organization = { id: number; name: string | null; inn: string };
 const EMPTY: Filters = {query:"",dateFrom:"",dateTo:"",organizationId:"",currency:"",vatRate:""};
 const PAGE=50;
@@ -28,6 +29,21 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
   const [error,setError]=useState("");
   const [selected,setSelected]=useState<string|null>(null);
   const guard=useRef(createLatestRequestGuard());
+  const aiGuard=useRef(createLatestRequestGuard());
+  const aiPending=useRef(false);
+  const [aiBusy,setAiBusy]=useState(false);
+  const [aiError,setAiError]=useState("");
+  const [aiReport,setAiReport]=useState<AiReport|null>(null);
+  const runAi=async()=>{
+    if(aiPending.current)return;
+    aiPending.current=true;setAiBusy(true);setAiError("");setAiReport(null);
+    const token=aiGuard.current.begin();
+    try{
+      const report=await invoke<AiReport>("equipment_ai_report",{filter:{...filter,organizationId:filter.organizationId?Number(filter.organizationId):null,offset,limit:6}});
+      if(aiGuard.current.isCurrent(token))setAiReport(report);
+    }catch(cause){if(aiGuard.current.isCurrent(token))setAiError(String(cause));}
+    finally{aiPending.current=false;if(mounted.current)setAiBusy(false);}
+  };
   const [groupDraft,setGroupDraft]=useState("");
   const [groupBusy,setGroupBusy]=useState(false);
   const groupPending=useRef(false);
@@ -44,12 +60,12 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
   };
   useEffect(()=>{
     const request=guard.current.begin();
-    setLoading(true);setError("");setData(null);setSelected(null);
+    setLoading(true);setError("");setData(null);setSelected(null);aiGuard.current.cancel();setAiError("");setAiReport(null);
     void invoke<Result>("equipment_list",{filter:{...filter,organizationId:filter.organizationId?Number(filter.organizationId):null,offset,limit:PAGE}})
       .then(result=>{if(guard.current.isCurrent(request))setData(result);})
       .catch(cause=>{if(guard.current.isCurrent(request))setError(String(cause));})
       .finally(()=>{if(guard.current.isCurrent(request))setLoading(false);});
-    return ()=>guard.current.cancel();
+    return ()=>{guard.current.cancel();aiGuard.current.cancel();};
   },[filter,offset,revision]);
   const change=(key:keyof Filters,value:string)=>setDraft(old=>({...old,[key]:value}));
   return <section className="flex min-h-0 flex-1 flex-col" aria-label="Оборудование и цены">
@@ -69,6 +85,16 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
       {loading&&<p role="status" className="text-xs">Загрузка оборудования…</p>}
       {error&&<p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
       {data&&<><p className="mb-2 text-xs text-[var(--muted)]">Позиций: {data.total} · пропущено строк без названия: {data.skipped}</p>
+      <div className="mb-3 rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">Рекомендации по оборудованию</span><button type="button" className={button} disabled={aiBusy||!data.rows.length} onClick={()=>void runAi()}>{aiBusy?"Анализ…":"AI-рекомендации"}</button></div>
+        <p className="mt-1 text-[var(--muted)]">До шести позиций текущей страницы и их агрегаты передаются Zveno.ai только по кнопке. Только разрешённая бесплатная модель.</p>
+        {aiError&&<p role="alert" className="mt-1 text-[var(--error)]">{aiError}</p>}
+        {aiReport&&<div className="mt-2 space-y-2">
+          <p className="text-[var(--muted)]">{aiReport.model}{aiReport.cached?" · из кеша":""} · Требуется проверка</p>
+          <p className="break-words">{aiReport.report.summary}</p>
+          {([["Гипотезы",aiReport.report.hypotheses],["Рекомендации",aiReport.report.recommendations],["Ограничения",aiReport.report.limitations]] as const).map(([label,lines])=><div key={label}><h3 className="font-medium">{label}</h3><ul className="list-disc space-y-1 pl-4">{lines.map((line,i)=><li className="break-words" key={i}>{line}</li>)}</ul></div>)}
+        </div>}
+      </div>
       <div className="space-y-2">{data.rows.map(row=><article key={row.key} className="rounded border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
         <button type="button" className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={selected===row.key} onClick={()=>{setGroupDraft(row.manualGroup??"");setSelected(old=>old===row.key?null:row.key);}}>
           <span className="min-w-0"><span className="block break-words font-medium">{row.name}</span><span className="text-[var(--muted)]">{[row.article,row.manufacturer,row.unit,types[row.documentType],row.vatRate&&"НДС "+row.vatRate].filter(Boolean).join(" · ")}</span></span>
