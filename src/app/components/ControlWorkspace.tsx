@@ -166,9 +166,12 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     return () => { active = false; };
   }, []);
 
+  const lastSavedManager=useRef<string|null>(null);
   useEffect(() => {
     if (!ready || /^(request_no_response|invoice_reaction|open_discussion):/.test(filter.query)) return;
-    void invoke("save_setting", { key: "control-filters", payload: JSON.stringify({...filter,version:2}) }).catch(() => {});
+    const managerChanged=lastSavedManager.current!==filter.managerId;
+    lastSavedManager.current=filter.managerId;
+    void invoke("save_setting", { key: "control-filters", payload: JSON.stringify({...filter,version:2}) }).then(()=>{if(managerChanged)window.dispatchEvent(new Event("barabachka-control-changed"));}).catch(() => {});
   }, [filter, ready]);
 
   const payload = useMemo(() => ({
@@ -226,6 +229,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setError("");
     try {
       await invoke("control_update", { caseKey, action, snoozeUntil: snoozeUntil ?? null, note: null });
+      window.dispatchEvent(new Event("barabachka-control-changed"));
       if (mounted.current) await latestLoad.current();
     } catch (cause) { if (mounted.current) setError(String(cause)); }
     finally { actionPending.current = false; if (mounted.current) setBusyKey(""); }
@@ -238,6 +242,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     setError("");
     try {
       await invoke("control_link_decision", { caseKey, organizationId, decision, note: null });
+      window.dispatchEvent(new Event("barabachka-control-changed"));
       if (mounted.current) await latestLoad.current();
     } catch (cause) { if (mounted.current) setError(String(cause)); }
     finally { actionPending.current = false; if (mounted.current) setBusyKey(""); }
