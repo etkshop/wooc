@@ -63,6 +63,11 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|v| !v.is_empty() && v.len() <= 100 && v.bytes().all(|c| c.is_ascii_digit() || c == b'-'))
 }
 
+fn legacy_backup_name(name:&str)->bool {
+    name.strip_prefix("mail-cache.sqlite3.pre-v30-").and_then(|v|v.strip_suffix(".bak"))
+        .is_some_and(|v|!v.is_empty()&&v.len()<=40&&v.bytes().all(|c|c.is_ascii_digit()))
+}
+
 fn exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -325,6 +330,7 @@ pub(super) struct BackupEntry {
     path: String,
     bytes: u64,
     modified_at: u64,
+    restorable: bool,
 }
 
 #[derive(Serialize)]
@@ -346,8 +352,17 @@ fn status_at(path: &Path, startup_error: Option<String>) -> Result<BackupStatus,
             name,
             path: entry.path().to_string_lossy().into_owned(),
             bytes: meta.len(),
+            restorable: true,
             modified_at: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
         });
+    }
+    for entry in fs::read_dir(parent(path)?).map_err(err)? {
+        let entry=entry.map_err(err)?;
+        let name=entry.file_name().to_string_lossy().into_owned();
+        if !legacy_backup_name(&name)||!entry.file_type().map_err(err)?.is_file(){continue;}
+        let meta=entry.metadata().map_err(err)?;
+        backups.push(BackupEntry{name,path:entry.path().to_string_lossy().into_owned(),bytes:meta.len(),restorable:false,
+            modified_at:meta.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_secs()).unwrap_or(0)});
     }
     backups.sort_by(|a, b| b.modified_at.cmp(&a.modified_at).then_with(|| b.name.cmp(&a.name)));
     let last_restore = if exists(path)? {
@@ -370,6 +385,25 @@ pub(super) fn storage_prepare_restore(name: String, app_handle: tauri::AppHandle
     prepare_restore_at(&super::cache_path(&app_handle)?, &name)?;
     app_handle.state::<ProfileState>().set_restore_error(None);
     Ok(())
+}
+
+fn delete_backup_at(path:&Path,name:&str)->Result<u64,String>{
+    if exists(&staged(path))?||exists(&staged(path).with_extension("partial"))?||exists(&attempted(path))?{
+        return Err("Сначала завершите или отмените восстановление.".into());
+    }
+    let dir=if valid_name(name){backup_dir(path)?}else if legacy_backup_name(name){parent(path)?.to_path_buf()}else{return Err("Недопустимое имя резервной копии.".into());};
+    let target=dir.join(name);
+    let bytes=regular_file(&target)?.len();
+    no_sidecars(&target)?;
+    fs::remove_file(&target).map_err(err)?;
+    sync_dir(&dir)?;
+    Ok(bytes)
+}
+
+#[tauri::command(async)]
+pub(super) fn storage_delete_backup(name:String,app_handle:tauri::AppHandle)->Result<u64,String>{
+    let _guard=maintenance_guard()?;
+    delete_backup_at(&super::cache_path(&app_handle)?,&name)
 }
 
 #[tauri::command(async)]
@@ -448,6 +482,24 @@ mod tests {
         cancel_restore_at(&live).unwrap();
         assert!(!exists(&staged(&live)).unwrap());
         assert!(exists(&live).unwrap());
+    }
+
+    #[test]
+    fn backup_deletion_is_limited_to_known_regular_files(){
+        let temp=Temp::new();let live=temp.live();
+        fs::write(&live,b"live").unwrap();
+        let legacy="mail-cache.sqlite3.pre-v30-123.bak";
+        fs::write(live.with_file_name(legacy),b"old").unwrap();
+        let normal="mail-123-456-0.sqlite3";
+        fs::write(backup_dir(&live).unwrap().join(normal),b"backup").unwrap();
+        assert!(delete_backup_at(&live,"../mail-cache.sqlite3").is_err());
+        assert!(delete_backup_at(&live,"mail-cache.sqlite3").is_err());
+        fs::write(staged(&live),b"pending").unwrap();
+        assert!(delete_backup_at(&live,legacy).is_err());
+        fs::remove_file(staged(&live)).unwrap();
+        assert_eq!(delete_backup_at(&live,legacy).unwrap(),3);
+        assert_eq!(delete_backup_at(&live,normal).unwrap(),6);
+        assert_eq!(fs::read(&live).unwrap(),b"live");
     }
 
     #[test]
