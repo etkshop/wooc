@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import StorageBackupPanel from "./StorageBackupPanel";
 import {
   Mail,
   Settings,
@@ -506,6 +507,7 @@ export default function SettingsModal({
      {section==="storage"&&<div>
       <h3 className="text-base font-semibold">Хранилище</h3>
       <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Локальная база SQLite. Статистика не изменяет письма на сервере.</p>
+      <StorageBackupPanel formatBytes={formatBytes} />
       {usage&&<>
        <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
         <h4 className="mb-2 text-sm font-medium">Физический объём</h4>

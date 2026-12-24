@@ -77,57 +77,52 @@ export default function CounterpartyCheckPanel({ orgId, onError }: { orgId: numb
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const [cachedNotice, setCachedNotice] = useState("");
-  const requestRef = useRef(createLatestRequestGuard());
-  const checkRef = useRef(createLatestRequestGuard());
-  const checkingRef = useRef(false);
+
+  const guard = useRef(createLatestRequestGuard());
+  const pending = useRef(false);
+  const errorRef = useRef(onError);
+  useEffect(() => { errorRef.current = onError; }, [onError]);
 
   const load = useCallback(async (reportId?: number | null) => {
-    const request = requestRef.current.begin();
+    const request = guard.current.begin();
     setLoading(true);
     setError("");
     try {
       const response = await invoke<Response>("counterparty_get_report", { organizationId: orgId, reportId: reportId ?? null });
-      if (!requestRef.current.isCurrent(request)) return;
-      setData(response);
+      if (guard.current.isCurrent(request)) setData(response);
     } catch (cause) {
-      if (!requestRef.current.isCurrent(request)) return;
+      if (!guard.current.isCurrent(request)) return;
       const message = String(cause);
       setError(message);
-      onError(message);
-    } finally { if (requestRef.current.isCurrent(request)) setLoading(false); }
-  }, [orgId, onError]);
+      errorRef.current(message);
+    } finally { if (guard.current.isCurrent(request)) setLoading(false); }
+  }, [orgId]);
 
   useEffect(() => {
+    setData({ report: null, history: [] });
     setCachedNotice("");
-    checkingRef.current = false;
-    setChecking(false);
     void load(null);
-    return () => { requestRef.current.cancel(); checkRef.current.cancel(); checkingRef.current = false; };
+    return () => guard.current.cancel();
   }, [load]);
 
   const runCheck = async (force: boolean) => {
-    if (checkingRef.current) return;
-    checkingRef.current = true;
-    const request = checkRef.current.begin();
+    if (pending.current || loading) return;
+    pending.current = true;
+    const request = guard.current.begin();
     setChecking(true);
     setError("");
     setCachedNotice("");
     try {
       const response = await invoke<Response>("counterparty_check", { organizationId: orgId, force });
-      if (!checkRef.current.isCurrent(request)) return;
+      if (!guard.current.isCurrent(request)) return;
       setData(response);
       if (response.cachedReport) setCachedNotice("Возвращён сохранённый актуальный отчёт без нового сетевого запроса.");
     } catch (cause) {
-      if (!checkRef.current.isCurrent(request)) return;
+      if (!guard.current.isCurrent(request)) return;
       const message = String(cause);
       setError(message);
-      onError(message);
-    } finally {
-      if (checkRef.current.isCurrent(request)) {
-        checkingRef.current = false;
-        setChecking(false);
-      }
-    }
+      errorRef.current(message);
+    } finally { pending.current = false; setChecking(false); }
   };
 
   const report = data.report;
