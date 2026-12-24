@@ -1032,7 +1032,13 @@ pub fn run() {
             }
             app.manage(profile);
             let document_path = path.clone();
-            if let Ok(db) = open_cache(&path) {
+            eprintln!("[startup] Opening local database: {}", path.display());
+            {
+                let db = open_cache(&path).map_err(|error| {
+                    eprintln!("[startup] Database initialization failed: {error}");
+                    std::io::Error::other(error)
+                })?;
+                eprintln!("[startup] Database initialized successfully");
                 if let Err(e) = secrets::migrate_dadata_token(&db, &secrets::KeychainStore) {
                     log::warn!("DaData Keychain migration: {}", e);
                 }
@@ -1043,7 +1049,9 @@ pub fn run() {
                     );
                 }
             }
+            eprintln!("[startup] Recovering outgoing queue");
             outbox::startup(&path).map_err(std::io::Error::other)?;
+            eprintln!("[startup] Starting background workers");
             tauri::async_runtime::spawn(outbox::worker(app.handle().clone()));
             tauri::async_runtime::spawn(outgoing_sync_worker(app.handle().clone()));
             tauri::async_runtime::spawn(mail_move_worker(app.handle().clone()));
