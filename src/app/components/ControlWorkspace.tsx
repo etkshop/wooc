@@ -97,16 +97,17 @@ const LINK_LABEL: Record<string, string> = { known: "организация из
 const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
 
-export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled }: {
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed }: {
   accounts: Account[];
   onOpenMail: (login: string, header: unknown) => void;
   onOpenDocument: (login: string, header: unknown, attachmentId: number) => void;
   onOpenOrganization: (id: number) => void;
+  initialTaskSeed?: TaskSeed | null;
   focusCaseKey?: string | null;
   onFocusHandled?: () => void;
 }) {
-  const [workspace,setWorkspace]=useState<"control"|"tasks">("control");
-  const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(null);
+  const [workspace,setWorkspace]=useState<"control"|"tasks">(initialTaskSeed?"tasks":"control");
+  const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(initialTaskSeed??null);
   const [taskEditorKey,setTaskEditorKey]=useState(0);
   const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
