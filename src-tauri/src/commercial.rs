@@ -869,6 +869,14 @@ fn enrich_facts(
     Ok((facts, review))
 }
 
+/// Full canonical facts, including line items and resolved customer identity.
+pub(super) fn equipment_facts(db: &Connection) -> Result<Vec<Value>, String> {
+    let (invoices, invoice_review) = canonical_invoices(db)?;
+    let (sales, sales_review) = canonical_sales(db)?;
+    let (facts, _) = enrich_facts(db, invoices, invoice_review, sales, sales_review)?;
+    Ok(facts.into_iter().map(|fact| fact.value).collect())
+}
+
 fn matches_filter(fact: &AnalyticsFact, filter: &AnalyticsFilter) -> bool {
     if let Some(account) = filter.account_key.as_deref().filter(|v| !v.is_empty()) {
         if !fact.account_keys.iter().any(|key| key == account) { return false; }
