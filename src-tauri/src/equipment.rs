@@ -38,6 +38,22 @@ fn price_minor(s: &str) -> Option<i64> {
     a.parse::<i64>().ok()?.checked_mul(100)?.checked_add(fraction)
 }
 
+// Quantities use fixed-point millionths; never combine different units.
+fn quantity_micros(s: &str) -> Option<i64> {
+    let clean = s.trim().replace(',', ".");
+    let (a,b) = clean.split_once('.').unwrap_or((&clean, ""));
+    if a.is_empty() || b.len()>6 || !a.bytes().chain(b.bytes()).all(|v| v.is_ascii_digit()) { return None; }
+    let fraction = if b.is_empty() {0} else {b.parse::<i64>().ok()?.checked_mul(10_i64.pow(6-b.len() as u32))?};
+    let value = a.parse::<i64>().ok()?.checked_mul(1_000_000)?.checked_add(fraction)?;
+    (value > 0).then_some(value)
+}
+#[derive(Default)]
+struct DemandMonth {
+    documents: BTreeSet<String>,
+    quantity: i128,
+    known: usize,
+    unknown: usize,
+}
 #[derive(Default)]
 struct Group {
     name: String,
@@ -51,6 +67,8 @@ struct Group {
     documents: BTreeSet<String>,
     sources: Vec<Value>,
     review: bool,
+    demand: BTreeMap<String, DemandMonth>,
+    seen_lines: BTreeSet<String>,
 }
 fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
     let date = |v: &Option<String>| -> Result<Option<i64>, String> {
@@ -94,8 +112,23 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
                 currency:currency.into(),vat_rate:vat.into(),kind:kind.into(),
                 review:article.is_empty() || u.is_empty() || (!invoice && maker.is_empty()),..Default::default()
             });
-            entry.documents.insert(reference.into());
             let ordinal=item["ordinal"].as_i64().unwrap_or(0);
+            // The same canonical invoice revision may appear in multiple account groups.
+            // Count it once across accounts; retain separate request/document identity.
+            let line_id = if invoice {
+                format!("invoice:{}:{}",fact["latestRevisionId"].as_i64().map(|v|v.to_string()).unwrap_or_else(||reference.to_string()),ordinal)
+            } else { format!("{reference}:{ordinal}") };
+            if !entry.seen_lines.insert(line_id) { continue; }
+            entry.documents.insert(reference.into());
+            if kind=="request" && date>0 {
+                let month=crate::commercial::date_from_unix_utc(date).chars().take(7).collect::<String>();
+                let bucket=entry.demand.entry(month).or_default();
+                bucket.documents.insert(reference.into());
+                match (!u.is_empty()).then(||quantity_micros(field(item,"quantity"))).flatten() {
+                    Some(q)=>{bucket.quantity+=i128::from(q);bucket.known+=1;}
+                    None=>bucket.unknown+=1,
+                }
+            }
             let price=if invoice && !currency.is_empty() && currency!="UNKNOWN" && !vat.is_empty() && !u.is_empty() {price_minor(field(item,"unitPrice"))}else{None};
             if let Some(p)=price { entry.prices.push((date,p,reference.into(),ordinal)); }
             entry.sources.push(json!({"reference":reference,"ordinal":ordinal,"dateUtc":date,"organizationId":org,
@@ -114,10 +147,21 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
         let dynamics:Vec<Value>=months.into_iter().map(|(month,mut p)|{p.sort_unstable();let n=p.len();json!({"month":month,"count":n,"medianMinor":((p[(n-1)/2] as i128+p[n/2] as i128)/2) as i64})}).collect();
         g.sources.sort_by(|a,b| b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64()));
         let observations=g.sources.len();g.sources.truncate(50);
+        let demand:Vec<Value>=g.demand.iter().map(|(month,b)|json!({
+            "month":month,"requestCount":b.documents.len(),
+            "quantityMicros":i64::try_from(b.quantity).ok().filter(|_|b.known>0),
+            "knownQuantityLines":b.known,"unknownQuantityLines":b.unknown
+        })).collect();
+        let quantity=g.demand.values().map(|b|b.quantity).sum::<i128>();
+        let known=g.demand.values().map(|b|b.known).sum::<usize>();
+        let unknown=g.demand.values().map(|b|b.unknown).sum::<usize>();
         json!({"key":crate::ocr::sha256_hex(key.as_bytes()),"name":g.name,"article":g.article,"manufacturer":g.manufacturer,"unit":g.unit,
             "currency":g.currency,"vatRate":g.vat_rate,"documentType":g.kind,"requiresReview":g.review,
             "documentCount":g.documents.len(),"observations":observations,"priceCount":n,"minMinor":sorted.first(),"maxMinor":sorted.last(),
-            "medianMinor":median,"lastMinor":latest.map(|x|x.1),"lastDateUtc":latest.map(|x|x.0),"dynamics":dynamics,"sources":g.sources})
+            "medianMinor":median,"lastMinor":latest.map(|x|x.1),"lastDateUtc":latest.map(|x|x.0),"dynamics":dynamics,"sources":g.sources,
+            "demand":demand,"requestedQuantityMicros":i64::try_from(quantity).ok().filter(|_|known>0),
+            "knownQuantityLines":known,"unknownQuantityLines":unknown,
+            "seasonalityNote":"Частота запросов по месяцам, не прогноз. Сезонность не установлена без подтверждённой полноты истории."})
     }).collect();
     rows.sort_by(|a,b|b["documentCount"].as_u64().cmp(&a["documentCount"].as_u64()).then_with(||field(a,"name").cmp(field(b,"name"))).then_with(||field(a,"key").cmp(field(b,"key"))));
     let total=rows.len();let limit=filter.limit.unwrap_or(50).clamp(1,200);
@@ -143,6 +187,22 @@ mod tests {
         assert_eq!(price_minor("-1"),None);
         assert_eq!(unit("ШТ."),"шт");
         assert_ne!(unit("компл"),unit("шт"));
+    }
+    #[test]
+    fn demand_counts_documents_and_exact_compatible_quantities() {
+        let request=|reference:&str,unit:&str,qty:&str|json!({
+            "included":true,"documentType":"request","direction":"incoming","reference":reference,
+            "dateUtc":1700000000,"items":[{"name":"Мотор","article":"A","manufacturer":"Завод","unit":unit,"quantity":qty,"ordinal":1}]
+        });
+        let facts=vec![request("r1","шт.","2,5"),request("r2","шт","3"),request("r3","компл","1"),request("r4","шт","неизвестно")];
+        let result=collect(&facts,&EquipmentFilter::default()).unwrap();
+        assert_eq!(result["total"],2);
+        let row=&result["rows"][0];
+        assert_eq!(row["documentCount"],3);
+        assert_eq!(row["requestedQuantityMicros"],5500000);
+        assert_eq!(row["unknownQuantityLines"],1);
+        assert_eq!(row["demand"][0]["requestCount"],3);
+        assert_eq!(quantity_micros("1.1234567"),None);
     }
     #[test]
     fn distinct_variants_currency_and_vat_are_not_merged() {
