@@ -71,7 +71,8 @@ export function compactMailStyle(
     `body{overflow-wrap:anywhere;display:flow-root;}` +
     `html,body{overflow:visible!important;height:auto!important;max-height:none!important;}` +
     `html{overflow:hidden!important;}` +
-    `body *:not(img):not(svg):not(path){overflow-y:visible!important;max-height:none!important;}` +
+    `body *:not(img):not(svg):not(path){overflow:visible!important;max-height:none!important;}` +
+    `body :is(div,section,article,main,pre,blockquote)[style*="overflow"]{height:auto!important;}` +
     `td,th{max-width:100%;overflow-wrap:anywhere;}` +
     `td,th{border-color:${light ? "#dce0e8" : "#52525b"}!important;}` +
     `pre{white-space:pre-wrap;overflow-wrap:anywhere;}` +
