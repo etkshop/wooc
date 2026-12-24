@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallback } from "react";
 import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
 import { folderDisplayName, folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
@@ -177,6 +177,8 @@ interface EmailListProps {
   onMove: (id:number,folder:Folder)=>void;
   folder: Folder;
   selectedId: number | null;
+  outsidePageId?: number | null;
+  revealKey?: number;
   search: string;
   onSearch: (value: string) => void;
   onSelect: (email: Email) => void;
@@ -249,6 +251,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
+                    aria-current={selected?"true":undefined}
                     tabIndex={0}
                     onClick={() => {if(!suppressClick.current)onSelect(email);}}
                     onKeyDown={(e) => {
@@ -388,6 +391,8 @@ export default function EmailList({
   onMove,
   folder,
   selectedId,
+  outsidePageId,
+  revealKey,
   search,
   onSearch,
   onSelect,
@@ -469,28 +474,37 @@ export default function EmailList({
   const rows=useMemo(()=>{
     const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
     let top=0;
+    const outside=outsidePageId==null?undefined:emails.find(e=>e.id===outsidePageId);
+    if(outside){
+      result.push({kind:"group",name:"Открытое письмо · вне загруженной страницы",top,height:30});top+=30;
+      result.push({kind:"email",email:outside,top,height:rowHeight});top+=rowHeight;
+    }
     for(const group of ["Сегодня","Вчера","На этой неделе","Ранее"]){
-      const items=emails.filter(e=>e.group===group);
+      const items=emails.filter(e=>e.group===group&&e.id!==outside?.id);
       if(!items.length)continue;
       result.push({kind:"group",name:group,top,height:30});top+=30;
       for(const email of items){result.push({kind:"email",email,top,height:rowHeight});top+=rowHeight;}
     }
     return {items:result,height:top};
-  },[emails,rowHeight]);
+  },[emails,rowHeight,outsidePageId]);
   useEffect(()=>{
     const el=viewport.current;if(!el)return;
     const observer=new ResizeObserver(()=>setViewportHeight(el.clientHeight));
     observer.observe(el);setViewportHeight(el.clientHeight);
     return()=>observer.disconnect();
   },[]);
-  useEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
-  useEffect(()=>{
-    const el=viewport.current;if(!el||selectedId===null)return;
+  useLayoutEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
+  const pendingReveal=useRef(false);
+  useLayoutEffect(()=>{pendingReveal.current=selectedId!==null;},[selectedId,folder,searching,revealKey,outsidePageId]);
+  useLayoutEffect(()=>{
+    const el=viewport.current;if(!el||selectedId===null||!pendingReveal.current)return;
     const row=rows.items.find(r=>r.kind==="email"&&r.email.id===selectedId);
-    if(!row)return;
+    if(!row||el.clientHeight===0||el.clientWidth===0)return;
     if(row.top<el.scrollTop)el.scrollTop=row.top;
-    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
-  },[selectedId,folder]);
+    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=Math.max(0,row.top-(el.clientHeight-row.height)/2);
+    setScrollTop(el.scrollTop);
+    if(row.top>=el.scrollTop&&row.top+row.height<=el.scrollTop+el.clientHeight)pendingReveal.current=false;
+  },[selectedId,folder,searching,revealKey,outsidePageId,rows,viewportHeight]);
   useEffect(()=>{
     if(!pagination?.hasMore||pagination.loading||pagination.error)return;
     if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
