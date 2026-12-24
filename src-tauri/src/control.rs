@@ -14,6 +14,7 @@ pub(super) struct ControlFilter {
     pub status: Option<String>,
     pub account_key: Option<String>,
     pub manager_id: Option<i64>,
+    pub manager_names: Option<Vec<String>>,
     pub organization_id: Option<i64>,
     pub currency: Option<String>,
     pub date_from: Option<String>,
@@ -109,20 +110,21 @@ fn load_messages(db: &Connection, ids: &BTreeSet<String>) -> Result<BTreeMap<Str
     for chunk in all.chunks(200) {
         let placeholders = vec!["?"; chunk.len()].join(",");
         let sql = format!(
-            "SELECT l.message_id,l.account,l.folder,l.validity,l.uid,lm.id,coalesce(h.date_utc,lm.date_utc,0),h.payload
+            "SELECT l.message_id,l.account,l.folder,l.validity,l.uid,lm.id,coalesce(h.date_utc,lm.date_utc,0),coalesce(lh.payload,h.payload),lm.local_folder
              FROM mail_locations l
              LEFT JOIN local_mail lm ON lm.account=l.account AND lm.folder=l.folder AND lm.validity=l.validity AND lm.uid=l.uid
              LEFT JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid
+             LEFT JOIN local_headers lh ON lh.id=lm.id
              WHERE l.message_id IN ({placeholders})
              ORDER BY coalesce(h.date_utc,lm.date_utc,0) DESC, l.rowid DESC"
         );
         let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?,
         ))).map_err(|e| e.to_string())?;
         for row in rows {
-            let (message_id, account_key, folder, validity, uid, local_id, mut date_utc, payload) = row.map_err(|e| e.to_string())?;
+            let (message_id, account_key, folder, validity, uid, local_id, mut date_utc, payload, local_folder) = row.map_err(|e| e.to_string())?;
             let payload_value: Option<Value> = payload.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
             let has_header = payload_value.is_some();
             if let Some(existing) = out.get(&message_id) {
@@ -150,7 +152,8 @@ fn load_messages(db: &Connection, ids: &BTreeSet<String>) -> Result<BTreeMap<Str
             let direction = if outgoing { "outgoing" } else if !participants.is_empty() { "incoming" } else { "unknown" };
             let mut header = Value::Object(header_obj);
             if let Some(obj) = header.as_object_mut() {
-                if local_id.is_some() && !obj.contains_key("local_id") { obj.insert("local_id".into(), json!(local_id)); }
+                obj.insert("local_id".into(), json!(local_id));
+                obj.insert("local_folder".into(), json!(local_folder.as_deref().unwrap_or(&folder)));
                 obj.insert("folder".into(), json!(folder));
                 obj.insert("validity".into(), json!(validity));
                 obj.insert("uid".into(), json!(uid));
@@ -1174,6 +1177,9 @@ fn matches_scope(case: &Case, filter: &ControlFilter, ignore_tab: bool, ignore_s
     if let Some(manager) = filter.manager_id {
         if case.manager_id != Some(manager) { return false; }
     }
+    if let Some(names) = &filter.manager_names {
+        if !case.manager_name.as_deref().is_some_and(|name| names.iter().any(|allowed| name.trim().to_lowercase() == allowed.trim().to_lowercase())) { return false; }
+    }
     if let Some(org) = filter.organization_id {
         if case.organization_id != Some(org) { return false; }
     }
@@ -1281,7 +1287,8 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
     let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
     sort_cases(&mut filtered, filter.sort.as_deref());
-    let summary = summary_json(&ctx, &all, &filtered);
+    let scoped: Vec<Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).cloned().collect();
+    let summary = summary_json(&ctx, &scoped, &filtered);
     let mut summary = summary;
     if let Some(obj) = summary.as_object_mut() { obj.insert("coverage".into(), coverage(db)?); }
     let cases: Vec<Value> = filtered.iter().map(|c| c.to_json(&ctx.catalog)).collect();
