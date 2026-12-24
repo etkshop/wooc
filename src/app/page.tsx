@@ -273,6 +273,25 @@ export default function MailPage() {
   const [analyticsOpen,setAnalyticsOpen]=useState(false);
   const [controlOpen,setControlOpen]=useState(false);
   const [initialTaskSeed,setInitialTaskSeed]=useState<TaskSeed|null>(null);
+  const [initialTaskStatus,setInitialTaskStatus]=useState<string|undefined>();
+  const [taskSummary,setTaskSummary]=useState<{open:number;overdue:number;reminders:number}|null>(null);
+  useEffect(()=>{
+    if(initializing||!connected){setTaskSummary(null);return;}
+    let active=true,busy=false,again=false;
+    const refresh=async()=>{
+      if(!active)return;
+      if(busy){again=true;return;}
+      busy=true;
+      try{const next=await invoke<{open:number;overdue:number;reminders:number}>("tasks_summary");if(active)setTaskSummary(next);}
+      catch{if(active)setTaskSummary(null);}
+      finally{busy=false;if(again&&active){again=false;void refresh();}}
+    };
+    const tick=()=>void refresh();
+    tick();const timer=window.setInterval(tick,60000);
+    window.addEventListener("barabachka-tasks-changed",tick);
+    window.addEventListener("focus",tick);
+    return()=>{active=false;window.clearInterval(timer);window.removeEventListener("barabachka-tasks-changed",tick);window.removeEventListener("focus",tick);};
+  },[initializing,connected]);
   const [taskNavigationKey,setTaskNavigationKey]=useState(0);
   const taskMailPending=useRef(false);
   const [controlFocusCaseKey,setControlFocusCaseKey]=useState<string|null>(null);
@@ -285,11 +304,12 @@ export default function MailPage() {
     setCrmOpen(true);
   },[]);
   const openAnalytics=useCallback(()=>{setCrmOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
-  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
+  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskStatus(undefined);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
   const openTaskEditor=useCallback((seed:TaskSeed)=>{
     setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);
-    setControlFocusCaseKey(null);setInitialTaskSeed(seed);setTaskNavigationKey(v=>v+1);setControlOpen(true);
+    setControlFocusCaseKey(null);setInitialTaskStatus(undefined);setInitialTaskSeed(seed);setTaskNavigationKey(v=>v+1);setControlOpen(true);
   },[]);
+  const openTaskList=useCallback((status:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(null);setInitialTaskSeed(null);setInitialTaskStatus(status);setTaskNavigationKey(v=>v+1);setControlOpen(true);},[]);
   const createMailTask=async(email:Email)=>{
     if(taskMailPending.current)return;
     taskMailPending.current=true;
@@ -1770,6 +1790,8 @@ export default function MailPage() {
       onOpenAnalytics={openAnalytics}
       controlOpen={controlOpen}
       onOpenControl={openControl}
+      taskSummary={taskSummary}
+      onOpenTasks={openTaskList}
       urgentCount={urgentCount}
       urgentLabel={urgentLabel}
     />
@@ -1792,6 +1814,7 @@ export default function MailPage() {
                 <ControlWorkspace
                   key={taskNavigationKey}
                   initialTaskSeed={initialTaskSeed}
+                  initialTaskStatus={initialTaskStatus}
                   accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))}
                   onOpenMail={(login,header)=>{setControlOpen(false);openAiSearchEmail(login,header);}}
                   onOpenDocument={(login,header,attachmentId)=>{setControlOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}}
