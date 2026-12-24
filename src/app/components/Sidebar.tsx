@@ -93,6 +93,8 @@ interface SidebarProps {
   analyticsOpen?: boolean;
   onOpenControl?: () => void;
   controlOpen?: boolean;
+  taskSummary?: {open:number;overdue:number;reminders:number}|null;
+  onOpenTasks?: (status:string)=>void;
   urgentCount?: number;
   urgentLabel?: Label | null;
 }
@@ -121,7 +123,7 @@ export default function Sidebar({
   labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
   mailStatus, onOpenJournal, onOpenDiagnostics, onOpenCrm, crmOpen = false,
   onOpenAnalytics, analyticsOpen = false,
-  onOpenControl, controlOpen = false,
+  onOpenControl, controlOpen = false, taskSummary, onOpenTasks,
   urgentCount = 0, urgentLabel = null,
 }: SidebarProps) {
   const dialogs = useDialogs();
@@ -290,6 +292,7 @@ export default function Sidebar({
     {onOpenCrm&&<button title="CRM" aria-label="Открыть CRM" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm()} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
     {onOpenAnalytics&&<button title="Аналитика" aria-label="Открыть аналитику" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
     {onOpenControl&&<button title="Контроль" aria-label="Открыть контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
+    {onOpenTasks&&taskSummary&&<button type="button" title={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} aria-label={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} onClick={()=>onOpenTasks(taskSummary.reminders>0?"reminders":taskSummary.overdue>0?"overdue":"open")} className={`relative rounded-lg p-2 hover:bg-[var(--hover)] ${taskSummary.overdue>0?"text-[var(--danger)]":"text-[var(--muted)]"}`}><ClipboardCheck size={19}/>{taskSummary.open>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-white">{taskSummary.open>99?"99+":taskSummary.open}</span>}{(taskSummary.reminders>0||taskSummary.overdue>0)&&<span className="absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full bg-red-500" aria-hidden="true"/>}</button>}
     <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
   </aside>;
@@ -300,6 +303,7 @@ export default function Sidebar({
         {onOpenCrm&&<button title="Организации и контакты" aria-label="Организации и контакты" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm({tab:"orgs"})} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
         {onOpenAnalytics&&<button title="Аналитика" aria-label="Аналитика" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
         {onOpenControl&&<button title="Контроль" aria-label="Контроль" aria-current={controlOpen?"page":undefined} onClick={()=>onOpenControl()} className={`rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardCheck size={19}/></button>}
+    {onOpenTasks&&taskSummary&&<button type="button" title={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} aria-label={`Задачи: ${taskSummary.open} в работе, ${taskSummary.overdue} просрочено, ${taskSummary.reminders} напоминаний`} onClick={()=>onOpenTasks(taskSummary.reminders>0?"reminders":taskSummary.overdue>0?"overdue":"open")} className={`relative rounded-lg p-2 hover:bg-[var(--hover)] ${taskSummary.overdue>0?"text-[var(--danger)]":"text-[var(--muted)]"}`}><ClipboardCheck size={19}/>{taskSummary.open>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-white">{taskSummary.open>99?"99+":taskSummary.open}</span>}{(taskSummary.reminders>0||taskSummary.overdue>0)&&<span className="absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full bg-red-500" aria-hidden="true"/>}</button>}
         <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Settings size={19}/></button>
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
