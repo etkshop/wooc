@@ -1903,6 +1903,34 @@ mod tests {
     }
 
     #[test]
+    fn commercial_analytics_keeps_proposal_links_inside_selected_scope() {
+        let db=memory();
+        seed_orgs(&db);
+        let account=acct("alex@example.test");
+        let day="2026-02-01";
+        seed_msg(&db,&account,1,"linked-request","buyer@a.example.test",at(day,8),"Запрос","<request@example.test>","","","INBOX",&["request@example.test"],"Нужен товар");
+        let doc=add_document(&db,&account,1,"linked-request");
+        insert_sales_doc(&db,&account,1,doc,"request","linked-request","Покупатель А","R-1",Some("500100732259"));
+        seed_msg(&db,&account,2,"linked-invoice","alex@example.test",at(day,9),"Re: Запрос","<invoice@example.test>","<request@example.test>","<request@example.test>","Sent",&["request@example.test"],"Счёт");
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json_array('buyer@a.example.test')) WHERE account=?1 AND uid=2",[&account]).unwrap();
+        add_document(&db,&account,2,"linked-invoice");
+        insert_invoice(&db,1,"101",1,2,day,"RUB",100000,"linked-invoice",2);
+        let mine=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(100),..Default::default()}).unwrap();
+        assert_eq!(mine["metrics"]["requests"],1);
+        assert_eq!(mine["metrics"]["requestsWithLinkedProposal"],1);
+        assert_eq!(mine["metrics"]["linkedProposalCount"],1);
+        let rows=mine["facts"].as_array().unwrap();
+        let request=rows.iter().find(|f|f["reference"]=="sales_request:1").unwrap();
+        assert_eq!(request["linkedProposals"][0]["proposalReference"],"invoice:1:101");
+        let invoice=rows.iter().find(|f|f["reference"]=="invoice:1:101").unwrap();
+        assert_eq!(invoice["linkedRequest"]["requestReference"],"sales_request:1");
+        assert_eq!(mine["metrics"]["issuedInvoices"]["isRevenue"],false);
+        let other=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(101),..Default::default()}).unwrap();
+        assert_eq!(other["metrics"]["linkedProposalCount"],0);
+        assert_eq!(other["facts"].as_array().unwrap().len(),0);
+    }
+
+    #[test]
     fn proposal_links_require_specific_parent_customer_and_recipient() {
         let db=memory();
         let account=acct("alex@example.test");
