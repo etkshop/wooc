@@ -5074,6 +5074,9 @@ fn process_selected_folders(path: &std::path::Path) -> Result<bool, String> {
     )
     .map_err(|e| e.to_string())?;
     identification::process_selected(&mut db)?;
+    if !mail_sync::background_yield() {
+        document_intel::process_mail_requests(&mut db)?;
+    }
     Ok(db.total_changes()!=before)
 }
 
