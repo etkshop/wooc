@@ -1614,7 +1614,7 @@ fn filter_snapshot(snapshot: &ControlSnapshot, filter: &ControlFilter) -> Result
         // Only the actual action/source message gets a marker, not every
         // message in a conversation or every message from an organization.
         let mut markers: BTreeMap<i64, (&Case, usize)> = BTreeMap::new();
-        for case in &status_base {
+        for &case in &status_base {
             if !matches!(case.effective_status.as_str(), "active" | "reopened") {continue;}
             let source = if matches!(case.reason_code.as_str(), "no_outgoing_response_after_request" | "client_followup_without_reply") {
                 case.primary_message.as_ref().or(case.latest_message.as_ref())
@@ -2298,6 +2298,19 @@ mod tests {
         assert!(mine_cases.iter().all(|c| c["managerName"] == "Иван Менеджер"));
         assert_eq!(mine["summary"]["tabs"]["all"].as_u64().unwrap() as usize, mine_cases.len());
         assert_eq!(mine["summary"]["tabs"]["requests"], 0);
+        let mine_ids = filter_snapshot(&snapshot,&ControlFilter{manager_ids:Some(vec![100]),..Default::default()}).unwrap();
+        assert_eq!(mine_ids["cases"],mine["cases"]);
+        let empty_scope = filter_snapshot(&snapshot,&ControlFilter{manager_ids:Some(vec![]),count_only:true,include_mail_markers:true,..Default::default()}).unwrap();
+        assert_eq!(empty_scope["count"],0);
+        assert_eq!(empty_scope["mailMarkers"],json!([]));
+        let request_marker_filter=ControlFilter{manager_ids:Some(vec![101]),count_only:true,include_mail_markers:true,query:Some("request_no_response:sales_request:1".into()),..Default::default()};
+        let marker=filter_snapshot(&snapshot,&request_marker_filter).unwrap();
+        assert_eq!(marker["count"],1);
+        assert_eq!(marker["mailMarkers"][0]["caseKey"],"request_no_response:sales_request:1");
+        assert_eq!(marker["mailMarkers"][0]["mailId"],req_case["primaryMessage"]["header"]["local_id"]);
+        assert_eq!(marker["mailMarkers"][0]["count"],1);
+        let wrong_manager=ControlFilter{manager_ids:Some(vec![100]),..request_marker_filter.clone()};
+        assert_eq!(filter_snapshot(&snapshot,&wrong_manager).unwrap()["mailMarkers"],json!([]));
 
         let amb_key = "request_no_response:sales_request:2";
         let amb = find(amb_key).expect("ambiguous request");
@@ -2327,6 +2340,9 @@ mod tests {
         assert!(done["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1" && c["status"] == "done"));
         let active_after_done = list_cases(&db, &ControlFilter::default(), now).unwrap();
         assert!(!active_after_done["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == "request_no_response:sales_request:1"));
+        let closed_marker=list_cases(&db,&request_marker_filter,now).unwrap();
+        assert_eq!(closed_marker["count"],0);
+        assert_eq!(closed_marker["mailMarkers"],json!([]));
         // New incoming message in the same thread is a significant event -> closed question reopens.
         seed_msg(&db, &account, 11, "m-req1-follow", "client@b.example.test", at("2026-02-21", 10), "Re: Заявка 1", "<req1follow@example.test>", "<req1@example.test>", "<req1@example.test>", "INBOX", &["req1@example.test"], "Повторно уточняем заявку");
         let now2 = at("2026-02-22", 12);

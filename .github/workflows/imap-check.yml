@@ -12,7 +12,7 @@ jobs:
         with:
           node-version: 22
       - name: Mail state, hydration and pagination regression tests
-        run: node --experimental-strip-types --test tests/mail-hydration.test.mjs tests/mail-pages.test.mjs
+        run: node --experimental-strip-types --test tests/mail-hydration.test.mjs tests/mail-pages.test.mjs tests/work-manager-scope.test.mjs
 
   check:
     runs-on: macos-latest

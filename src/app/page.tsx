@@ -304,30 +304,31 @@ export default function MailPage() {
   useEffect(()=>{
     setControlCount(null);setControlMarkers({});
     if(initializing||!connected||!workScopeReady)return;
-    let active=true,busy=false,dirty=false,forceRefresh=false;
+    let active=true,busy=false,dirty=false,forceRefresh=false,scopeRevision=0;
     let timer:number|undefined;
     const refresh=async()=>{
       if(!active)return;
       if(busy){dirty=true;return;}
       busy=true;
+      const revision=scopeRevision;
       try{
         const raw=await invoke<string|null>("load_setting",{key:"control-filters"});
         const manager=savedManagerFilter(raw);
         const force=forceRefresh;forceRefresh=false;
         const filter={status:"active",countOnly:true,includeMailMarkers:true,refresh:force,...managerFilter(manager,workManagerIds)};
         const result=await invoke<{count:number;mailMarkers:MailControlMarker[]}>("control_list",{filter});
-        if(active){setControlCount(result.count);setControlMarkers(indexMailMarkers(result.mailMarkers??[]));window.dispatchEvent(new Event("barabachka-control-snapshot"));}
+        if(active&&revision===scopeRevision){setControlCount(result.count);setControlMarkers(indexMailMarkers(result.mailMarkers??[]));window.dispatchEvent(new Event("barabachka-control-snapshot"));}
       }catch(error){if(active){setControlCount(null);setControlMarkers({});console.error("Control count unavailable",error);}}
       finally{busy=false;if(active&&dirty){dirty=false;schedule();}}
     };
     const schedule=()=>{if(!active)return;if(timer!==undefined)window.clearTimeout(timer);timer=window.setTimeout(()=>{timer=undefined;void refresh();},1500);};
     // Count and markers always come from the same authoritative response.
-    const acceptCount=()=>{setControlCount(null);setControlMarkers({});schedule();};
+    const acceptCount=()=>{scopeRevision++;setControlCount(null);setControlMarkers({});schedule();};
     window.addEventListener("barabachka-control-changed",acceptCount);
     window.addEventListener("focus",schedule);
     const interval=window.setInterval(()=>{if(document.visibilityState==="visible"){forceRefresh=true;schedule();}},180000);
     const offs:(()=>void)[]=[];
-    const invalidate=()=>{forceRefresh=true;schedule();};
+    const invalidate=()=>{scopeRevision++;forceRefresh=true;schedule();};
     for(const event of ["smtp-accepted","crm-client-resolved"]){void listen(event,invalidate).then(fn=>{if(active)offs.push(fn);else fn();}).catch(console.error);}
     schedule();
     return()=>{active=false;offs.forEach(off=>off());if(timer!==undefined)window.clearTimeout(timer);window.clearInterval(interval);window.removeEventListener("barabachka-control-changed",acceptCount);window.removeEventListener("focus",schedule);};

@@ -1650,6 +1650,11 @@ mod tests {
         let personal = analytics(&db, &AnalyticsFilter { manager_names: Some(vec!["иван менеджер".into()]), ..Default::default() }).unwrap();
         assert_eq!(personal["metrics"]["issuedInvoices"]["count"], 2);
         assert_eq!(personal["metrics"]["organizationsCount"], 1);
+        let ids=analytics(&db,&AnalyticsFilter{manager_ids:Some(vec![100]),..Default::default()}).unwrap();
+        assert_eq!(ids["metrics"],personal["metrics"]);
+        let empty=analytics(&db,&AnalyticsFilter{manager_ids:Some(vec![]),..Default::default()}).unwrap();
+        assert_eq!(empty["metrics"]["issuedInvoices"]["count"],0);
+        assert_eq!(empty["metrics"]["organizationsCount"],0);
         assert!(all["dynamics"].as_array().unwrap().len() >= 2);
         assert!(all["byManager"].as_array().unwrap().iter().any(|m| m["managerName"] == "Иван Менеджер" && m["invoiceCount"] == 2));
         assert_eq!(all["topOrganizations"].as_array().unwrap()[0]["organizationId"], 2);
