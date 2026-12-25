@@ -461,7 +461,8 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   </aside>;
 }
 
-type MailContext={verified:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
+type ContextOffer={reference:string;number:string;date:string;totalMinor:number;currency:string;login:string;header:unknown;items:{name:string;article:string|null;quantity:string|null;unit:string|null;unitPrice:string|null}[]};
+type MailContext={verified:boolean;offers?:ContextOffer[]|null;offersUnavailable?:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
 function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void;onHistory:()=>void}){
   const [data,setData]=useState<MailContext|null>(null);
   const [error,setError]=useState(false);
@@ -471,10 +472,12 @@ function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;ema
     return()=>{active=false;window.clearTimeout(timer);};
   },[orgId,emailId]);
   if(error)return <p className="text-[var(--muted)]">Контекст переписки недоступен. <button type="button" onClick={onHistory} className="underline">Открыть историю</button></p>;
-  if(!data||!data.verified||!data.recentMessages.length)return null;
+  if(!data||!data.verified||(!data.recentMessages.length&&!data.offers?.length&&!data.offersUnavailable))return null;
   return <section className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2.5">
     <h4 className="flex items-center gap-1.5 font-medium"><Lightbulb size={14} className="text-[var(--accent)]"/>Контекст клиента</h4>
-    <p className="text-[var(--muted)]">Недавняя подтверждённая переписка организации</p>
+    {!!data.offers?.length&&<div className="space-y-2"><p className="font-medium">Перед новым предложением: предыдущие счета</p>{data.offers.map(offer=><details key={offer.reference} className="rounded border border-[var(--border)] p-2"><summary className="cursor-pointer"><span className="font-medium">Счёт {offer.number}</span><span className="block text-[var(--muted)]">{offer.date} · {(offer.totalMinor/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})} {offer.currency}</span></summary><div className="mt-2 space-y-1">{offer.items.map((item,index)=><div key={index} className="border-t border-[var(--border)] pt-1"><p className="break-words">{item.name}{item.article?" · "+item.article:""}</p><p className="text-[var(--muted)]">{[item.quantity,item.unit,item.unitPrice?"Цена в счёте: "+item.unitPrice+" "+offer.currency:null].filter(Boolean).join(" · ")}</p></div>)}<button type="button" onClick={()=>onOpenMail?onOpenMail(offer.login,offer.header):onHistory()} className="text-[var(--accent)] hover:underline">Открыть исходное письмо →</button></div></details>)}<p className="text-[10px] text-[var(--muted)]">Исторические предложения, не текущие цены и не подтверждённые продажи.</p></div>}
+    {data.offersUnavailable&&<p className="text-[var(--muted)]">Не удалось загрузить предыдущие счета.</p>}
+    {!!data.recentMessages.length&&<p className="text-[var(--muted)]">Недавняя подтверждённая переписка организации</p>}
     {data.recentMessages.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail?onOpenMail(message.login,message.header):onHistory()} className="block w-full rounded border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]"><span className="block truncate font-medium">{message.subject}</span><span className="text-[11px] text-[var(--muted)]">{message.date} · {message.direction==="outgoing"?"Исходящее":message.direction==="incoming"?"Входящее":"Письмо"}</span></button>)}
     <p className="text-[10px] text-[var(--muted)]">Локальные данные CRM · без отправки в AI</p>
   </section>;

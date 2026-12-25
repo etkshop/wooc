@@ -551,6 +551,32 @@ pub(super) fn ai_summary_with_transport(
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
 
+fn recent_customer_offers(db:&Connection,organization_id:i64)->Result<Vec<Value>,String>{
+    let mut stmt=db.prepare("SELECT i.number,max(r.invoice_date) FROM invoice_revisions r JOIN invoices i ON i.id=r.invoice_id WHERE r.buyer_id=?1 GROUP BY i.number ORDER BY max(r.invoice_date) DESC,i.number LIMIT 12").map_err(err)?;
+    let numbers=stmt.query_map([organization_id],|row|row.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+    let mut offers=Vec::new();
+    for number in numbers{
+        let (facts,_)=super::commercial::canonical_invoices_live(db,Some(&number))?;
+        for fact in &facts{
+            if fact["buyer"]["id"].as_i64()!=Some(organization_id)||fact["included"]!=true||fact["direction"]!="outgoing_confirmed"||fact["numberCollision"]==true||fact["documentType"]!="payment_invoice"||fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
+            let Some(revision)=fact["latestRevisionId"].as_i64() else{continue;};
+            // Only a source belonging to the exact selected revision and
+            // canonical account; never choose another version by invoice ID.
+            let Some(account)=fact["accountKey"].as_str() else{continue;};
+            let source:Option<(String,String)>=db.query_row("SELECT h.account,h.payload FROM invoice_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE s.revision_id=?1 AND l.account=?2 ORDER BY h.date_utc DESC,l.folder,l.uid LIMIT 1",rusqlite::params![revision,account],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(err)?;
+            let Some((source_account,payload))=source else{continue;};
+            let Ok(header)=serde_json::from_str::<Value>(&payload) else{continue;};
+            let Some(login)=account_login(&source_account) else{continue;};
+            if login.is_empty()||linked_direction(&header,&source_account)!="outgoing"{continue;}
+            let mut items_stmt=db.prepare("SELECT name,code,quantity,unit,unit_price FROM invoice_items WHERE revision_id=?1 ORDER BY ordinal LIMIT 3").map_err(err)?;
+            let items=items_stmt.query_map([revision],|row|Ok(json!({"name":row.get::<_,String>(0)?,"article":row.get::<_,Option<String>>(1)?,"quantity":row.get::<_,Option<String>>(2)?,"unit":row.get::<_,Option<String>>(3)?,"unitPrice":row.get::<_,Option<String>>(4)?}))).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+            offers.push(json!({"reference":fact["reference"],"number":fact["number"],"date":fact["invoiceDate"],"totalMinor":fact["totalMinor"],"currency":fact["currency"],"items":items,"login":login,"header":header}));
+        }
+    }
+    offers.sort_by(|a,b|b["date"].as_str().cmp(&a["date"].as_str()).then_with(||a["reference"].as_str().cmp(&b["reference"].as_str())));
+    offers.truncate(3);
+    Ok(offers)
+}
 fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Result<Value,String>{
     // Resolve the source on the backend. A different or ambiguous current
     // organization must not be used to infer commercial context.
@@ -579,7 +605,8 @@ fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Re
         recent.push(json!({"login":login,"header":header,"dateUtc":date,"date":if date>0{date_from_unix_utc(date)}else{String::new()},"subject":header["subject"].as_str().unwrap_or("Без темы"),"direction":linked_direction(&header,&account)}));
         if recent.len()==3{break;}
     }
-    Ok(json!({"verified":true,"recentMessages":recent}))
+    let offers=recent_customer_offers(db,organization_id);
+    Ok(json!({"verified":true,"recentMessages":recent,"offers":offers.as_ref().ok(),"offersUnavailable":offers.is_err()}))
 }
 
 #[tauri::command(async)]
@@ -632,6 +659,22 @@ mod tests {
         db.execute("INSERT OR IGNORE INTO crm_notes(entity_type,entity_id,body) VALUES('organization',2,'Секретная заметка менеджера')", []).unwrap();
         db.execute("INSERT OR IGNORE INTO contacts(id,email,name,phone) VALUES(1,'secret@example.test','Секретный Контакт','+79990000000')", []).unwrap();
         db.execute("INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(2,1)", []).unwrap();
+    }
+
+    #[test]
+    fn context_rejects_unlinked_mail_and_excludes_current_message(){
+        let db=memory();seed_orgs(&db);
+        let account=acct("manager@example.test");
+        seed_msg(&db,&account,1,"ctx-current","secret@example.test",at("2026-02-10",10),"Current","<ctx-current>","INBOX",Some(2));
+        seed_msg(&db,&account,2,"ctx-old","secret@example.test",at("2026-02-01",10),"Previous","<ctx-old>","INBOX",Some(2));
+        seed_msg(&db,&account,3,"ctx-other","other@example.test",at("2026-02-11",10),"Unlinked","<ctx-other>","INBOX",None);
+        let local_id=|uid:i64|db.query_row("SELECT id FROM local_mail WHERE account=?1 AND uid=?2",rusqlite::params![account,uid],|row|row.get::<_,i64>(0)).unwrap();
+        assert_eq!(customer_context(&db,2,local_id(3)).unwrap()["verified"],false);
+        assert_eq!(customer_context(&db,1,local_id(1)).unwrap()["verified"],false);
+        let context=customer_context(&db,2,local_id(1)).unwrap();
+        assert_eq!(context["verified"],true);
+        assert_eq!(context["recentMessages"].as_array().unwrap().len(),1);
+        assert_eq!(context["recentMessages"][0]["subject"],"Previous");
     }
 
     #[allow(clippy::too_many_arguments)]
