@@ -6,6 +6,7 @@ import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { ArrowLeft, ChevronRight, Eye, FileText, Mail, Users, SlidersHorizontal } from "lucide-react";
 import { createLatestRequestGuard } from "../customerProfileRequests";
 import EquipmentPanel from "./EquipmentPanel";
+import PaymentImportPanel, { InvoicePaymentPanel, type InvoicePayment } from "./PaymentImportPanel";
 
 type Account = { host: string; port: number; login: string };
 type AnalyticsFilter = { dateFrom: string; dateTo: string; accountKey: string; managerId: string; organizationId: string; documentType: string; currency: string };
@@ -31,7 +32,7 @@ type AnalyticsData = {
   filterOptions: { accounts: string[]; managers: { id: number; name: string; active: boolean }[]; organizations: { id: number; name: string | null; inn: string; managerId: number | null; managerName: string | null }[]; documentTypes: string[]; currencies: string[] };
 };
 type DrillFilter = { kind: "managers"; label: string } | { kind: "report"; label: string } | { kind: "metric"; metric: "requests"|"proposals"|"accounting"|"unlinked"; label: string } | { kind: "clients"; label: string } | { kind: "bucket"; start: number; end: number; label: string } | { kind: "organization"; id: number | null; label: string } | { kind: "manager"; id: number | null; label: string } | { kind: "review"; label: string } | null;
-type Drilldown = { reference: string; fact?: Record<string, unknown> | null; revisions?: Record<string, unknown>[]; items?: Record<string, unknown>[]; messages?: { login: string; header: unknown }[]; documents?: Record<string, unknown>[]; note?: string; revisionCount?: number };
+type Drilldown = { payment?: InvoicePayment; reference: string; fact?: Record<string, unknown> | null; revisions?: Record<string, unknown>[]; items?: Record<string, unknown>[]; messages?: { login: string; header: unknown }[]; documents?: Record<string, unknown>[]; note?: string; revisionCount?: number };
 type AiReport = { provider: string; model: string; cached: boolean; paidModelUsed: boolean; usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number }; report: { trends: string[]; concentration: string[]; activityChanges: string[]; growthPoints: string[]; facts: string[]; hypotheses: string[]; recommendations: string[] } };
 
 const EMPTY_FILTER: AnalyticsFilter = { dateFrom: "", dateTo: "", accountKey: "", managerId: PERSONAL_MANAGERS, organizationId: "", documentType: "", currency: "" };
@@ -66,7 +67,7 @@ function DynamicsChart({ data, onSelect }: { data: Bucket[]; onSelect: (bucket: 
 }
 
 export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerIds }: { workManagerIds:number[]; accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
-  const [tab, setTab] = useState<"analytics" | "equipment">("analytics");
+  const [tab, setTab] = useState<"analytics" | "equipment" | "payments">("analytics");
   const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -172,11 +173,11 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
 
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Коммерческая аналитика">
     <nav aria-label="Разделы аналитики" className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-      {([["analytics", "Коммерческая аналитика"], ["equipment", "Оборудование и цены"]] as const).map(([key,label]) => <button key={key} type="button" aria-pressed={tab===key} onClick={()=>{closeDrilldown();setPath([]);setTab(key);}} className={`rounded px-3 py-1.5 text-xs ${tab===key?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>{label}</button>)}
+      {([["analytics", "Коммерческая аналитика"], ["equipment", "Оборудование и цены"], ["payments", "Импорт оплат"]] as const).map(([key,label]) => <button key={key} type="button" aria-pressed={tab===key} onClick={()=>{closeDrilldown();setPath([]);setTab(key);}} className={`rounded px-3 py-1.5 text-xs ${tab===key?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>{label}</button>)}
     </nav>
     {(path.length>0||drilldown)&&<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"><button type="button" onClick={goBack} className="flex items-center gap-1 rounded px-2 py-1 hover:bg-[var(--hover)]"><ArrowLeft size={14}/>Назад</button><button type="button" className="text-[var(--accent)]" onClick={()=>{closeDrilldown();setPath([]);}}>{tab==="equipment"?"Оборудование и цены":"Сводка"}</button>{path.map((step,index)=><span key={index} className="flex min-w-0 items-center gap-1"><ChevronRight size={13}/><button type="button" className="max-w-56 truncate hover:underline" onClick={()=>{closeDrilldown();setPath(old=>old.slice(0,index+1));}}>{step.label}</button></span>)}{drilldown&&<span className="flex min-w-0 items-center gap-1"><ChevronRight size={13}/><span className="truncate font-medium">{detailTitle}</span></span>}</div>}
     <div className={`min-h-0 flex-1 flex-col ${drilldown?"hidden":"flex"}`}>
-    {tab==="equipment" ? <EquipmentPanel organizations={data?.filterOptions.organizations??[]} onOpenSource={reference=>void openDrilldown(reference)}/> : <>
+    {tab==="payments" ? <PaymentImportPanel/> : tab==="equipment" ? <EquipmentPanel organizations={data?.filterOptions.organizations??[]} onOpenSource={reference=>void openDrilldown(reference)}/> : <>
     {!drillFilter&&<header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="mr-2 text-base font-semibold">Аналитика</h1>
@@ -253,6 +254,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
           {!!selectedFact?.linkedProposals?.length&&<p className="mt-2 text-xs text-[var(--muted)]">Связанных счетов и КП: {selectedFact.linkedProposals.length} (в выбранной выборке).</p>}
           {record?.requestedDeliveryDate!=null&&<p className="mt-2 text-xs">Срок поставки: {String(record.requestedDeliveryDate)}</p>}
           {typeof record?.totalMinor==="number"&&<p className="mt-2 text-sm font-medium">Сумма: {currency(record.totalMinor)} {detailCurrency}</p>}
+          {detail.payment&&<InvoicePaymentPanel payment={detail.payment}/>}
           <div className="mt-3 flex flex-wrap gap-2">{(detail.documents??[]).map((doc,index)=><button key={index} type="button" disabled={previewBusy||typeof doc.attachmentId!=="number"} onClick={()=>void previewOriginal(doc.attachmentId)} className="flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)] disabled:opacity-50"><Eye size={14}/>{String(doc.filename??"Открыть оригинал")}</button>)}{detail.messages?.length===1?<button type="button" onClick={()=>{const m=detail.messages![0];onOpenMail(m.login,m.header);closeDrilldown();}} className="flex items-center gap-1.5 rounded border border-[var(--border)] px-3 py-1.5 text-xs"><Mail size={14}/>Открыть письмо</button>:!!detail.messages?.length&&<button type="button" onClick={()=>setDetailTab("sources")} className="flex items-center gap-1.5 rounded border border-[var(--border)] px-3 py-1.5 text-xs"><Mail size={14}/>Письма ({detail.messages.length})</button>}</div>
           {previewError&&<p role="alert" className="mt-2 text-xs text-[var(--error)]">{previewError}</p>}
         </header>
