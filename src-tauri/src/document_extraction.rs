@@ -5,6 +5,7 @@ use std::io::Cursor;
 
 const VERSION: &str = "2";
 const PDF_VERSION: &str = "7";
+const INVOICE_RETRY_VERSION: &str = "2";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
 type Cell = (u32,u32,String,String,Option<String>);
@@ -159,6 +160,98 @@ fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
     ).map_err(|e| e.to_string())
 }
 
+// Read only envelope headers; do not decode/copy a potentially large EML
+// simply to establish whether its invoice was sent from this account.
+fn invoice_source_outgoing(db: &Connection, document: i64) -> Result<bool,String> {
+    use mailparse::MailHeaderMap;
+    let (account,raw):(String,Vec<u8>)=db.query_row(
+        "SELECT m.account,substr(m.raw,1,65536) FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",
+        [document],|r|Ok((r.get(0)?,r.get(1)?))
+    ).map_err(|e|e.to_string())?;
+    let login=serde_json::from_str::<serde_json::Value>(&account).ok()
+        .and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account);
+    if login.is_empty() || !(raw.windows(4).any(|w|w==b"\r\n\r\n") || raw.windows(2).any(|w|w==b"\n\n")) {return Ok(false);}
+    let Ok((headers,_))=mailparse::parse_headers(&raw) else {return Ok(false);};
+    let from=headers.get_all_values("From");
+    if from.len()!=1 {return Ok(false);}
+    let senders=super::parse_participant_addresses(&from[0]);
+    Ok(senders.len()==1 && senders[0].eq_ignore_ascii_case(&login))
+}
+
+// Targeted parser-only upgrade. Keep the existing PDF extraction version,
+// pages, user edits and all previously persisted invoice sources intact.
+// The document job is committed atomically with any recovered invoice.
+pub(super) fn recover_cached_invoices(db: &mut Connection) -> Result<usize,String> {
+    if super::mail_sync::background_yield(){return Ok(0);}
+    ensure_queue_guards(db)?;
+    let candidates:Vec<(i64,i64)>={
+        let mut stmt=db.prepare(
+            "SELECT d.id,e.id
+             FROM documents d JOIN attachments a ON a.id=d.attachment_id
+             JOIN document_extractions e ON e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id AND x.extractor='pdf' AND x.status='completed')
+             WHERE NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.attachment_id=a.id)
+               AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor='invoice-parse' AND j.version=?1)
+               AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
+                   JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
+                   WHERE l.message_id=a.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process')
+               AND EXISTS(SELECT 1 FROM document_blocks b WHERE b.extraction_id=e.id AND
+                   ((b.kind='invoice-result' AND json_valid(b.text) AND json_extract(b.text,'$.status')='validation_failed')
+                   OR (b.kind='page' AND (instr(b.text,'Счет на оплату')>0 OR instr(b.text,'Счёт на оплату')>0))))
+             ORDER BY d.id DESC LIMIT 2"
+        ).map_err(|e|e.to_string())?;
+        let rows=stmt.query_map([INVOICE_RETRY_VERSION],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+    };
+    let mut recovered=0;
+    for (document,extraction) in candidates {
+        if super::mail_sync::background_yield(){break;}
+        let text={
+            let mut stmt=db.prepare("SELECT text FROM document_blocks WHERE extraction_id=?1 AND kind='page' ORDER BY ordinal").map_err(|e|e.to_string())?;
+            let rows=stmt.query_map([extraction],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?;
+            let mut text=String::new();
+            for row in rows {
+                let page=row.map_err(|e|e.to_string())?;
+                if text.len().saturating_add(page.len())>8*1024*1024 {text.clear();break;}
+                text.push_str(&page);text.push('\n');
+            }
+            text
+        };
+        let invoice=super::invoice_parser::parse(&text);
+        let outgoing=invoice.is_some() && invoice_source_outgoing(db,document)?;
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+        // Recheck the selected extraction, opt-in and absence of an existing
+        // source inside the transaction. An already saved source must win.
+        let eligible:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM documents d JOIN attachments a ON a.id=d.attachment_id
+             JOIN document_extractions e ON e.id=?2 AND e.document_id=d.id AND e.extractor='pdf' AND e.status='completed'
+             WHERE d.id=?1 AND e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id AND x.extractor='pdf' AND x.status='completed')
+             AND NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.attachment_id=a.id)
+             AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
+               JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
+               WHERE l.message_id=a.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process'))",
+            params![document,extraction],|r|r.get(0)
+        ).map_err(|e|e.to_string())?;
+        if !eligible{continue;}
+        let claimed=tx.execute("INSERT OR IGNORE INTO document_jobs(document_id,extractor,version,status,attempts) VALUES(?1,'invoice-parse',?2,'completed',1)",params![document,INVOICE_RETRY_VERSION]).map_err(|e|e.to_string())?;
+        if claimed==0{continue;}
+        let outcome=match invoice {
+            Some(invoice) if outgoing=>{
+                super::invoice_parser::save(&tx,extraction,&invoice).map_err(|e|e.to_string())?;
+                recovered+=1;
+                serde_json::json!({"status":"saved","number":invoice.number,"items":invoice.items.len(),"parserVersion":INVOICE_RETRY_VERSION})
+            },
+            Some(_)=>serde_json::json!({"status":"incoming_or_unknown_invoice","parserVersion":INVOICE_RETRY_VERSION}),
+            None=>serde_json::json!({"status":"validation_failed","parserVersion":INVOICE_RETRY_VERSION}),
+        };
+        // Keep the original result block as historical evidence; a second
+        // tiny diagnostic record describes the parser-only retry.
+        tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-2,'invoice-retry-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
+        tx.execute("UPDATE document_jobs SET error=CASE WHEN ?3='saved' THEN NULL ELSE ?3 END WHERE document_id=?1 AND extractor='invoice-parse' AND version=?2",params![document,INVOICE_RETRY_VERSION,outcome["status"].as_str()]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e|e.to_string())?;
+    }
+    Ok(recovered)
+}
+
 // One worker, bounded batch. Parse outside the SQLite write transaction.
 pub(super) fn process_selected(db: &mut Connection) -> Result<(), String> {
     if super::mail_sync::background_yield() { return Ok(()); }
@@ -219,14 +312,9 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
         let mut invoice_result = None;
         if let Ok(Extracted::Pages(pages)) = &result {
             let text=pages.iter().map(|(_,text)|text.as_str()).collect::<Vec<_>>().join("\n");
-            if text.contains("Счет на оплату №") {
+            if super::invoice_parser::has_invoice_heading(&text) {
                 let invoice=super::invoice_parser::parse(&text);
-                let outgoing=if invoice.is_some() {
-                    let (account,raw):(String,Vec<u8>)=db.query_row("SELECT m.account,m.raw FROM documents d JOIN attachments a ON a.id=d.attachment_id JOIN mail_messages m ON m.id=a.message_id WHERE d.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
-                    use mailparse::MailHeaderMap;
-                    let account_login=serde_json::from_str::<serde_json::Value>(&account).ok().and_then(|v|v.get(2).and_then(|x|x.as_str()).map(str::to_owned)).unwrap_or(account.clone());
-                    mailparse::parse_mail(&raw).ok().and_then(|m|m.headers.get_first_value("From")).map(|v|super::parse_participant_addresses(&v).iter().any(|a|a.eq_ignore_ascii_case(&account_login))).unwrap_or(false)
-                }else{false};
+                let outgoing=invoice.is_some() && invoice_source_outgoing(db,id)?;
                 invoice_result=Some((invoice,outgoing));
             }
         }
@@ -280,6 +368,9 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
                 None=>serde_json::json!({"status":"validation_failed"}),
             };
             tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-1,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
+            // This document has already used the new invoice parser. The
+            // archive retry worker must not attempt the same cached text.
+            tx.execute("INSERT OR IGNORE INTO document_jobs(document_id,extractor,version,status,attempts,error) VALUES(?1,'invoice-parse',?2,'completed',1,?3)",params![id,INVOICE_RETRY_VERSION,outcome["status"].as_str()]).map_err(|e|e.to_string())?;
         }
         if let Ok(Extracted::Word(word)) = &result {
             for (index, paragraph) in word.paragraphs.iter().enumerate() {
@@ -372,6 +463,36 @@ mod tests {
             params![filename,content]
         ).unwrap();
         db
+    }
+
+    #[test]
+    fn cached_invoice_retry_preserves_pdf_extraction_and_is_idempotent() {
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        let account=serde_json::json!(["imap.example.test",993,"sales@example.test"]).to_string();
+        let folders=serde_json::json!([{"account":account,"folder":"Sent","mode":"process"},{"account":account,"folder":"Store","mode":"store"}]).to_string();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[folders]).unwrap();
+        let text="Счёт на оплату № Т-42 от 22 декабря 2026 г.\nПоставщик ИНН 7707083893\nПокупатель ИНН 500100732259\nТовары (работы, услуги)\nКоличество\nЦена\nНДС\nСумма НДС\nСумма\n1 УТ00001\nККТ-61А\n1\nшт\n200,00\n22%\n36,07\n200,00\nИтого:\n200,00\nВ т.ч. НДС (22%):\n36,07\nИтого с НДС:\n200,00\nВсего наименований 1, на сумму 200,00 RUB";
+        for (uid,id,folder,from) in [(1,"out","Sent","sales@example.test"),(2,"incoming","Sent","buyer@example.test"),(3,"stored","Store","sales@example.test")] {
+            let raw=format!("From: {from}\r\nTo: buyer@example.test\r\nSubject: Invoice\r\n\r\nTest").into_bytes();
+            db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![id,account,raw]).unwrap();
+            db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,1,?3,?4)",params![account,folder,uid,id]).unwrap();
+            db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES(?1,'1','test.pdf','application/pdf',x'00')",[id]).unwrap();
+            let document:i64=db.query_row("SELECT d.id FROM documents d JOIN attachments a ON a.id=d.attachment_id WHERE a.message_id=?1",[id],|r|r.get(0)).unwrap();
+            db.execute("INSERT INTO document_extractions(document_id,extractor,version,status) VALUES(?1,'pdf','7','completed')",[document]).unwrap();
+            let extraction=db.last_insert_rowid();
+            db.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text) VALUES(?1,1,'page',?2),(?1,-1,'invoice-result','{\"status\":\"validation_failed\"}')",params![extraction,text]).unwrap();
+        }
+        assert_eq!(recover_cached_invoices(&mut db).unwrap(),1);
+        assert_eq!(recover_cached_invoices(&mut db).unwrap(),0);
+        let count=|table:&str|db.query_row(&format!("SELECT count(*) FROM {table}"),[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count("invoice_sources"),1);
+        assert_eq!(count("invoice_revisions"),1);
+        assert_eq!(count("document_extractions"),3);
+        assert_eq!(count("attachments"),3);
+        let item:String=db.query_row("SELECT name FROM invoice_items",[],|r|r.get(0)).unwrap();
+        assert_eq!(item,"ККТ-61А");
+        let jobs:i64=db.query_row("SELECT count(*) FROM document_jobs WHERE extractor='invoice-parse' AND version=?1",[INVOICE_RETRY_VERSION],|r|r.get(0)).unwrap();
+        assert_eq!(jobs,2);
     }
 
     #[test]
