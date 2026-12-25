@@ -156,6 +156,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </div>
     {error && profile && <p role="alert" className="text-[var(--error)]">{error}</p>}
 
+      <CustomerKind key={orgId} orgId={orgId} onOpenCheck={onOpenCheck}/>
       <Section title={`Требуют внимания (${profile.openQuestionsCount})`} action={profile.snoozedQuestionsCount > 0 ? <span className="text-[10px] text-[var(--muted)]">отложено: {profile.snoozedQuestionsCount}</span> : undefined}>
         {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="rounded border border-[var(--border)] p-1.5">
           <div className="flex flex-wrap items-start gap-1.5">
@@ -273,4 +274,23 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       <p className="mt-1">{profile.disclaimer}</p>
     </details>}
   </div>;
+}
+
+type CustomerKindValue={kind:string;source:"manual"|"hypothesis"|"none";reason:string;codes?:string[];updatedAt?:number};
+const KIND_LABELS:Record<string,string>={consumer:"Конечный потребитель",strategic_intermediary:"Стратегический посредник",occasional_intermediary:"Случайный посредник",intermediary:"Возможный профильный посредник",unknown:"Профиль не определён"};
+function CustomerKind({orgId,onOpenCheck}:{orgId:number;onOpenCheck:()=>void}){
+  const [data,setData]=useState<CustomerKindValue|null>(null);
+  const [editing,setEditing]=useState(false);
+  const [kind,setKind]=useState("unknown");
+  const [reason,setReason]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  useEffect(()=>{let active=true;void invoke<CustomerKindValue>("customer_profile_kind",{organizationId:orgId}).then(v=>{if(active)setData(v);}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;};},[orgId]);
+  const save=async(value:string|null)=>{if(busy)return;setBusy(true);setError("");try{setData(await invoke<CustomerKindValue>("customer_set_profile_kind",{organizationId:orgId,kind:value,reason}));setEditing(false);}catch(e){setError(String(e));}finally{setBusy(false);}};
+  return <Section title="Профиль клиента" action={<button type="button" disabled={busy} onClick={()=>{setKind(data?.source==="manual"?data.kind:"unknown");setReason(data?.source==="manual"?data.reason:"");setEditing(v=>!v);}} className="text-[var(--accent)] hover:underline">{editing?"Отмена":"Уточнить"}</button>}>
+    {data?<><p className="font-medium">{KIND_LABELS[data.kind]??KIND_LABELS.unknown}</p><p className="text-[var(--muted)]">{data.source==="manual"?"Подтверждено менеджером":data.source==="hypothesis"?"Предположение по ОКВЭД":"Недостаточно данных"} · {data.reason}</p>{!!data.codes?.length&&<p className="text-[var(--muted)]">ОКВЭД: {data.codes.join(", ")}</p>}{data.updatedAt&&<p className="text-[var(--muted)]">{fmtDateTime(data.updatedAt)}</p>}{data.source!=="manual"&&<button type="button" onClick={onOpenCheck} className="text-[var(--accent)] hover:underline">Проверка контрагента →</button>}</>:!error?<p>Загрузка профиля…</p>:null}
+    {editing&&<div className="mt-2 space-y-2"><select aria-label="Тип клиента" value={kind} onChange={e=>setKind(e.target.value)} className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2">{["consumer","strategic_intermediary","occasional_intermediary","unknown"].map(k=><option key={k} value={k}>{KIND_LABELS[k]}</option>)}</select><textarea aria-label="Основание классификации" value={reason} onChange={e=>setReason(e.target.value)} maxLength={500} placeholder="На каком основании определён профиль?" className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2"/><div className="flex gap-2"><button type="button" disabled={busy||!reason.trim()} onClick={()=>void save(kind)} className="rounded border border-[var(--border)] px-2 py-1 disabled:opacity-50">Сохранить</button>{data?.source==="manual"&&<button type="button" disabled={busy} onClick={()=>void save(null)} className="text-[var(--accent)] hover:underline">Снять ручную отметку</button>}</div></div>}
+    {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
+    <p className="mt-1 text-[var(--muted)]">Профиль не подтверждает закупки и не меняет ответственного менеджера.</p>
+  </Section>;
 }

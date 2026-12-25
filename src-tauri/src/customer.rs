@@ -319,6 +319,67 @@ fn counterparty_summary(db: &Connection, organization_id: i64, now: i64) -> Resu
     }))
 }
 
+// Manual classification is bound to the current INN, not a mutable name.
+const PROFILE_KINDS:&[&str]=&["consumer","strategic_intermediary","occasional_intermediary","unknown"];
+fn infer_customer_kind(codes:&[String])->(&'static str,&'static str){
+    let wholesale=codes.iter().any(|c|c.starts_with("46.69")||c.starts_with("46.62")||c.starts_with("46.63"));
+    let industry=codes.iter().any(|c|matches!(c.split('.').next(),Some("24"|"25"|"28"|"29"|"30")));
+    match (wholesale,industry){
+        (true,false)=>("intermediary","Профильная оптовая деятельность; роль и стратегическая значимость не подтверждены."),
+        (false,true)=>("consumer","Промышленная деятельность; возможный конечный потребитель, применение оборудования не подтверждено."),
+        (true,true)=>("unknown","Смешанная промышленная и оптовая деятельность; роль не определена."),
+        _=>("unknown","Недостаточно достоверных признаков профиля."),
+    }
+}
+fn customer_kind(db:&Connection,id:i64,now:i64)->Result<Value,String>{
+    let inn:String=db.query_row("SELECT inn FROM organizations WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[id],|r|r.get(0)).map_err(err)?;
+    let key=format!("customer-kind-v1:{id}");
+    let manual:Option<String>=db.query_row("SELECT payload FROM settings WHERE key=?1",[&key],|r|r.get(0)).optional().map_err(err)?;
+    if let Some(value)=manual.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()){
+        if value["inn"].as_str()==Some(inn.as_str())&&value["kind"].as_str().is_some_and(|k|PROFILE_KINDS.contains(&k)){
+            return Ok(json!({"kind":value["kind"],"source":"manual","reason":value["reason"],"updatedAt":value["updatedAt"]}));
+        }
+    }
+    let report:Option<(i64,i64,String)>=db.query_row("SELECT id,checked_at,report_json FROM counterparty_reports WHERE organization_id=?1 AND inn=?2 AND expires_at>?3 AND checked_at<=?3 ORDER BY checked_at DESC,id DESC LIMIT 1",rusqlite::params![id,inn,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    if let Some((report_id,checked_at,raw))=report{
+        if let Ok(value)=serde_json::from_str::<Value>(&raw){
+            let mut codes=Vec::new();
+            // Only confirmed DaData facts, not merged unverified web claims.
+            for row in value["confirmedFacts"].as_array().into_iter().flatten(){
+                if !row["sourceIds"].as_array().is_some_and(|a|a.iter().any(|v|v=="s-dadata")){continue;}
+                if let Some(code)=row["text"].as_str().and_then(|s|s.strip_prefix("ОКВЭД ")).and_then(|s|s.split_whitespace().next()){
+                    if code.len()<=12&&code.chars().all(|c|c.is_ascii_digit()||c=='.'){codes.push(code.to_string());}
+                }
+            }
+            codes.sort();codes.dedup();
+            let (kind,reason)=infer_customer_kind(&codes);
+            return Ok(json!({"kind":kind,"source":"hypothesis","reason":reason,"codes":codes,"reportId":report_id,"updatedAt":checked_at}));
+        }
+    }
+    Ok(json!({"kind":"unknown","source":"none","reason":"Нет актуальной подтверждённой проверки контрагента."}))
+}
+#[tauri::command(async)]
+pub(super) fn customer_profile_kind(organization_id:i64,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    customer_kind(&db,organization_id,unix_now())
+}
+#[tauri::command(async)]
+pub(super) fn customer_set_profile_kind(organization_id:i64,kind:Option<String>,reason:String,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=rusqlite::Transaction::new_unchecked(&db,rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+    let inn:String=tx.query_row("SELECT inn FROM organizations WHERE id=?1 AND archived_at IS NULL AND merged_into_id IS NULL",[organization_id],|r|r.get(0)).map_err(err)?;
+    let key=format!("customer-kind-v1:{organization_id}");
+    if let Some(kind)=kind{
+        if !PROFILE_KINDS.contains(&kind.as_str())||reason.trim().is_empty()||reason.chars().count()>500{return Err("Выберите профиль и укажите основание (до 500 символов)".into());}
+        tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![key,json!({"inn":inn,"kind":kind,"reason":reason.trim(),"updatedAt":unix_now()}).to_string()]).map_err(err)?;
+    }else{
+        tx.execute("DELETE FROM settings WHERE key=?1",[key]).map_err(err)?;
+    }
+    let result=customer_kind(&tx,organization_id,unix_now())?;
+    tx.commit().map_err(err)?;
+    Ok(result)
+}
+
 pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> Result<Value, String> {
     let detail = crate::crm::entities::organization_detail(db, organization_id)?;
     let organization = json!({
@@ -740,6 +801,14 @@ mod tests {
         db.execute("INSERT OR IGNORE INTO crm_notes(entity_type,entity_id,body) VALUES('organization',2,'Секретная заметка менеджера')", []).unwrap();
         db.execute("INSERT OR IGNORE INTO contacts(id,email,name,phone) VALUES(1,'secret@example.test','Секретный Контакт','+79990000000')", []).unwrap();
         db.execute("INSERT OR IGNORE INTO organization_contacts(organization_id,contact_id) VALUES(2,1)", []).unwrap();
+    }
+
+    #[test]
+    fn profile_inference_is_conservative(){
+        assert_eq!(infer_customer_kind(&["46.69".into()]).0,"intermediary");
+        assert_eq!(infer_customer_kind(&["24.10".into()]).0,"consumer");
+        assert_eq!(infer_customer_kind(&["24.10".into(),"46.69".into()]).0,"unknown");
+        assert_eq!(infer_customer_kind(&[]).0,"unknown");
     }
 
     #[test]

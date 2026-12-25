@@ -1387,6 +1387,8 @@ pub fn run() {
             counterparty::counterparty_get_report,
             counterparty::counterparty_check,
             customer::customer_profile,
+            customer::customer_profile_kind,
+            customer::customer_set_profile_kind,
             customer::customer_mail_context,
             customer::customer_context_payment,
             send_preflight::check_draft_invoice,
