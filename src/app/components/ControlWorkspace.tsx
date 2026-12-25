@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { Check, Clock, ChevronDown, Mail, SlidersHorizontal, Plus } from "lucide-react";
 import TasksPanel, { TaskModal, type TaskSeed } from "./TasksPanel";
 
@@ -79,7 +80,6 @@ type AiResult = {
   };
 };
 
-const PERSONAL_MANAGERS = "mine-and-common";
 const EMPTY_FILTER: FilterState = { tab: "all", status: "active", accountKey: "", managerId: PERSONAL_MANAGERS, organizationId: "", currency: "", dateFrom: "", dateTo: "", query: "", sort: "priority" };
 const TABS: { key: string; label: string }[] = [
   { key: "all", label: "Все" },
@@ -106,8 +106,10 @@ const LINK_LABEL: Record<string, string> = { known: "организация из
 const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
 
-export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed, initialTaskStatus }: {
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed, initialTaskStatus, workManagerIds, taskSummary }: {
   accounts: Account[];
+  workManagerIds: number[];
+  taskSummary?: {open:number;overdue:number;reminders:number}|null;
   onOpenMail: (login: string, header: unknown) => void;
   onOpenDocument: (login: string, header: unknown, attachmentId: number) => void;
   onOpenOrganization: (id: number) => void;
@@ -179,15 +181,14 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     tab: filter.tab === "all" ? null : filter.tab,
     status: filter.status || "active",
     accountKey: filter.accountKey || null,
-    managerId: filter.managerId && filter.managerId!==PERSONAL_MANAGERS ? Number(filter.managerId) : null,
-    managerNames: filter.managerId===PERSONAL_MANAGERS ? ["Шевченко","Общие"] : null,
+    ...managerFilter(filter.managerId,workManagerIds),
     organizationId: filter.organizationId ? Number(filter.organizationId) : null,
     currency: filter.currency || null,
     dateFrom: filter.dateFrom || null,
     dateTo: filter.dateTo || null,
     query: filter.query.trim() || null,
     sort: filter.sort || "priority",
-  }), [filter]);
+  }), [filter,workManagerIds]);
 
   const load = useCallback(async (refresh=false) => {
     const request = ++requestRef.current;
@@ -284,7 +285,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Контроль счетов и заявок">
     <nav className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5" aria-label="Рабочее пространство контроля">
       <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Контроль работы</button>
-      <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи</button>
+      <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи{taskSummary?.open?` (${taskSummary.open})`:""}{(taskSummary?.reminders??0)>0?<span className="ml-1 text-[var(--warning)]">· {taskSummary?.reminders} напомин.</span>:(taskSummary?.overdue??0)>0?<span className="ml-1 text-[var(--error)]">· {taskSummary?.overdue} проср.</span>:null}</button>
     </nav>
     {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2">
@@ -304,7 +305,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           <option value="all">Все статусы</option>
         </select>
         <select aria-label="Менеджер" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.managerId} onChange={e => setFilter(old => ({ ...old, managerId: e.target.value }))}>
-          <option value={PERSONAL_MANAGERS}>Шевченко и Общие</option>
+          <option value={PERSONAL_MANAGERS}>Моя рабочая область</option>
           <option value="">Все менеджеры</option>
           {(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}
         </select>
@@ -337,6 +338,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
         {confirmedTotals.map(([code, total]) => <span key={code} className="rounded border border-[var(--border)] px-1.5 py-0.5">Подтверждённые счета ({code}): {money(total)} · не выручка</span>)}
         {data.summary.coverage?.invoices && <span>Покрытие базы: счета {data.summary.coverage.invoices.includedFacts ?? 0}/{data.summary.coverage.invoices.canonicalFacts ?? 0}, коммерческие документы {data.summary.coverage.salesFacts?.includedFacts ?? 0}/{data.summary.coverage.salesFacts?.canonicalFacts ?? 0}</span>}
       </div></details>}
+      {filter.managerId===PERSONAL_MANAGERS&&workManagerIds.length===0&&<p className="mt-1 text-xs text-[var(--muted)]">Выберите свою рабочую область в настройках CRM.</p>}
       {error && <p role="alert" className="mt-2 text-xs text-[var(--error)]">{error}</p>}
     </header>
 

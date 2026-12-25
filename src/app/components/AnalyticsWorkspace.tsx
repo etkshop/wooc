@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { ArrowLeft, ChevronRight, Eye, FileText, Mail, Users, SlidersHorizontal } from "lucide-react";
 import { createLatestRequestGuard } from "../customerProfileRequests";
 import EquipmentPanel from "./EquipmentPanel";
@@ -33,7 +34,6 @@ type DrillFilter = { kind: "managers"; label: string } | { kind: "report"; label
 type Drilldown = { reference: string; fact?: Record<string, unknown> | null; revisions?: Record<string, unknown>[]; items?: Record<string, unknown>[]; messages?: { login: string; header: unknown }[]; documents?: Record<string, unknown>[]; note?: string; revisionCount?: number };
 type AiReport = { provider: string; model: string; cached: boolean; paidModelUsed: boolean; usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number }; report: { trends: string[]; concentration: string[]; activityChanges: string[]; growthPoints: string[]; facts: string[]; hypotheses: string[]; recommendations: string[] } };
 
-const PERSONAL_MANAGERS="mine-and-common";
 const EMPTY_FILTER: AnalyticsFilter = { dateFrom: "", dateTo: "", accountKey: "", managerId: PERSONAL_MANAGERS, organizationId: "", documentType: "", currency: "" };
 const TYPE_LABELS: Record<string, string> = { payment_invoice: "Счёт на оплату", invoice_factura_upd: "Счёт-фактура/УПД", commercial_offer: "КП", request: "Заявка", contract: "Договор", specification: "Спецификация" };
 const REQUIREMENT_LABELS: Record<string,string> = {invoice:"Выставить счёт",price:"Сообщить цену / КП",availability:"Уточнить наличие",supply:"Подобрать или поставить товар",delivery_time:"Сообщить срок поставки",photo:"Отправить фотографию",passport:"Предоставить паспорт",certificate:"Предоставить сертификат"};
@@ -65,7 +65,7 @@ function DynamicsChart({ data, onSelect }: { data: Bucket[]; onSelect: (bucket: 
   </div>;
 }
 
-export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
+export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerIds }: { workManagerIds:number[]; accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
   const [tab, setTab] = useState<"analytics" | "equipment">("analytics");
   const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
@@ -92,7 +92,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
 
   useEffect(() => { let active = true; void invoke<string | null>("load_setting", { key: "analytics-filters" }).then(raw => { if (!active) return; if (raw) { try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === "object") { const saved=Object.fromEntries(Object.entries(parsed).filter(([k]) => k in EMPTY_FILTER).map(([k, v]) => [k, typeof v === "string" ? v : ""])); if(parsed.version!==2&&!saved.managerId)saved.managerId=PERSONAL_MANAGERS;setFilter({...EMPTY_FILTER,...saved}); } } catch {} } setReady(true); }).catch(() => { if (active) setReady(true); }); return () => { active = false; }; }, []);
 
-  const payload = useMemo(() => ({ dateFrom: filter.dateFrom || null, dateTo: filter.dateTo || null, accountKey: filter.accountKey || null, managerId: filter.managerId&&filter.managerId!==PERSONAL_MANAGERS ? Number(filter.managerId) : null, managerNames:filter.managerId===PERSONAL_MANAGERS?["Шевченко","Общие"]:null, organizationId: filter.organizationId ? Number(filter.organizationId) : null, documentType: filter.documentType || null, currency: filter.currency || null }), [filter]);
+  const payload = useMemo(() => ({ dateFrom: filter.dateFrom || null, dateTo: filter.dateTo || null, accountKey: filter.accountKey || null, ...managerFilter(filter.managerId,workManagerIds), organizationId: filter.organizationId ? Number(filter.organizationId) : null, documentType: filter.documentType || null, currency: filter.currency || null }), [filter,workManagerIds]);
 
   useEffect(() => { if (!ready) return; void invoke("save_setting", { key: "analytics-filters", payload: JSON.stringify({...filter,version:2}) }).catch(() => {}); }, [filter, ready]);
 
@@ -166,7 +166,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
   const detailTitle=(textRequest?"Запрос из письма":TYPE_LABELS[detailKind]??"Документ")+(detailNumber?` №${String(detailNumber)}`:record?.filename?` · ${String(record.filename)}`:"");
   const detailCurrency=String(record?.currency??selectedFact?.currency??"");
   const goBack=()=>{if(drilldown)closeDrilldown();else setPath(old=>old.slice(0,-1));};
-  const managerLabel=filter.managerId===PERSONAL_MANAGERS?"Шевченко и Общие":filter.managerId?data?.filterOptions.managers.find(m=>String(m.id)===filter.managerId)?.name??"Выбранный менеджер":"Все менеджеры";
+  const managerLabel=filter.managerId===PERSONAL_MANAGERS?"Моя рабочая область":filter.managerId?data?.filterOptions.managers.find(m=>String(m.id)===filter.managerId)?.name??"Выбранный менеджер":"Все менеджеры";
   const scopeLabel=[managerLabel,filter.accountKey?"Выбранный ящик":"",filter.organizationId?data?.filterOptions.organizations.find(o=>String(o.id)===filter.organizationId)?.name??"Выбранный клиент":"",filter.documentType?TYPE_LABELS[filter.documentType]??"Счета и КП":"",filter.currency].filter(Boolean).join(" · ");
   const previewOriginal=async(id:unknown)=>{if(typeof id!=="number"||previewBusy)return;setPreviewBusy(true);setPreviewError("");try{const ok=await invoke<boolean>("export_attachment",{id,preview:true});if(!ok)throw new Error("Не удалось открыть файл");}catch(cause){setPreviewError(String(cause));}finally{setPreviewBusy(false);}};
 
@@ -184,7 +184,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail }: { accounts:
         <label className="text-xs">по<input type="date" aria-label="Период по" className="ml-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.dateTo} onChange={e => setFilter(old => ({ ...old, dateTo: e.target.value }))} /></label>
         <button type="button" aria-expanded={advanced} onClick={()=>setAdvanced(v=>!v)} className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs"><SlidersHorizontal size={13}/>Фильтры</button>
         <div className={`${advanced?"contents":"hidden"}`}><select aria-label="Аккаунт" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.accountKey} onChange={e => setFilter(old => ({ ...old, accountKey: e.target.value }))}><option value="">Все аккаунты</option>{accounts.map(account => { const key = JSON.stringify([account.host, account.port, account.login]); return <option key={key} value={key}>{account.login}</option>; })}</select>
-        <select aria-label="Менеджер" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.managerId} onChange={e => setFilter(old => ({ ...old, managerId: e.target.value }))}><option value={PERSONAL_MANAGERS}>Шевченко и Общие</option><option value="">Все менеджеры</option>{(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}</select>
+        <select aria-label="Менеджер" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.managerId} onChange={e => setFilter(old => ({ ...old, managerId: e.target.value }))}><option value={PERSONAL_MANAGERS}>Моя рабочая область</option><option value="">Все менеджеры</option>{(data?.filterOptions.managers ?? []).map(manager => <option key={manager.id} value={manager.id}>{manager.name}</option>)}</select>
         <select aria-label="Организация" className="max-w-52 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.organizationId} onChange={e => setFilter(old => ({ ...old, organizationId: e.target.value }))}><option value="">Все организации</option>{(data?.filterOptions.organizations ?? []).map(org => <option key={org.id} value={org.id}>{org.name ?? "ИНН " + org.inn}</option>)}</select>
         <select aria-label="Тип документа" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.documentType} onChange={e => setFilter(old => ({ ...old, documentType: e.target.value }))}><option value="">Все типы</option><option value="proposal">Счета и КП вместе</option>{Object.entries(TYPE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
         <select aria-label="Валюта" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs" value={filter.currency} onChange={e => setFilter(old => ({ ...old, currency: e.target.value }))}><option value="">Все валюты</option>{Array.from(new Set([...(data?.filterOptions.currencies ?? []), "RUB", "USD", "EUR"])).map(code => <option key={code} value={code}>{code}</option>)}</select>

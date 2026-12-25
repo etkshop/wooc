@@ -6,6 +6,7 @@ import OutgoingJournal from "./components/OutgoingJournal";
 import AiSearchPanel from "./components/AiSearchPanel";
 import AnalyticsWorkspace from "./components/AnalyticsWorkspace";
 import ControlWorkspace from "./components/ControlWorkspace";
+import { WORK_SCOPE_KEY, initialWorkManagerIds, normalizeWorkManagerIds, managerFilter, savedManagerFilter, indexMailMarkers, type WorkManager, type MailControlMarker } from "./workManagerScope";
 import { TaskModal, type TaskSeed } from "./components/TasksPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor } from "./mailPages";
@@ -274,9 +275,35 @@ export default function MailPage() {
   const [controlOpen,setControlOpen]=useState(false);
   const [initialTaskSeed,setInitialTaskSeed]=useState<TaskSeed|null>(null);
   const [initialTaskStatus,setInitialTaskStatus]=useState<string|undefined>();
-  const [controlCount,setControlCount]=useState<number|null>(null);
+  const [workManagerIds,setWorkManagerIds]=useState<number[]>([]);
+  const [workScopeReady,setWorkScopeReady]=useState(false);
   useEffect(()=>{
-    if(initializing||!connected){setControlCount(null);return;}
+    if(initializing||!connected){setWorkScopeReady(false);return;}
+    let active=true;
+    const load=async()=>{
+      try{
+        const raw=await invoke<string|null>("load_setting",{key:WORK_SCOPE_KEY});
+        const managers=raw===null?await invoke<WorkManager[]>("crm_list_managers"):[];
+        const ids=initialWorkManagerIds(raw,managers);
+        if(!active)return;
+        if(raw===null&&ids.length)await saveSettingQueued(WORK_SCOPE_KEY,JSON.stringify(ids));
+        if(active){setWorkManagerIds(ids);setWorkScopeReady(true);}
+      }catch(error){if(active){setWorkManagerIds([]);setWorkScopeReady(true);console.error("Work scope unavailable",error);}}
+    };
+    void load();
+    return()=>{active=false;};
+  },[initializing,connected,saveSettingQueued]);
+  const saveWorkManagerIds=useCallback(async(ids:number[])=>{
+    const normalized=normalizeWorkManagerIds(ids);
+    await saveSettingQueued(WORK_SCOPE_KEY,JSON.stringify(normalized));
+    setWorkManagerIds(normalized);
+    setWorkScopeReady(true);
+  },[saveSettingQueued]);
+  const [controlCount,setControlCount]=useState<number|null>(null);
+  const [controlMarkers,setControlMarkers]=useState<Record<number,MailControlMarker>>({});
+  useEffect(()=>{
+    setControlCount(null);setControlMarkers({});
+    if(initializing||!connected||!workScopeReady)return;
     let active=true,busy=false,dirty=false,forceRefresh=false;
     let timer:number|undefined;
     const refresh=async()=>{
@@ -285,22 +312,17 @@ export default function MailPage() {
       busy=true;
       try{
         const raw=await invoke<string|null>("load_setting",{key:"control-filters"});
-        let manager="mine-and-common";
-        if(raw){try{const saved=JSON.parse(raw);if(typeof saved?.managerId==="string"&&(saved.version===2||saved.managerId))manager=saved.managerId;}catch{/* use default */}}
-        const managerId=/^\d+$/.test(manager)?Number(manager):null;
+        const manager=savedManagerFilter(raw);
         const force=forceRefresh;forceRefresh=false;
-        const filter={status:"active",countOnly:true,refresh:force,managerId,managerNames:manager==="mine-and-common"?["Шевченко","Общие"]:null};
-        const result=await invoke<{count:number}>("control_list",{filter});
-        if(active){setControlCount(result.count);window.dispatchEvent(new Event("barabachka-control-snapshot"));}
-      }catch(error){if(active)console.error("Control count unavailable",error);}
+        const filter={status:"active",countOnly:true,includeMailMarkers:true,refresh:force,...managerFilter(manager,workManagerIds)};
+        const result=await invoke<{count:number;mailMarkers:MailControlMarker[]}>("control_list",{filter});
+        if(active){setControlCount(result.count);setControlMarkers(indexMailMarkers(result.mailMarkers??[]));window.dispatchEvent(new Event("barabachka-control-snapshot"));}
+      }catch(error){if(active){setControlCount(null);setControlMarkers({});console.error("Control count unavailable",error);}}
       finally{busy=false;if(active&&dirty){dirty=false;schedule();}}
     };
     const schedule=()=>{if(!active)return;if(timer!==undefined)window.clearTimeout(timer);timer=window.setTimeout(()=>{timer=undefined;void refresh();},1500);};
-    const acceptCount=(event:Event)=>{
-      const count=(event as CustomEvent<number>).detail;
-      if(typeof count==="number"&&Number.isInteger(count)&&count>=0){setControlCount(count);}
-      else schedule();
-    };
+    // Count and markers always come from the same authoritative response.
+    const acceptCount=()=>{setControlCount(null);setControlMarkers({});schedule();};
     window.addEventListener("barabachka-control-changed",acceptCount);
     window.addEventListener("focus",schedule);
     const interval=window.setInterval(()=>{if(document.visibilityState==="visible"){forceRefresh=true;schedule();}},180000);
@@ -309,7 +331,7 @@ export default function MailPage() {
     for(const event of ["smtp-accepted","crm-client-resolved"]){void listen(event,invalidate).then(fn=>{if(active)offs.push(fn);else fn();}).catch(console.error);}
     schedule();
     return()=>{active=false;offs.forEach(off=>off());if(timer!==undefined)window.clearTimeout(timer);window.clearInterval(interval);window.removeEventListener("barabachka-control-changed",acceptCount);window.removeEventListener("focus",schedule);};
-  },[initializing,connected]);
+  },[initializing,connected,workManagerIds,workScopeReady]);
   const [taskSummary,setTaskSummary]=useState<{open:number;overdue:number;reminders:number}|null>(null);
   const [taskNotice,setTaskNotice]=useState(0);
   const lastReminderCount=useRef(0);
@@ -1883,6 +1905,8 @@ export default function MailPage() {
                   key={taskNavigationKey}
                   initialTaskSeed={initialTaskSeed}
                   initialTaskStatus={initialTaskStatus}
+                  taskSummary={taskSummary}
+                  workManagerIds={workManagerIds}
                   accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))}
                   onOpenMail={(login,header)=>{setControlOpen(false);openAiSearchEmail(login,header);}}
                   onOpenDocument={(login,header,attachmentId)=>{setControlOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}}
@@ -1898,7 +1922,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <AnalyticsWorkspace accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onOpenMail={(login,header)=>{setAnalyticsOpen(false);openAiSearchEmail(login,header);}} />
+                <AnalyticsWorkspace workManagerIds={workManagerIds} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onOpenMail={(login,header)=>{setAnalyticsOpen(false);openAiSearchEmail(login,header);}} />
               </div>
             </div>
           ) : crmOpen ? (
@@ -1907,7 +1931,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <CrmWorkspace managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}} onOpenControl={caseKey=>openControl(caseKey)} onCreateTask={openTaskEditor}/>
+                <CrmWorkspace workManagerIds={workManagerIds} onSaveWorkManagerIds={saveWorkManagerIds} managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);setControlFocusAttachment(attachmentId);openAiSearchEmail(login,header);}} onOpenControl={caseKey=>openControl(caseKey)} onCreateTask={openTaskEditor}/>
               </div>
             </div>
           ) : (
@@ -1967,6 +1991,8 @@ export default function MailPage() {
                   labels={orderedLabels}
                   mailLabels={mailLabels}
                   mailManagers={mailManagers}
+                  controlMarkers={controlMarkers}
+                  onOpenControlCase={openControl}
                   managerColors={managerColors}
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}

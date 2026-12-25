@@ -714,13 +714,14 @@ function ManagerColors({managers,colors,onSave,onError}:{managers:Manager[];colo
   </section>;
 }
 
-function RulesTab({ onError, managerColors, onSaveManagerColors }: { onError: (s: string) => void; managerColors:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void> }) {
+function RulesTab({ onError, managerColors, onSaveManagerColors, workManagerIds, onSaveWorkManagerIds }: { workManagerIds:number[]; onSaveWorkManagerIds?:(ids:number[])=>Promise<void>; onError: (s: string) => void; managerColors:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void> }) {
   const dialogs = useDialogs();
   const [managers, setManagers] = useState<Manager[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [inputs, setInputs] = useState<Record<string, string>>({});
+  const [scopeSaving,setScopeSaving]=useState(false);
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -750,6 +751,7 @@ function RulesTab({ onError, managerColors, onSaveManagerColors }: { onError: (s
     try { await invoke("crm_delete_assignment_rule", { id: rule.id }); await load(); } catch (e) { onError(String(e)); }
   }
   return <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs space-y-4">
+    {onSaveWorkManagerIds&&<section className="space-y-2 rounded border border-[var(--border)] p-3"><h3 className="font-semibold">Моя рабочая область</h3><p className="text-[var(--muted)]">Менеджеры и общие группы для персонального фильтра контроля и аналитики. Назначения клиентов не меняются.</p><div className="flex flex-wrap gap-3">{managers.filter(m=>m.active||workManagerIds.includes(m.id)).map(m=><label key={m.id} className="flex items-center gap-1.5"><input type="checkbox" checked={workManagerIds.includes(m.id)} disabled={scopeSaving} onChange={async e=>{const ids=e.target.checked?[...workManagerIds,m.id]:workManagerIds.filter(id=>id!==m.id);setScopeSaving(true);try{await onSaveWorkManagerIds(ids);}catch(error){onError(String(error));}finally{setScopeSaving(false);}}}/>{m.name}{!m.active?" (неактивен)":""}</label>)}</div>{!workManagerIds.length&&<p className="text-[var(--muted)]">Ничего не выбрано: личная выборка пуста.</p>}</section>}
     {onSaveManagerColors&&<ManagerColors managers={managers} colors={managerColors} onSave={onSaveManagerColors} onError={onError}/>}
     <p className="text-[var(--muted)]">Регионы распределены между четырьмя группами. Один регион может быть только в одной группе. Ручное назначение менеджера имеет приоритет; неизвестный регион или регион без правила остаётся без менеджера. «Общие» — конкретная группа регионов. Изменения сохраняются сразу.</p>
     {REGION_GROUP_NAMES.map(group => {
@@ -799,7 +801,7 @@ function MailPreview({ email, accounts, onClose, onOpen }: { email: Email; accou
   </div>;
 }
 
-export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onClose, managerColors = {}, onSaveManagerColors }: { managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onClose?: () => void }) {
+export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId = null, state, onStateChange, accounts = [], convert, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onClose, managerColors = {}, onSaveManagerColors, workManagerIds = [], onSaveWorkManagerIds }: { workManagerIds?:number[]; onSaveWorkManagerIds?:(ids:number[])=>Promise<void>; managerColors?:Record<string,string>; onSaveManagerColors?:(colors:Record<string,string>)=>Promise<void>; initialTab?: Tab; initialSelectionId?: number | null; state?: CrmState; onStateChange?: (state: CrmState) => void; accounts?: Acc[]; convert?: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onClose?: () => void }) {
   const dialogs = useDialogs();
   const startTab = state?.tab ?? initialTab;
   const [tab, setTab] = useState<Tab>(startTab);
@@ -924,7 +926,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}
         {tab === "dupes" && <DupesTab onError={setError} />}
-        {tab === "rules" && <RulesTab onError={setError} managerColors={managerColors} onSaveManagerColors={onSaveManagerColors} />}
+        {tab === "rules" && <RulesTab workManagerIds={workManagerIds} onSaveWorkManagerIds={onSaveWorkManagerIds} onError={setError} managerColors={managerColors} onSaveManagerColors={onSaveManagerColors} />}
       </div>
       {previewMail && <MailPreview email={previewMail} accounts={accounts} onClose={() => setPreviewMail(null)} onOpen={() => { onSelectEmail?.(previewMail); }} />}
     </section>;

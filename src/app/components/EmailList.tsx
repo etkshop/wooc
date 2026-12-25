@@ -1,4 +1,5 @@
 "use client";
+import type { MailControlMarker } from "../workManagerScope";
 
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallback } from "react";
 import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
@@ -189,6 +190,8 @@ interface EmailListProps {
   labels?: Label[];
   mailLabels?: Record<number, Label[]>;
   mailManagers?: Record<number, string>;
+  controlMarkers?: Record<number,MailControlMarker>;
+  onOpenControlCase?: (caseKey:string)=>void;
   managerColors?: Record<string, string>;
   onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
   accounts?: { login: string; key: string }[];
@@ -239,7 +242,7 @@ export function managerAvatarColor(manager?:string,colors:Record<string,string>=
   return palette[hash%palette.length];
 }
 
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,avatarColor,checked,onCheck,fresh,onHighlightEnd}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onUrgent}=actions;
   const urgent=labels.some(isUrgentLabel);
@@ -315,7 +318,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                         </span>
                       </div>
 
-                      <div className="mt-0.5 flex items-center gap-2 pr-[110px]">{email.answered&&<span title="На письме отвечено" aria-label="На письме отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
+                      <div className="mt-0.5 flex items-center gap-2 pr-[110px]">{controlMarker&&onOpenControlCase&&<button type="button" className={`shrink-0 rounded p-0.5 hover:bg-[var(--hover)] ${controlMarker.level==="high"?"text-[var(--error)]":"text-[var(--warning)]"}`} title={`Требует внимания: ${controlMarker.title}${controlMarker.count>1?` · вопросов: ${controlMarker.count}`:""}`} aria-label={`Открыть контроль: ${controlMarker.title}`} onClick={e=>{e.stopPropagation();onOpenControlCase(controlMarker.caseKey);}} onKeyDown={e=>e.stopPropagation()}><Clock size={13}/></button>}{email.answered&&<span title="На письме отвечено" aria-label="На письме отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
@@ -403,6 +406,8 @@ export default function EmailList({
   labels = [],
   mailLabels = {},
   mailManagers = {},
+  controlMarkers = {},
+  onOpenControlCase,
   managerColors = {},
   onToggleLabel,
   accounts = [],
@@ -694,7 +699,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>
