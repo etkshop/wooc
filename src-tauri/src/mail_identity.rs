@@ -545,7 +545,7 @@ mod tests {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, crate::commercial_memory::SCHEMA_VERSION);
         let messages: i64 = db
             .query_row("SELECT count(*) FROM mail_messages", [], |r| r.get(0))
             .unwrap();
