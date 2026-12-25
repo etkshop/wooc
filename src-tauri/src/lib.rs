@@ -1116,6 +1116,11 @@ pub fn run() {
                                 return true;
                             }
                             if !mail_sync::background_yield() {
+                                if let Err(e) = document_extraction::recover_cached_invoices(&mut db) {
+                                    log::warn!("Cached invoice recovery: {}", e);
+                                }
+                            }
+                            if !mail_sync::background_yield() {
                                 if let Err(e) = ocr::process_selected(&mut db) {
                                     log::warn!("Local OCR: {}", e);
                                 }
