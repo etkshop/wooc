@@ -151,9 +151,12 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
     let control="UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='control';";
     fn add(db:&Connection,table:&str,event:&str,when:&str,body:&str)->Result<(),String>{
         let name=format!("commercial_projection_{table}_{}",event.split_whitespace().next().unwrap_or("").to_ascii_lowercase());
-        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS {name} BEFORE {event} ON {table} {when} BEGIN {body} END;")).map_err(err)
+        // AFTER skips ignored inserts (routine IMAP/CRM synchronization).
+        // Only location replacement needs the old primary-key occupant.
+        let timing=if table=="mail_locations" && event=="INSERT" {"BEFORE"}else{"AFTER"};
+        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS {name} {timing} {event} ON {table} {when} BEGIN {body} END;")).map_err(err)
     }
-    for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","sales_requests","sales_request_items","sales_request_sources","sales_item_evidence","sales_manual_edits","document_classifications","document_extractions","document_blocks","analysis_runs",
+    for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","sales_requests","sales_request_items","sales_request_sources","sales_item_evidence","sales_manual_edits","document_classifications","document_extractions","document_blocks",
         "organizations","own_organizations","organization_messages","crm_local_organizations","crm_mail_org_quarantine","crm_message_org_quarantine","crm_organization_phones"] {
         for event in ["INSERT","UPDATE","DELETE"] {
             // Manager and display name are resolved live for analytics;
@@ -163,6 +166,17 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
             }else{""};
             add(db,table,event,condition,both)?;
         }
+    }
+    // Ordinary AI reports are not inputs to these projections. Text demand
+    // analysis affects them through its request row, and linked run edits.
+    let relevant_run=|r:&str|format!("({r}.prompt_version='mail-followup-v1' OR EXISTS(SELECT 1 FROM sales_requests s WHERE s.analysis_run_id={r}.id))");
+    for event in ["INSERT","UPDATE","DELETE"] {
+        let condition=match event {
+            "INSERT"=>relevant_run("NEW"),
+            "UPDATE"=>format!("{} OR {}",relevant_run("OLD"),relevant_run("NEW")),
+            _=>relevant_run("OLD"),
+        };
+        add(db,"analysis_runs",event,&format!("WHEN {condition}"),both)?;
     }
     for table in ["crm_managers","contacts","organization_contacts","crm_contact_emails","crm_contact_org_quarantine","crm_contact_org_exclusions","mail_thread_keys","attachments","documents","control_cases","control_link_decisions"] {
         for event in ["INSERT","UPDATE","DELETE"] {add(db,table,event,"",control)?;}
@@ -178,14 +192,18 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
             _=>source("OLD"),
         };
         let body=format!("{control} UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links' AND ({condition});");
-        let when=if event=="UPDATE" {"WHEN OLD.message_id IS NOT NEW.message_id OR OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid"}else{""};
+        let when=match event {
+            "INSERT"=>"WHEN NOT EXISTS(SELECT 1 FROM mail_locations l WHERE l.account=NEW.account AND l.folder=NEW.folder AND l.validity=NEW.validity AND l.uid=NEW.uid AND l.message_id=NEW.message_id)",
+            "UPDATE"=>"WHEN OLD.message_id IS NOT NEW.message_id OR OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid",
+            _=>"",
+        };
         add(db,"mail_locations",event,when,&body)?;
         let condition=match event {"INSERT"=>linked("NEW"),"UPDATE"=>format!("{} OR {}",linked("OLD"),linked("NEW")),_=>linked("OLD")};
         let body=format!("{control} UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links' AND ({condition});");
         // Header fields used by matching/priority/navigation. Read/starred
         // changes alone do not alter this evidence.
         let header_when=if event=="UPDATE" {
-            "WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR OLD.date_utc IS NOT NEW.date_utc OR json_remove(OLD.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags') IS NOT json_remove(NEW.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags')"
+            "WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR OLD.date_utc IS NOT NEW.date_utc OR CASE WHEN json_valid(OLD.payload) AND json_valid(NEW.payload) THEN json_remove(OLD.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags') IS NOT json_remove(NEW.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags') ELSE OLD.payload IS NOT NEW.payload END"
         }else{""};
         add(db,"headers",event,header_when,&body)?;
         let local_when=if event=="UPDATE" {
@@ -194,8 +212,8 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
         add(db,"local_mail",event,local_when,&body)?;
     }
     add(db,"mail_messages","UPDATE OF id,account","WHEN OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account",both)?;
-    add(db,"mail_messages","INSERT","",both)?;
-    add(db,"mail_messages","DELETE","",both)?;
+    add(db,"mail_messages","INSERT","",control)?;
+    add(db,"mail_messages","DELETE","",control)?;
     // Only confirmed SMTP outcomes affect control. Changes to retry
     // scheduling, error descriptions or APPEND bookkeeping need not rebuild.
     add(db,"outgoing_operations","INSERT","WHEN NEW.status IN ('accepted','append_pending','synced')",control)?;
@@ -380,6 +398,8 @@ mod tests{
         let db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
         db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"Test\",\"unread\":true}',1)",[]).unwrap();
         let revision=control_revision(&db).unwrap();
+        db.execute("INSERT OR IGNORE INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{}',1)",[]).unwrap();
+        assert_eq!(control_revision(&db).unwrap(),revision);
         db.execute("UPDATE headers SET payload=json_set(payload,'$.unread',0) WHERE uid=1",[]).unwrap();
         assert_eq!(control_revision(&db).unwrap(),revision);
         db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('o','smtp:a',x'00','uncertain',2)",[]).unwrap();
