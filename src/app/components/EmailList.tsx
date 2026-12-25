@@ -1,13 +1,27 @@
 "use client";
+import type { MailControlMarker } from "../workManagerScope";
 
-import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
-import { Search, Star, Inbox, Paperclip, Mail, Archive, FolderInput } from "lucide-react";
-import { folderName } from "./folderNames";
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallback } from "react";
+import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
+import { folderDisplayName, folderName } from "./folderNames";
 import type { Folder, RemoteFolder } from "./Sidebar";
+import AdvancedSearch from "./AdvancedSearch";
+import type { Label, SearchFilters } from "./workspaceTypes";
+import { isUrgentLabel } from "./workspaceTypes";
+import { searchSourceLabel, searchSourceEmail, type SearchDocumentSource } from "../searchSources";
+export type { SearchDocumentSource };
 
 export interface AttachmentInfo { id: number | null; filename: string; mime_type: string; size: number; section: string | null; stored: boolean }
 
+const EMPTY_LABELS: Label[] = [];
+const noopCheck = () => {};
+
 export interface Email {
+  revision?:number;
+  localFolder?:string;
+  syncStatus?:string;
+  traceId?:string;
+  outgoingId?:string;
   to?:string[]; cc?:string[]; replyTo?:string[];
   localDraft?: import('./ComposeModal').Draft;
   segments?: {kind:"body"|"quote"|"signature";text:string}[];
@@ -25,6 +39,7 @@ export interface Email {
   subject: string;
   preview: string;
   body: string;
+  bodyPending?: boolean;
   date: string;
   timestamp?: number;
   group: string;
@@ -32,6 +47,7 @@ export interface Email {
   color: string;
   unread: boolean;
   starred: boolean;
+  answered?: boolean;
   attachment?: boolean;
   folder: Folder;
 }
@@ -146,6 +162,7 @@ export const MOCK_EMAILS: Email[] = [
 
 const folderTitles: Partial<Record<Folder, string>> = {
   "all-inbox": "Все входящие",
+  urgent: "Срочно",
   inbox: "Входящие",
   sent: "Отправленные",
   drafts: "Черновики",
@@ -161,17 +178,74 @@ interface EmailListProps {
   onMove: (id:number,folder:Folder)=>void;
   folder: Folder;
   selectedId: number | null;
+  outsidePageId?: number | null;
+  revealKey?: number;
   search: string;
   onSearch: (value: string) => void;
   onSelect: (email: Email) => void;
   onStar: (id: number) => void;
   onUnread: (id: number) => void;
+  filters?: SearchFilters;
+  onFiltersChange?: (next: SearchFilters) => void;
+  labels?: Label[];
+  mailLabels?: Record<number, Label[]>;
+  mailManagers?: Record<number, string>;
+  controlMarkers?: Record<number,MailControlMarker>;
+  onOpenControlCase?: (caseKey:string)=>void;
+  managerColors?: Record<string, string>;
+  onToggleLabel?: (mailId: number, labelId: number, add: boolean) => void;
+  accounts?: { login: string; key: string }[];
+  searchNotice?: string;
+  activeLabel?: Label | null;
+  onClearLabel?: () => void;
+  selectedIds?: number[];
+  onCheck?: (id: number, checked: boolean) => void;
+  onOpenRules?: () => void;
+  onUrgent?: (email: Email) => void;
+  searchHistory?: string[];
+  aiEnabled?: boolean;
+  onOpenAiSearch?: () => void;
+  onSearchSubmit?: (query: string) => void;
+  onHistorySelect?: (query: string) => void;
+  onHistoryRemove?: (query: string) => void;
+  onHistoryClear?: () => void;
+  freshIds?: ReadonlySet<number>;
+  onHighlightEnd?: (id: number) => void;
+  crmHits?: {orgs:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];contacts:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[]};
+  documentSources?: SearchDocumentSource[];
+  onOpenCrm?: (target?:{tab:"orgs"|"contacts";id?:number})=>void;
+  onCrmContact?: (email:string)=>void;
 }
 
-type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove">;
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>}){
+type RowActions=Pick<EmailListProps,"onSelect"|"onStar"|"onUnread"|"onMove"|"onUrgent">;
+const syncLabels:Record<string,string>={
+ queued:"В очереди",dispatch:"Синхронизация",verify:"Сверка",review:"Проверьте перемещение",
+ sending:"Отправляется",uncertain:"Отправка не подтверждена",accepted:"Отправлено",append_pending:"Сохранение копии",synced:"Отправлено",
+};
+const managerAvatarColors: Record<string,string> = {
+  "шевченко": "#2563eb",
+  "лиля и света": "#16a34a",
+  "олеся": "#ea580c",
+  "общие": "#a855f7",
+};
+export const managerColorKey=(name:string)=>name.trim().toLowerCase().replace(/\s+/g," ");
+// Responsible-manager badges are projections of CRM, not independent mail labels.
+export const isManagerLabel=(label:Pick<Label,"name">)=>/^ответственный\s*:/i.test(label.name.trim());
+export function managerAvatarColor(manager?:string,colors:Record<string,string>={}):string {
+  const name=manager?managerColorKey(manager):"";
+  if(!name)return "#94a3b8";
+  if(/^#[0-9a-f]{6}$/i.test(colors[name]??""))return colors[name];
+  if(managerAvatarColors[name])return managerAvatarColors[name];
+  const palette=["#2563eb","#16a34a","#ea580c","#a855f7","#db2777","#0891b2"];
+  let hash=0;
+  for(const char of name)hash=(Math.imul(hash,31)+char.charCodeAt(0))>>>0;
+  return palette[hash%palette.length];
+}
+
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
-  const {onStar,onUnread,onMove}=actions;
+  const {onStar,onUnread,onUrgent}=actions;
+  const urgent=labels.some(isUrgentLabel);
   return (
                   <div
                     
@@ -180,6 +254,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
+                    aria-current={selected?"true":undefined}
                     tabIndex={0}
                     onClick={() => {if(!suppressClick.current)onSelect(email);}}
                     onKeyDown={(e) => {
@@ -191,19 +266,25 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                         onSelect(email);
                       }
                     }}
+                    onAnimationEnd={()=>{if(fresh)onHighlightEnd(email.id);}}
                     className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2 border-b border-[var(--border)] px-3 py-1.5 ${
+                      fresh ? "email-row-new" : ""
+                    } ${
                       selected
                         ? "bg-[var(--selected)]"
                         : "hover:bg-[var(--hover)]"
                     }`}
                   >
                     {selected && (
-                      <div className="absolute inset-y-0 left-0 w-0.5 bg-[#5271ff]" />
+                      <div className="absolute inset-y-0 left-0 w-0.5 bg-[var(--accent)]" />
                     )}
 
+                    <input type="checkbox" checked={checked} onChange={e=>onCheck(email.id,e.target.checked)} onClick={e=>e.stopPropagation()} aria-label={"Выбрать письмо: "+email.subject} className={`mt-1 h-3.5 w-3.5 shrink-0 self-start accent-[var(--accent)] ${checked?"":"opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}/>
                     <div
                       className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold text-white"
-                      style={{ backgroundColor: email.color }}
+                      style={{ backgroundColor: avatarColor }}
+                      title={manager?`Ответственный: ${manager}`:"Ответственный не определён"}
+                      aria-label={manager?`Ответственный: ${manager}`:"Ответственный не определён"}
                     >
                       {email.avatar}
                     </div>
@@ -211,7 +292,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         {email.unread && (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#6684ff]" />
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
                         )}
 
                         <span
@@ -224,12 +305,20 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           {email.sender}
                         </span>
 
+                        {manager&&<span title={`Ответственный: ${manager}`} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]"><span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{backgroundColor:avatarColor}}/><span className="truncate">{manager}</span></span>}
+                        {labels.filter(l=>!isManagerLabel(l)).slice(0, manager?1:2).map(l => (
+                          <span key={l.id} title={l.name} className="flex h-4 max-w-20 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: l.color }} />
+                            <span className="truncate">{l.name}</span>
+                          </span>
+                        ))}
+                        {labels.filter(l=>!isManagerLabel(l)).length>(manager?1:2)&&<span className="shrink-0 text-[10px] text-[var(--muted)]" title={labels.filter(l=>!isManagerLabel(l)).slice(manager?1:2).map(l=>l.name).join(", ")}>+{labels.filter(l=>!isManagerLabel(l)).length-(manager?1:2)}</span>}
                         <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
                           {email.date}
                         </span>
                       </div>
 
-                      <div className="mt-0.5 flex items-center gap-2 pr-7 group-hover:pr-28 group-has-[:focus-visible]:pr-28">
+                      <div className="mt-0.5 flex items-center gap-2 pr-[110px]">{controlMarker&&onOpenControlCase&&<button type="button" className={`shrink-0 rounded p-0.5 hover:bg-[var(--hover)] ${controlMarker.level==="high"?"text-[var(--error)]":"text-[var(--warning)]"}`} title={`Требует внимания: ${controlMarker.title}${controlMarker.count>1?` · вопросов: ${controlMarker.count}`:""}`} aria-label={`Открыть контроль: ${controlMarker.title}`} onClick={e=>{e.stopPropagation();onOpenControlCase(controlMarker.caseKey);}} onKeyDown={e=>e.stopPropagation()}><Clock size={13}/></button>}{email.answered&&<span title="На письме отвечено" aria-label="На письме отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
@@ -237,20 +326,37 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                               : "text-[var(--text)]"
                           }`}
                         >
-                          {email.subject}
+                          {email.syncStatus&&<span role="status" className="mr-2 text-xs text-[var(--muted)]">{email.outgoingId&&email.syncStatus==="queued"?"Отправляется":syncLabels[email.syncStatus]}</span>}{email.subject}
                         </span>
 
                                               </div>
 
-                      {searching && <p className="mt-0.5 truncate pr-7 text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
-                      <div className="flex h-6 items-center justify-end gap-1 absolute right-3 bottom-1">
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          {email.attachment && <span title="Есть вложения" className="flex h-6 w-6 items-center justify-center text-[var(--muted)]"><Paperclip size={15}/></span>}
-                          {email.remote&&<div className="items-center gap-0.5 hidden group-hover:flex group-has-[:focus-visible]:flex">
-                            <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onUnread(email.id);}}><Mail size={15}/></button>
-                            <button title="Архивировать" aria-label="Архивировать" className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onMove(email.id,"archive");}}><Archive size={15}/></button>
-                            <button title="Переместить в папку" aria-label="Переместить в папку" className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setMenu({email,x:Math.max(0,Math.min(rect.left,window.innerWidth-260)),y:Math.max(0,Math.min(rect.bottom,window.innerHeight-340))});}}><FolderInput size={15}/></button>
-                          </div>}
+                      {searching && <p className="mt-0.5 truncate pr-[110px] text-[11px] text-[var(--accent)]" title={`${email.account ?? ""} · ${email.remote ? folderDisplayName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}`}>{email.account ? email.account + " · " : ""}{email.remote ? folderDisplayName(email.remote.folder) : folderTitles[email.folder] ?? email.folder}</p>}
+                      <div className="absolute bottom-1 right-3 flex h-6 items-center gap-1">
+                        {email.attachment && <span title="Есть вложения" className="flex h-6 w-6 items-center justify-center text-[var(--muted)]"><Paperclip size={15}/></span>}
+                        {email.remote&&<div className="flex w-[52px] shrink-0 items-center justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                          <button title="Отметить непрочитанным" aria-label="Отметить непрочитанным" className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();onUnread(email.id);}}><Mail size={15}/></button>
+                          <button title="Переместить в папку" aria-label="Переместить в папку" className="flex h-6 w-6 items-center justify-center rounded text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={e=>{e.stopPropagation();const rect=e.currentTarget.getBoundingClientRect();setMenu({email,x:Math.max(0,Math.min(rect.left,window.innerWidth-260)),y:Math.max(0,Math.min(rect.bottom,window.innerHeight-340))});}}><FolderInput size={15}/></button>
+                        </div>}
+                        {onUrgent && (
+                          <button
+                            type="button"
+                            title="Срочно"
+                            aria-label={urgent ? "Снять срочность" : "Отметить срочным"}
+                            aria-pressed={urgent}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUrgent(email);
+                            }}
+                            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
+                              urgent
+                                ? "text-[var(--error)]"
+                                : "text-[var(--muted)] opacity-0 pointer-events-none hover:text-[var(--error)] group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
+                            }`}
+                          >
+                            <AlertCircle size={15} />
+                          </button>
+                        )}
                         <button
                           aria-label={
                             email.starred
@@ -263,8 +369,8 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           }}
                           className={`flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
                             email.starred
-                              ? "text-amber-400"
-                              : "text-[var(--muted)] hover:text-amber-400"
+                              ? "text-[var(--warning)]"
+                              : "text-[var(--muted)] hover:text-[var(--warning)]"
                           }`}
                         >
                           <Star
@@ -278,7 +384,6 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                         </button></div>
                       </div>
                     </div>
-                  </div>
                 );
 });
 
@@ -289,16 +394,51 @@ export default function EmailList({
   onMove,
   folder,
   selectedId,
+  outsidePageId,
+  revealKey,
   search,
   onSearch,
   onSelect,
   onStar,
   onUnread,
+  filters,
+  onFiltersChange,
+  labels = [],
+  mailLabels = {},
+  mailManagers = {},
+  controlMarkers = {},
+  onOpenControlCase,
+  managerColors = {},
+  onToggleLabel,
+  accounts = [],
+  searchNotice,
+  activeLabel,
+  onClearLabel,
+  selectedIds = [],
+  onCheck,
+  onOpenRules,
+  onUrgent,
+  searchHistory = [],
+  aiEnabled = false,
+  onOpenAiSearch,
+  onSearchSubmit,
+  onHistorySelect,
+  onHistoryRemove,
+  onHistoryClear,
+  freshIds = new Set<number>(),
+  onHighlightEnd,
+  crmHits,
+  documentSources = [],
+  onOpenCrm,
+  onCrmContact,
 }: EmailListProps) {
-  const actionsRef=useRef<RowActions>({onSelect,onStar,onUnread,onMove});
-  actionsRef.current={onSelect,onStar,onUnread,onMove};
-  const stableActions=useMemo<RowActions>(()=>({onSelect:e=>actionsRef.current.onSelect(e),onStar:id=>actionsRef.current.onStar(id),onUnread:id=>actionsRef.current.onUnread(id),onMove:(id,f)=>actionsRef.current.onMove(id,f)}),[]);
+  const actionsRef=useRef<RowActions>({onSelect,onStar,onUnread,onMove,onUrgent});
+  actionsRef.current={onSelect,onStar,onUnread,onMove,onUrgent};
+  const stableActions=useMemo<RowActions>(()=>({onSelect:e=>actionsRef.current.onSelect(e),onStar:id=>actionsRef.current.onStar(id),onUnread:id=>actionsRef.current.onUnread(id),onMove:(id,f)=>actionsRef.current.onMove(id,f),onUrgent:e=>actionsRef.current.onUrgent?.(e)}),[]);
+  const filtering = !!search.trim() || !!filters && [filters.query,filters.subject,filters.sender,filters.recipient,filters.body,filters.attachmentName,filters.attachmentType,filters.folder].some(v=>!!v?.trim()) || !!filters?.account || !!filters?.labels?.length || filters?.hasAttachment != null || filters?.unread != null || filters?.starred != null || !!filters?.dateFrom || !!filters?.dateTo;
   const [menu,setMenu]=useState<{email:Email;x:number;y:number}|null>(null);
+  const [searchFocused,setSearchFocused]=useState(false);
+  const clearFresh=useCallback((id:number)=>onHighlightEnd?.(id),[onHighlightEnd]);
   useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
   const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
   const suppressClick=useRef(false);
@@ -311,56 +451,91 @@ export default function EmailList({
       if(!target)return null;
       try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
     };
-    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");highlighted?.classList.remove("ring-2","ring-blue-400");highlighted=null;pointerDrag.current=null;setGhost(null);};
-    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<7)return;d.active=true;e.preventDefault();window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("ring-2","ring-blue-400");el?.classList.add("ring-2","ring-blue-400");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
+    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");highlighted?.classList.remove("drop-target-active");highlighted=null;pointerDrag.current=null;setGhost(null);};
+    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX,d.y-e.clientY)<7)return;d.active=true;e.preventDefault();document.body.classList.add("barabachka-dragging");window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("drop-target-active");el?.classList.add("drop-target-active");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
     const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)stableActions.onMove(d.id,target as Folder);};
     const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
     const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
-    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("ring-2","ring-blue-400");};
+    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("drop-target-active");};
   },[stableActions]);
-  const searching = !!search.trim();
+  const searching = filtering || folder === "urgent";
+  const crmOrgHits = crmHits?.orgs ?? [];
+  const crmContactHits = crmHits?.contacts ?? [];
+  const hasCrmHits = crmOrgHits.length > 0 || crmContactHits.length > 0;
   const viewport=useRef<HTMLDivElement>(null);
   const [scrollTop,setScrollTop]=useState(0);
   const [viewportHeight,setViewportHeight]=useState(600);
+  const scrollFrame=useRef<number|null>(null);
+  const handleViewportScroll=useCallback((e:React.UIEvent<HTMLDivElement>)=>{
+    if(scrollFrame.current!==null)return;
+    scrollFrame.current=requestAnimationFrame(()=>{
+      scrollFrame.current=null;
+      const el=viewport.current;
+      if(el)setScrollTop(old=>old===el.scrollTop?old:el.scrollTop);
+    });
+  },[]);
+  useEffect(()=>()=>{if(scrollFrame.current!==null)cancelAnimationFrame(scrollFrame.current);},[]);
   const rowHeight=searching?88:68;
   const rows=useMemo(()=>{
     const result:({kind:"group";name:string;top:number;height:number}|{kind:"email";email:Email;top:number;height:number})[]=[];
     let top=0;
+    const outside=outsidePageId==null?undefined:emails.find(e=>e.id===outsidePageId);
+    if(outside){
+      result.push({kind:"group",name:"Открытое письмо · вне загруженной страницы",top,height:30});top+=30;
+      result.push({kind:"email",email:outside,top,height:rowHeight});top+=rowHeight;
+    }
     for(const group of ["Сегодня","Вчера","На этой неделе","Ранее"]){
-      const items=emails.filter(e=>e.group===group);
+      const items=emails.filter(e=>e.group===group&&e.id!==outside?.id);
       if(!items.length)continue;
       result.push({kind:"group",name:group,top,height:30});top+=30;
       for(const email of items){result.push({kind:"email",email,top,height:rowHeight});top+=rowHeight;}
     }
     return {items:result,height:top};
-  },[emails,rowHeight]);
+  },[emails,rowHeight,outsidePageId]);
   useEffect(()=>{
     const el=viewport.current;if(!el)return;
     const observer=new ResizeObserver(()=>setViewportHeight(el.clientHeight));
     observer.observe(el);setViewportHeight(el.clientHeight);
     return()=>observer.disconnect();
   },[]);
-  useEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
-  useEffect(()=>{
-    const el=viewport.current;if(!el||selectedId===null)return;
+  useLayoutEffect(()=>{if(viewport.current)viewport.current.scrollTop=0;setScrollTop(0);},[folder,searching]);
+  const pendingReveal=useRef(false);
+  useLayoutEffect(()=>{pendingReveal.current=selectedId!==null;},[selectedId,folder,searching,revealKey,outsidePageId]);
+  useLayoutEffect(()=>{
+    const el=viewport.current;if(!el||selectedId===null||!pendingReveal.current)return;
     const row=rows.items.find(r=>r.kind==="email"&&r.email.id===selectedId);
-    if(!row)return;
+    if(!row||el.clientHeight===0||el.clientWidth===0)return;
     if(row.top<el.scrollTop)el.scrollTop=row.top;
-    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=row.top+row.height-el.clientHeight;
-  },[selectedId,folder]);
+    else if(row.top+row.height>el.scrollTop+el.clientHeight)el.scrollTop=Math.max(0,row.top-(el.clientHeight-row.height)/2);
+    setScrollTop(el.scrollTop);
+    if(row.top>=el.scrollTop&&row.top+row.height<=el.scrollTop+el.clientHeight)pendingReveal.current=false;
+  },[selectedId,folder,searching,revealKey,outsidePageId,rows,viewportHeight]);
   useEffect(()=>{
     if(!pagination?.hasMore||pagination.loading||pagination.error)return;
     if(rows.height-scrollTop-viewportHeight<=600)pagination.loadMore();
   },[pagination,searching,rows.height,scrollTop,viewportHeight]);
-  const visible=rows.items.filter(r=>r.top+r.height>=scrollTop-600&&r.top<=scrollTop+viewportHeight+600);
+  let start=0,end=rows.items.length;
+  while(start<end){
+    const mid=(start+end)>>>1;
+    const r=rows.items[mid];
+    if(r.top+r.height<scrollTop-600)start=mid+1;else end=mid;
+  }
+  const visible=rows.items.slice(start,start+Math.ceil((viewportHeight+1200)/rowHeight)+6);
+  useEffect(()=>{
+    if(localStorage.getItem("barabachka.trace")!=="1")return;
+    for(const row of visible)if(row.kind==="email"&&row.email.traceId){
+      console.debug(JSON.stringify({op:row.email.traceId,stage:"react_visible",ms:Date.now()}));
+    }
+  },[rows]);
 
   return (
     <section className="flex h-full min-w-0 flex-col bg-[var(--list)]">
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border)] px-5">
         <h1 className="truncate text-base font-semibold">
-          {searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;return name.toUpperCase()==="INBOX"?"Входящие":folderName(delimiter ? name.split(delimiter).pop() || name : name);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
+          {folder === "urgent" ? "Срочно" : searching ? "Результаты поиска" : folderTitles[folder] ?? (folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const delimiter=folders.find(f=>f.account===login && f.name===name)?.delimiter;const info=folders.find(f=>f.account===login&&f.name===name);return folderDisplayName(name,info?.attributes??[],info?.delimiter??delimiter);})() : folder.startsWith("account:") ? "Входящие" : folderName(folder.slice(5)))}
         </h1>
 
+        {selectedIds.length>0&&<span className="mr-2 flex items-center gap-2 text-[11px] text-[var(--accent)]">Выбрано: {selectedIds.length}{onOpenRules&&<button type="button" onClick={onOpenRules} className="rounded border border-[var(--border)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--hover)]">Правила…</button>}</span>}
         <span className="text-xs tabular-nums text-[var(--muted)]">
           {emails.length}
         </span>
@@ -368,29 +543,153 @@ export default function EmailList({
 
       {/* Поиск */}
       <div className="shrink-0 border-b border-[var(--border)] px-3 py-2">
-        <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3">
-          <Search size={16} className="shrink-0 text-[var(--muted)]" />
+        <div
+          className="relative"
+          onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setSearchFocused(false); }}
+        >
+          <div className="flex items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--input)] px-3">
+            <Search size={16} className="shrink-0 text-[var(--muted)]" />
 
-          <input
-            id="mail-search"
-            value={search}
-            onChange={(e) => onSearch(e.target.value)}
-            placeholder="Поиск по всей почте..."
-            className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
-          />
+            <input
+              id="mail-search"
+              value={search}
+              onFocus={() => setSearchFocused(true)}
+              onChange={(e) => onSearch(e.target.value)}
+              onKeyDown={(e)=>{
+                if(e.key==="Enter"){e.preventDefault();const q=search.trim();if(q){onSearchSubmit?.(q);}return;}
+                if(e.key==="Escape"){e.preventDefault();e.stopPropagation();if(search){onSearch("");}else{(e.currentTarget as HTMLInputElement).blur();}}
+              }}
+              placeholder="Номер счёта, клиент, организация…"
+              aria-label="Поиск по почте"
+              className="h-8 min-w-0 flex-1 bg-transparent text-sm placeholder:text-[var(--muted)]"
+            />
 
-          <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-            /
-          </kbd>
+            {aiEnabled && onOpenAiSearch && <button type="button" onClick={onOpenAiSearch} title="AI-поиск по почте и документам" aria-label="Открыть AI-поиск" className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--hover)]">AI</button>}
+            <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+              /
+            </kbd>
+            {filters && onFiltersChange && (
+              <AdvancedSearch
+                filters={filters}
+                onChange={onFiltersChange}
+                labels={labels}
+                accounts={accounts}
+                folders={Array.from(new Set(folders.filter(f => !f.attributes.some(a => /noselect/i.test(a))).map(f => f.name)))}
+              />
+            )}
+          </div>
+          {searchFocused && !search.trim() && searchHistory.length > 0 && (
+            <div className="absolute left-0 right-0 top-full z-40 mt-1 rounded-md border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--elevation)]">
+              <div className="flex items-center gap-2 px-1.5 pb-1 text-[11px] text-[var(--muted)]">
+                <Clock size={12} />
+                <span className="flex-1">История поиска</span>
+                {onHistoryClear && <button type="button" className="underline hover:text-[var(--text)]" onClick={onHistoryClear}>Очистить</button>}
+              </div>
+              <div role="list" className="max-h-64 overflow-y-auto">
+                {searchHistory.map(item => (
+                  <div key={item} role="listitem" className="group flex items-center gap-1 rounded hover:bg-[var(--hover)]">
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate px-1.5 py-1 text-left text-xs text-[var(--text)]"
+                      title={"Найти снова: " + item}
+                      onClick={() => { if (onHistorySelect) onHistorySelect(item); else onSearch(item); setSearchFocused(false); }}
+                    >
+                      {item}
+                    </button>
+                    {onHistoryRemove && (
+                      <button
+                        type="button"
+                        aria-label={"Удалить из истории: " + item}
+                        title="Удалить из истории"
+                        className="rounded p-1 text-[var(--muted)] hover:text-[var(--text)]"
+                        onClick={() => onHistoryRemove(item)}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+              {onHistoryClear && <button type="button" className="mt-1 flex w-full items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={onHistoryClear}><Trash2 size={11}/>Очистить историю</button>}
+            </div>
+          )}
         </div>
+        {filters && onFiltersChange && (()=>{
+          const chips:{key:string;label:string;clear:()=>void}[]=[];
+          const addText=(key:keyof SearchFilters,title:string)=>{const v=filters[key];if(typeof v==="string"&&v.trim())chips.push({key,label:title+": "+v,clear:()=>onFiltersChange({...filters,[key]:""})});};
+          addText("query","Текст и вложения");addText("subject","Тема");addText("sender","От");addText("recipient","Кому");addText("body","Текст письма");addText("attachmentName","Вложение");addText("attachmentType","Тип");addText("folder","Папка");
+          if(filters.hasAttachment!==null&&filters.hasAttachment!==undefined)chips.push({key:"hasAttachment",label:filters.hasAttachment?"С вложением":"Без вложений",clear:()=>onFiltersChange({...filters,hasAttachment:null})});
+          if(filters.unread!==null&&filters.unread!==undefined)chips.push({key:"unread",label:filters.unread?"Непрочитанные":"Прочитанные",clear:()=>onFiltersChange({...filters,unread:null})});
+          if(filters.starred!==null&&filters.starred!==undefined)chips.push({key:"starred",label:filters.starred?"Важные":"Обычные",clear:()=>onFiltersChange({...filters,starred:null})});
+          if(filters.account)chips.push({key:"account",label:"Аккаунт: "+(accounts.find(a=>a.key===filters.account)?.login??"выбран"),clear:()=>onFiltersChange({...filters,account:null})});
+          if(filters.dateFrom)chips.push({key:"dateFrom",label:"С "+new Date(filters.dateFrom*1000).toLocaleDateString("ru-RU"),clear:()=>onFiltersChange({...filters,dateFrom:null})});
+          if(filters.dateTo)chips.push({key:"dateTo",label:"По "+new Date(filters.dateTo*1000).toLocaleDateString("ru-RU"),clear:()=>onFiltersChange({...filters,dateTo:null})});
+          for(const id of filters.labels??[]){const l=labels.find(x=>x.id===id);chips.push({key:"label-"+id,label:"Метка: "+(l?.name??id),clear:()=>onFiltersChange({...filters,labels:(filters.labels??[]).filter(v=>v!==id)})});}
+          if(!chips.length)return null;
+          return <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[11px]">
+            {chips.map(chip=><span key={chip.key} className="flex max-w-full items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--text-secondary)]"><span className="truncate">{chip.label}</span><button type="button" aria-label={"Убрать фильтр "+chip.label} onClick={chip.clear} className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--text)]"><X size={10}/></button></span>)}
+            <button type="button" onClick={()=>onFiltersChange({...filters,query:"",subject:"",sender:"",recipient:"",body:"",attachmentName:"",attachmentType:"",hasAttachment:null,dateFrom:null,dateTo:null,account:null,folder:"",labels:[],unread:null,starred:null})} className="text-[var(--muted)] underline hover:text-[var(--text)]">Сбросить</button>
+          </div>;
+        })()}
+        {activeLabel && (
+          <div className="mt-1.5 flex items-center gap-1.5 text-[11px]">
+            <span className="text-[var(--muted)]">Метка:</span>
+            <span className="flex items-center gap-1 rounded-full px-2 py-0.5 text-white" style={{ background: activeLabel.color }}>{activeLabel.name}</span>
+            <button type="button" onClick={onClearLabel} className="text-[var(--muted)] underline">сбросить</button>
+          </div>
+        )}
+        {searchNotice && <p role="status" className="mt-1.5 text-[11px] text-[var(--warning)]">{searchNotice}</p>}
       </div>
 
+      {searching && hasCrmHits && (
+        <div aria-label="Клиенты CRM" className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
+            <Building2 size={12}/><span>Клиенты CRM</span>
+            {onOpenCrm && <button type="button" onClick={()=>onOpenCrm()} className="ml-auto rounded px-1.5 py-0.5 text-[var(--accent)] hover:bg-[var(--hover)]">Открыть CRM</button>}
+          </div>
+          <div className="max-h-48 overflow-y-auto">
+            {crmOrgHits.map(o=>(
+              <button type="button" key={`org-${o.id}`} onClick={()=>onOpenCrm?.({tab:"orgs",id:o.id})} className="flex w-full items-center gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)]">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--accent-soft,var(--selected))] text-[var(--accent)]"><Building2 size={13}/></span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-[var(--text)]">{o.name??`ИНН ${o.inn}`}</span><span className="block truncate text-[10px] text-[var(--muted)]">Организация · ИНН {o.inn}{o.city?` · ${o.city}`:""}{o.region?`, ${o.region}`:""}</span></span>
+              </button>
+            ))}
+            {crmContactHits.map(c=>(
+              <button type="button" key={`contact-${c.id}`} onClick={()=>{if(onCrmContact)onCrmContact(c.email);else onOpenCrm?.({tab:"contacts",id:c.id});}} className="flex w-full items-center gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)]">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[var(--selected)] text-[var(--text-secondary)]"><UserRound size={13}/></span>
+                <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-[var(--text)]">{c.name??c.email}</span><span className="block truncate text-[10px] text-[var(--muted)]">Контакт · {c.email}{c.position?` · ${c.position}`:""}{c.organization?` · ${c.organization}`:""}</span></span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {searching && documentSources.length > 0 && (
+        <div aria-label="Источники в документах" className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px] font-medium text-[var(--muted)]">
+            <FileText size={12}/><span>Источники в документах</span><span>{documentSources.length}</span>
+          </div>
+          <div className="max-h-56 overflow-y-auto">
+            {documentSources.slice(0, 40).map((source, index) => {
+              const target = searchSourceEmail(source, emails, accounts);
+              return <button type="button" key={`${source.attachmentId}-${source.kind}-${index}`} disabled={!target} onClick={() => target && onSelect(target)} className="flex w-full items-start gap-2 border-t border-[var(--border)] px-3 py-1.5 text-left hover:bg-[var(--hover)] disabled:cursor-default disabled:hover:bg-transparent">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-medium text-[var(--text)]">{source.filename}</span>
+                  <span className="block truncate text-[10px] text-[var(--muted)]">{searchSourceLabel(source)}</span>
+                  {source.excerpt && <span className="mt-0.5 line-clamp-2 block break-words text-[11px] text-[var(--text-secondary)]">{source.excerpt}</span>}
+                </span>
+              </button>;
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Письма */}
-      <div ref={viewport} onScroll={e=>setScrollTop(e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto">
-        {emails.length === 0 && (
+      <div ref={viewport} onScroll={handleViewportScroll} className="min-h-0 flex-1 overflow-y-auto">
+        {emails.length === 0 && !hasCrmHits && documentSources.length === 0 && (
           <div className="flex flex-col items-center gap-3 py-20 text-[var(--muted)]">
             <Inbox size={30} strokeWidth={1.3} />
-            <span className="text-sm">{searching ? "Нет результатов" : "Нет писем"}</span>
+            <span className="text-sm">{folder === "urgent" ? "Нет срочных писем" : searching ? "Нет результатов" : "Нет писем"}</span>
           </div>
         )}
 
@@ -400,15 +699,20 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>
 
-      {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm shadow-xl ${ghost.valid?"border-blue-400 bg-[#303a60]":"border-zinc-600 bg-[#23242c]"}`}>{ghost.subject}</div>}
-      {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-80 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
-        <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button><div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
-        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.remote?.folder && !f.attributes.some(a=>/trash|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|корзина|удаленные|удалённые)$/i.test(folderName(f.name))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderName(f.name)}</button>)}
+      {ghost && <div style={{left:ghost.x+12,top:ghost.y+12}} className={`pointer-events-none fixed z-[100] max-w-64 truncate rounded-lg border px-3 py-2 text-sm text-[var(--text)] shadow-[var(--elevation)] ${ghost.valid?"border-[var(--accent)] bg-[var(--surface)]":"border-[var(--border-strong)] bg-[var(--surface)]"}`}>{ghost.subject}</div>}
+      {menu && <div role="menu" style={{left:menu.x,top:menu.y}} className="fixed z-50 max-h-96 w-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--list)] p-1 shadow-xl">
+        <button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onUnread(menu.email.id);setMenu(null);}}>Отметить непрочитанным</button>
+        {labels.length > 0 && <><div className="px-3 py-2 text-xs text-[var(--muted)]">Метки</div>
+        {labels.map(l => { const assigned = (mailLabels[menu.email.id] ?? []).some(x => x.id === l.id); return <button role="menuitemcheckbox" aria-checked={assigned} key={l.id} className="flex w-full items-center gap-2 rounded px-3 py-1.5 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onToggleLabel?.(menu.email.id, l.id, !assigned);}}><span className="h-2.5 w-2.5 rounded-full" style={{background:l.color}}/><span className="min-w-0 flex-1 truncate">{l.name}</span>{assigned&&<span className="text-[var(--accent)]">✓</span>}</button>; })}
+        </>}
+        {onOpenRules&&<button role="menuitem" className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{setMenu(null);onOpenRules();}}>Правила сортировки…</button>}
+        <div className="px-3 py-2 text-xs text-[var(--muted)]">Переместить в папку</div>
+        {folders.filter(f=>f.account===menu.email.account && f.name!==menu.email.localFolder && !f.attributes.some(a=>/trash|archive|noselect/i.test(a)) && !/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name,f.attributes,f.delimiter))).map(f=><button role="menuitem" key={f.name} className="block w-full truncate rounded px-3 py-2 text-left text-sm hover:bg-[var(--hover)]" onClick={()=>{onMove(menu.email.id,`mailbox:${JSON.stringify([f.account,f.name])}`);setMenu(null);}}>{folderDisplayName(f.name,f.attributes,f.delimiter)}</button>)}
       </div>}
       <footer className="flex h-9 shrink-0 items-center border-t border-[var(--border)] px-4 text-[11px] text-[var(--muted)]">
         <span>{emails.length} {pagination?"загружено":"писем"}</span>
