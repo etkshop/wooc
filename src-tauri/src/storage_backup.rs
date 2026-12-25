@@ -11,7 +11,7 @@ use std::{
 use tauri::Manager;
 
 // Keep this upper bound in sync with open_cache's supported migrations.
-const MAX_SCHEMA_VERSION: i64 = 32;
+const MAX_SCHEMA_VERSION: i64 = crate::commercial_memory::SCHEMA_VERSION;
 const MIN_SCHEMA_VERSION: i64 = 16;
 const STAGED_NAME: &str = "restore-next.sqlite3";
 const ATTEMPT_NAME: &str = "restore-attempted";
@@ -440,7 +440,7 @@ mod tests {
         db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,blob_sha256) VALUES('test-message','1','a.pdf','application/pdf',?1),('test-message','2','copy.pdf','application/pdf',?1)", [&hash]).unwrap();
         db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status) VALUES('q','a',x'01','queued'),('s','a',x'02','sending'),('a','a',x'03','accepted')", []).unwrap();
         let backup = create_backup_at(&live).unwrap();
-        assert_eq!(validate(&backup).unwrap(), crate::tasks::SCHEMA_VERSION);
+        assert_eq!(validate(&backup).unwrap(), crate::commercial_memory::SCHEMA_VERSION);
         assert_eq!(read_only(&backup).unwrap().query_row("SELECT raw FROM mail_messages WHERE id='test-message'", [], |r| r.get::<_,Vec<u8>>(0)).unwrap(), vec![1,2,255]);
         db.execute("UPDATE settings SET payload='new' WHERE key='backup-test'", []).unwrap();
         drop(db);
