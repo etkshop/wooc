@@ -3,7 +3,7 @@
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
-pub(super) const SCHEMA_VERSION: i64 = 34;
+pub(super) const SCHEMA_VERSION: i64 = 35;
 const MAX_ENTRY: usize = 128 * 1024;
 const MAX_PAYLOAD_BYTES: i64 = 32 * 1024 * 1024;
 const MAX_LIVE_KEYS: usize = 16;
@@ -124,6 +124,10 @@ pub(super) fn migrate(mut db:Connection)->Result<Connection,String>{
     if version<34 {
         install_projection_state(&tx)?;
         tx.execute_batch("INSERT OR IGNORE INTO storage_migrations(version) VALUES(34); PRAGMA user_version=34;").map_err(err)?;
+    }
+    if version<35 {
+        super::payments::install(&tx)?;
+        tx.execute_batch("INSERT OR IGNORE INTO storage_migrations(version) VALUES(35); PRAGMA user_version=35;").map_err(err)?;
     }
     tx.commit().map_err(err)?;
     Ok(db)

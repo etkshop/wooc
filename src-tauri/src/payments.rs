@@ -1,0 +1,330 @@
+//! Local, explicit XLSX import of bank-posted customer receipts from 1C.
+//! Bank movements are not sales; uncertain allocations never mark invoices paid.
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value,json};
+use std::collections::{BTreeMap,BTreeSet};
+
+const MAX_BYTES:usize=4*1024*1024;
+const MAX_ROWS:usize=20_000;
+
+pub(super) fn install(db:&Connection)->Result<(),String>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS payment_import_batches(
+        id INTEGER PRIMARY KEY,
+        supplier_inn TEXT NOT NULL,
+        file_hash TEXT NOT NULL,
+        imported_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        row_count INTEGER NOT NULL,
+        inserted_count INTEGER NOT NULL,
+        UNIQUE(supplier_inn,file_hash)
+    );
+    CREATE TABLE IF NOT EXISTS customer_payments(
+        id INTEGER PRIMARY KEY,
+        batch_id INTEGER NOT NULL REFERENCES payment_import_batches(id),
+        supplier_inn TEXT NOT NULL,
+        document_number TEXT NOT NULL,
+        bank_year TEXT NOT NULL,
+        bank_number TEXT NOT NULL,
+        bank_date TEXT NOT NULL,
+        posted_date TEXT NOT NULL,
+        amount_minor INTEGER NOT NULL CHECK(amount_minor>0),
+        currency TEXT NOT NULL,
+        payer TEXT NOT NULL,
+        payer_inn TEXT,
+        purpose TEXT NOT NULL,
+        invoice_number TEXT,
+        invoice_date TEXT,
+        fingerprint TEXT NOT NULL,
+        UNIQUE(supplier_inn,bank_year,document_number)
+    );
+    CREATE INDEX IF NOT EXISTS customer_payment_invoice ON customer_payments(supplier_inn,invoice_number,currency);
+    ").map_err(err)
+}
+fn err(e:impl ToString)->String{e.to_string()}
+
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Payment {
+    document_number:String,bank_number:String,bank_date:String,posted_date:String,
+    amount_minor:i64,currency:String,payer:String,payer_inn:Option<String>,
+    purpose:String,invoice_number:Option<String>,invoice_date:Option<String>,
+}
+impl Payment {
+    fn year(&self)->&str{&self.bank_date[..4]}
+    fn fingerprint(&self)->Result<String,String>{
+        Ok(super::ocr::sha256_hex(&serde_json::to_vec(self).map_err(err)?))
+    }
+}
+#[derive(Default)]
+struct Parsed {
+    rows:usize,
+    ignored:BTreeMap<String,usize>,
+    payments:Vec<Payment>,
+}
+fn normalize(s:&str)->String{
+    s.to_lowercase().replace('ё',"е").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn normalized_payer(s:&str)->String{
+    let n=normalize(s);
+    let mut tokens:Vec<_>=n.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
+    tokens.sort_unstable();
+    tokens.join(" ")
+}
+fn iso_date(y:u32,m:u32,d:u32)->Option<String>{
+    if !(1900..=9999).contains(&y)||!(1..=12).contains(&m){return None;}
+    let max=match m{2 if y%4==0&&(y%100!=0||y%400==0)=>29,2=>28,4|6|9|11=>30,_=>31};
+    if d==0||d>max{return None;}
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+fn date(s:&str)->Option<String>{
+    let s=s.trim();
+    let a:Vec<_>=s.split('.').collect();
+    if a.len()==3{
+        let mut y:u32=a[2].parse().ok()?;
+        if a[2].len()==2{y+=2000;}
+        return iso_date(y,a[1].parse().ok()?,a[0].parse().ok()?);
+    }
+    let a:Vec<_>=s.split('-').collect();
+    if a.len()==3&&a[0].len()==4{return iso_date(a[0].parse().ok()?,a[1].parse().ok()?,a[2].parse().ok()?);}
+    None
+}
+fn amount(s:&str)->Option<i64>{
+    let cleaned:String=s.chars().filter(|c|!c.is_whitespace()).collect();
+    let normalized=cleaned.replace(',',".");
+    let (a,b)=normalized.split_once('.').unwrap_or((&normalized,""));
+    if a.is_empty()||!a.chars().all(|c|c.is_ascii_digit())||b.len()>2||!b.chars().all(|c|c.is_ascii_digit()){return None;}
+    let whole=a.parse::<i64>().ok()?;
+    let cents=if b.is_empty(){0}else if b.len()==1{b.parse::<i64>().ok()?*10}else{b.parse::<i64>().ok()?};
+    whole.checked_mul(100)?.checked_add(cents)
+}
+// Accept the ETK invoice namespace only. Multiple distinct numbers are
+// intentionally left unallocated: never distribute by amount or proximity.
+fn invoice_hint(purpose:&str)->(Option<String>,Option<String>){
+    let text=normalize(purpose).replace(['–','—','−'],"-");
+    let re=regex::Regex::new(r"(?i)ут\s*-\s*([0-9]{1,12})(?:\b)").expect("constant regex");
+    let hits:Vec<_>=re.captures_iter(&text).collect();
+    let numbers:BTreeSet<_>=hits.iter().filter_map(|m|m.get(1)).map(|m|format!("УТ-{}",m.as_str())).collect();
+    if numbers.len()!=1||hits.len()!=1{return(None,None);}
+    let Some(hit)=hits[0].get(0) else{return(None,None);};
+    let tail=&text[hit.end()..];
+    let dt=regex::Regex::new(r"^\s*\.?\s*от\s+([0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4})(?:\b)").expect("constant regex");
+    let words=regex::Regex::new(r"^\s*\.?\s*от\s+([0-9]{1,2})\s+([а-я]+)\s+([0-9]{4})(?:\b)").expect("constant regex");
+    let invoice_date=dt.captures(tail).and_then(|c|date(&c[1])).or_else(||{
+        let c=words.captures(tail)?;
+        let m=["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"].iter().position(|m|*m==&c[2])?+1;
+        iso_date(c[3].parse().ok()?,m as u32,c[1].parse().ok()?)
+    });
+    (numbers.into_iter().next(),invoice_date)
+}
+fn non_customer(purpose:&str)->bool{
+    let n=normalize(purpose);
+    ["депозит","выплата процент","начисленных процент","начисл(накопл)","возврат средств","возврат денежных средств","возврат средств с д/с","пополнение оборотных","покупку валют","конверсионн","перевод собственных","внутренний перевод","комиссия банка","возврат займа","возврат аванса"].iter().any(|s|n.contains(*s))
+}
+
+fn parse_sheet(rows:&[BTreeMap<u32,String>])->Result<Parsed,String>{
+    let required=["номер","проведено банком","поступление","списание","валюта","назначение платежа","контрагент","операция","номер по банку","дата по банку"];
+    let mut header=None;
+    for (index,row) in rows.iter().enumerate().take(30){
+        let map:BTreeMap<String,u32>=row.iter().map(|(c,v)|(normalize(v),*c)).collect();
+        if required.iter().all(|n|map.contains_key(*n)){
+            if header.is_some(){return Err("Несколько заголовков отчёта".into());}
+            header=Some((index,map));
+            break;
+        }
+    }
+    let Some((start,columns))=header else{return Err("Не найден заголовок отчёта 1С о движении денежных средств".into());};
+    let mut result=Parsed::default();
+    for row in rows.iter().skip(start+1){
+        let get=|name:&str|columns.get(name).and_then(|col|row.get(col)).map(|s|s.trim()).unwrap_or("");
+        if row.values().all(|v|v.trim().is_empty()){continue;}
+        result.rows+=1;
+        if result.rows>MAX_ROWS{return Err("Слишком много строк: разделите отчёт по периодам".into());}
+        let op=normalize(get("операция"));
+        let purpose=get("назначение платежа");
+        let reason=if op!="поступление оплаты от клиента"{Some("other_operation")}
+        else if !get("есть ошибки проверки контрагентов").is_empty()&&normalize(get("есть ошибки проверки контрагентов"))!="нет"{Some("counterparty_error")}
+        else if non_customer(purpose){Some("non_customer")}
+        else if get("проведено банком").is_empty(){Some("not_posted")}
+        else{None};
+        if let Some(reason)=reason{*result.ignored.entry(reason.into()).or_default()+=1;continue;}
+        let Some(posted_date)=date(get("проведено банком")) else{*result.ignored.entry("invalid_date".into()).or_default()+=1;continue;};
+        let Some(bank_date)=date(get("дата по банку")) else{*result.ignored.entry("invalid_date".into()).or_default()+=1;continue;};
+        if posted_date<bank_date{*result.ignored.entry("invalid_date".into()).or_default()+=1;continue;}
+        let Some(amount_minor)=amount(get("поступление")).filter(|v|*v>0) else{*result.ignored.entry("invalid_amount".into()).or_default()+=1;continue;};
+        if !get("списание").is_empty()&&amount(get("списание"))!=Some(0){*result.ignored.entry("invalid_amount".into()).or_default()+=1;continue;}
+        let currency=get("валюта").to_ascii_uppercase();
+        // RUB and currencies with two minor digits only; do not assume JPY etc.
+        if !matches!(currency.as_str(),"RUB"|"USD"|"EUR"|"CNY"){*result.ignored.entry("unsupported_currency".into()).or_default()+=1;continue;}
+        let (doc,bank,payer)=(get("номер"),get("номер по банку"),get("контрагент"));
+        if doc.is_empty()||bank.is_empty()||payer.is_empty()||purpose.is_empty()||doc.len()>128||bank.len()>128||payer.len()>1024||purpose.len()>8192{
+            *result.ignored.entry("missing_fields".into()).or_default()+=1;continue;
+        }
+        let inn=get("инн контрагента");
+        let payer_inn=if inn.is_empty(){None}else if matches!(inn.len(),10|12)&&inn.chars().all(|c|c.is_ascii_digit()){Some(inn.into())}else{
+            *result.ignored.entry("counterparty_error".into()).or_default()+=1;continue;
+        };
+        let (invoice_number,invoice_date)=invoice_hint(purpose);
+        result.payments.push(Payment{document_number:doc.into(),bank_number:bank.into(),bank_date,posted_date,amount_minor,currency,payer:payer.into(),payer_inn,purpose:purpose.into(),invoice_number,invoice_date});
+    }
+    Ok(result)
+}
+fn parse_xlsx(bytes:Vec<u8>)->Result<Parsed,String>{
+    if bytes.is_empty()||bytes.len()>MAX_BYTES{return Err("Выберите XLSX не более 4 МиБ".into());}
+    let sheets=super::document_extraction::extract("payments.xlsx",bytes)?;
+    let mut parsed=None;
+    for (_name,cells) in sheets{
+        let mut rows:BTreeMap<u32,BTreeMap<u32,String>>=BTreeMap::new();
+        // Formula cells are not a bank export. Reject rather than trusting
+        // cached formula values or executing formula content.
+        for (r,c,raw,_typed,formula) in cells{
+            if formula.is_some(){return Err("Отчёт содержит формулы. Выгрузите исходный XLSX из 1С без формул.".into());}
+            rows.entry(r).or_default().insert(c,raw);
+        }
+        let rows:Vec<_>=rows.into_values().collect();
+        match parse_sheet(&rows){
+            Ok(value)=>{if parsed.is_some(){return Err("Несколько листов с платежами: выгрузите один отчёт".into());}parsed=Some(value);}
+            Err(e) if e=="Не найден заголовок отчёта 1С о движении денежных средств"=>{},
+            Err(e)=>return Err(e),
+        }
+    }
+    parsed.ok_or_else(||"Не найден лист отчёта 1С".into())
+}
+
+fn own_suppliers(db:&Connection)->Result<Vec<Value>,String>{
+    let mut stmt=db.prepare("SELECT o.inn,o.name FROM own_organizations x JOIN organizations o ON o.id=x.organization_id ORDER BY o.name,o.inn").map_err(err)?;
+    let rows=stmt.query_map([],|r|Ok(json!({"inn":r.get::<_,String>(0)?,"name":r.get::<_,Option<String>>(1)?}))).map_err(err)?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(err)
+}
+fn verify_supplier(db:&Connection,inn:&str)->Result<(),String>{
+    if !own_suppliers(db)?.iter().any(|s|s["inn"].as_str()==Some(inn)){return Err("Выберите собственную организацию — получателя платежей".into());}
+    Ok(())
+}
+fn matches_invoice(p:&Payment,supplier:&str,facts:&[Value])->Option<String>{
+    let number=p.invoice_number.as_deref()?;
+    // Require explicit date; no guessing a year from an incomplete purpose.
+    let date=p.invoice_date.as_deref()?;
+    let payer=normalized_payer(&p.payer);
+    if payer.is_empty(){return None;}
+    let mut matches=facts.iter().filter(|f| f["supplier"]["inn"].as_str()==Some(supplier)
+        && f["number"].as_str().is_some_and(|s|normalize(s)==normalize(number))
+        && f["invoiceDate"].as_str()==Some(date)
+        && f["currency"].as_str()==Some(p.currency.as_str())
+        && date<=p.bank_date.as_str()
+        && if let Some(inn)=&p.payer_inn {f["buyer"]["inn"].as_str()==Some(inn.as_str())}
+        else {f["buyer"]["name"].as_str().is_some_and(|s|normalized_payer(s)==payer)});
+    let f=matches.next()?;
+    if matches.next().is_some()||f["included"]!=true||f["direction"]!="outgoing_confirmed"{return None;}
+    f["reference"].as_str().map(str::to_string)
+}
+fn is_own_payer(p:&Payment,suppliers:&[Value])->bool{
+    suppliers.iter().any(|s| p.payer_inn.as_deref().is_some_and(|inn|s["inn"].as_str()==Some(inn))
+        || s["name"].as_str().is_some_and(|name|normalized_payer(name)==normalized_payer(&p.payer)))
+}
+fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool)->Result<Value,String>{
+    let hash=super::ocr::sha256_hex(&bytes);
+    let parsed=parse_xlsx(bytes)?;
+    // No DB writes on preview. Commit reparses the same bytes and
+    // rechecks all keys within a single writer transaction.
+    let tx=db.transaction_with_behavior(if commit{TransactionBehavior::Immediate}else{TransactionBehavior::Deferred}).map_err(err)?;
+    verify_supplier(&tx,supplier)?;
+    let suppliers=own_suppliers(&tx)?;
+    let (facts,_)=super::commercial::canonical_invoices(&tx)?;
+    let mut ignored=parsed.ignored;
+    let mut duplicates=0usize;
+    let mut conflicts=0usize;
+    let mut matched=0usize;
+    let mut totals:BTreeMap<String,i64>=BTreeMap::new();
+    let mut pending=Vec::new();
+    let mut seen:BTreeMap<(String,String),String>=BTreeMap::new();
+    let mut preview=Vec::new();
+    for p in parsed.payments{
+        if is_own_payer(&p,&suppliers){*ignored.entry("own_transfer".into()).or_default()+=1;continue;}
+        let fp=p.fingerprint()?;
+        let key=(p.year().to_string(),p.document_number.clone());
+        let existing:Option<String>=tx.query_row("SELECT fingerprint FROM customer_payments WHERE supplier_inn=?1 AND bank_year=?2 AND document_number=?3",params![supplier,key.0,key.1],|r|r.get(0)).optional().map_err(err)?;
+        let prior=seen.get(&key).or(existing.as_ref());
+        if let Some(prior)=prior{
+            if prior==&fp{duplicates+=1;}else{conflicts+=1;if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}}
+            continue;
+        }
+        seen.insert(key,fp.clone());
+        let reference=matches_invoice(&p,supplier,&facts);
+        if reference.is_some(){matched+=1;}
+        let total=totals.entry(p.currency.clone()).or_default();
+        *total=total.checked_add(p.amount_minor).ok_or("Слишком большая сумма")?;
+        if preview.len()<100{preview.push(json!({"payment":p,"state":if reference.is_some(){"matched"}else{"unallocated"},"invoiceReference":reference}));}
+        pending.push((p,fp));
+    }
+    let new_count=pending.len();
+    let mut inserted=0usize;
+    if commit&&conflicts>0{return Err("Найдены изменённые или конфликтующие номера документов 1С. Импорт отменён; ранее сохранённые платежи не изменены.".into());}
+    if commit&&!pending.is_empty(){
+        tx.execute("INSERT INTO payment_import_batches(supplier_inn,file_hash,row_count,inserted_count) VALUES(?1,?2,?3,?4)",params![supplier,hash,parsed.rows as i64,new_count as i64]).map_err(err)?;
+        let batch=tx.last_insert_rowid();
+        for (p,fp) in pending{
+            tx.execute("INSERT INTO customer_payments(batch_id,supplier_inn,document_number,bank_year,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date,fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![batch,supplier,p.document_number,p.year(),p.bank_number,p.bank_date,p.posted_date,p.amount_minor,p.currency,p.payer,p.payer_inn,p.purpose,p.invoice_number,p.invoice_date,fp]).map_err(err)?;
+            inserted+=1;
+        }
+    }
+    tx.commit().map_err(err)?;
+    Ok(json!({"rows":parsed.rows,"ignored":ignored,"newCount":new_count,"duplicates":duplicates,"conflicts":conflicts,"matched":matched,"unallocated":new_count-matched,"totalsByCurrency":totals,"preview":preview,"inserted":inserted,"committed":commit}))
+}
+
+// Re-evaluate allocation against the current canonical facts: a new invoice
+// or a newly discovered ambiguity may change a previously unallocated payment.
+// No stored "paid" flag and no modification of invoice or control data.
+pub(super) fn invoice_payment_status(db:&Connection,group:&Value,facts:&[Value])->Result<Value,String>{
+    let unknown=||json!({"state":"unknown","receivedMinor":0,"payments":[]});
+    let (Some(supplier),Some(number),Some(reference),Some(currency),Some(total))=(group["supplier"]["inn"].as_str(),group["number"].as_str(),group["reference"].as_str(),group["currency"].as_str(),group["totalMinor"].as_i64())else{return Ok(unknown());};
+    if group["included"]!=true||total<=0{return Ok(unknown());}
+    // Normalize invoice number in the same restricted namespace as import.
+    let (Some(number),_)=invoice_hint(number)else{return Ok(unknown());};
+    let mut stmt=db.prepare("SELECT document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE supplier_inn=?1 AND invoice_number=?2 AND currency=?3 ORDER BY posted_date,id").map_err(err)?;
+    let rows=stmt.query_map(params![supplier,number,currency],|r|Ok(Payment{document_number:r.get(0)?,bank_number:r.get(1)?,bank_date:r.get(2)?,posted_date:r.get(3)?,amount_minor:r.get(4)?,currency:r.get(5)?,payer:r.get(6)?,payer_inn:r.get(7)?,purpose:r.get(8)?,invoice_number:r.get(9)?,invoice_date:r.get(10)?})).map_err(err)?;
+    let suppliers=own_suppliers(db)?;
+    let mut received=0i64;let mut evidence=Vec::new();
+    for row in rows{
+        let p=row.map_err(err)?;
+        if is_own_payer(&p,&suppliers)||matches_invoice(&p,supplier,facts).as_deref()!=Some(reference){continue;}
+        received=received.checked_add(p.amount_minor).ok_or("Слишком большая сумма")?;
+        evidence.push(json!({"documentNumber":p.document_number,"bankNumber":p.bank_number,"date":p.posted_date,"amountMinor":p.amount_minor}));
+    }
+    let state=if received==0{"unknown"}else if received<total{"partial"}else if received==total{"paid"}else{"overpaid"};
+    Ok(json!({"state":state,"receivedMinor":received,"totalMinor":total,"currency":currency,"payments":evidence}))
+}
+
+#[tauri::command(async)]
+pub(super) fn payment_import_suppliers(app_handle:tauri::AppHandle)->Result<Vec<Value>,String>{
+    own_suppliers(&super::open_cache(&super::cache_path(&app_handle)?)?)
+}
+#[tauri::command(async)]
+pub(super) fn payment_import_xlsx(bytes:Vec<u8>,supplier_inn:String,commit:bool,app_handle:tauri::AppHandle)->Result<Value,String>{
+    import_report(&mut super::open_cache(&super::cache_path(&app_handle)?)?,bytes,&supplier_inn,commit)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn russian_amounts_and_invoice_dates_are_exact(){
+        assert_eq!(amount("12 300,05"),Some(1230005));
+        assert_eq!(amount("1.234"),None);
+        assert_eq!(invoice_hint("Оплата по счёту NУТ-123.ОТ 4 ДЕКАБРЯ 2026 г."),(Some("УТ-123".into()),Some("2026-12-04".into())));
+        assert_eq!(invoice_hint("Оплата УТ-123 от 04.12.26").1,Some("2026-12-04".into()));
+        assert_eq!(invoice_hint("Оплата УТ-123 от 7 декабря").1,None);
+        assert_eq!(invoice_hint("УТ-123 и УТ-124"),(None,None));
+        assert!(non_customer("Возврат средств по депозитному договору"));
+        assert!(date("31.02.2026").is_none());
+    }
+    #[test]
+    fn exact_customer_currency_and_date_only_no_ambiguous_allocation(){
+        let p=Payment{document_number:"TEST-1".into(),bank_number:"1".into(),bank_date:"2026-12-07".into(),posted_date:"2026-12-07".into(),amount_minor:5000,currency:"RUB".into(),payer:"Покупатель ООО".into(),payer_inn:None,purpose:"Оплата УТ-123 от 04.12.2026".into(),invoice_number:Some("УТ-123".into()),invoice_date:Some("2026-12-04".into())};
+        let fact=json!({"reference":"invoice:1:УТ-123","included":true,"direction":"outgoing_confirmed","number":"УТ-123","invoiceDate":"2026-12-04","currency":"RUB","supplier":{"inn":"0000000000"},"buyer":{"name":"ООО «Покупатель»","inn":"1111111111"}});
+        assert_eq!(matches_invoice(&p,"0000000000",&[fact.clone()]),Some("invoice:1:УТ-123".into()));
+        assert!(matches_invoice(&p,"0000000000",&[fact.clone(),fact.clone()]).is_none());
+        let mut wrong=p.clone();wrong.currency="EUR".into();
+        assert!(matches_invoice(&wrong,"0000000000",&[fact.clone()]).is_none());
+        wrong=p.clone();wrong.payer="Другой ООО".into();
+        assert!(matches_invoice(&wrong,"0000000000",&[fact]).is_none());
+    }
+}

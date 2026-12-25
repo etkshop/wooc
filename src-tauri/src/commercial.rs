@@ -1395,7 +1395,8 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
             .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         let messages = messages_for_ids(db, message_ids)?;
-        return Ok(json!({"reference": reference, "fact": fact.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revisions": revisions, "items": items, "messages": messages, "documents": docs, "note": format!("Номер: {number}. Показана только выбранная каноническая группа; версии не суммируются; выставленные суммы не являются выручкой.")}));
+        let payment=super::payments::invoice_payment_status(db,group,&facts)?;
+        return Ok(json!({"reference": reference, "payment":payment, "fact": fact.and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revisions": revisions, "items": items, "messages": messages, "documents": docs, "note": format!("Номер: {number}. Показана только выбранная каноническая группа; версии не суммируются; выставленные суммы не являются выручкой.")}));
     }
     if let Some(rest) = reference.strip_prefix("document:") {
         let document_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;

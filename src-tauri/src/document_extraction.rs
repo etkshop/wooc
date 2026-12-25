@@ -8,8 +8,8 @@ const PDF_VERSION: &str = "7";
 const INVOICE_RETRY_VERSION: &str = "2";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CELLS: usize = 200_000;
-type Cell = (u32,u32,String,String,Option<String>);
-type Sheet = (String, Vec<Cell>);
+pub(super) type Cell = (u32,u32,String,String,Option<String>);
+pub(super) type Sheet = (String, Vec<Cell>);
 
 fn typed_value(v: &Data) -> String {
     use serde_json::json;
@@ -66,7 +66,7 @@ pub(super) fn check_zip(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn extract(filename: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
+pub(super) fn extract(filename: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
     if bytes.len() > MAX_BYTES { return Err("Document size limit exceeded".into()); }
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".xlsx") {
