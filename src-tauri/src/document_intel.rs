@@ -1248,7 +1248,7 @@ fn mail_html_text(html: &str) -> Option<String> {
         }
         // Hidden/ambiguous content is not reliable evidence of a current request.
         let compact: String = tag.chars().filter(|c|!c.is_ascii_whitespace()).collect();
-        if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") {
+        if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") || tag.split_ascii_whitespace().any(|a|a=="hidden" || a.starts_with("hidden=")) || compact.contains("aria-hidden=\"true\"") || compact.contains("aria-hidden='true'") {
             break;
         }
         if ["br","p","div","tr","li","hr","section"].contains(&name) { output.push('\n'); }
@@ -1547,6 +1547,38 @@ mod tests {
         assert!(analyze_mail_followup("Не нужно, пришлите фото позже").is_empty());
         assert!(analyze_mail_followup("Прошу счёт на ТЭ-50 и пришлите фото").is_empty());
         assert!(analyze_mail_followup("Пришлите фото ККТ-61А").is_empty());
+    }
+
+    #[test]
+    fn version_two_backfills_negative_jobs_without_duplicating_existing_demands() {
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        let account=serde_json::json!(["imap.example.test",993,"sales@example.test"]).to_string();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[serde_json::json!([{"account":account,"folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
+        for (uid,id,extra,mime,body) in [
+            (1,"old-positive","","text/plain","Прошу счет на ТЭ-50 — 4 шт."),
+            (2,"old-html","","text/html","<p>Прошу счёт на:</p><p>ККТ-61А — 1&nbsp;шт.</p>"),
+            (3,"old-followup","In-Reply-To: <answer@example.test>\r\n","text/html","<div>Ещё фото, пожалуйста.</div><blockquote>Старое письмо</blockquote>"),
+        ] {
+            let raw=format!("From: client@example.test\r\nTo: sales@example.test\r\nSubject: request\r\n{extra}Content-Type: {mime}; charset=utf-8\r\n\r\n{body}").into_bytes();
+            db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![id,account,raw]).unwrap();
+            db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,?2,?3)",params![account,uid,id]).unwrap();
+            db.execute("INSERT INTO processing_jobs(message_id,kind,version,status) VALUES(?1,'mime',1,'completed'),(?1,'mail-request',1,'completed')",[id]).unwrap();
+        }
+        db.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES('old-positive','local-rules','deterministic-rules',?1,'completed','{\"kind\":\"request\",\"requirements\":[{\"kind\":\"invoice\"}]}')",[MAIL_REQUEST_PROMPT]).unwrap();
+        let run=db.last_insert_rowid();
+        db.execute("INSERT INTO sales_requests(analysis_run_id,status) VALUES(?1,'draft')",[run]).unwrap();
+        let request=db.last_insert_rowid();
+        db.execute("INSERT INTO sales_request_sources(request_id,message_id) VALUES(?1,'old-positive')",[request]).unwrap();
+        assert_eq!(process_mail_requests(&mut db).unwrap(),2);
+        assert_eq!(process_mail_requests(&mut db).unwrap(),0);
+        let count:i64=db.query_row("SELECT count(*) FROM sales_requests",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,2);
+        let event:String=db.query_row("SELECT result_json FROM analysis_runs WHERE message_id='old-followup' AND prompt_version=?1",[MAIL_FOLLOWUP_PROMPT],|r|r.get(0)).unwrap();
+        let event:serde_json::Value=serde_json::from_str(&event).unwrap();
+        assert_eq!(event["parentHeader"],"answer@example.test");
+        assert_eq!(event["requirements"][0]["kind"],"photo");
+        let jobs:i64=db.query_row("SELECT count(*) FROM processing_jobs WHERE kind='mail-request' AND version=2",[],|r|r.get(0)).unwrap();
+        assert_eq!(jobs,2);
     }
 
     #[test]
