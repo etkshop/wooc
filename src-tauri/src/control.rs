@@ -519,6 +519,71 @@ fn directly_replies_to(reply: &Msg, source: &Msg) -> bool {
     true
 }
 
+// A proposal-to-request association is evidence of a commercial offer in
+// response to a request, never proof of fulfillment, payment or a sale.
+// Reuse the cached envelope reader and exact parent matcher rather than
+// scanning raw MIME or introducing a second thread identity system.
+pub(super) fn proposal_request_links(db: &Connection, facts: &[&Value]) -> Result<Vec<Value>, String> {
+    fn source_ids(fact: &Value) -> impl Iterator<Item = &str> {
+        fact["sourceMessages"].as_array().into_iter().flatten().filter_map(Value::as_str)
+    }
+    let is_request=|fact: &Value| fact["included"]==true && fact["documentType"]=="request" && fact["direction"]=="incoming";
+    let is_proposal=|fact: &Value| fact["included"]==true && fact["direction"]=="outgoing_confirmed"
+        && matches!(fact["documentType"].as_str(),Some("payment_invoice"|"commercial_offer"));
+    let ids:BTreeSet<String>=facts.iter().copied().filter(|f|is_request(f)||is_proposal(f))
+        .flat_map(source_ids).map(str::to_string).collect();
+    let messages=load_messages(db,&ids)?;
+    // Index every eligible source, including unknown organizations. Never
+    // remove ambiguous competing requests merely because a UI filter hides them.
+    let mut by_parent:BTreeMap<(String,String),Vec<(&Value,&Msg)>>=BTreeMap::new();
+    for fact in facts.iter().copied().filter(|f|is_request(f)) {
+        for msg in source_ids(fact).filter_map(|id|messages.get(id)).filter(|m|m.incoming && !m.login.is_empty()) {
+            let ids=crate::thread_ids(header_text(msg,"message_id"));
+            if ids.len()!=1 {continue;}
+            by_parent.entry((msg.account_key.clone(),ids[0].clone())).or_default().push((fact,msg));
+        }
+    }
+    let mut links=Vec::new();
+    for offer in facts.iter().copied().filter(|f|is_proposal(f)) {
+        let Some(reference)=offer["reference"].as_str().filter(|s|!s.is_empty()) else {continue;};
+        let Some(buyer)=offer["organizationId"].as_i64() else {continue;};
+        let mut matched:BTreeMap<String,(&Msg,&Msg)>=BTreeMap::new();
+        let mut ambiguous=false;
+        for sent in source_ids(offer).filter_map(|id|messages.get(id)).filter(|m|m.outgoing) {
+            let Some(parent)=reply_parent(header_text(sent,"in_reply_to"),header_text(sent,"references")) else {continue;};
+            let Some(candidates)=by_parent.get(&(sent.account_key.clone(),parent)) else {continue;};
+            // Two different requests (or different source messages sharing a
+            // Message-ID) cannot be resolved just by choosing the newest one.
+            if candidates.len()!=1 {ambiguous=true;break;}
+            let (request,original)=candidates[0];
+            let Some(request_reference)=request["reference"].as_str().filter(|s|!s.is_empty()) else {ambiguous=true;break;};
+            let mut allowed=sender_addresses(original);
+            allowed.extend(header_addresses(original,&["reply_to"]));
+            if request["organizationId"].as_i64()!=Some(buyer)
+                || !directly_replies_to(sent,original)
+                || !addresses_overlap(&header_addresses(sent,&["to","cc"]),&allowed) {
+                ambiguous=true;break;
+            }
+            matched.entry(request_reference.to_string()).or_insert((original,sent));
+        }
+        // One request can have several offers; an offer with evidence for
+        // multiple independent requests remains unassigned.
+        if ambiguous || matched.len()!=1 {continue;}
+        let Some((request_reference,(original,sent)))=matched.into_iter().next() else {continue;};
+        links.push(json!({
+            "requestReference":request_reference,
+            "proposalReference":reference,
+            "requestMessageId":original.message_id,
+            "proposalMessageId":sent.message_id,
+            "sentAt":sent.date_utc,
+            "accountKey":sent.account_key,
+            "organizationId":buyer,
+            "evidence":"direct_reply_same_account_recipient_and_buyer",
+        }));
+    }
+    Ok(links)
+}
+
 fn replies_to_fact(reply: &Msg, fact: &FactDoc, messages: &BTreeMap<String, Msg>) -> bool {
     fact.source_messages.iter().filter_map(|id| messages.get(id)).any(|source| directly_replies_to(reply, source))
 }
@@ -1834,6 +1899,50 @@ mod tests {
             assert!(!priority["reasons"].as_array().unwrap().is_empty());
         }
         assert_eq!(priority_for("request_no_response", 0, Some("2026-02-19"), now).0["level"], "high");
+    }
+
+    #[test]
+    fn proposal_links_require_specific_parent_customer_and_recipient() {
+        let db=memory();
+        let account=acct("alex@example.test");
+        let other=acct("other@example.test");
+        let day="2026-02-01";
+        let customer="buyer@a.example.test";
+        let own="alex@example.test";
+        seed_msg(&db,&account,1,"req-a",customer,at(day,8),"Запрос","<a@example.test>","","","INBOX",&["a@example.test"],"Запрос A");
+        seed_msg(&db,&account,2,"req-b",customer,at(day,9),"Запрос","<b@example.test>","<a@example.test>","<a@example.test>","INBOX",&["a@example.test","b@example.test"],"Запрос B");
+        seed_msg(&db,&account,3,"sent-b",own,at(day,10),"Re: Запрос","<sent-b@example.test>","<b@example.test>","<a@example.test> <b@example.test>","Sent",&["a@example.test","b@example.test"],"Счёт B");
+        seed_msg(&db,&account,4,"sent-wrong",own,at(day,11),"Re: Запрос","<wrong@example.test>","<a@example.test>","<a@example.test>","Sent",&["a@example.test"],"Другой адресат");
+        seed_msg(&db,&account,5,"sent-independent",own,at(day,12),"Запрос","<independent@example.test>","","","Sent",&["independent@example.test"],"Счёт по звонку");
+        seed_msg(&db,&other,1,"sent-other","other@example.test",at(day,13),"Re: Запрос","<other@example.test>","<a@example.test>","<a@example.test>","Sent",&["a@example.test"],"Другой аккаунт");
+        for (acc,uid,recipient) in [(&account,3,customer),(&account,4,"wrong@example.test"),(&account,5,customer),(&other,1,customer)] {
+            db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json_array(?3)) WHERE account=?1 AND uid=?2",params![acc,uid,recipient]).unwrap();
+            db.execute("UPDATE local_headers SET payload=json_set(payload,'$.to',json_array(?3)) WHERE account=?1 AND uid=?2",params![acc,uid,recipient]).unwrap();
+        }
+        let request=|reference:&str,id:&str,org:Option<i64>|json!({"reference":reference,"documentType":"request","direction":"incoming","included":true,"organizationId":org,"sourceMessages":[id]});
+        let offer=|reference:&str,kind:&str,id:&str,org:i64|json!({"reference":reference,"documentType":kind,"direction":"outgoing_confirmed","included":true,"organizationId":org,"sourceMessages":[id]});
+        let mut facts=vec![
+            request("sales_request:1","req-a",Some(2)),
+            request("sales_request:2","req-b",Some(2)),
+            offer("invoice:1:101","payment_invoice","sent-b",2),
+            offer("invoice:2:102","payment_invoice","sent-b",2),
+            offer("sales_request:3","commercial_offer","sent-b",2),
+            offer("invoice:3:103","payment_invoice","sent-wrong",2),
+            offer("invoice:4:104","payment_invoice","sent-independent",2),
+            offer("invoice:5:105","payment_invoice","sent-other",2),
+            offer("invoice:6:106","payment_invoice","sent-b",3),
+        ];
+        let refs=facts.iter().collect::<Vec<_>>();
+        let links=proposal_request_links(&db,&refs).unwrap();
+        assert_eq!(links.len(),3);
+        assert!(links.iter().all(|l|l["requestReference"]=="sales_request:2" && l["requestMessageId"]=="req-b" && l["proposalMessageId"]=="sent-b"));
+        assert!(links.iter().any(|l|l["proposalReference"]=="invoice:1:101"));
+        assert!(links.iter().any(|l|l["proposalReference"]=="invoice:2:102"));
+        assert!(links.iter().any(|l|l["proposalReference"]=="sales_request:3"));
+        // A second candidate on the same source, even with no known owner,
+        // makes the association ambiguous and must not be hidden by filters.
+        facts.push(request("sales_request:4","req-b",None));
+        assert!(proposal_request_links(&db,&facts.iter().collect::<Vec<_>>()).unwrap().is_empty());
     }
 
     #[test]
