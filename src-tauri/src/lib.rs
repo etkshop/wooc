@@ -1,6 +1,7 @@
 mod ai;
 mod blob_content;
 mod commercial;
+mod commercial_memory;
 mod control;
 mod counterparty;
 mod crm;
@@ -1128,6 +1129,11 @@ pub fn run() {
                             if !mail_sync::background_yield() {
                                 if let Err(e) = document_intel::process_selected(&mut db) {
                                     log::warn!("Document intelligence: {}", e);
+                                }
+                            }
+                            if !mail_sync::background_yield() {
+                                if let Err(e) = commercial_memory::process_selected(&mut db) {
+                                    log::warn!("Commercial memory: {}", e);
                                 }
                             }
                             if !mail_sync::background_yield() {
@@ -2557,7 +2563,8 @@ fn finish_cache_migrations(db: Connection) -> Result<Connection, String> {
     let db = mail_identity::migrate(db)?;
     let db = blob_content::migrate(db)?;
     let db = crm::ensure_stage41(db)?;
-    tasks::migrate(db)
+    let db = tasks::migrate(db)?;
+    commercial_memory::migrate(db)
 }
 
 fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
@@ -2582,7 +2589,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2630,7 +2637,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate_identity(db)?;
         return finish_cache_migrations(db);
     }
-    if version > tasks::SCHEMA_VERSION {
+    if version > commercial_memory::SCHEMA_VERSION {
         return Err("Unsupported newer cache schema".into());
     }
     static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2638,7 +2645,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2686,7 +2693,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
         let db = document_archive::migrate_identity(db)?;
         return finish_cache_migrations(db);
     }
-    if version > tasks::SCHEMA_VERSION {
+    if version > commercial_memory::SCHEMA_VERSION {
         return Err("Unsupported newer cache schema".into());
     }
     if version == 19 {
@@ -7526,7 +7533,7 @@ mod search_index_tests {
             .unwrap();
         }
         let db = open_cache(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), tasks::SCHEMA_VERSION);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), commercial_memory::SCHEMA_VERSION);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=20", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=21", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=22", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
@@ -7580,7 +7587,7 @@ mod search_index_tests {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            tasks::SCHEMA_VERSION
+            commercial_memory::SCHEMA_VERSION
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM mail_search_ids", [], |r| r
