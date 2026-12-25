@@ -6,6 +6,7 @@ import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { ArrowLeft, ChevronRight, Eye, FileText, Mail, Users, SlidersHorizontal } from "lucide-react";
 import { createLatestRequestGuard } from "../customerProfileRequests";
 import EquipmentPanel from "./EquipmentPanel";
+import SalesOpportunitiesPanel from "./SalesOpportunitiesPanel";
 import PaymentImportPanel, { InvoicePaymentPanel, type InvoicePayment } from "./PaymentImportPanel";
 
 type Account = { host: string; port: number; login: string };
@@ -70,7 +71,7 @@ function DynamicsChart({ data, onSelect }: { data: Bucket[]; onSelect: (bucket: 
 }
 
 export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerIds }: { workManagerIds:number[]; accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
-  const [tab, setTab] = useState<"analytics" | "equipment" | "payments">("analytics");
+  const [tab, setTab] = useState<"opportunities" | "analytics" | "equipment" | "payments">("opportunities");
   const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER);
   const [ready, setReady] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -114,9 +115,9 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
   useEffect(() => {
     setAiReport(null); setAiNotice(""); setAiError("");
     setDrilldown(null); setPath([]);
-    if (ready) void load();
+    if (ready && tab==="analytics") void load();
     return () => { listGuard.current.cancel(); detailGuard.current.cancel(); aiGuard.current.cancel(); };
-  }, [ready, load]);
+  }, [ready, load, tab]);
 
   const closeDrilldown = () => { detailGuard.current.cancel(); setDrilldown(null); setPreviewError(""); };
 
@@ -174,13 +175,13 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
   const scopeLabel=[managerLabel,filter.accountKey?"Выбранный ящик":"",filter.organizationId?data?.filterOptions.organizations.find(o=>String(o.id)===filter.organizationId)?.name??"Выбранный клиент":"",filter.documentType?TYPE_LABELS[filter.documentType]??"Счета и КП":"",filter.currency].filter(Boolean).join(" · ");
   const previewOriginal=async(id:unknown)=>{if(typeof id!=="number"||previewBusy)return;setPreviewBusy(true);setPreviewError("");try{const ok=await invoke<boolean>("export_attachment",{id,preview:true});if(!ok)throw new Error("Не удалось открыть файл");}catch(cause){setPreviewError(String(cause));}finally{setPreviewBusy(false);}};
 
-  return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Коммерческая аналитика">
-    <nav aria-label="Разделы аналитики" className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-      {([["analytics", "Коммерческая аналитика"], ["equipment", "Оборудование и цены"], ["payments", "Импорт оплат"]] as const).map(([key,label]) => <button key={key} type="button" aria-pressed={tab===key} onClick={()=>{closeDrilldown();setPath([]);setTab(key);}} className={`rounded px-3 py-1.5 text-xs ${tab===key?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>{label}</button>)}
+  return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Развитие продаж">
+    <nav aria-label="Разделы развития продаж" className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
+      {([["opportunities", "Рекомендации"], ["analytics", "Коммерческая аналитика"], ["equipment", "Оборудование и цены"], ["payments", "Импорт оплат"]] as const).map(([key,label]) => <button key={key} type="button" aria-pressed={tab===key} onClick={()=>{closeDrilldown();setPath([]);setTab(key);}} className={`rounded px-3 py-1.5 text-xs ${tab===key?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>{label}</button>)}
     </nav>
     {(path.length>0||drilldown)&&<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"><button type="button" onClick={goBack} className="flex items-center gap-1 rounded px-2 py-1 hover:bg-[var(--hover)]"><ArrowLeft size={14}/>Назад</button><button type="button" className="text-[var(--accent)]" onClick={()=>{closeDrilldown();setPath([]);}}>{tab==="equipment"?"Оборудование и цены":"Сводка"}</button>{path.map((step,index)=><span key={index} className="flex min-w-0 items-center gap-1"><ChevronRight size={13}/><button type="button" className="max-w-56 truncate hover:underline" onClick={()=>{closeDrilldown();setPath(old=>old.slice(0,index+1));}}>{step.label}</button></span>)}{drilldown&&<span className="flex min-w-0 items-center gap-1"><ChevronRight size={13}/><span className="truncate font-medium">{detailTitle}</span></span>}</div>}
     <div className={`min-h-0 flex-1 flex-col ${drilldown?"hidden":"flex"}`}>
-    {tab==="payments" ? <PaymentImportPanel/> : tab==="equipment" ? <EquipmentPanel organizations={data?.filterOptions.organizations??[]} onOpenSource={reference=>void openDrilldown(reference)}/> : <>
+    {tab==="opportunities" ? <SalesOpportunitiesPanel managerIds={workManagerIds} onOpenSource={reference=>void openDrilldown(reference)}/> : tab==="payments" ? <PaymentImportPanel/> : tab==="equipment" ? <EquipmentPanel organizations={data?.filterOptions.organizations??[]} onOpenSource={reference=>void openDrilldown(reference)}/> : <>
     {!drillFilter&&<header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
       <div className="flex flex-wrap items-center gap-2">
         <h1 className="mr-2 text-base font-semibold">Аналитика</h1>

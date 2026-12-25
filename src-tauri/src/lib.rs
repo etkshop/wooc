@@ -1362,6 +1362,7 @@ pub fn run() {
             commercial::commercial_read_model,
             commercial::commercial_coverage,
             commercial::commercial_analytics,
+            commercial::commercial_sales_opportunities,
             payments::payment_import_suppliers,
             payments::payment_import_xlsx,
             payments::payment_review_page,

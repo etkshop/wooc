@@ -1096,6 +1096,96 @@ pub(super) fn refresh_proposal_projection(db: &mut Connection) -> Result<bool, S
     Ok(true)
 }
 
+// Recommendations describe observed requests, not purchases or lost sales.
+// One observation per organization/day for cadence; one per organization,
+// message and exact product identity for demand. Never infer a product from
+// an unstructured subject line.
+fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value{
+    const DAY:i64=86400;
+    let end=now.div_euclid(DAY)*DAY; // compare complete days only
+    let recent_start=end-28*DAY;
+    let previous_start=end-56*DAY;
+    let history_start=end-730*DAY;
+    let mut by_org:BTreeMap<i64,Vec<&AnalyticsFact>>=BTreeMap::new();
+    let mut products:BTreeMap<(String,String,String),(String,BTreeMap<(i64,String),(i64,String)>)>=BTreeMap::new();
+    let mut source_seen=BTreeSet::new();
+    let mut earliest=end;
+    let mut request_count=0usize;
+    for fact in facts {
+        if !fact.included||fact.document_type!="request"||fact.value["direction"]!="incoming"||fact.date<history_start||fact.date>=end||!fact.manager_id.is_some_and(|id|manager_ids.contains(&id)){continue;}
+        let Some(org)=fact.organization_id else{continue;};
+        let sources:Vec<&str>=fact.value["sourceMessages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if sources.len()!=1||sources[0].is_empty(){continue;}
+        let source=sources[0];
+        earliest=earliest.min(fact.date);
+        if source_seen.insert((org,source)){request_count+=1;by_org.entry(org).or_default().push(fact);}
+        if fact.date<previous_start{continue;}
+        if let Some(items)=fact.value["items"].as_array(){
+            for item in items{
+                let Some(name)=item["name"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.chars().count()<=180)else{continue;};
+                let article=item["article"].as_str().unwrap_or("").trim();
+                // Exact article and name, including letter suffixes; do not
+                // conflate models from different manufacturers.
+                let maker=item["manufacturer"].as_str().unwrap_or("").trim();
+                let key=(name.to_lowercase(),article.to_lowercase(),maker.to_lowercase());
+                let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
+                entry.1.entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
+            }
+        }
+    }
+    let mut returning=Vec::new();
+    for (org,rows) in by_org{
+        let mut days:BTreeMap<i64,&AnalyticsFact>=BTreeMap::new();
+        for row in rows{days.entry(row.date.div_euclid(DAY)).or_insert(row);}
+        if days.len()<4{continue;}
+        let times:Vec<i64>=days.keys().copied().collect();
+        let mut gaps:Vec<i64>=times.windows(2).map(|w|w[1]-w[0]).collect();
+        gaps.sort_unstable();
+        let median=gaps[gaps.len()/2];
+        if median<7||median>180||gaps.last().copied().unwrap_or(0)>median*3{continue;}
+        let Some((&last,latest))=days.last_key_value()else{continue;};
+        let elapsed=end.div_euclid(DAY)-last;
+        if elapsed<median+median/2||elapsed>365{continue;}
+        let sources:Vec<Value>=days.values().rev().take(5).map(|f|json!({"reference":f.reference,"date":date_from_unix_utc(f.date)})).collect();
+        returning.push((elapsed*100/median,json!({"organizationId":org,"organizationName":latest.organization_name,"managerName":latest.manager_name,"lastDate":date_from_unix_utc(latest.date),"intervalDays":median,"elapsedDays":elapsed,"observations":days.len(),"sources":sources})));
+    }
+    returning.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1["organizationId"].as_i64().cmp(&b.1["organizationId"].as_i64())));
+    let mut demand=Vec::new();
+    // Require observable history spanning both comparison windows.
+    if earliest<=previous_start{
+        for ((_,article,maker),(name,events)) in products{
+            let current=events.values().filter(|(date,_)|*date>=recent_start).count();
+            let previous=events.len()-current;
+            if current<3||previous<2||current<previous+2||current*2<previous*3{continue;}
+            let buyers:BTreeSet<i64>=events.iter().filter(|(_, (date,_))|*date>=recent_start).map(|((org,_),_)|*org).collect();
+            if buyers.len()<2{continue;}
+            let mut evidence:Vec<_>=events.values().collect();evidence.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
+            let sources:Vec<Value>=evidence.iter().take(5).map(|(date,reference)|json!({"reference":reference,"date":date_from_unix_utc(*date)})).collect();
+            demand.push((current-previous,json!({"name":name,"article":article,"manufacturer":maker,"current":current,"previous":previous,"buyers":buyers.len(),"sources":sources})));
+        }
+    }
+    demand.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+    json!({"generatedAt":now,"requestCount":request_count,"returning":returning.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"demand":demand.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"period":{"from":date_from_unix_utc(recent_start),"to":date_from_unix_utc(end-DAY),"previousFrom":date_from_unix_utc(previous_start),"previousTo":date_from_unix_utc(recent_start-DAY)},"limitations":["Только подтверждённые входящие запросы в выбранной рабочей области; неполный архив может искажать результат.","Интервал обращений не равен циклу закупок. Изменение числа запросов не равно изменению продаж.","Сезонность не учтена; сравниваются два полных периода по 28 дней."]})
+}
+
+#[tauri::command(async)]
+pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    // Intersect requested IDs with the persisted personal workspace; an
+    // empty or invalid scope never broadens to other managers.
+    let raw:Option<String>=tx.query_row("SELECT payload FROM settings WHERE key='commercial-work-manager-ids'",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    let allowed:Vec<i64>=raw.as_deref().and_then(|v|serde_json::from_str(v).ok()).unwrap_or_default();
+    let selected:Vec<i64>=manager_ids.into_iter().filter(|id|*id>0&&allowed.contains(id)).collect();
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0);
+    if selected.is_empty(){return Ok(sales_opportunities(&[],&[],now));}
+    let (sales,review)=canonical_sales(&tx)?;
+    let (facts,_)=enrich_facts(&tx,vec![],vec![],sales,review)?;
+    let result=sales_opportunities(&facts,&selected,now);
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+
 pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
     // All facts, owner scope and persisted links must be from one read
     // snapshot, not mixed across concurrent mail/CRM commits.
