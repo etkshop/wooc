@@ -153,6 +153,8 @@ export default function SettingsModal({
  const [aiModelAnalytic,setAiModelAnalytic]=useState("deepseek/deepseek-v4.1-flash-1214");
  const [aiMaxContext,setAiMaxContext]=useState("12000");
  const [aiMaxResponse,setAiMaxResponse]=useState("700");
+ const [aiMonthly,setAiMonthly]=useState("300");
+ const [aiMonthlyPaid,setAiMonthlyPaid]=useState("0");
  const [aiStyle,setAiStyle]=useState("");
  const [aiUsageText,setAiUsageText]=useState("");
  const [crmNotice,setCrmNotice]=useState("");
@@ -161,9 +163,9 @@ export default function SettingsModal({
  useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
  const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
  const refreshZvenoStatus=async()=>{try{const status=await invoke<{configured:boolean}>("zveno_key_status");setZvenoKeyConfigured(status.configured);}catch{setZvenoKeyConfigured(null);}};
- const refreshAiUsage=async()=>{try{const u=await invoke<{requests:number;totalTokens:number;cachedRequests:number;failedRequests:number}>("ai_usage_summary");setAiUsageText(`Запросов: ${u.requests} · токенов: ${u.totalTokens} · из кеша: ${u.cachedRequests} · ошибок: ${u.failedRequests}`);}catch{setAiUsageText("");}};
+ const refreshAiUsage=async()=>{try{const u=await invoke<{requests:number;totalTokens:number;cachedRequests:number;failedRequests:number;budget?:{total:number;paid:number};monthlyLimit?:number;monthlyPaidLimit?:number}>("ai_usage_summary");setAiUsageText(`Запросов: ${u.requests} · токенов: ${u.totalTokens} · из кеша: ${u.cachedRequests} · ошибок: ${u.failedRequests} · месяц: ${u.budget?.total??0}/${u.monthlyLimit??0}, платные: ${u.budget?.paid??0}/${u.monthlyPaidLimit??0}`);}catch{setAiUsageText("");}};
  useEffect(()=>{if(!open)return;setToken("");setZvenoToken("");setCrmNotice("");void refreshKeyStatus();void refreshZvenoStatus();void refreshAiUsage();
-  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-style",setAiStyle],["ai-web-search-max-results",setAiWebMax]];
+  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-monthly-requests",setAiMonthly],["ai-monthly-paid-requests",setAiMonthlyPaid],["ai-style",setAiStyle],["ai-web-search-max-results",setAiWebMax]];
   for(const [key,setter] of loads)void invoke<string|null>("load_setting",{key}).then(v=>{if(v!==null&&v!==undefined)setter(v);}).catch(()=>{});
   for(const [key,setter] of [["ai-data-consent",setAiDataConsent],["ai-paid-allowed",setAiPaidAllowed],["ai-web-search-consent",setAiWebConsent]] as const)void invoke<string|null>("load_setting",{key}).then(v=>setter(v==="true")).catch(()=>{});
  },[open]);
@@ -487,7 +489,7 @@ export default function SettingsModal({
        <label className="block">Режим
         <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMode} onChange={e=>setAiMode(e.target.value)}>
          <option value="economy">Экономичный (бесплатная модель)</option>
-         <option value="auto">Автоматический (бесплатная модель)</option>
+         <option value="auto">Сбалансированный (аналитическая модель для сложных подборок)</option>
          <option value="analytic">Аналитический (нужно разрешение платной модели)</option>
         </select>
        </label>
@@ -497,8 +499,9 @@ export default function SettingsModal({
         <label>Лимит контекста (симв.)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxContext} onChange={e=>setAiMaxContext(e.target.value)}/></label>
         <label>Лимит ответа (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
        </div>
+       <div className="grid grid-cols-2 gap-2"><label>Сетевых запросов в месяц<input type="number" min={0} max={100000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthly} onChange={e=>setAiMonthly(e.target.value)}/></label><label>Потенциально платных запросов в месяц<input type="number" min={0} max={10000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthlyPaid} onChange={e=>setAiMonthlyPaid(e.target.value)}/></label></div><p className="text-[var(--muted)]">0 запрещает соответствующие сетевые запросы. Ошибки сети учитываются как попытки; кеш не расходует лимит. Это лимит запросов, не денежная сумма.</p>
        <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
-       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-style",aiStyle],["ai-web-search-consent",String(aiWebConsent&&aiDataConsent&&aiProvider==="zveno")],["ai-web-search-max-results",aiWebMax.trim()]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
+       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-monthly-requests",aiMonthly.trim()],["ai-monthly-paid-requests",aiMonthlyPaid.trim()],["ai-style",aiStyle],["ai-web-search-consent",String(aiWebConsent&&aiDataConsent&&aiProvider==="zveno")],["ai-web-search-max-results",aiWebMax.trim()]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
        {aiUsageText&&<p className="text-[11px] text-[var(--muted)]">Usage: {aiUsageText}</p>}
       </div>
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}

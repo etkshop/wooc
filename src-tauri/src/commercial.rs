@@ -1236,6 +1236,33 @@ pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<b
     tx.commit().map_err(|e|e.to_string())?;
     Ok(result)
 }
+#[tauri::command(async)]
+pub(super) fn commercial_sales_strategy(manager_ids:Vec<i64>,force:Option<bool>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let allowed=sales_scope(&tx)?;
+    let scope:Vec<_>=manager_ids.into_iter().filter(|id|allowed.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+    if scope.is_empty(){return Err("Рабочая область не настроена".into());}
+    let now=sales_now();
+    let digest=match sales_digest(&tx,&scope,now)?{Some(value)=>value,None=>sales_opportunities(&sales_facts(&tx)?,&scope,now)};
+    let mut signals=Vec::new();let mut local=BTreeMap::new();
+    for (i,row) in digest["returning"].as_array().into_iter().flatten().take(8).enumerate(){
+        let id=format!("r{}",i+1);
+        signals.push(json!({"id":id,"kind":"returning","intervalDays":row["intervalDays"],"elapsedDays":row["elapsedDays"],"observations":row["observations"]}));
+        local.insert(id,json!({"title":row["organizationName"],"sources":row["sources"]}));
+    }
+    for (i,row) in digest["demand"].as_array().into_iter().flatten().take(8).enumerate(){
+        let id=format!("d{}",i+1);
+        signals.push(json!({"id":id,"kind":"demand","current":row["current"],"previous":row["previous"],"buyers":row["buyers"]}));
+        local.insert(id,json!({"title":row["name"],"sources":row["sources"]}));
+    }
+    let revision=super::commercial_memory::control_revision(&tx)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    let mut response=super::ai::sales_strategy_with_transport(&db,&super::ai::CurlTransport,None,&json!(signals),force.unwrap_or(false))?;
+    if sales_scope(&db)?!=allowed||super::commercial_memory::control_revision(&db)?!=revision{return Err("Данные изменились во время анализа. Обновите подборку.".into());}
+    if let Some(actions)=response["actions"].as_array_mut(){for action in actions{if let Some(source)=action["id"].as_str().and_then(|id|local.get(id)){action["title"]=source["title"].clone();action["sources"]=source["sources"].clone();}}}
+    Ok(response)
+}
 fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
     let q=query.trim().to_lowercase();
     if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}
