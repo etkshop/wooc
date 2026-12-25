@@ -1708,6 +1708,72 @@ mod tests {
     }
 
     #[test]
+    fn reply_parent_does_not_treat_conversation_ancestors_as_answered() {
+        assert_eq!(reply_parent("<second@example.test>", "<first@example.test> <second@example.test>"), Some("second@example.test".into()));
+        assert_eq!(reply_parent("", "<first@example.test> <second@example.test>"), Some("second@example.test".into()));
+        assert_eq!(reply_parent("<first@example.test> <second@example.test>", ""), None);
+        assert_eq!(reply_parent("malformed", "<first@example.test>"), None);
+        assert_eq!(reply_parent("", ""), None);
+    }
+
+    #[test]
+    fn unrelated_activity_cannot_close_independent_requests_in_one_organization() {
+        let db = memory();
+        seed_orgs(&db);
+        let account = acct("alex@example.test");
+        let other_account = acct("other-manager@example.test");
+        let day = "2026-02-01";
+        let client = "buyer@a.example.test";
+        let own = "alex@example.test";
+        seed_msg(&db, &account, 1, "request-a", client, at(day, 8), "Запрос оборудования", "<req-a@example.test>", "", "", "INBOX", &["req-a@example.test"], "Нужен товар A");
+        let doc_a = add_document(&db, &account, 1, "request-a");
+        insert_sales_doc(&db, &account, 1, doc_a, "request", "request-a", "Покупатель А", "A-1", Some("500100732259"));
+        // A second independent demand deliberately reuses both the subject and thread.
+        seed_msg(&db, &account, 2, "request-b", client, at(day, 9), "Запрос оборудования", "<req-b@example.test>", "<req-a@example.test>", "<req-a@example.test>", "INBOX", &["req-a@example.test", "req-b@example.test"], "Нужен другой товар B");
+        let doc_b = add_document(&db, &account, 2, "request-b");
+        insert_sales_doc(&db, &account, 2, doc_b, "request", "request-b", "Покупатель А", "B-2", Some("500100732259"));
+        seed_msg(&db, &account, 3, "reply-b", own, at(day, 10), "Re: Запрос оборудования", "<reply-b@example.test>", "<req-b@example.test>", "<req-a@example.test> <req-b@example.test>", "Sent", &["req-a@example.test", "req-b@example.test"], "Ответ на B");
+        let invoice_doc = add_document(&db, &account, 3, "reply-b");
+        insert_invoice(&db, 1, "101", 1, 2, day, "RUB", 50000, "reply-b", 3);
+        assert!(invoice_doc > 0);
+        // Same organization, same subject, but separate message.
+        seed_msg(&db, &account, 4, "unrelated-in", client, at(day, 11), "Запрос оборудования", "<unrelated@example.test>", "", "", "INBOX", &["unrelated@example.test"], "Другой вопрос");
+        seed_msg(&db, &account, 5, "unrelated-out", own, at(day, 12), "Re: Запрос оборудования", "<unrelated-out@example.test>", "<unrelated@example.test>", "<unrelated@example.test>", "Sent", &["unrelated@example.test"], "Другой ответ");
+        // Even a forged/mis-associated exact reference in another account is insufficient.
+        seed_msg(&db, &other_account, 1, "cross-account", "other-manager@example.test", at(day, 13), "Re: Запрос оборудования", "<cross@example.test>", "<req-a@example.test>", "<req-a@example.test>", "Sent", &["req-a@example.test"], "Другой аккаунт");
+        for msg in ["request-a", "request-b", "reply-b", "unrelated-in", "unrelated-out", "cross-account"] {
+            db.execute("INSERT OR IGNORE INTO organization_messages(organization_id,message_id) VALUES(2,?1)", [msg]).unwrap();
+        }
+        let now = at("2026-02-02", 12);
+        let active = |db: &Connection| list_cases(db, &ControlFilter::default(), now).unwrap();
+        let has = |data: &Value, key: &str| data["cases"].as_array().unwrap().iter().any(|c| c["caseKey"] == key);
+        let initial = active(&db);
+        assert!(has(&initial, "request_no_response:sales_request:1"), "A has no specific reply");
+        assert!(!has(&initial, "request_no_response:sales_request:2"), "B was answered directly");
+        assert!(has(&initial, "invoice_reaction:invoice:1:101"), "unrelated incoming mail does not establish reaction");
+        let req = initial["cases"].as_array().unwrap().iter().find(|c| c["caseKey"] == "request_no_response:sales_request:1").unwrap();
+        assert_eq!(req["primaryMessage"]["messageId"], "request-a");
+        assert_ne!(req["latestMessage"]["messageId"], "unrelated-out");
+
+        // An accepted local SMTP operation referring to B must not answer A
+        // merely because A appears earlier in References.
+        let smtp_key = format!("smtp:{account}");
+        let raw_b = b"From: alex@example.test\r\nTo: buyer@a.example.test\r\nIn-Reply-To: <req-b@example.test>\r\nReferences: <req-a@example.test> <req-b@example.test>\r\n\r\nReply B";
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('reply-b-local',?1,?2,'accepted',?3)", params![smtp_key, &raw_b[..], at(day, 14)]).unwrap();
+        assert!(has(&active(&db), "request_no_response:sales_request:1"));
+        // A directly matching reference sent to the wrong recipient is not evidence.
+        let wrong = b"From: alex@example.test\r\nTo: unrelated@example.test\r\nIn-Reply-To: <req-a@example.test>\r\n\r\nWrong recipient";
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('wrong-recipient',?1,?2,'accepted',?3)", params![smtp_key, &wrong[..], at(day, 15)]).unwrap();
+        assert!(has(&active(&db), "request_no_response:sales_request:1"));
+        // A correct reply stored in IMAP independently closes only A.
+        seed_msg(&db, &account, 6, "reply-a", own, at(day, 16), "Re: Запрос оборудования", "<reply-a@example.test>", "<req-a@example.test>", "<req-a@example.test>", "Sent", &["req-a@example.test"], "Ответ на A");
+        assert!(!has(&active(&db), "request_no_response:sales_request:1"));
+        // A correct client reaction to the actual invoice closes its waiting case.
+        seed_msg(&db, &account, 7, "invoice-reply", client, at(day, 17), "Re: Запрос оборудования", "<invoice-reply@example.test>", "<reply-b@example.test>", "<req-a@example.test> <req-b@example.test> <reply-b@example.test>", "INBOX", &["req-a@example.test", "req-b@example.test", "reply-b@example.test"], "Уточните оплату по счету");
+        assert!(!has(&active(&db), "invoice_reaction:invoice:1:101"));
+    }
+
+    #[test]
     fn control_cases_reactions_threads_ambiguity_statuses_ai_and_currencies() {
         let db = memory();
         seed_orgs(&db);
