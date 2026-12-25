@@ -991,7 +991,12 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             case_key: format!("request_no_response:{}", fact.reference),
             tab: "requests".into(),
             case_type: "request_no_response".into(),
-            title: format!("Заявка №{} — связанный ответ не найден", fact.number.as_deref().unwrap_or("б/н")),
+            title: if let Some(number) = fact.number.as_deref() {
+                format!("Заявка №{number} — связанный ответ не найден")
+            } else if fact.document_id.is_none() {
+                let subject = primary.as_ref().map(|m| m.subject.trim()).filter(|s| !s.is_empty()).unwrap_or("Запрос из письма");
+                format!("{} — связанный ответ не найден", subject.chars().take(100).collect::<String>())
+            } else { "Заявка без номера — связанный ответ не найден".into() },
             reason_code: "no_outgoing_response_after_request".into(),
             reason: "Не найден исходящий ответ, непосредственно связанный с этой заявкой. Ответы по другим запросам организации не учитываются.".into(),
             base_date: fact.date_text.clone(),
