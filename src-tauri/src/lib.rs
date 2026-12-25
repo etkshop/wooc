@@ -3676,6 +3676,8 @@ fn storage_category_id(table: &str) -> &'static str {
         }
         "document_archive" | "document_archive_links" | "document_archive_jobs" => "archive",
         "blob_content" => "blobs",
+        "customer_payments" | "payment_import_batches" | "payment_manual_links"
+        | "payment_link_history" | "payment_correction_history" => "payments",
         "ai_usage" | "ai_response_cache" | "ai_search_history" => "ai",
         _ => "service",
     }
@@ -3695,6 +3697,7 @@ const STORAGE_CATEGORIES: &[(&str, &str)] = &[
     ("archive", "Офлайн-архив документов"),
     ("blobs", "Общие бинарные данные вложений и архива"),
     ("ai", "AI-кэш и журнал запросов"),
+    ("payments", "Оплаты из 1С и история исправлений"),
     ("service", "Служебные таблицы и настройки"),
     ("free", "Свободные страницы SQLite"),
 ];
@@ -7642,6 +7645,14 @@ mod storage_diagnostic_tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn payment_tables_have_separate_storage_category() {
+        for table in ["customer_payments","payment_import_batches","payment_manual_links","payment_link_history","payment_correction_history"] {
+            assert_eq!(storage_category_id(table),"payments");
+        }
+        assert!(STORAGE_CATEGORIES.iter().any(|(id,_)|*id=="payments"));
     }
 
     #[test]
