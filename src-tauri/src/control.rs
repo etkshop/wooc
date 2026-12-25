@@ -1966,7 +1966,7 @@ mod tests {
 
     #[test]
     fn commercial_analytics_keeps_proposal_links_inside_selected_scope() {
-        let db=memory();
+        let mut db=memory();
         seed_orgs(&db);
         let account=acct("alex@example.test");
         let day="2026-02-01";
@@ -1990,6 +1990,22 @@ mod tests {
         let other=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(101),..Default::default()}).unwrap();
         assert_eq!(other["metrics"]["linkedProposalCount"],0);
         assert_eq!(other["facts"].as_array().unwrap().len(),0);
+        // Persist the link using the real background projection builder.
+        assert!(crate::commercial::refresh_proposal_projection(&mut db).unwrap());
+        assert_eq!(crate::commercial_memory::saved_proposal_links(&db).unwrap().unwrap().len(),1);
+        assert!(!crate::commercial::refresh_proposal_projection(&mut db).unwrap());
+        let cached=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(100),..Default::default()}).unwrap();
+        assert_eq!(cached["facts"],mine["facts"]);
+        assert_eq!(cached["metrics"],mine["metrics"]);
+        let cached_other=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(101),..Default::default()}).unwrap();
+        assert_eq!(cached_other["metrics"]["linkedProposalCount"],0);
+        // A corrected recipient invalidates the association before the
+        // next background pass; stale links are never returned.
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json_array('wrong@example.test')) WHERE account=?1 AND uid=2",[&account]).unwrap();
+        assert!(crate::commercial_memory::saved_proposal_links(&db).unwrap().is_none());
+        let corrected=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(100),..Default::default()}).unwrap();
+        assert_eq!(corrected["metrics"]["linkedProposalCount"],0);
+        assert_eq!(corrected["metrics"]["requests"],1);
     }
 
     #[test]
