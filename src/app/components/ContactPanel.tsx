@@ -140,7 +140,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   const [cardError,setCardError]=useState("");
   const [linkQuery,setLinkQuery]=useState("");
   const [linkResult,setLinkResult]=useState<{address:string;query:string;items:OrgList["items"]}|null>(null);
-  const linkResults=linkResult?.address===address&&linkResult?.query===linkQuery.trim()?linkResult.items:[];
+  const linkResults=linkResult&&linkResult.address===address&&linkResult.query===linkQuery.trim()?linkResult.items:[];
   const searchVersion=useRef(0);
   useLayoutEffect(()=>{searchVersion.current+=1;},[address,linkQuery]);
   const [editing,setEditing]=useState(false);
