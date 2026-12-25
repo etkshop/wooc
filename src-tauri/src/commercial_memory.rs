@@ -152,9 +152,7 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
     fn add(db:&Connection,table:&str,event:&str,when:&str,body:&str)->Result<(),String>{
         let name=format!("commercial_projection_{table}_{}",event.split_whitespace().next().unwrap_or("").to_ascii_lowercase());
         // AFTER skips ignored inserts (routine IMAP/CRM synchronization).
-        // Only location replacement needs the old primary-key occupant.
-        let timing=if table=="mail_locations" && event=="INSERT" {"BEFORE"}else{"AFTER"};
-        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS {name} {timing} {event} ON {table} {when} BEGIN {body} END;")).map_err(err)
+        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS {name} AFTER {event} ON {table} {when} BEGIN {body} END;")).map_err(err)
     }
     for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","sales_requests","sales_request_items","sales_request_sources","sales_item_evidence","sales_manual_edits","document_classifications","document_extractions","document_blocks",
         "organizations","own_organizations","organization_messages","crm_local_organizations","crm_mail_org_quarantine","crm_message_org_quarantine","crm_organization_phones"] {
@@ -185,6 +183,10 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
     // fact. For links, only envelopes referenced by facts matter.
     let linked=|r:&str|format!("EXISTS(SELECT 1 FROM mail_locations l WHERE l.account={r}.account AND l.folder={r}.folder AND l.validity={r}.validity AND l.uid={r}.uid AND (EXISTS(SELECT 1 FROM invoice_sources s WHERE s.message_id=l.message_id) OR EXISTS(SELECT 1 FROM sales_request_sources s WHERE s.message_id=l.message_id)))");
     let source=|r:&str|format!("(EXISTS(SELECT 1 FROM invoice_sources s WHERE s.message_id={r}.message_id) OR EXISTS(SELECT 1 FROM sales_request_sources s WHERE s.message_id={r}.message_id))");
+    // REPLACE may remove an old location without firing its DELETE
+    // trigger. Capture the old commercial source before replacement;
+    // the normal AFTER INSERT handles the new location and control.
+    db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS commercial_projection_location_replace BEFORE INSERT ON mail_locations WHEN EXISTS(SELECT 1 FROM mail_locations l WHERE l.account=NEW.account AND l.folder=NEW.folder AND l.validity=NEW.validity AND l.uid=NEW.uid AND l.message_id IS NOT NEW.message_id) AND {} BEGIN UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links'; END;",linked("NEW"))).map_err(err)?;
     for event in ["INSERT","UPDATE","DELETE"] {
         let condition=match event {
             "INSERT"=>format!("{} OR {}",source("NEW"),linked("NEW")),
@@ -193,7 +195,6 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
         };
         let body=format!("{control} UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links' AND ({condition});");
         let when=match event {
-            "INSERT"=>"WHEN NOT EXISTS(SELECT 1 FROM mail_locations l WHERE l.account=NEW.account AND l.folder=NEW.folder AND l.validity=NEW.validity AND l.uid=NEW.uid AND l.message_id=NEW.message_id)",
             "UPDATE"=>"WHEN OLD.message_id IS NOT NEW.message_id OR OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid",
             _=>"",
         };
@@ -218,7 +219,9 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
     // scheduling, error descriptions or APPEND bookkeeping need not rebuild.
     add(db,"outgoing_operations","INSERT","WHEN NEW.status IN ('accepted','append_pending','synced')",control)?;
     add(db,"outgoing_operations","DELETE","WHEN OLD.status IN ('accepted','append_pending','synced')",control)?;
-    add(db,"outgoing_operations","UPDATE","WHEN (OLD.status IN ('accepted','append_pending','synced')) IS NOT (NEW.status IN ('accepted','append_pending','synced')) OR ((NEW.status IN ('accepted','append_pending','synced')) AND (OLD.account_key IS NOT NEW.account_key OR OLD.created_at IS NOT NEW.created_at OR OLD.raw IS NOT NEW.raw))",control)?;
+    add(db,"outgoing_operations","UPDATE OF status,account_key,created_at","WHEN (OLD.status IN ('accepted','append_pending','synced')) IS NOT (NEW.status IN ('accepted','append_pending','synced')) OR ((NEW.status IN ('accepted','append_pending','synced')) AND (OLD.account_key IS NOT NEW.account_key OR OLD.created_at IS NOT NEW.created_at))",control)?;
+    // Keep the large raw BLOB out of ordinary status-only APPEND updates.
+    db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS commercial_projection_outgoing_raw AFTER UPDATE OF raw ON outgoing_operations WHEN NEW.status IN ('accepted','append_pending','synced') BEGIN {control} END;")).map_err(err)?;
     Ok(())
 }
 
@@ -453,11 +456,18 @@ mod tests{
             db.execute_batch("PRAGMA user_version=32; DELETE FROM storage_migrations WHERE version=33;").unwrap();
             db=migrate(db).unwrap();
             assert!(fill_one(&mut db,Kind::Sales).unwrap());
+            save_proposal_links(&db,&[]).unwrap();
+            // The previous released schema upgrades without dropping
+            // canonical facts, source rows or saved manual decisions.
+            db.execute_batch("PRAGMA user_version=33; DELETE FROM storage_migrations WHERE version=34;").unwrap();
+            db=migrate(db).unwrap();
         }
         {
             let db=super::super::open_cache(&path).unwrap();
             let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
             assert_eq!(version,SCHEMA_VERSION);
+            assert_eq!(saved_proposal_links(&db).unwrap(),Some(vec![]));
+            assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=34",[],|r|r.get::<_,i64>(0)).unwrap(),1);
             assert!(missing_keys(&db,Kind::Sales,10,true).unwrap().is_empty());
             assert_eq!(read_sales(&db).unwrap(),Kind::Sales.live(&db,None).unwrap());
             assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=33",[],|r|r.get::<_,i64>(0)).unwrap(),1);
