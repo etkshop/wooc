@@ -1425,8 +1425,8 @@ mod tests {
             db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,1,?3,?4)",params![account,folder,uid,id]).unwrap();
             db.execute("INSERT INTO processing_jobs(message_id,kind,status) VALUES(?1,'mime','completed')",[id]).unwrap();
             let header=serde_json::json!({"address":sender,"sender":sender,"subject":"request","account":"sales@example.test","uid":uid,"validity":1,"folder":folder,"message_id":format!("<{id}@example.test>")}).to_string();
-            db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,?2,1,?3,?4,1700000000)",params![account,folder,uid,header]).unwrap();
             db.execute("INSERT INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,?2,1,?3,?2,1,1700000000)",params![account,folder,uid]).unwrap();
+            db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,?2,1,?3,?4,1700000000)",params![account,folder,uid,header]).unwrap();
         }
         assert_eq!(process_mail_requests(&mut db).unwrap(),1);
         assert_eq!(process_mail_requests(&mut db).unwrap(),0);
