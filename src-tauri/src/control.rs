@@ -323,6 +323,8 @@ struct FactDoc {
     party_name: Option<String>,
     due_date: Option<String>,
     direction: String,
+    followup_of: Option<String>,
+    followup_requirements: Vec<String>,
 }
 
 fn invoice_fact_docs(invoice_facts: &[Value]) -> Vec<FactDoc> {
@@ -356,6 +358,8 @@ fn invoice_fact_docs(invoice_facts: &[Value]) -> Vec<FactDoc> {
             party_name: fact.pointer("/buyer/name").and_then(|v| v.as_str()).map(str::to_string),
             due_date: None,
             direction: "outgoing_confirmed".into(),
+            followup_of: None,
+            followup_requirements: Vec::new(),
         });
     }
     out
@@ -410,6 +414,8 @@ fn sales_fact_docs(sales_facts: &[Value], catalog: &OrgCatalog) -> Vec<FactDoc> 
             party_name: fact.get("customerName").and_then(|v| v.as_str()).map(str::to_string),
             due_date: fact.get("requestedDeliveryDate").and_then(|v| v.as_str()).map(str::to_string),
             direction,
+            followup_of: None,
+            followup_requirements: Vec::new(),
         });
     }
     out
@@ -452,7 +458,7 @@ fn combine_message_ids(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String
 // References contains the entire conversation history, not a list of
 // requests answered by this message. Prefer the explicit immediate parent;
 // use only the last References entry when In-Reply-To is absent.
-fn reply_parent(in_reply_to: &str, references: &str) -> Option<String> {
+pub(super) fn reply_parent(in_reply_to: &str, references: &str) -> Option<String> {
     let explicit = crate::thread_ids(in_reply_to);
     if explicit.len() == 1 { return explicit.into_iter().next(); }
     if !in_reply_to.trim().is_empty() { return None; }
@@ -767,6 +773,116 @@ struct RawContext {
     thread_key_by_msg: BTreeMap<String, String>,
 }
 
+// An explicit ancillary question is an event, not another sale request.
+// Persisted text evidence is resolved against the same message identities used
+// by control. Resolving at snapshot build also handles archive arrival order.
+struct FollowupEvent {
+    message_id: String,
+    account_key: String,
+    sender: String,
+    parent_header: String,
+    requirements: Vec<String>,
+}
+
+fn load_followup_events(db: &Connection) -> Result<Vec<FollowupEvent>, String> {
+    let mut stmt = db.prepare(
+        "SELECT a.message_id,m.account,a.result_json FROM analysis_runs a
+         JOIN mail_messages m ON m.id=a.message_id
+         WHERE a.provider='local-rules' AND a.prompt_version=?1 AND a.status='completed'
+           AND NOT EXISTS(SELECT 1 FROM analysis_runs newer WHERE newer.message_id=a.message_id
+             AND newer.provider=a.provider AND newer.prompt_version=a.prompt_version AND newer.status='completed' AND newer.id>a.id)"
+    ).map_err(|e|e.to_string())?;
+    let rows = stmt.query_map([crate::document_intel::MAIL_FOLLOWUP_PROMPT], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(|e|e.to_string())?;
+    let mut events=Vec::new();
+    for row in rows {
+        let (message_id,account_key,raw)=row.map_err(|e|e.to_string())?;
+        let Some(value)=raw.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()) else {continue;};
+        if value["kind"]!="followup" {continue;}
+        let (Some(sender),Some(parent_header))=(value["sender"].as_str(),value["parentHeader"].as_str()) else {continue;};
+        if sender.is_empty() || parent_header.is_empty() {continue;}
+        let requirements: BTreeSet<String>=value["requirements"].as_array().into_iter().flatten().filter_map(|r|match r["kind"].as_str()? {
+            "photo"=>Some("отправить фотографию".into()),
+            "passport"=>Some("предоставить паспорт".into()),
+            "certificate"=>Some("предоставить сертификат".into()),
+            "delivery_time"=>Some("сообщить срок поставки".into()),
+            _=>None,
+        }).collect();
+        if requirements.is_empty() {continue;}
+        events.push(FollowupEvent{message_id,account_key,sender:sender.into(),parent_header:parent_header.into(),requirements:requirements.into_iter().collect()});
+    }
+    Ok(events)
+}
+
+fn followup_fact_docs(events: &[FollowupEvent], facts: &[FactDoc], messages: &BTreeMap<String, Msg>, verified: &BTreeMap<String,BTreeSet<i64>>) -> Vec<FactDoc> {
+    let mut by_header: BTreeMap<(String,String), Vec<&Msg>>=BTreeMap::new();
+    for msg in messages.values() {
+        let ids=crate::thread_ids(header_text(msg,"message_id"));
+        if ids.len()==1 {by_header.entry((msg.account_key.clone(),ids[0].clone())).or_default().push(msg);}
+    }
+    let mut requests: BTreeMap<&str,Vec<&FactDoc>>=BTreeMap::new();
+    for fact in facts.iter().filter(|f| f.kind=="request" && f.direction=="incoming" && f.followup_of.is_none()) {
+        for id in &fact.source_messages {requests.entry(id.as_str()).or_default().push(fact);}
+    }
+    let immediate_parent=|child: &Msg| -> Option<&Msg> {
+        let parent=reply_parent(header_text(child,"in_reply_to"),header_text(child,"references"))?;
+        let matches=by_header.get(&(child.account_key.clone(),parent))?;
+        if matches.len()!=1 {return None;}
+        let source=matches[0];
+        if !directly_replies_to(child,source) {return None;}
+        // Require participant evidence for the new inference; old cache
+        // envelopes without recipient metadata cannot establish this link.
+        if child.incoming && source.outgoing {
+            if !addresses_overlap(&sender_addresses(child),&header_addresses(source,&["to","cc"])) {return None;}
+        } else if child.outgoing && source.incoming {
+            let mut allowed=sender_addresses(source);
+            allowed.extend(header_addresses(source,&["reply_to"]));
+            if !addresses_overlap(&header_addresses(child,&["to","cc"]),&allowed) {return None;}
+        }
+        Some(source)
+    };
+    let mut out=Vec::new();
+    for event in events {
+        let Some(msg)=messages.get(&event.message_id) else {continue;};
+        if !msg.incoming || msg.account_key!=event.account_key || msg.date_utc<=0
+            || !sender_addresses(msg).iter().any(|s|s.eq_ignore_ascii_case(&event.sender))
+            || reply_parent(header_text(msg,"in_reply_to"),header_text(msg,"references")).as_deref()!=Some(event.parent_header.as_str()) {
+            continue;
+        }
+        if requests.contains_key(msg.message_id.as_str()) {continue;}
+        let Some(parent)=immediate_parent(msg) else {continue;};
+        // Support a direct follow-up to the original request, or the usual
+        // customer -> manager reply -> original request sequence. Never
+        // traverse arbitrary conversation ancestors or subject matches.
+        let original=if parent.incoming {parent}
+        else if parent.outgoing {
+            let Some(original)=immediate_parent(parent).filter(|m|m.incoming) else {continue;};
+            original
+        } else {continue;};
+        if !addresses_overlap(&sender_addresses(original),&sender_addresses(msg)) {continue;}
+        let Some(candidates)=requests.get(original.message_id.as_str()) else {continue;};
+        if candidates.len()!=1 {continue;}
+        let root=candidates[0];
+        if let Some(org)=root.org_id {
+            if verified.get(&msg.message_id).is_some_and(|ids|ids.len()!=1 || !ids.contains(&org)) {continue;}
+        }
+        // Copy only customer context. Keep the follow-up date and source
+        // separate, so an earlier answer cannot close this new question.
+        let mut fact=root.clone();
+        fact.reference=format!("mail_followup:{}",msg.message_id);
+        fact.date_utc=msg.date_utc;
+        fact.date_text=Some(date_from_unix_utc(msg.date_utc));
+        fact.source_messages=vec![msg.message_id.clone()];
+        fact.account_keys=BTreeSet::from([msg.account_key.clone()]);
+        fact.document_id=None;
+        fact.number=None;
+        fact.due_date=None;
+        fact.followup_of=Some(root.reference.clone());
+        fact.followup_requirements=event.requirements.clone();
+        out.push(fact);
+    }
+    out
+}
+
 fn load_context(db: &Connection) -> Result<RawContext, String> {
     let catalog = load_org_catalog(db)?;
     let (invoice_facts, _) = canonical_invoices(db)?;
@@ -779,7 +895,8 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
     });
     let mut facts = invoice_fact_docs(&invoice_facts);
     facts.extend(sales_fact_docs(&sales_facts, &catalog));
-    let mut seed_ids: BTreeSet<String> = BTreeSet::new();
+    let followup_events=load_followup_events(db)?;
+    let mut seed_ids: BTreeSet<String> = followup_events.iter().map(|e|e.message_id.clone()).collect();
     let mut fact_source_groups = Vec::new();
     for fact in &facts {
         for id in &fact.source_messages { seed_ids.insert(id.clone()); }
@@ -807,6 +924,8 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
             fact.org_link_status = "ambiguous".into();
         }
     }
+    let followups=followup_fact_docs(&followup_events,&facts,&messages,&verified);
+    facts.extend(followups);
     // Load verified-org mail around the earliest commercial fact per organization.
     let mut earliest_org: BTreeMap<i64, i64> = BTreeMap::new();
     for fact in &facts {
@@ -991,14 +1110,18 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             case_key: format!("request_no_response:{}", fact.reference),
             tab: "requests".into(),
             case_type: "request_no_response".into(),
-            title: if let Some(number) = fact.number.as_deref() {
+            title: if fact.followup_of.is_some() {
+                format!("Уточнение: {}", fact.followup_requirements.join(", "))
+            } else if let Some(number) = fact.number.as_deref() {
                 format!("Заявка №{number} — связанный ответ не найден")
             } else if fact.document_id.is_none() {
                 let subject = primary.as_ref().map(|m| m.subject.trim()).filter(|s| !s.is_empty()).unwrap_or("Запрос из письма");
                 format!("{} — связанный ответ не найден", subject.chars().take(100).collect::<String>())
             } else { "Заявка без номера — связанный ответ не найден".into() },
-            reason_code: "no_outgoing_response_after_request".into(),
-            reason: "Не найден исходящий ответ, непосредственно связанный с этой заявкой. Ответы по другим запросам организации не учитываются.".into(),
+            reason_code: if fact.followup_of.is_some() { "client_followup_without_reply".into() } else { "no_outgoing_response_after_request".into() },
+            reason: if fact.followup_of.is_some() {
+                format!("После предыдущей переписки клиент просит: {}. Связанный ответ на это уточнение не найден.",fact.followup_requirements.join(", "))
+            } else { "Не найден исходящий ответ, непосредственно связанный с этой заявкой. Ответы по другим запросам организации не учитываются.".into() },
             base_date: fact.date_text.clone(),
             date_utc: fact.date_utc,
             due_date: fact.due_date.clone(),
@@ -1029,7 +1152,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             messages: scope.iter().take(20).map(|m| (*m).clone()).collect(),
             documents: docs,
             account_keys: account_keys(&fact_refs, &scope),
-            fact_reference: Some(fact.reference.clone()),
+            fact_reference: Some(fact.followup_of.clone().unwrap_or_else(||fact.reference.clone())),
             thread_key: ctx.thread_key_by_msg.get(&fact.source_messages.first().cloned().unwrap_or_default()).cloned(),
             source_fact_type: Some(fact.document_type.clone()),
         });
@@ -1045,6 +1168,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let comp_msgs = scope_messages(&comp.iter().cloned().collect::<Vec<_>>(), &ctx.messages);
         let Some(latest) = latest_of(&comp_msgs) else { continue; };
         if !latest.incoming || latest.date_utc == 0 { continue; }
+        if indices.iter().any(|i| ctx.facts[*i].followup_of.is_some() && ctx.facts[*i].source_messages.contains(&latest.message_id)) { continue; }
         let related_indices: Vec<usize> = indices.iter().copied().filter(|i| {
             let f = &ctx.facts[*i];
             f.kind != "request" && f.direction == "outgoing_confirmed" && replies_to_fact(latest, f, &ctx.messages)
@@ -1710,6 +1834,42 @@ mod tests {
             assert!(!priority["reasons"].as_array().unwrap().is_empty());
         }
         assert_eq!(priority_for("request_no_response", 0, Some("2026-02-19"), now).0["level"], "high");
+    }
+
+    #[test]
+    fn followup_uses_exact_parent_and_keeps_original_request_separate() {
+        let db=memory();
+        seed_orgs(&db);
+        let account=acct("alex@example.test");
+        let day="2026-02-01";
+        seed_msg(&db,&account,1,"follow-root","buyer@a.example.test",at(day,8),"Запрос","<root@example.test>","","","INBOX",&["root@example.test"],"Просим счет");
+        let doc=add_document(&db,&account,1,"follow-root");
+        insert_sales_doc(&db,&account,1,doc,"request","follow-root","Покупатель А","F-1",Some("500100732259"));
+        seed_msg(&db,&account,2,"follow-answer","alex@example.test",at(day,9),"Re: Запрос","<answer@example.test>","<root@example.test>","<root@example.test>","Sent",&["root@example.test","answer@example.test"],"Цена 21000");
+        // New inference needs actual recipient evidence.
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json('[\"buyer@a.example.test\"]')) WHERE account=?1 AND uid=2",[&account]).unwrap();
+        db.execute("UPDATE local_headers SET payload=json_set(payload,'$.to',json('[\"buyer@a.example.test\"]')) WHERE id IN (SELECT id FROM local_mail WHERE account=?1 AND uid=2)",[&account]).unwrap();
+        seed_msg(&db,&account,3,"follow-photo","buyer@a.example.test",at(day,10),"Re: Запрос","<photo@example.test>","<answer@example.test>","<root@example.test> <answer@example.test>","INBOX",&["root@example.test","answer@example.test","photo@example.test"],"Еще фото, пожалуйста");
+        let event=json!({"kind":"followup","parentHeader":"answer@example.test","sender":"buyer@a.example.test","requirements":[{"kind":"photo"}]});
+        db.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES('follow-photo','local-rules','deterministic-rules',?1,'completed',?2)",params![crate::document_intel::MAIL_FOLLOWUP_PROMPT,event.to_string()]).unwrap();
+        let now=at(day,12);
+        let data=list_cases(&db,&ControlFilter::default(),now).unwrap();
+        let cases=data["cases"].as_array().unwrap();
+        assert!(!cases.iter().any(|c|c["caseKey"]=="request_no_response:sales_request:1"));
+        let follow=cases.iter().find(|c|c["caseKey"]=="request_no_response:mail_followup:follow-photo").unwrap();
+        assert_eq!(follow["factReference"],"sales_request:1");
+        assert_eq!(follow["primaryMessage"]["messageId"],"follow-photo");
+        assert_eq!(follow["reasonCode"],"client_followup_without_reply");
+        assert!(follow["title"].as_str().unwrap().contains("фотографию"));
+        // Unrelated replies in the same component cannot satisfy the new question.
+        seed_msg(&db,&account,4,"wrong-answer","alex@example.test",at(day,11),"Re: Запрос","<wrong@example.test>","<root@example.test>","<root@example.test> <photo@example.test>","Sent",&["root@example.test","photo@example.test"],"Ответ на старый вопрос");
+        let data=list_cases(&db,&ControlFilter::default(),now).unwrap();
+        assert!(data["cases"].as_array().unwrap().iter().any(|c|c["caseKey"]=="request_no_response:mail_followup:follow-photo"));
+        seed_msg(&db,&account,5,"photo-answer","alex@example.test",at(day,12),"Re: Запрос","<photo-answer@example.test>","<photo@example.test>","<root@example.test> <answer@example.test> <photo@example.test>","Sent",&["root@example.test","photo@example.test"],"Прикладываю");
+        let data=list_cases(&db,&ControlFilter::default(),at(day,13)).unwrap();
+        assert!(!data["cases"].as_array().unwrap().iter().any(|c|c["caseKey"]=="request_no_response:mail_followup:follow-photo"));
+        let (sales,_)=canonical_sales(&db).unwrap();
+        assert_eq!(sales.len(),1,"followup is not a new sale request");
     }
 
     #[test]
