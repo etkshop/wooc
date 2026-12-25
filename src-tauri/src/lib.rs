@@ -1380,6 +1380,7 @@ pub fn run() {
             counterparty::counterparty_get_report,
             counterparty::counterparty_check,
             customer::customer_profile,
+            customer::customer_mail_context,
             customer::customer_ai_summary,
             equipment::equipment_list,
             equipment::equipment_set_group,

@@ -89,6 +89,7 @@ interface SidebarProps {
   onOpenCrm?: (target?: { tab: "orgs" | "contacts"; id?: number }) => void;
   crmOpen?: boolean;
   onOpenAnalytics?: () => void;
+  onOpenGlobalSearch?: () => void;
   analyticsOpen?: boolean;
   onOpenControl?: () => void;
   controlOpen?: boolean;
@@ -122,7 +123,7 @@ export default function Sidebar({
   accounts = [], collapsed = false, onExpandWorkspace,
   labels = [], activeLabelId = null, onLabelSelect, onCreateLabel, onUpdateLabel, onCreateFolder, onRenameFolder,
   mailStatus, onOpenJournal, onOpenDiagnostics, onOpenCrm, crmOpen = false,
-  onOpenAnalytics, analyticsOpen = false,
+  onOpenAnalytics, analyticsOpen = false, onOpenGlobalSearch,
   onOpenControl, controlOpen = false, controlCount, taskSummary, onOpenTasks,
   urgentCount = 0, urgentLabel = null,
 }: SidebarProps) {
@@ -289,9 +290,10 @@ export default function Sidebar({
   const rail = <div role="navigation" aria-label="Быстрая навигация" className={`flex h-full w-11 shrink-0 flex-col items-center gap-2 py-3 ${collapsed?"":"border-r border-[var(--border)]"}`}>
     <button title="Почта" aria-label="Почта" aria-current={!crmOpen&&!analyticsOpen&&!controlOpen?"page":undefined} onClick={()=>{if(collapsed)onExpandWorkspace?.();else onFolderChange("all-inbox");}} className={`rounded-lg p-2 ${!crmOpen&&!analyticsOpen&&!controlOpen?"bg-[var(--selected)] text-[var(--text)]":"hover:bg-[var(--hover)]"}`}><Mail size={20}/></button>
     <button title="Написать" aria-label="Написать" onClick={onCompose} disabled={!connected} className="rounded-lg p-2 hover:bg-[var(--hover)] disabled:opacity-40"><SquarePen size={20}/></button>
-    {onOpenCrm&&<button title="CRM" aria-label="Открыть CRM" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm()} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
+    {onOpenCrm&&<button title="Клиенты" aria-label="Клиенты" aria-current={crmOpen?"page":undefined} onClick={()=>onOpenCrm()} className={`rounded-lg p-2 ${crmOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Users size={19}/></button>}
     {onOpenAnalytics&&<button title="Аналитика" aria-label="Открыть аналитику" aria-current={analyticsOpen?"page":undefined} onClick={()=>onOpenAnalytics()} className={`rounded-lg p-2 ${analyticsOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Activity size={19}/></button>}
     {onOpenControl&&<button type="button" title={`Контроль: ${controlCount??"—"} вопросов; задачи: ${taskSummary?.open??"—"}, просрочено: ${taskSummary?.overdue??0}, напоминаний: ${taskSummary?.reminders??0}`} aria-label="Контроль и задачи" aria-current={controlOpen?"page":undefined} onClick={()=>{if(!controlOpen&&onOpenTasks&&(taskSummary?.reminders??0)>0)onOpenTasks("reminders");else onOpenControl();}} className={`relative rounded-lg p-2 ${controlOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><ClipboardList size={19}/>{controlCount!=null&&controlCount>0&&<span className="absolute -right-0.5 -top-0.5 min-w-4 rounded-full bg-[var(--accent)] px-0.5 text-center text-[10px] leading-4 text-[var(--on-accent)]">{controlCount>99?"99+":controlCount}</span>}{((taskSummary?.open??0)>0)&&<span title={`Открытых задач: ${taskSummary?.open}`} className={`absolute bottom-0.5 left-0.5 h-2 w-2 rounded-full ${(taskSummary?.reminders??0)>0||(taskSummary?.overdue??0)>0?"bg-red-500":"bg-[var(--muted)]"}`}/>}</button>}
+    {onOpenGlobalSearch&&<button type="button" title="Глобальный поиск" aria-label="Глобальный поиск" onClick={onOpenGlobalSearch} className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)]"><Search size={19}/></button>}
     <button title="Все входящие" aria-label="Все входящие" onClick={()=>onFolderChange("all-inbox")} className="relative rounded-lg p-2 hover:bg-[var(--hover)]"><Inbox size={20}/>{unreadCount>0&&<span className="absolute right-0 top-0 h-2 w-2 rounded-full bg-[var(--accent)]"/>}</button>
     <button title="Настройки" aria-label="Настройки" onClick={onSettings} className="mt-auto rounded-lg p-2 hover:bg-[var(--hover)]"><Settings size={20}/></button>
   </div>;

@@ -1,6 +1,6 @@
 "use client";
 import { memo, useState, useEffect, useLayoutEffect, useRef } from "react";
-import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban } from "lucide-react";
+import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban, Lightbulb } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMailPages } from "../useMailPages";
@@ -123,9 +123,9 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
   </div>;
 }
 
-function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments}:{onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
+function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments,onOpenMail}:{onOpenMail?:(login:string,header:unknown)=>void;onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
   const dialogs=useDialogs();
-  const [tab,setTab]=useState<"contact"|"org"|"history"|"files"|"notes">("org");
+  const [tab,setTab]=useState<"overview"|"contact"|"org"|"history"|"files"|"notes">("overview");
   const expanded=tab==="history"||tab==="files";
   const own=new Set(ownAddresses.map(a=>a.trim().toLowerCase()));
   const external=(e:Email)=>[...new Set([e.address,...(e.to??[]),...(e.cc??[])].map(a=>a.trim().toLowerCase()).filter(a=>a&&!own.has(a)))];
@@ -308,11 +308,11 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     catch(e){await dialogs.alert({title:"Не удалось обработать элемент проверки",message:String(e),tone:"error"});}
   }
 
-  const tabs:[typeof tab,string][]=[["org","Организация"],["contact","Контакт"],["history","История"],["files","Документы"],["notes","Заметки"]];
+  const tabs:[typeof tab,string][]=[["overview","Обзор"],["org","Организация"],["contact","Контакт"],["history","История"],["files","Документы"],["notes","Заметки"]];
 
   return <aside aria-label="Карточка клиента" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 text-sm font-medium">
-      <span className="mr-auto truncate">Карточка клиента</span>
+      <span className="mr-auto truncate">Клиент</span>
       {address&&onOpenCrm&&<button type="button" title="Открыть полную карточку в CRM" aria-label="Открыть полную карточку в CRM" onClick={()=>onOpenCrm(tab==="contact"&&card?.contact?{tab:"contacts",id:card.contact.id}:card?.organizations[0]?{tab:"orgs",id:card.organizations[0].id}:card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"orgs"})} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><ExternalLink size={15}/></button>}
       <button type="button" title={pinned?"Открепить панель":"Закрепить панель"} aria-label={pinned?"Открепить панель":"Закрепить панель"} aria-pressed={!!pinned} onClick={onTogglePin} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">{pinned?<PinOff size={15}/>:<Pin size={15}/>}</button>
       <button type="button" title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><X size={15}/></button>
@@ -324,6 +324,16 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
       {candidates.length>1&&<div className="shrink-0 border-b border-[var(--border)] px-3 py-1.5"><select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-1 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select></div>}
       {address&&cardError&&<div role="alert" className="border-b border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--error)]">Не удалось загрузить карточку: {cardError}<button type="button" className="ml-2 underline" onClick={reloadCard}>Повторить</button></div>}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+        {tab==="overview"&&<div className="space-y-3 p-3 text-xs">
+          {cardLoading&&!card&&<p role="status" className="text-[var(--muted)]">Загрузка клиента…</p>}
+          {card?.organizations.length===1?<section className="space-y-2">
+            <div className="flex items-start gap-2"><div className="min-w-0 flex-1"><h3 className="break-words text-sm font-semibold">{card.organizations[0].shortName||card.organizations[0].name||card.organizations[0].inn}</h3><p className="mt-1 text-[var(--muted)]">{[card.organizations[0].manager?.name,[card.organizations[0].region,card.organizations[0].city].filter(Boolean).join(" · ")].filter(Boolean).join(" · ")}</p></div>{onOpenCrm&&<button type="button" aria-label="Открыть клиента" onClick={()=>onOpenCrm({tab:"orgs",id:card.organizations[0].id})} className="rounded p-1 hover:bg-[var(--hover)]"><ExternalLink size={14}/></button>}</div>
+            <NotePreview key={card.organizations[0].inn} title="Индивидуальные условия" notes={[card.organizations[0].notes??"",...card.organizations[0].noteItems.map(n=>n.body)]} legacyKey={"organization-notes:"+card.organizations[0].inn} onOpen={()=>setTab("notes")}/>
+          </section>:card&&<section className="rounded border border-[var(--border)] p-2"><p>{card.organizations.length>1?"У контакта несколько организаций.":"Организация пока не определена."}</p><button type="button" onClick={()=>setTab("org")} className="mt-1 text-[var(--accent)] hover:underline">Открыть связи и реквизиты →</button></section>}
+          {address&&<section className="border-t border-[var(--border)] pt-2"><button type="button" onClick={()=>setTab("contact")} className="flex w-full items-center gap-2 text-left"><UserRound size={15}/><span className="min-w-0 flex-1"><strong className="block break-words">{displayName||address}</strong><span className="break-all text-[var(--muted)]">{address}</span></span></button>{card?.contact?.phones.slice(0,1).map(phone=><div key={phone.id} className="flex items-center gap-1">{phone.phone}<CopyButton value={phone.phone} label="телефон"/></div>)}</section>}
+          {card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length&&emailId!==undefined&&<MailContextHints key={JSON.stringify([card.organizations[0].id,emailId,contactRefresh])} orgId={card.organizations[0].id} emailId={emailId} onOpenMail={onOpenMail} onHistory={()=>setTab("history")}/>}
+          <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--border)] pt-2">{([["history","История"],["files","Документы"],["notes","Заметки"],["org","Реквизиты"]] as const).map(([id,label])=><button type="button" key={id} onClick={()=>setTab(id)} className="rounded border border-[var(--border)] px-2 py-2 text-left hover:bg-[var(--hover)]">{label} →</button>)}</div>
+        </div>}
         {tab==="contact"&&<>
           <div className="flex items-start gap-2.5 border-b border-[var(--border)] px-3 py-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white" style={{backgroundColor:email.color}}><UserRound size={15}/></div>
@@ -449,6 +459,25 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
       </div>
     </>}
   </aside>;
+}
+
+type MailContext={verified:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
+function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void;onHistory:()=>void}){
+  const [data,setData]=useState<MailContext|null>(null);
+  const [error,setError]=useState(false);
+  useEffect(()=>{
+    let active=true;
+    const timer=window.setTimeout(()=>{void invoke<MailContext>("customer_mail_context",{organizationId:orgId,currentLocalId:emailId}).then(value=>{if(active)setData(value);}).catch(()=>{if(active)setError(true);});},250);
+    return()=>{active=false;window.clearTimeout(timer);};
+  },[orgId,emailId]);
+  if(error)return <p className="text-[var(--muted)]">Контекст переписки недоступен. <button type="button" onClick={onHistory} className="underline">Открыть историю</button></p>;
+  if(!data||!data.verified||!data.recentMessages.length)return null;
+  return <section className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2.5">
+    <h4 className="flex items-center gap-1.5 font-medium"><Lightbulb size={14} className="text-[var(--accent)]"/>Контекст клиента</h4>
+    <p className="text-[var(--muted)]">Недавняя подтверждённая переписка организации</p>
+    {data.recentMessages.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail?onOpenMail(message.login,message.header):onHistory()} className="block w-full rounded border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]"><span className="block truncate font-medium">{message.subject}</span><span className="text-[11px] text-[var(--muted)]">{message.date} · {message.direction==="outgoing"?"Исходящее":message.direction==="incoming"?"Входящее":"Письмо"}</span></button>)}
+    <p className="text-[10px] text-[var(--muted)]">Локальные данные CRM · без отправки в AI</p>
+  </section>;
 }
 
 function OrganizationNotes({inn}:{inn:string}){

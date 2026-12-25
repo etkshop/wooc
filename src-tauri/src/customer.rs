@@ -551,6 +551,46 @@ pub(super) fn ai_summary_with_transport(
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
 
+fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Result<Value,String>{
+    // Resolve the source on the backend. A different or ambiguous current
+    // organization must not be used to infer commercial context.
+    let verified:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_verified_mail_links WHERE local_id=?1 AND organization_id=?2 UNION SELECT 1 FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid JOIN crm_verified_message_links v ON v.message_id=ml.message_id WHERE l.id=?1 AND v.organization_id=?2)",rusqlite::params![current_local_id,organization_id],|row|row.get(0)).map_err(err)?;
+    if !verified{return Ok(json!({"verified":false,"recentMessages":[]}));}
+    let mut stmt=db.prepare("WITH linked AS (
+        SELECT message_id FROM crm_verified_message_links WHERE organization_id=?1
+        UNION SELECT ml.message_id FROM crm_verified_mail_links v JOIN local_mail l ON l.id=v.local_id JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid WHERE v.organization_id=?1
+    ), current_message AS (
+        SELECT ml.message_id FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid WHERE l.id=?2
+    )
+    SELECT ml.message_id,h.account,h.payload,coalesce(h.date_utc,l.date_utc,0)
+    FROM linked v JOIN mail_locations ml ON ml.message_id=v.message_id
+    JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid
+    JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
+    WHERE l.id<>?2 AND ml.message_id NOT IN (SELECT message_id FROM current_message)
+    ORDER BY coalesce(h.date_utc,l.date_utc,0) DESC,ml.message_id DESC,l.id DESC LIMIT 40").map_err(err)?;
+    let rows=stmt.query_map(rusqlite::params![organization_id,current_local_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?))).map_err(err)?;
+    let mut seen=BTreeSet::new();let mut recent=Vec::new();
+    for row in rows{
+        let (id,account,payload,date)=row.map_err(err)?;
+        if !seen.insert(id){continue;}
+        let Ok(header)=serde_json::from_str::<Value>(&payload) else{continue;};
+        let Some(login)=account_login(&account) else{continue;};
+        if login.is_empty(){continue;}
+        recent.push(json!({"login":login,"header":header,"dateUtc":date,"date":if date>0{date_from_unix_utc(date)}else{String::new()},"subject":header["subject"].as_str().unwrap_or("Без темы"),"direction":linked_direction(&header,&account)}));
+        if recent.len()==3{break;}
+    }
+    Ok(json!({"verified":true,"recentMessages":recent}))
+}
+
+#[tauri::command(async)]
+pub(super) fn customer_mail_context(organization_id:i64,current_local_id:i64,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(err)?;
+    let result=customer_context(&tx,organization_id,current_local_id)?;
+    tx.commit().map_err(err)?;
+    Ok(result)
+}
+
 #[tauri::command(async)]
 pub(super) fn customer_profile(organization_id: i64, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
