@@ -1054,6 +1054,220 @@ pub(super) fn reanalyze_document(db: &mut Connection, attachment_id: i64) -> Res
     save_analysis(db, document_id, extraction_id, &analysis, true)
 }
 
+// Text-only incoming demands use the same sales_requests/items/sources schema.
+// Versioned processing_jobs records negative decisions too; reopening the UI
+// never parses the archive again. No additional copy of the EML is stored.
+pub(super) const MAIL_REQUEST_PROMPT: &str = "mail-request-v1";
+const MAIL_REQUEST_JOB: &str = "mail-request";
+const MAX_MAIL_REQUEST_RAW: i64 = 2 * 1024 * 1024;
+const MAX_MAIL_REQUEST_TEXT: usize = 32_000;
+
+#[derive(Debug)]
+struct MailRequestDraft {
+    requirements: Vec<serde_json::Value>,
+    items: Vec<ItemDraft>,
+}
+
+fn current_mail_text(text: &str) -> String {
+    // Reuse the same quote segmentation as the mail viewer. A greeting
+    // followed by a quoted old request must not generate a new request.
+    let mut result = Vec::new();
+    for segment in super::split_mail_text(text) {
+        if segment.kind != "body" { break; }
+        for line in segment.text.lines() {
+            let lower = line.trim().to_lowercase();
+            if ["с уважением", "с наилучшими пожеланиями", "best regards", "kind regards", "отправлено с"].iter().any(|prefix| lower.starts_with(prefix)) {
+                return result.join("\n");
+            }
+            result.push(line);
+        }
+    }
+    result.join("\n")
+}
+
+fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
+    let current = current_mail_text(&text.chars().take(MAX_MAIL_REQUEST_TEXT).collect::<String>());
+    let lower = current.to_lowercase().replace('ё', "е");
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Require explicit purchasing intent. Do not infer demand from a mere
+    // product mention, a forwarded quotation, or a request for accounting papers.
+    let markers = [
+        ("invoice", &["прошу счет", "просим счет", "пришлите счет", "выставьте счет", "выставить счет", "направьте счет", "выслать счет", "можно счет", "нужен счет"][..]),
+        ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "коммерческое предложение на"][..]),
+        ("availability", &["прошу сообщить наличие", "просим сообщить наличие", "уточнить наличие", "подскажите наличие", "подскажите, есть ли", "есть ли в наличии", "интересует наличие", "прошу наличие"][..]),
+        ("supply", &["просим поставить", "прошу поставить", "просим подобрать", "прошу подобрать", "просим рассмотреть возможность поставки"][..]),
+    ];
+    // These are accounting requests, not new demands. Avoid false positives
+    // from substrings such as "прошу счет-фактуру".
+    if ["счет-фактур", "счет фактур", "счет не нужен", "не нужен счет", "не выставляйте счет", "не нужно выставлять счет", "отмените счет", "прошу отменить счет"].iter().any(|x| normalized.contains(x)) {
+        return None;
+    }
+    let mut requirements = Vec::new();
+    for (kind, phrases) in markers {
+        if phrases.iter().any(|phrase| normalized.contains(phrase)) {
+            requirements.push(serde_json::json!({"kind":kind}));
+        }
+    }
+    if requirements.is_empty() { return None; }
+    for (kind, needles) in [
+        ("delivery_time", &["срок поставки", "срок изготовления", "срок отгрузки", "сроки поставки"][..]),
+        ("photo", &["фотограф", "фото"][..]),
+        ("passport", &["паспорт"][..]),
+        ("certificate", &["сертификат"][..]),
+    ] {
+        if needles.iter().any(|needle| normalized.contains(needle)) {
+            requirements.push(serde_json::json!({"kind":kind}));
+        }
+    }
+
+    // Only conservative item lines: an explicit terminal count and piece/set
+    // unit, a nonempty name, no price/date/requisites. Reuse the document
+    // item parser for these lines and keep mail provenance (no fake block ID).
+    let mut candidate_lines = Vec::new();
+    for line in current.lines().take(250) {
+        let line = line.trim();
+        if line.len() > 500 { continue; }
+        let lower_line = line.to_lowercase();
+        if ["тел.", "телефон", "инн", "кпп", "адрес", "грузополучатель", "срок", "оплата", "доставка", "фото", "паспорт", "сертификат", "цена", "стоимость", "итого", "всего"].iter().any(|prefix| lower_line.starts_with(prefix))
+            || lower_line.contains("цена") || lower_line.contains("руб.") || lower_line.contains("₽") {
+            continue;
+        }
+        let mut item_line = line;
+        if let Some((prefix, tail)) = line.split_once(':') {
+            let p = prefix.to_lowercase();
+            if ["прошу", "просим", "выставьте", "пришлите", "поставить", "необходимо", "требуется", "позиции", "перечень"].iter().any(|x| p.contains(x)) {
+                item_line = tail.trim();
+            }
+        }
+        // Strip a known request prefix without changing the product model.
+        let lower_item = item_line.to_lowercase();
+        let lower_item_normalized = lower_item.replace('ё', "е");
+        for prefix in ["прошу выставить счет на ", "просим выставить счет на ", "прошу счет на ", "просим счет на ", "выставьте счет на ", "пришлите счет на ", "нужен счет на ", "прошу поставить ", "просим поставить "] {
+            if lower_item_normalized.starts_with(prefix) {
+                // Character offsets, not bytes: ё/е and case changes must
+                // not produce an invalid UTF-8 slice.
+                let offset = item_line.char_indices().nth(prefix.chars().count()).map(|(i,_)|i).unwrap_or(item_line.len());
+                item_line = item_line[offset..].trim();
+                break;
+            }
+        }
+        let words: Vec<&str> = item_line.split_whitespace().collect();
+        if words.len() < 3 { continue; }
+        let unit = words[words.len()-1].trim_matches(|c: char| matches!(c,'.'|','|';'|')')).to_lowercase();
+        let qty = words[words.len()-2].trim_matches(|c: char| matches!(c,'('|')'|';'));
+        if !matches!(unit.as_str(), "шт"|"компл"|"комплект"|"ед") ||
+            qty.is_empty() || qty.len() > 12 || !qty.chars().all(|c| c.is_ascii_digit() || c==',' || c=='.') ||
+            qty.replace(',', ".").parse::<f64>().ok().is_none_or(|n| !n.is_finite() || n <= 0.0) {
+            continue;
+        }
+        candidate_lines.push(item_line.to_string());
+    }
+    let mut items = parse_items_from_blocks(&[BlockRef { id: 0, text: candidate_lines.join("\n"), locator: "mail".into() }]);
+    // The existing parser may stop at a dimension ("50 мм") before the
+    // explicit final quantity. Keep only the verified piece/set rows.
+    items.retain(|i| i.unit.as_deref().is_some_and(|u| matches!(u.trim_end_matches('.').to_lowercase().as_str(), "шт"|"компл"|"комплект"|"ед")));
+    for (index, item) in items.iter_mut().enumerate() {
+        item.ordinal = (index+1) as i64;
+        if let Some(name) = item.name.as_mut() {
+            *name = name.trim_end_matches(|c: char| c.is_whitespace() || matches!(c,'-'|'–'|'—')).to_string();
+        }
+        for evidence in &mut item.evidence { evidence.block_id = None; }
+    }
+    Some(MailRequestDraft { requirements, items })
+}
+
+fn mail_request_plain_text(part: &mailparse::ParsedMail<'_>) -> Option<String> {
+    let disposition = part.get_content_disposition();
+    if disposition.disposition == mailparse::DispositionType::Attachment || disposition.params.contains_key("filename")
+        || part.ctype.params.contains_key("name") || part.ctype.mimetype.eq_ignore_ascii_case("message/rfc822") {
+        return None;
+    }
+    if part.ctype.mimetype.eq_ignore_ascii_case("text/plain") { return part.get_body().ok(); }
+    part.subparts.iter().find_map(mail_request_plain_text)
+}
+
+fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailRequestDraft> {
+    use mailparse::MailHeaderMap;
+    let key: serde_json::Value = serde_json::from_str(account).ok()?;
+    let login = key.get(2)?.as_str()?;
+    let mail = mailparse::parse_mail(raw).ok()?;
+    let from = mail.headers.get_first_value("From")?;
+    let senders = super::parse_participant_addresses(&from);
+    if senders.len() != 1 || senders[0].eq_ignore_ascii_case(login) || senders[0].is_empty() { return None; }
+    let sender = senders[0].to_lowercase();
+    if ["no-reply", "noreply", "mailer-daemon", "postmaster"].iter().any(|s|sender.contains(s)) { return None; }
+    if mail.headers.get_first_value("Auto-Submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no"))
+        || mail.headers.get_first_value("List-Id").is_some()
+        || mail.headers.get_first_value("Precedence").is_some_and(|v| matches!(v.trim().to_lowercase().as_str(),"bulk"|"list"|"junk")) {
+        return None;
+    }
+    // A reply may be a new demand or merely an update. Until requirement-
+    // level linking is available, do not create a second standalone request.
+    if ["In-Reply-To","References"].iter().any(|field| mail.headers.get_first_value(field).is_some_and(|s|!s.trim().is_empty())) {
+        return None;
+    }
+    let subject = mail.headers.get_first_value("Subject").unwrap_or_default().trim().to_lowercase();
+    if ["re:", "fw:", "fwd:", "ответ:", "пересылка:"].iter().any(|p|subject.starts_with(p)) { return None; }
+    analyze_mail_request(&mail_request_plain_text(&mail)?)
+}
+
+pub(super) fn process_mail_requests(db: &mut Connection) -> Result<usize, String> {
+    if super::mail_sync::background_yield() { return Ok(0); }
+    // Reuse completed MIME work and the existing folder opt-in. Exclude real
+    // attachments; inline signatures must not exclude an ordinary text request.
+    let ids: Vec<(String, String, bool)> = {
+        let mut stmt = db.prepare(
+            "SELECT j.message_id,m.account,
+                length(m.raw)<=?1 AND NOT EXISTS(
+                  SELECT 1 FROM attachments a WHERE a.message_id=j.message_id
+                    AND NOT EXISTS(SELECT 1 FROM mail_mime_display_index i JOIN json_each(i.inline_image_paths) p WHERE i.message_id=a.message_id AND p.value=a.part_path)
+                ) AND NOT EXISTS(
+                  SELECT 1 FROM sales_request_sources s JOIN sales_requests r ON r.id=s.request_id
+                  WHERE s.message_id=j.message_id AND r.document_id IS NOT NULL
+                )
+             FROM processing_jobs j JOIN mail_messages m ON m.id=j.message_id
+             WHERE j.kind='mime' AND j.version=1 AND j.status='completed'
+               AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
+                   JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
+                   WHERE l.message_id=j.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process')
+               AND NOT EXISTS(SELECT 1 FROM processing_jobs p WHERE p.message_id=j.message_id AND p.kind=?2 AND p.version=1)
+             ORDER BY j.id DESC LIMIT 10"
+        ).map_err(|e|e.to_string())?;
+        let rows = stmt.query_map(params![MAX_MAIL_REQUEST_RAW, MAIL_REQUEST_JOB], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+    };
+    let mut processed = 0;
+    for (id, account, eligible) in ids {
+        if super::mail_sync::background_yield() { break; }
+        let draft = if eligible {
+            let raw: Vec<u8> = db.query_row("SELECT raw FROM mail_messages WHERE id=?1", [&id], |r|r.get(0)).map_err(|e|e.to_string())?;
+            classify_mail_request(&account, &raw)
+        } else { None };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+        let claimed = tx.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind,version,status,attempts) VALUES(?1,?2,1,'completed',1)", params![id, MAIL_REQUEST_JOB]).map_err(|e|e.to_string())?;
+        if claimed == 0 { continue; }
+        if let Some(draft) = draft {
+            let result = serde_json::json!({"kind":"request","requirements":draft.requirements}).to_string();
+            tx.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES(?1,'local-rules','deterministic-rules',?2,'completed',?3)", params![id,MAIL_REQUEST_PROMPT,result]).map_err(|e|e.to_string())?;
+            let run = tx.last_insert_rowid();
+            tx.execute("INSERT INTO sales_requests(analysis_run_id,status) VALUES(?1,'draft')",[run]).map_err(|e|e.to_string())?;
+            let request = tx.last_insert_rowid();
+            tx.execute("INSERT INTO sales_request_sources(request_id,message_id) VALUES(?1,?2)",params![request,id]).map_err(|e|e.to_string())?;
+            let source = tx.last_insert_rowid();
+            for item in draft.items {
+                tx.execute("INSERT INTO sales_request_items(request_id,ordinal,raw_description,name,article,manufacturer,quantity,unit,attributes_json,confidence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![request,item.ordinal,item.raw_description,item.name,item.article,item.manufacturer,item.quantity,item.unit,item.attributes_json,item.confidence]).map_err(|e|e.to_string())?;
+                let item_id=tx.last_insert_rowid();
+                for ev in item.evidence {
+                    tx.execute("INSERT INTO sales_item_evidence(item_id,field,source_id,excerpt) VALUES(?1,?2,?3,?4)",params![item_id,ev.field,source,ev.excerpt]).map_err(|e|e.to_string())?;
+                }
+            }
+            processed += 1;
+        }
+        tx.commit().map_err(|e|e.to_string())?;
+    }
+    Ok(processed)
+}
+
 pub(super) fn process_selected(db: &mut Connection) -> Result<usize, String> {
     if super::mail_sync::background_yield() { return Ok(0); }
     let ids: Vec<i64> = {
@@ -1174,6 +1388,62 @@ mod tests {
                 params![extraction, ordinal as i64, kind, page, serde_json::json!({"page": ordinal + 1}).to_string()]).unwrap();
         }
         extraction
+    }
+
+    #[test]
+    fn text_request_extracts_explicit_items_and_ignores_quoted_or_signature_text() {
+        let text = "Добрый день!\nПрошу выставить счёт на:\nГидротолкатель ТЭ-50 — 4 шт.\nКомандоконтроллер ККТ-61А — 1 шт.\nПодскажите срок поставки и пришлите фото.\nС уважением, менеджер\nТормоз ТКГ-400 — 99 шт.\n> Просим счёт на старый товар";
+        let result=analyze_mail_request(text).unwrap();
+        assert_eq!(result.items.len(),2);
+        assert_eq!(result.items[0].name.as_deref(),Some("Гидротолкатель ТЭ-50"));
+        assert_eq!(result.items[1].name.as_deref(),Some("Командоконтроллер ККТ-61А"));
+        assert_eq!(result.items[1].quantity.as_deref(),Some("1"));
+        assert!(result.requirements.iter().any(|r|r["kind"]=="photo"));
+        assert!(result.requirements.iter().any(|r|r["kind"]=="delivery_time"));
+        assert!(result.items.iter().flat_map(|i|&i.evidence).all(|e|e.block_id.is_none()));
+        assert!(analyze_mail_request("Спасибо!\n> Прошу выставить счет на ТЭ-50 — 4 шт.").is_none());
+        assert!(analyze_mail_request("Пришлите счет-фактуру.").is_none());
+        assert!(analyze_mail_request("Прошу выставить счет на тормоза.").unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn mail_request_worker_is_idempotent_and_respects_processing_folders() {
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        let account=serde_json::json!(["imap.example.test",993,"sales@example.test"]).to_string();
+        let folders=serde_json::json!([{"account":account,"folder":"INBOX","mode":"process"},{"account":account,"folder":"Store","mode":"store"}]).to_string();
+        db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[folders]).unwrap();
+        for (uid,id,folder,sender,extra,body) in [
+            (1,"text-demand","INBOX","client@example.test","","Прошу выставить счет на:\nККТ-61А — 1 шт."),
+            (2,"store-demand","Store","client@example.test","","Прошу выставить счет на:\nТЭ-50 — 4 шт."),
+            (3,"own-message","INBOX","sales@example.test","","Прошу выставить счет на ТЭ-50"),
+            (4,"quoted-reply","INBOX","client@example.test","In-Reply-To: <old@example.test>\r\n","Спасибо!\n> Прошу выставить счет на ТЭ-50"),
+        ] {
+            let raw=format!("From: {sender}\r\nTo: sales@example.test\r\nSubject: request\r\n{extra}Content-Type: text/plain; charset=utf-8\r\n\r\n{body}").into_bytes();
+            db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![id,account,raw]).unwrap();
+            db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,?2,1,?3,?4)",params![account,folder,uid,id]).unwrap();
+            db.execute("INSERT INTO processing_jobs(message_id,kind,status) VALUES(?1,'mime','completed')",[id]).unwrap();
+            let header=serde_json::json!({"address":sender,"sender":sender,"subject":"request","account":"sales@example.test","uid":uid,"validity":1,"folder":folder,"message_id":format!("<{id}@example.test>")}).to_string();
+            db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,?2,1,?3,?4,1700000000)",params![account,folder,uid,header]).unwrap();
+            db.execute("INSERT INTO local_mail(account,folder,validity,uid,local_folder,unread,date_utc) VALUES(?1,?2,1,?3,?2,1,1700000000)",params![account,folder,uid]).unwrap();
+        }
+        assert_eq!(process_mail_requests(&mut db).unwrap(),1);
+        assert_eq!(process_mail_requests(&mut db).unwrap(),0);
+        let count:i64=db.query_row("SELECT count(*) FROM sales_requests",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,1);
+        let count:i64=db.query_row("SELECT count(*) FROM processing_jobs WHERE kind='mail-request'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,3);
+        let (facts,_)=crate::commercial::canonical_sales(&db).unwrap();
+        assert_eq!(facts.len(),1);
+        assert_eq!(facts[0]["origin"],"mail_text");
+        assert_eq!(facts[0]["documentType"],"request");
+        assert_eq!(facts[0]["included"],true);
+        assert!(facts[0]["documentId"].is_null());
+        assert!(facts[0]["externalNumber"].is_null());
+        assert_eq!(facts[0]["items"][0]["name"],"ККТ-61А");
+        let detail=crate::commercial::drilldown(&db,facts[0]["reference"].as_str().unwrap()).unwrap();
+        assert_eq!(detail["messages"].as_array().unwrap().len(),1);
+        assert_eq!(detail["fact"]["kind"],"request");
+        assert!(detail["documents"].as_array().unwrap().is_empty());
     }
 
     #[test]
