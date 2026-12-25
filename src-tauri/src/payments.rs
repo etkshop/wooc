@@ -61,6 +61,21 @@ pub(super) fn install_manual_links(db:&Connection)->Result<(),String>{
     CREATE INDEX IF NOT EXISTS payment_link_history_payment ON payment_link_history(payment_id,id);
     ").map_err(err)
 }
+pub(super) fn install_corrections(db:&Connection)->Result<(),String>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS payment_correction_history(
+        id INTEGER PRIMARY KEY,
+        payment_id INTEGER NOT NULL REFERENCES customer_payments(id),
+        old_fingerprint TEXT NOT NULL,
+        new_fingerprint TEXT NOT NULL,
+        old_payload TEXT NOT NULL,
+        new_payload TEXT NOT NULL,
+        report_hash TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE INDEX IF NOT EXISTS payment_correction_payment ON payment_correction_history(payment_id,id);
+    ").map_err(err)
+}
 fn err(e:impl ToString)->String{e.to_string()}
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -281,6 +296,57 @@ fn is_own_payer(p:&Payment,suppliers:&[Value])->bool{
     suppliers.iter().any(|s| p.payer_inn.as_deref().is_some_and(|inn|s["inn"].as_str()==Some(inn))
         || s["name"].as_str().is_some_and(|name|normalized_payer(name)==normalized_payer(&p.payer)))
 }
+// Only a unique, unchanged bank identity can be corrected automatically after
+// explicit review. Renumbering, payer/currency changes and year changes remain blocked.
+fn correction_allowed(old:&Payment,new:&Payment)->bool{
+    old.document_number==new.document_number && old.bank_number==new.bank_number
+        && old.bank_date==new.bank_date && old.currency==new.currency
+        && normalized_payer(&old.payer)==normalized_payer(&new.payer)
+        && old.payer_inn==new.payer_inn
+}
+fn correction_target(db:&Connection,supplier:&str,p:&Payment)->Result<Option<(i64,String,Payment)>,String>{
+    db.query_row("SELECT id,fingerprint,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE supplier_inn=?1 AND bank_year=?2 AND document_number=?3",params![supplier,p.year(),p.document_number],|r|Ok((r.get(0)?,r.get(1)?,payment_row(r,2)?))).optional().map_err(err)
+}
+fn correction_blocked(db:&Connection,id:i64,new:&Payment,supplier:&str,fp:&str)->Result<bool,String>{
+    // An old overlapping export must never silently undo a prior correction.
+    let historical:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM payment_correction_history WHERE payment_id=?1 AND old_fingerprint=?2)",params![id,fp],|r|r.get(0)).map_err(err)?;
+    if historical{return Ok(true);}
+    let mut stmt=db.prepare("SELECT id,payer,payer_inn FROM customer_payments WHERE supplier_inn=?1 AND bank_date=?2 AND bank_number=?3 AND currency=?4 AND id<>?5").map_err(err)?;
+    let rows=stmt.query_map(params![supplier,new.bank_date,new.bank_number,new.currency,id],|r|Ok((r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(err)?;
+    for row in rows{let (payer,inn)=row.map_err(err)?;if normalized_payer(&payer)==normalized_payer(&new.payer)||(new.payer_inn.is_some()&&inn==new.payer_inn){return Ok(true);}}
+    Ok(false)
+}
+fn correct_payment(db:&mut Connection,bytes:Vec<u8>,supplier:&str,report_hash:&str,id:i64,expected_old:&str,expected_new:&str,reason:&str)->Result<(),String>{
+    let reason=reason.trim();
+    if reason.is_empty()||reason.len()>2048{return Err("Укажите основание исправления (до 2048 байт)".into());}
+    if bytes.is_empty()||bytes.len()>MAX_BYTES||super::ocr::sha256_hex(&bytes)!=report_hash{return Err("Файл изменился. Выполните предварительную проверку заново.".into());}
+    let parsed=parse_xlsx(bytes)?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+    verify_supplier(&tx,supplier)?;
+    let (actual_supplier,old)=load_payment(&tx,id)?;
+    if actual_supplier!=supplier{return Err("Не совпадает получатель".into());}
+    let actual:String=tx.query_row("SELECT fingerprint FROM customer_payments WHERE id=?1",params![id],|r|r.get(0)).map_err(err)?;
+    if actual!=expected_old{return Err("Платёж изменился. Обновите предварительную проверку.".into());}
+    let mut matches=parsed.payments.iter().filter(|p|p.document_number==old.document_number&&p.year()==old.year());
+    let new=matches.next().ok_or("Платёж не найден в отчёте")?;
+    if matches.next().is_some(){return Err("В отчёте несколько записей с одним номером".into());}
+    let new_fp=new.fingerprint()?;
+    if new_fp!=expected_new||new_fp==actual||!correction_allowed(&old,new)||is_own_payer(new,&own_suppliers(&tx)?)||correction_blocked(&tx,id,new,supplier,&new_fp)?{
+        return Err("Неоднозначное исправление или устаревшая выгрузка. Запись не изменена.".into());
+    }
+    // Preserve the receipt id and original batch. A changed purpose or invoice
+    // hint invalidates a manual decision; amount/posting-only edits preserve it.
+    if old.purpose!=new.purpose||old.invoice_number!=new.invoice_number||old.invoice_date!=new.invoice_date{
+        let link:Option<String>=tx.query_row("SELECT invoice_reference FROM payment_manual_links WHERE payment_id=?1",params![id],|r|r.get(0)).optional().map_err(err)?;
+        if let Some(reference)=link{
+            tx.execute("DELETE FROM payment_manual_links WHERE payment_id=?1",params![id]).map_err(err)?;
+            tx.execute("INSERT INTO payment_link_history(payment_id,invoice_reference,action,reason) VALUES(?1,?2,'unlink',?3)",params![id,reference,format!("Исправление назначения платежа: {reason}")]).map_err(err)?;
+        }
+    }
+    tx.execute("INSERT INTO payment_correction_history(payment_id,old_fingerprint,new_fingerprint,old_payload,new_payload,report_hash,reason) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,actual,new_fp,serde_json::to_string(&old).map_err(err)?,serde_json::to_string(new).map_err(err)?,report_hash,reason]).map_err(err)?;
+    tx.execute("UPDATE customer_payments SET posted_date=?1,amount_minor=?2,payer=?3,purpose=?4,invoice_number=?5,invoice_date=?6,fingerprint=?7 WHERE id=?8",params![new.posted_date,new.amount_minor,new.payer,new.purpose,new.invoice_number,new.invoice_date,new_fp,id]).map_err(err)?;
+    tx.commit().map_err(err)
+}
 fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expected_hash:Option<&str>)->Result<Value,String>{
     if bytes.is_empty()||bytes.len()>MAX_BYTES{return Err("Выберите XLSX не более 4 МиБ".into());}
     let hash=super::ocr::sha256_hex(&bytes);
@@ -310,6 +376,9 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
     let mut seen:BTreeMap<(String,String),String>=BTreeMap::new();
     let mut bank_seen:BTreeMap<(String,String,String,String),String>=BTreeMap::new();
     let mut preview=Vec::new();
+    let mut corrections=Vec::new();
+    let mut key_counts:BTreeMap<(String,String),usize>=BTreeMap::new();
+    for p in &parsed.payments{*key_counts.entry((p.year().to_string(),p.document_number.clone())).or_default()+=1;}
     for p in parsed.payments{
         if is_own_payer(&p,&suppliers){*ignored.entry("own_transfer".into()).or_default()+=1;continue;}
         let fp=p.fingerprint()?;
@@ -317,7 +386,17 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
         let existing:Option<String>=tx.query_row("SELECT fingerprint FROM customer_payments WHERE supplier_inn=?1 AND bank_year=?2 AND document_number=?3",params![supplier,key.0,key.1],|r|r.get(0)).optional().map_err(err)?;
         let prior=seen.get(&key).or(existing.as_ref());
         if let Some(prior)=prior{
-            if prior==&fp{duplicates+=1;}else{conflicts+=1;if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}}
+            if prior==&fp{duplicates+=1;}else{
+                conflicts+=1;
+                if corrections.len()<100 && key_counts.get(&key)==Some(&1){
+                    if let Some((id,old_fp,old))=correction_target(&tx,supplier,&p)?{
+                        if correction_allowed(&old,&p)&&!correction_blocked(&tx,id,&p,supplier,&fp)?{
+                            corrections.push(json!({"id":id,"oldFingerprint":old_fp,"newFingerprint":fp,"old":old,"new":p}));
+                        }
+                    }
+                }
+                if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}
+            }
             continue;
         }
         // The export has no bank account or stable GUID. Detect suspicious
@@ -357,7 +436,7 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
         }
     }
     tx.commit().map_err(err)?;
-    Ok(json!({"rows":parsed.rows,"ignored":ignored,"newCount":new_count,"duplicates":duplicates,"conflicts":conflicts,"matched":matched,"unallocated":new_count-matched,"totalsByCurrency":totals,"preview":preview,"inserted":inserted,"committed":commit,"reportHash":hash}))
+    Ok(json!({"rows":parsed.rows,"ignored":ignored,"newCount":new_count,"duplicates":duplicates,"conflicts":conflicts,"matched":matched,"unallocated":new_count-matched,"totalsByCurrency":totals,"preview":preview,"inserted":inserted,"committed":commit,"reportHash":hash,"corrections":corrections}))
 }
 
 // Re-evaluate allocation against the current canonical facts: a new invoice
@@ -575,6 +654,20 @@ pub(super) fn payment_link_history(payment_id:i64,app_handle:tauri::AppHandle)->
 }
 
 #[tauri::command(async)]
+pub(super) fn payment_correct_xlsx(bytes:Vec<u8>,supplier_inn:String,report_hash:String,payment_id:i64,old_fingerprint:String,new_fingerprint:String,reason:String,app_handle:tauri::AppHandle)->Result<(),String>{
+    correct_payment(&mut super::open_cache(&super::cache_path(&app_handle)?)?,bytes,&supplier_inn,&report_hash,payment_id,&old_fingerprint,&new_fingerprint,&reason)
+}
+#[tauri::command(async)]
+pub(super) fn payment_correction_history(supplier_inn:String,before:Option<i64>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    verify_supplier(&db,&supplier_inn)?;
+    let mut stmt=db.prepare("SELECT h.id,h.old_payload,h.new_payload,h.reason,h.created_at FROM payment_correction_history h JOIN customer_payments p ON p.id=h.payment_id WHERE p.supplier_inn=?1 AND (?2 IS NULL OR h.id<?2) ORDER BY h.id DESC LIMIT 50").map_err(err)?;
+    let rows=stmt.query_map(params![supplier_inn,before],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).map_err(err)?;
+    let mut items=Vec::new();let mut last=None;
+    for row in rows{let (id,old,new,reason,created_at)=row.map_err(err)?;last=Some(id);items.push(json!({"id":id,"old":serde_json::from_str::<Value>(&old).map_err(err)?,"new":serde_json::from_str::<Value>(&new).map_err(err)?,"reason":reason,"createdAt":created_at}));}
+    Ok(json!({"nextCursor":if items.len()==50{last}else{None},"items":items}))
+}
+#[tauri::command(async)]
 pub(super) fn payment_import_suppliers(app_handle:tauri::AppHandle)->Result<Vec<Value>,String>{
     own_suppliers(&super::open_cache(&super::cache_path(&app_handle)?)?)
 }
@@ -621,7 +714,7 @@ mod tests{
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
         db.execute_batch("PRAGMA user_version=34; DELETE FROM storage_migrations WHERE version=35;").unwrap();
         db=super::super::commercial_memory::migrate(db).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),36);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),37);
         db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
         let mut deposit=receipt("TEST-2","2","999.00");deposit[6]="Возврат средств по депозитному договору";
         let mut unposted=receipt("TEST-3","3","100.00");unposted[2]="";
@@ -656,6 +749,30 @@ mod tests{
         let mut larger=fact.clone();larger["totalMinor"]=json!(20000);
         assert_eq!(invoice_payment_status(&db,&larger,&[larger.clone()]).unwrap()["state"],"partial");
         assert_eq!(invoice_payment_status(&db,&fact,&[fact.clone(),fact.clone()]).unwrap()["state"],"unknown");
+    }
+    #[test]
+    fn reviewed_correction_preserves_identity_and_blocks_stale_export(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
+        let original=fixture_xlsx(&[header(),receipt("TEST-1","1","50.00")]);
+        let hash=super::super::ocr::sha256_hex(&original);
+        import_report(&mut db,original.clone(),"0000000000",true,Some(&hash)).unwrap();
+        let revised=fixture_xlsx(&[header(),receipt("TEST-1","1","75.00")]);
+        let preview=import_report(&mut db,revised.clone(),"0000000000",false,None).unwrap();
+        let c=&preview["corrections"][0];
+        let id=c["id"].as_i64().unwrap();
+        let old=c["oldFingerprint"].as_str().unwrap();
+        let new=c["newFingerprint"].as_str().unwrap();
+        let hash=preview["reportHash"].as_str().unwrap();
+        assert!(correct_payment(&mut db,revised.clone(),"0000000000",hash,id,"stale",new,"test").is_err());
+        correct_payment(&mut db,revised.clone(),"0000000000",hash,id,old,new,"test").unwrap();
+        assert_eq!(load_payment(&db,id).unwrap().1.amount_minor,7500);
+        assert_eq!(db.query_row("SELECT count(*) FROM customer_payments",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM payment_correction_history",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(import_report(&mut db,revised,"0000000000",false,None).unwrap()["duplicates"],1);
+        let stale=import_report(&mut db,original,"0000000000",false,None).unwrap();
+        assert_eq!(stale["conflicts"],1);
+        assert_eq!(stale["corrections"].as_array().unwrap().len(),0);
     }
     #[test]
     fn russian_amounts_and_invoice_dates_are_exact(){

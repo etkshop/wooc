@@ -5,7 +5,8 @@ import {FileSpreadsheet,Upload,CheckCircle2} from "lucide-react";
 
 type Supplier={inn:string;name:string|null};
 type Payment={documentNumber:string;postedDate:string;amountMinor:number;currency:string;payer:string;purpose:string;invoiceNumber:string|null;invoiceDate:string|null};
-type ImportResult={rows:number;ignored:Record<string,number>;newCount:number;duplicates:number;conflicts:number;matched:number;unallocated:number;totalsByCurrency:Record<string,number>;preview:{payment:Payment;state:string;invoiceReference?:string|null}[];inserted:number;committed:boolean;reportHash:string};
+type Correction={id:number;oldFingerprint:string;newFingerprint:string;old:Payment;new:Payment};
+type ImportResult={corrections?:Correction[];rows:number;ignored:Record<string,number>;newCount:number;duplicates:number;conflicts:number;matched:number;unallocated:number;totalsByCurrency:Record<string,number>;preview:{payment:Payment;state:string;invoiceReference?:string|null}[];inserted:number;committed:boolean;reportHash:string};
 const labels:Record<string,string>={other_operation:"Другие операции",counterparty_error:"Ошибка контрагента",non_customer:"Депозиты, возвраты и прочее",not_posted:"Не проведено банком",invalid_date:"Некорректная дата",invalid_amount:"Некорректная сумма",unsupported_currency:"Неподдерживаемая валюта",missing_fields:"Не хватает реквизитов",own_transfer:"Собственные переводы"};
 const money=(n:number,code:string)=> (n/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
 export type InvoicePayment={state:"unknown"|"partial"|"paid"|"overpaid";receivedMinor:number;totalMinor?:number;currency?:string;payments:{documentNumber:string;bankNumber:string;date:string;amountMinor:number;manual?:boolean}[]};
@@ -73,10 +74,22 @@ function ManualPaymentReview({supplier}:{supplier:string}){
     </div>}
   </section>;
 }
+function CorrectionHistory({supplier}:{supplier:string}){
+  const [data,setData]=useState<{items:{id:number;old:Payment;new:Payment;reason:string;createdAt:number}[];nextCursor:number|null}|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const load=async(before:number|null)=>{
+    setBusy(true);setError("");
+    try{setData(await invoke("payment_correction_history",{supplierInn:supplier,before}));}catch(e){setError(String(e));}finally{setBusy(false);}
+  };
+  return <section className="space-y-2 rounded-lg border border-[var(--border)] p-3"><div className="flex justify-between"><strong>История исправлений платежей</strong><button disabled={busy} type="button" onClick={()=>void load(null)}>Обновить</button></div>{error&&<p role="alert">{error}</p>}{data&&<>{data.items.map(h=><details key={h.id}><summary>{h.new.documentNumber} · {money(h.old.amountMinor,h.old.currency)} → {money(h.new.amountMinor,h.new.currency)} · {new Date(h.createdAt*1000).toLocaleString("ru-RU")}</summary><p>Основание: {h.reason}</p><p>Было: {h.old.postedDate} · {h.old.purpose}</p><p>Стало: {h.new.postedDate} · {h.new.purpose}</p></details>)}{!data.items.length&&<p>Нет исправлений.</p>}{data.nextCursor!==null&&<button disabled={busy} type="button" onClick={()=>void load(data.nextCursor)}>Следующая страница →</button>}</>}</section>;
+}
 export default function PaymentImportPanel(){
   const [suppliers,setSuppliers]=useState<Supplier[]>([]);
   const [supplier,setSupplier]=useState("");
   const [file,setFile]=useState<File|null>(null);
+  const [correctionReason,setCorrectionReason]=useState("");
+  const [correctionId,setCorrectionId]=useState<number|null>(null);
   const [result,setResult]=useState<ImportResult|null>(null);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -98,6 +111,16 @@ export default function PaymentImportPanel(){
       setResult(next);
     }catch(e){setError(String(e));}finally{running.current=false;setBusy(false);}
   };
+  const correct=async(c:Correction)=>{
+    if(!file||!supplier||!result||!correctionReason.trim()||running.current)return;
+    running.current=true;setBusy(true);setError("");
+    try{
+      const bytes=Array.from(new Uint8Array(await file.arrayBuffer()));
+      await invoke("payment_correct_xlsx",{bytes,supplierInn:supplier,reportHash:result.reportHash,paymentId:c.id,oldFingerprint:c.oldFingerprint,newFingerprint:c.newFingerprint,reason:correctionReason});
+      setResult(null);setCorrectionId(null);setCorrectionReason("");
+      setResult(await invoke<ImportResult>("payment_import_xlsx",{bytes,supplierInn:supplier,commit:false,expectedHash:null}));
+    }catch(e){setError(String(e));}finally{running.current=false;setBusy(false);}
+  };
   return <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
     <div className="mx-auto max-w-4xl space-y-3">
       <header><h1 className="flex items-center gap-2 text-base font-semibold"><FileSpreadsheet size={18}/>Импорт оплат из 1С</h1><p className="mt-1 text-[var(--muted)]">Загрузите XLSX со списком движений денежных средств. Сохраняются только проведённые оплаты клиентов. Исходный файл не копируется и не передаётся в AI.</p></header>
@@ -116,12 +139,13 @@ export default function PaymentImportPanel(){
         <p>Повторные записи: {result.duplicates} · исключено: {Object.values(result.ignored).reduce((a,b)=>a+b,0)} · конфликтов: {result.conflicts}</p>
         {Object.entries(result.totalsByCurrency).map(([code,n])=><p key={code}>Сумма новых поступлений: <strong>{money(n,code)}</strong></p>)}
         {result.conflicts>0&&<p role="alert" className="text-[var(--error)]">Найдены различия по уже существующим номерам документов. Импорт заблокирован, прежние платежи не изменены. Проверьте выгрузку.</p>}
+        {!!result.corrections?.length&&<div className="space-y-2 rounded border border-[var(--border)] p-2"><strong>Исправления с подтверждённой идентичностью платежа</strong><p className="text-[var(--muted)]">Исправляйте по одному после сверки с 1С. При изменении назначения ручная связь отменяется с записью в истории.</p>{result.corrections.map(c=><div key={c.id} className="space-y-1 border-t border-[var(--border)] pt-2"><strong>{c.new.documentNumber} · {c.new.payer}</strong><div className="grid gap-2 sm:grid-cols-2"><div>Было: {money(c.old.amountMinor,c.old.currency)} · {c.old.postedDate}<p className="break-words">{c.old.purpose}</p></div><div>Стало: {money(c.new.amountMinor,c.new.currency)} · {c.new.postedDate}<p className="break-words">{c.new.purpose}</p></div></div>{correctionId===c.id?<><label>Основание<textarea disabled={busy} value={correctionReason} onChange={e=>setCorrectionReason(e.target.value)} className="block w-full rounded border border-[var(--border)] bg-[var(--input)] p-1"/></label><button disabled={busy||!correctionReason.trim()} type="button" onClick={()=>void correct(c)} className="rounded bg-[var(--accent)] px-2 py-1 text-[var(--on-accent)] disabled:opacity-50">Подтвердить исправление</button> <button disabled={busy} type="button" onClick={()=>setCorrectionId(null)}>Отмена</button></>:<button disabled={busy} type="button" onClick={()=>{setCorrectionId(c.id);setCorrectionReason("");}}>Сверить и исправить</button>}</div>)}</div>}
         <details><summary className="cursor-pointer text-[var(--muted)]">Причины исключения операций</summary>{Object.entries(result.ignored).map(([reason,n])=><p key={reason}>{labels[reason]??reason}: {n}</p>)}</details>
         {!result.committed&&<button type="button" disabled={busy||result.newCount===0||result.conflicts>0} onClick={()=>void run(true)} className="rounded bg-[var(--accent)] px-3 py-2 text-[var(--on-accent)] disabled:opacity-50">Импортировать {result.newCount} платежей</button>}
         <p className="text-[var(--muted)]">Связь требует точного номера и даты счёта, валюты, получателя и покупателя (ИНН либо название). Неоднозначные оплаты сохраняются без привязки.</p>
         {!!result.preview.length&&<details open><summary className="cursor-pointer font-medium">Первые {result.preview.length} записей</summary><div className="mt-2 overflow-x-auto"><table className="w-full text-left"><thead><tr className="text-[var(--muted)]"><th className="p-2">Дата / документ</th><th className="p-2">Плательщик</th><th className="p-2 text-right">Сумма</th><th className="p-2">Счёт</th><th className="p-2">Связь</th></tr></thead><tbody>{result.preview.map((r,i)=><tr key={i} className="border-t border-[var(--border)]"><td className="p-2 whitespace-nowrap">{r.payment.postedDate}<span className="block text-[var(--muted)]">{r.payment.documentNumber}</span></td><td className="p-2 break-words">{r.payment.payer}</td><td className="p-2 whitespace-nowrap text-right">{money(r.payment.amountMinor,r.payment.currency)}</td><td className="p-2" title={r.payment.purpose}>{r.payment.invoiceNumber??"—"}<span className="block text-[var(--muted)]">{r.payment.invoiceDate??""}</span></td><td className="p-2">{r.state==="matched"?"Найдена":r.state==="conflict"?"Конфликт":"Нет точной связи"}</td></tr>)}</tbody></table></div></details>}
       </section>}
-      {supplier&&<ManualPaymentReview key={supplier} supplier={supplier}/>}
+      {supplier&&<><ManualPaymentReview key={supplier} supplier={supplier}/><CorrectionHistory key={"history-"+supplier} supplier={supplier}/></>}
     </div>
   </div>;
 }
