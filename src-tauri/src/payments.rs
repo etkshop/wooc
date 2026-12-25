@@ -38,6 +38,7 @@ pub(super) fn install(db:&Connection)->Result<(),String>{
         UNIQUE(supplier_inn,bank_year,document_number)
     );
     CREATE INDEX IF NOT EXISTS customer_payment_invoice ON customer_payments(supplier_inn,invoice_number,currency);
+    CREATE INDEX IF NOT EXISTS customer_payment_bank ON customer_payments(supplier_inn,bank_date,bank_number,currency);
     ").map_err(err)
 }
 fn err(e:impl ToString)->String{e.to_string()}
@@ -232,8 +233,10 @@ fn is_own_payer(p:&Payment,suppliers:&[Value])->bool{
     suppliers.iter().any(|s| p.payer_inn.as_deref().is_some_and(|inn|s["inn"].as_str()==Some(inn))
         || s["name"].as_str().is_some_and(|name|normalized_payer(name)==normalized_payer(&p.payer)))
 }
-fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool)->Result<Value,String>{
+fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expected_hash:Option<&str>)->Result<Value,String>{
+    if bytes.is_empty()||bytes.len()>MAX_BYTES{return Err("Выберите XLSX не более 4 МиБ".into());}
     let hash=super::ocr::sha256_hex(&bytes);
+    if commit&&expected_hash!=Some(hash.as_str()){return Err("Файл изменился после проверки. Проверьте его заново.".into());}
     let parsed=parse_xlsx(bytes)?;
     // No DB writes on preview. Commit reparses the same bytes and
     // rechecks all keys within a single writer transaction.
@@ -248,6 +251,7 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool)->Re
     let mut totals:BTreeMap<String,i64>=BTreeMap::new();
     let mut pending=Vec::new();
     let mut seen:BTreeMap<(String,String),String>=BTreeMap::new();
+    let mut bank_seen:BTreeMap<(String,String,String,String),String>=BTreeMap::new();
     let mut preview=Vec::new();
     for p in parsed.payments{
         if is_own_payer(&p,&suppliers){*ignored.entry("own_transfer".into()).or_default()+=1;continue;}
@@ -259,6 +263,23 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool)->Re
             if prior==&fp{duplicates+=1;}else{conflicts+=1;if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}}
             continue;
         }
+        // The export has no bank account or stable GUID. Detect suspicious
+        // repeated bank document identities with changed 1C numbers too.
+        // Never silently merge two possible receipts.
+        let bank_key=(p.bank_date.clone(),p.bank_number.clone(),p.currency.clone(),normalized_payer(&p.payer));
+        let local_conflict=bank_seen.get(&bank_key).is_some_and(|doc|doc!=&p.document_number);
+        let db_conflict={
+            let mut stmt=tx.prepare("SELECT document_number,payer,payer_inn FROM customer_payments WHERE supplier_inn=?1 AND bank_date=?2 AND bank_number=?3 AND currency=?4").map_err(err)?;
+            let rows=stmt.query_map(params![supplier,p.bank_date,p.bank_number,p.currency],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).map_err(err)?;
+            let mut conflict=false;
+            for row in rows{
+                let (doc,payer,inn)=row.map_err(err)?;
+                if doc!=p.document_number&&(normalized_payer(&payer)==bank_key.3||(p.payer_inn.is_some()&&inn==p.payer_inn)){conflict=true;break;}
+            }
+            conflict
+        };
+        if local_conflict||db_conflict{conflicts+=1;if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}continue;}
+        bank_seen.insert(bank_key,p.document_number.clone());
         seen.insert(key,fp.clone());
         let reference=matches_invoice(&p,supplier,&facts);
         if reference.is_some(){matched+=1;}
@@ -279,7 +300,7 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool)->Re
         }
     }
     tx.commit().map_err(err)?;
-    Ok(json!({"rows":parsed.rows,"ignored":ignored,"newCount":new_count,"duplicates":duplicates,"conflicts":conflicts,"matched":matched,"unallocated":new_count-matched,"totalsByCurrency":totals,"preview":preview,"inserted":inserted,"committed":commit}))
+    Ok(json!({"rows":parsed.rows,"ignored":ignored,"newCount":new_count,"duplicates":duplicates,"conflicts":conflicts,"matched":matched,"unallocated":new_count-matched,"totalsByCurrency":totals,"preview":preview,"inserted":inserted,"committed":commit,"reportHash":hash}))
 }
 
 // Re-evaluate allocation against the current canonical facts: a new invoice
@@ -310,13 +331,81 @@ pub(super) fn payment_import_suppliers(app_handle:tauri::AppHandle)->Result<Vec<
     own_suppliers(&super::open_cache(&super::cache_path(&app_handle)?)?)
 }
 #[tauri::command(async)]
-pub(super) fn payment_import_xlsx(bytes:Vec<u8>,supplier_inn:String,commit:bool,app_handle:tauri::AppHandle)->Result<Value,String>{
-    import_report(&mut super::open_cache(&super::cache_path(&app_handle)?)?,bytes,&supplier_inn,commit)
+pub(super) fn payment_import_xlsx(bytes:Vec<u8>,supplier_inn:String,commit:bool,expected_hash:Option<String>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    import_report(&mut super::open_cache(&super::cache_path(&app_handle)?)?,bytes,&supplier_inn,commit,expected_hash.as_deref())
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn fixture_xlsx(rows:&[Vec<&str>])->Vec<u8>{
+        use std::io::{Cursor,Write};
+        let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut sheet=String::from(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#);
+        for (i,row) in rows.iter().enumerate(){
+            let n=i+1;
+            sheet.push_str(&format!("<row r=\"{n}\">"));
+            for (j,cell) in row.iter().enumerate(){
+                if cell.is_empty(){continue;}
+                let col=(b'A'+j as u8) as char;
+                let escaped=cell.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+                sheet.push_str(&format!("<c r=\"{col}{n}\" t=\"inlineStr\"><is><t>{escaped}</t></is></c>"));
+            }
+            sheet.push_str("</row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let files=[
+          ("[Content_Types].xml",r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#),
+          ("_rels/.rels",r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+          ("xl/workbook.xml",r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Payments" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+          ("xl/_rels/workbook.xml.rels",r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+          ("xl/worksheets/sheet1.xml",sheet.as_str())
+        ];
+        for (name,xml) in files{zip.start_file(name,zip::write::SimpleFileOptions::default()).unwrap();zip.write_all(xml.as_bytes()).unwrap();}
+        zip.finish().unwrap().into_inner()
+    }
+    fn header()->Vec<&'static str>{vec!["Есть ошибки проверки контрагентов","Номер","Проведено банком","Поступление","Списание","Валюта","Назначение платежа","Контрагент","Операция","Номер по банку","Дата по банку"]}
+    fn receipt(number:&'static str,bank:&'static str,amount:&'static str)->Vec<&'static str>{
+        vec!["Нет",number,"07.12.2026",amount,"","RUB","Оплата по счёту УТ-123 от 04.12.2026","Покупатель ООО","Поступление оплаты от клиента",bank,"07.12.2026"]
+    }
+    #[test]
+    fn xlsx_preview_commit_reimport_and_conflict_are_transactional(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
+        let mut deposit=receipt("TEST-2","2","999.00");deposit[6]="Возврат средств по депозитному договору";
+        let mut unposted=receipt("TEST-3","3","100.00");unposted[2]="";
+        let mut expense=receipt("TEST-4","4","100.00");expense[8]="Оплата поставщику";
+        let file=fixture_xlsx(&[header(),receipt("TEST-1","1","50.00"),deposit,unposted,expense]);
+        let preview=import_report(&mut db,file.clone(),"0000000000",false,None).unwrap();
+        assert_eq!(preview["rows"],4);
+        assert_eq!(preview["newCount"],1);
+        assert_eq!(preview["ignored"]["non_customer"],1);
+        assert_eq!(preview["ignored"]["not_posted"],1);
+        assert_eq!(preview["ignored"]["other_operation"],1);
+        assert_eq!(preview["unallocated"],1);
+        let count=|db:&Connection|db.query_row("SELECT count(*) FROM customer_payments",[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(count(&db),0);
+        assert!(import_report(&mut db,file.clone(),"0000000000",true,Some("wrong")).is_err());
+        let hash=preview["reportHash"].as_str().unwrap();
+        assert_eq!(import_report(&mut db,file.clone(),"0000000000",true,Some(hash)).unwrap()["inserted"],1);
+        assert_eq!(count(&db),1);
+        assert_eq!(import_report(&mut db,file,"0000000000",true,Some(hash)).unwrap()["duplicates"],1);
+        let second=fixture_xlsx(&[header(),receipt("TEST-1","1","50.00"),receipt("TEST-5","5","50.00")]);
+        let hash=super::super::ocr::sha256_hex(&second);
+        assert_eq!(import_report(&mut db,second,"0000000000",true,Some(&hash)).unwrap()["inserted"],1);
+        let changed=fixture_xlsx(&[header(),receipt("TEST-1","1","55.00"),receipt("TEST-6","6","20.00")]);
+        let hash=super::super::ocr::sha256_hex(&changed);
+        assert!(import_report(&mut db,changed,"0000000000",true,Some(&hash)).is_err());
+        assert_eq!(count(&db),2);
+        let renumbered=fixture_xlsx(&[header(),receipt("TEST-7","1","50.00")]);
+        let hash=super::super::ocr::sha256_hex(&renumbered);
+        assert!(import_report(&mut db,renumbered,"0000000000",true,Some(&hash)).is_err());
+        let fact=json!({"reference":"invoice:1:УТ-123","included":true,"direction":"outgoing_confirmed","number":"УТ-123","invoiceDate":"2026-12-04","totalMinor":10000,"currency":"RUB","supplier":{"inn":"0000000000"},"buyer":{"name":"ООО «Покупатель»","inn":"1111111111"}});
+        assert_eq!(invoice_payment_status(&db,&fact,&[fact.clone()]).unwrap()["state"],"paid");
+        let mut larger=fact.clone();larger["totalMinor"]=json!(20000);
+        assert_eq!(invoice_payment_status(&db,&larger,&[larger.clone()]).unwrap()["state"],"partial");
+        assert_eq!(invoice_payment_status(&db,&fact,&[fact.clone(),fact.clone()]).unwrap()["state"],"unknown");
+    }
     #[test]
     fn russian_amounts_and_invoice_dates_are_exact(){
         assert_eq!(amount("12 300,05"),Some(1230005));
