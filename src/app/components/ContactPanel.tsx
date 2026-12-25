@@ -1,6 +1,6 @@
 "use client";
 import { memo, useState, useEffect, useLayoutEffect, useRef } from "react";
-import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban, ArrowDownLeft, ArrowUpRight } from "lucide-react";
+import { X, Paperclip, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMailPages } from "../useMailPages";
@@ -124,10 +124,10 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
   </div>;
 }
 
-function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments,onOpenMail}:{onOpenMail?:(login:string,header:unknown)=>void;onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
+function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments,onOpenMail}:{onOpenConversation?:(address:string)=>void;onOpenMail?:(login:string,header:unknown)=>void;onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
   const dialogs=useDialogs();
-  const [tab,setTab]=useState<"overview"|"contact"|"org"|"history"|"files"|"notes">("overview");
-  const expanded=tab==="history"||tab==="files";
+  const [tab,setTab]=useState<"overview"|"contact"|"org"|"files"|"notes">("overview");
+  const expanded=tab==="files";
   const own=new Set(ownAddresses.map(a=>a.trim().toLowerCase()));
   const external=(e:Email)=>[...new Set([e.address,...(e.to??[]),...(e.cc??[])].map(a=>a.trim().toLowerCase()).filter(a=>a&&!own.has(a)))];
   const candidates=email?external(email):[];
@@ -309,7 +309,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     catch(e){await dialogs.alert({title:"Не удалось обработать элемент проверки",message:String(e),tone:"error"});}
   }
 
-  const tabs:[typeof tab,string][]=[["overview","Обзор"],["org","Организация"],["contact","Контакт"],["history","История"],["files","Документы"],["notes","Заметки"]];
+  const tabs:[typeof tab,string][]=[["overview","Обзор"],["org","Организация"],["contact","Контакт"],["files","Документы"],["notes","Заметки"]];
 
   return <aside aria-label="Карточка клиента" className="flex h-full w-full min-w-0 shrink-0 flex-col overflow-hidden border-l border-[var(--border)] bg-[var(--list)] text-[var(--text)]">
     <header className="flex h-11 shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 text-sm font-medium">
@@ -333,7 +333,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           </section>:card&&<section className="rounded border border-[var(--border)] p-2"><p>{card.organizations.length>1?"У контакта несколько организаций.":"Организация пока не определена."}</p><button type="button" onClick={()=>setTab("org")} className="mt-1 text-[var(--accent)] hover:underline">Открыть связи и реквизиты →</button></section>}
           {address&&<section className="border-t border-[var(--border)] pt-2"><button type="button" onClick={()=>setTab("contact")} className="flex w-full items-center gap-2 text-left"><UserRound size={15}/><span className="min-w-0 flex-1"><strong className="block break-words">{displayName||address}</strong><span className="break-all text-[var(--muted)]">{address}</span></span></button>{card?.contact?.phones.slice(0,1).map(phone=><div key={phone.id} className="flex items-center gap-1">{phone.phone}<CopyButton value={phone.phone} label="телефон"/></div>)}</section>}
           {card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length&&emailId!==undefined&&<MailContextHints key={JSON.stringify([card.organizations[0].id,emailId,contactRefresh])} orgId={card.organizations[0].id} emailId={emailId} onOpenMail={onOpenMail}/>}
-          <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--border)] pt-2">{([["history","История"],["files","Документы"],["notes","Заметки"],["org","Реквизиты"]] as const).map(([id,label])=><button type="button" key={id} onClick={()=>setTab(id)} className="rounded border border-[var(--border)] px-2 py-2 text-left hover:bg-[var(--hover)]">{label} →</button>)}</div>
+          <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--border)] pt-2">{address&&onOpenConversation&&<button type="button" onClick={()=>onOpenConversation(address)} className="rounded border border-[var(--border)] px-2 py-2 text-left hover:bg-[var(--hover)]">Переписка →</button>}{([["files","Документы"],["notes","Заметки"],["org","Реквизиты"]] as const).map(([id,label])=><button type="button" key={id} onClick={()=>setTab(id)} className="rounded border border-[var(--border)] px-2 py-2 text-left hover:bg-[var(--hover)]">{label} →</button>)}</div>
         </div>}
         {tab==="contact"&&<>
           <div className="flex items-start gap-2.5 border-b border-[var(--border)] px-3 py-3">
@@ -433,8 +433,6 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           </div>}
         </div>}
 
-        {tab==="history"&&<ContactHistory key={address} history={history} ownAddresses={ownAddresses} address={address??""} selectedEmail={email} onSelect={onSelect} loading={pages.loading} error={pages.error} hasMore={pages.hasMore} onMore={()=>void pages.loadMore()}/>}
-
         {tab==="files"&&<div className="min-w-0">
           <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки</p>
           {files.length>0?files.map(({email:e,file},i)=><button type="button" key={i} onClick={()=>onSelect(e)} className="flex w-full items-center gap-2 border-b border-[var(--border)] p-3 text-left hover:bg-[var(--hover)]"><Paperclip size={15} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0"><span className="block truncate text-xs">{file.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{e.subject}</span></span></button>):!filesLoading&&<p className="p-3 text-xs text-[var(--muted)]">В загруженной части истории нет сведений о вложениях.</p>}
@@ -470,51 +468,6 @@ function MailContextHints({orgId,emailId,onOpenMail}:{orgId:number;emailId:numbe
   if(data.currentUnavailable)return <p className="text-[var(--muted)]">Не удалось загрузить сведения по открытому письму.</p>;
   if(!data.current?.requests.length&&!data.current?.proposals.length)return null;
   return <CurrentCommercialContext current={data.current!} orgId={orgId} emailId={emailId} onOpenMail={onOpenMail}/>;
-}
-
-function historyAddress(raw:string|undefined){
-  const value=(raw??"").trim();
-  const match=value.match(/<([^<>]+)>\s*$/);
-  const address=(match?.[1]??value).trim().toLowerCase();
-  return /^[^\s<>,;@]+@[^\s<>,;@]+$/.test(address)?address:"";
-}
-function historyDirection(e:Email,own:Set<string>){
-  const sender=historyAddress(e.address)||historyAddress(e.sender);
-  if(!sender)return "unknown";
-  return own.has(sender)?"outgoing":"incoming";
-}
-function ContactHistory({history,ownAddresses,address,selectedEmail,onSelect,loading,error,hasMore,onMore}:{history:Email[];ownAddresses:string[];address:string;selectedEmail?:Email|null;onSelect:(e:Email)=>void;loading:boolean;error?:string|null;hasMore:boolean;onMore:()=>void}){
-  const [filter,setFilter]=useState<"all"|"incoming"|"outgoing">("all");
-  const own=new Set(ownAddresses.map(historyAddress).filter(Boolean));
-  const rows=history.map(e=>({e,direction:historyDirection(e,own)}));
-  const visible=rows.filter(row=>filter==="all"||row.direction===filter);
-  const day=(e:Email)=>e.timestamp&&Number.isFinite(e.timestamp)?new Date(e.timestamp).toLocaleDateString("ru-RU",{day:"numeric",month:"long",year:"numeric"}):"Дата не определена";
-  const clock=(e:Email)=>e.timestamp&&Number.isFinite(e.timestamp)?new Date(e.timestamp).toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"}):e.date;
-  return <section className="min-w-0 text-xs">
-    <div className="sticky top-0 z-10 space-y-2 border-b border-[var(--border)] bg-[var(--list)] px-2.5 py-2">
-      <div className="min-w-0"><h3 className="font-medium">Переписка с контактом</h3><p className="truncate text-[var(--muted)]" title={address}>{address}</p></div>
-      <div className="flex flex-wrap gap-1" aria-label="Направление писем">{([["all","Все"],["incoming","Входящие"],["outgoing","Исходящие"]] as const).map(([id,label])=><button type="button" key={id} aria-pressed={filter===id} onClick={()=>setFilter(id)} className={`rounded px-2 py-1 ${filter===id?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{label}</button>)}</div>
-      {filter!=="all"&&<p className="text-[10px] text-[var(--muted)]">Фильтр по загруженным письмам{hasMore?" · можно загрузить ещё":""}</p>}
-    </div>
-    {visible.map(({e,direction},i)=>{
-      const outgoing=direction==="outgoing",incoming=direction==="incoming";
-      const from=e.sender?.trim()||e.address||"Отправитель неизвестен";
-      const to=(e.to??[]).filter(Boolean).join(", ");
-      const actor=outgoing?(to?"Кому: "+to:"Из нашего ящика"):incoming?"От: "+from:from;
-      const active=!!selectedEmail&&e.account===selectedEmail.account&&!!e.remote&&e.remote.folder===selectedEmail.remote?.folder&&e.remote.validity===selectedEmail.remote?.validity&&e.remote.uid===selectedEmail.remote?.uid;
-      return <div key={JSON.stringify([e.account,e.remote])}>
-        {(i===0||day(visible[i-1].e)!==day(e))&&<div className="border-b border-[var(--border)] bg-[var(--list)] px-2.5 py-1.5 text-[10px] font-medium text-[var(--muted)]">{day(e)}</div>}
-        <button type="button" onClick={()=>onSelect(e)} aria-current={active?"true":undefined} className={`flex w-full min-w-0 items-start gap-2 border-b border-[var(--border)] px-2.5 py-2 text-left hover:bg-[var(--hover)] ${active?"bg-[var(--selected)]":""}`}>
-          <span title={outgoing?"Исходящее":incoming?"Входящее":"Направление неизвестно"} className={`mt-0.5 shrink-0 rounded p-1 ${outgoing?"text-[var(--success)]":incoming?"text-[var(--accent)]":"text-[var(--muted)]"}`}>{outgoing?<ArrowUpRight size={14}/>:incoming?<ArrowDownLeft size={14}/>:<Mail size={14}/>}</span>
-          <span className="min-w-0 flex-1"><span className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate font-medium" title={actor}>{actor}</span><span className="shrink-0 text-[10px] tabular-nums text-[var(--muted)]">{clock(e)}</span></span><span className="mt-0.5 block truncate" title={e.subject}>{e.subject}</span><span className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-[var(--muted)]"><span className="shrink-0">{outgoing?"Исходящее":incoming?"Входящее":"Не определено"}</span>{e.attachment&&<Paperclip size={11} className="shrink-0"/>}{e.preview&&<span className="truncate">{e.preview}</span>}</span></span>
-        </button>
-      </div>;
-    })}
-    {error&&<p role="alert" className="p-3 text-[var(--error)]">Не удалось загрузить историю: {error}</p>}
-    {loading&&<p role="status" className="p-3 text-[var(--muted)]">Загрузка…</p>}
-    {!loading&&!error&&!visible.length&&<p className="p-3 text-[var(--muted)]">{history.length?"В загруженных письмах нет выбранного направления.":"В локальном архиве нет писем этого контакта."}</p>}
-    {hasMore&&!loading&&<button type="button" className="w-full p-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={onMore}>Загрузить ещё письма</button>}
-  </section>;
 }
 
 function CurrentCommercialContext({current,orgId,emailId,onOpenMail}:{current:NonNullable<MailContext["current"]>;orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void}){

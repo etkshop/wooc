@@ -1775,11 +1775,6 @@ pub(crate) fn contact_history_page(
                 SELECT lower(trim(email)) AS email FROM contacts WHERE id=?2
                 UNION
                 SELECT normalized FROM crm_contact_emails WHERE contact_id=?2
-                UNION
-                SELECT ce.normalized FROM organization_contacts oc1
-                  JOIN organization_contacts oc2 ON oc2.organization_id=oc1.organization_id
-                  JOIN crm_contact_emails ce ON ce.contact_id=oc2.contact_id
-                  WHERE oc1.contact_id=?2
              )
              SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc
              FROM local_headers h

@@ -78,7 +78,17 @@ function buildThread(email: Email | null, resolvedThread: Email[] | undefined, a
   return [...unique.values()].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0) || a.id - b.id);
 }
 
+export type ConversationScope="dialog"|"contact"|"organization";
 interface EmailViewProps {
+  conversationScope?:ConversationScope;
+  onConversationScope?:(scope:ConversationScope)=>void;
+  historyEmails?:Email[];
+  historyTitle?:string;
+  historyLoading?:boolean;
+  historyError?:string;
+  historyHasMore?:boolean;
+  onHistoryMore?:()=>void;
+  ownAddresses?:string[];
   onContact?:()=>void;
   aiEnabled?: boolean;
   compact?:boolean;
@@ -253,6 +263,7 @@ const EmailView = memo(EmailViewImpl);
 
 interface ThreadMessageCardProps {
   email: Email;
+  ownAddresses:string[];
   mailManagers: Record<number,string>;
   managerColors: Record<string,string>;
   isCurrent: boolean;
@@ -282,6 +293,7 @@ interface ThreadMessageCardProps {
 
 const ThreadMessageCard = memo(function ThreadMessageCard({
   email: e,
+  ownAddresses,
   mailManagers,managerColors,
   isCurrent,
   expanded: isExpanded,
@@ -307,7 +319,11 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
   onToggleLabel,
   onOpenRules,
 }: ThreadMessageCardProps) {
-  const outgoing = folders.some(f => f.account === e.account && f.name === e.remote?.folder && f.attributes.some(a => /sent/i.test(a))) || e.address.trim().toLowerCase() === e.account?.trim().toLowerCase();
+  const raw=e.address.trim();
+  const sender=(raw.match(/<([^<>]+)>\s*$/)?.[1]??raw).trim().toLowerCase();
+  const own=new Set([...ownAddresses,e.account??""].map(a=>a.trim().toLowerCase()).filter(Boolean));
+  const outgoing=own.has(sender)||e.folder==="local-sent"||folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)));
+  const unknown=!outgoing&&!/^[^\s@<>]+@[^\s@<>]+$/.test(sender);
   const isSpam = folders.some(f => f.account === e.account && f.name === e.remote?.folder && f.attributes.some(a => /junk/i.test(a)));
   const count = e.attachments?.length;
   const urgent = labelsFor.some(isUrgentLabel);
@@ -320,9 +336,9 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
       <button type="button" className="flex min-w-0 flex-1 flex-col gap-1 text-left" onClick={toggleThis} aria-expanded={isExpanded}>
         <span className="flex w-full items-center justify-between gap-2 text-sm text-[var(--text)]">
           <span className="flex min-w-0 items-center gap-2">
-            <span className={`shrink-0 text-xs ${outgoing ? "text-[var(--muted)]" : "text-[var(--text)]"}`}>{outgoing ? "↗ Исходящее" : "↙ Входящее"}</span>
+            <span className={`shrink-0 text-xs ${outgoing ? "text-[var(--muted)]" : "text-[var(--text)]"}`}>{outgoing ? "↗ Исходящее" : unknown?"Направление неизвестно":"↙ Входящее"}</span>
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{ backgroundColor: managerAvatarColor(mailManagers[e.id],managerColors) }}>{e.avatar}</span>
-            <span className="truncate font-medium">{e.sender}</span>
+            <span className="truncate font-medium" title={outgoing?(e.to??[]).join(", "):e.address}>{outgoing&&(e.to??[]).length?"Кому: "+e.to!.join(", "):e.sender}</span>
             {urgent && <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: "var(--error)" }}>Срочно</span>}
           </span>
           <span className="shrink-0 text-xs text-[var(--muted)]">{e.date}</span>
@@ -334,7 +350,8 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
           {labelsFor.filter(l => !isUrgentLabel(l)&&!isManagerLabel(l)).map(label => <span key={label.id} className="rounded-full px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ background: label.color }}>{label.name}</span>)}
           <span className="ml-auto" title={isExpanded ? "Свернуть" : "Раскрыть"}>{isExpanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>}</span>
         </span>
-        {!isExpanded && <span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview || "Нет текстового превью"}</span>}
+        <span className="block w-full truncate text-xs font-medium" title={e.subject}>{e.subject}</span>
+        {!isExpanded && <span className="line-clamp-2 text-xs leading-5 text-[var(--text)]">{e.preview || "Раскрыть письмо"}</span>}
       </button>
       <div className="relative shrink-0" data-mail-menu>
         <button type="button" aria-label="Действия с письмом" title="Действия с письмом" aria-haspopup="menu" aria-expanded={menuOpen} className={iconButton + " !p-1.5"} onClick={event => onOpenMenu(event, e.id)}><MoreHorizontal size={18} /></button>
@@ -350,6 +367,7 @@ function EmailViewImpl({
   email,onContact,
   aiEnabled=false,
   compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
+  conversationScope="dialog",onConversationScope,historyEmails=[],historyTitle="",historyLoading=false,historyError="",historyHasMore=false,onHistoryMore,ownAddresses=[],
   onClose,
   isSpam,
   folders,
@@ -551,10 +569,19 @@ function EmailViewImpl({
   },[email?.id,email?.html,textMode,compact,mode,showOriginal,light]);
   useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
-  useEffect(()=>setExpanded(new Set(email?[email.id]:[])),[email?.id,mode]);
+  useEffect(()=>{setExpanded(new Set(email?[email.id]:[]));setMenu(null);setThreadMenu(null);},[email?.id,mode,conversationScope]);
   const expandedRef=useRef(expanded);
   expandedRef.current=expanded;
-  const thread=useMemo(()=>buildThread(email,resolvedThread,allEmails),[email,resolvedThread,allEmails]);
+  const thread=useMemo(()=>{
+    if(mode!=="dialog")return [];
+    if(conversationScope==="dialog")return buildThread(email,resolvedThread,allEmails);
+    const unique=new Map<string,Email>();
+    for(const e of historyEmails){
+      const key=JSON.stringify([e.account,e.messageId?.trim().replace(/^<|>$/g,"")||e.id]);
+      if(!unique.has(key)||e.id===email?.id)unique.set(key,e);
+    }
+    return [...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
+  },[email,resolvedThread,allEmails,mode,conversationScope,historyEmails]);
   const hideCompactQuotes=compact&&!showOriginal&&!quoteVisible;
   const hideCompactSignatures=compact&&!showOriginal&&!signatureVisible;
   const htmlDocument=useMemo(()=>email?.html?compactMailDocument(email.html,light,hideCompactQuotes,hideCompactSignatures):"",[email?.html,light,hideCompactQuotes,hideCompactSignatures]);
@@ -593,7 +620,7 @@ function EmailViewImpl({
     if(mode!=="dialog"||!email)return;
     const frame=requestAnimationFrame(()=>document.getElementById(`thread-message-${email.id}`)?.scrollIntoView({block:"nearest"}));
     return ()=>cancelAnimationFrame(frame);
-  },[email?.id,mode]);
+  },[email?.id,mode,conversationScope]);
 
   function attachmentGlyph(file:NonNullable<Email["attachments"]>[number]){
     const mime=file.mime_type.toLowerCase();
@@ -664,7 +691,7 @@ function EmailViewImpl({
       <header className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] px-3 py-2 text-xs">
         {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
           <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("mail")}>Письмо</button>
-          <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("dialog")}>Диалог</button>
+          <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("dialog")}>Переписка</button>
         </div>}
         <span className="text-[var(--muted)]">{thread.length} {thread.length%100>=11&&thread.length%100<=14?"писем":thread.length%10===1?"письмо":thread.length%10>=2&&thread.length%10<=4?"письма":"писем"}</span>
         <button type="button" className={iconButton} title="Предыдущее письмо" aria-label="Предыдущее письмо" onClick={()=>goTo(currentIndex-1)}>↑</button>
@@ -678,10 +705,15 @@ function EmailViewImpl({
         </div>
         <button type="button" aria-label="Закрыть письмо" title="Закрыть письмо" className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button>
       </header>
-      <h1 className="shrink-0 border-b border-[var(--border)] px-4 py-3 text-base font-semibold text-[var(--text)]" title={email.subject}>{email.subject}</h1>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">{thread.map(e=>
-        <ThreadMessageCard key={e.id} email={e} mailManagers={mailManagers} managerColors={managerColors} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
-      )}</div>
+      <div className="shrink-0 border-b border-[var(--border)] px-3 py-2 space-y-2">
+        {onConversationScope&&<div role="group" aria-label="Масштаб переписки" className="flex flex-wrap gap-1">{([["dialog","Диалог"],["contact","С контактом"],["organization","С организацией"]] as const).map(([scope,label])=><button type="button" key={scope} aria-pressed={conversationScope===scope} className={`rounded px-2.5 py-1 text-xs ${conversationScope===scope?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`} onClick={()=>onConversationScope(scope)}>{label}</button>)}</div>}
+        <h1 className="truncate text-sm font-semibold text-[var(--text)]" title={conversationScope==="dialog"?email.subject:historyTitle}>{conversationScope==="dialog"?email.subject:historyTitle||"Переписка"}</h1>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-3"><div className="mx-auto max-w-4xl">
+        {conversationScope!=="dialog"&&<>{historyError&&<p role="alert" className="mb-2 text-xs text-[var(--error)]">{historyError}</p>}{historyHasMore&&!historyLoading&&<button type="button" onClick={onHistoryMore} className="mb-3 w-full rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">Загрузить более ранние письма</button>}{historyLoading&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">Загрузка переписки…</p>}{!historyLoading&&!historyError&&!thread.length&&<p className="text-xs text-[var(--muted)]">Нет писем в локальном архиве.</p>}</>}
+        {thread.map(e=>
+        <ThreadMessageCard key={e.id} email={e} ownAddresses={ownAddresses} mailManagers={mailManagers} managerColors={managerColors} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
+      )}</div></div>
       {menu&&menuEmail&&<MessageMenu key={menuEmail.id} email={menuEmail} labels={labels} mailLabels={menuLabelsFor} folders={folders} isSpam={folders.some(f=>f.account===menuEmail.account&&f.name===menuEmail.remote?.folder&&f.attributes.some(a=>/junk/i.test(a)))} x={menu.x} y={menu.y} showOriginal={showOriginals.has(menuEmail.id)} showQuotes={showQuotes.has(menuEmail.id)} showSignature={showSignatures.has(menuEmail.id)} onClose={()=>setMenu(null)} onReply={onReply} onMove={onMove} onToggleLabel={onToggleLabel} onStar={onStar} onUrgent={onUrgent} onRead={onRead} onUnread={onUnread} onToggleOriginal={()=>toggleOriginal(menuEmail.id)} onToggleQuotes={()=>toggleReveal(menuEmail.id)} onOpenRules={onOpenRules}/>}
     </section>;
   }
@@ -788,7 +820,7 @@ function EmailViewImpl({
       <header className={`flex ${compact?"min-h-10":"min-h-11"} shrink-0 flex-wrap items-center gap-0.5 border-b border-[var(--border)] px-2 py-1`}>
         {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
           <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("mail")}>Письмо</button>
-          <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("dialog")}>Диалог</button>
+          <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("dialog")}>Переписка</button>
         </div>}
         <button title="Ответить (R)" aria-label="Ответить" className={iconButton} onClick={() => onReply(email, "reply")}><Reply size={17}/></button>
         <button title="Ответить всем (A)" aria-label="Ответить всем" className={iconButton} onClick={() => onReply(email, "all")}><ReplyAll size={17}/></button>

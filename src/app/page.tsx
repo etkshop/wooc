@@ -9,7 +9,7 @@ import ControlWorkspace from "./components/ControlWorkspace";
 import { WORK_SCOPE_KEY, initialWorkManagerIds, normalizeWorkManagerIds, managerFilter, savedManagerFilter, indexMailMarkers, type WorkManager, type MailControlMarker } from "./workManagerScope";
 import { TaskModal, type TaskSeed } from "./components/TasksPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
-import type { FolderCursor, InboxCursor } from "./mailPages";
+import type { FolderCursor, InboxCursor, Page } from "./mailPages";
 import { useMailPages } from "./useMailPages";
 import { useWorkspace } from "./useWorkspace";
 import { MailHydrationCache, applyMailHydration, createRefreshScheduler, mailCacheKey } from "./mailHydration";
@@ -37,7 +37,7 @@ import type { Folder, RemoteFolder } from "./components/Sidebar";
 import EmailList from "./components/EmailList";
 import type { Email, SearchDocumentSource } from "./components/EmailList";
 
-import EmailView from "./components/EmailView";
+import EmailView, { type ConversationScope } from "./components/EmailView";
 import ContactPanel from "./components/ContactPanel";
 import CrmWorkspace, { type CrmState } from "./components/CrmWorkspace";
 import { PanelRight } from "lucide-react";
@@ -889,6 +889,56 @@ export default function MailPage() {
   const selectedEmail =
     emails.find((email) => email.id === selectedId) ?? null;
 
+  type ConversationChoice={seed:number;scope:ConversationScope;address?:string};
+  type ConversationCard={address:string;contact:{id:number;name:string|null}|null;organizations:{id:number;name:string|null;shortName?:string|null}[];suspectOrganizations?:unknown[];quarantinedOrganizations?:unknown[]};
+  const [conversationChoice,setConversationChoice]=useState<ConversationChoice|null>(null);
+  const choice=conversationChoice?.seed===selectedId?conversationChoice:null;
+  const conversationScope=mailView==="dialog"?(choice?.scope??"dialog"):"dialog";
+  const conversationAccounts=useMemo(()=>savedAccounts.map(({host,port,login})=>({host,port,login})),[savedAccounts]);
+  const conversationOwn=useMemo(()=>new Set(savedAccounts.map(a=>a.login.trim().toLowerCase())),[savedAccounts]);
+  const cleanAddress=(raw:string|undefined)=>{const s=(raw??"").trim();const value=(s.match(/<([^<>]+)>\s*$/)?.[1]??s).trim().toLowerCase();return /^[^\s<>,;@]+@[^\s<>,;@]+$/.test(value)?value:"";};
+  const senderAddress=cleanAddress(selectedEmail?.address);
+  const recipients=[...new Set((selectedEmail?.to??[]).map(cleanAddress).filter(a=>a&&!conversationOwn.has(a)))];
+  const conversationAddress=choice?.address||(senderAddress&&!conversationOwn.has(senderAddress)?senderAddress:recipients.length===1?recipients[0]:"");
+  const conversationKey=JSON.stringify([selectedId,conversationScope,conversationAddress]);
+  const [conversationLookup,setConversationLookup]=useState<{key:string;card?:ConversationCard;error?:string}|null>(null);
+  const lookup=conversationLookup?.key===conversationKey?conversationLookup:null;
+  useEffect(()=>{
+    if(mailView!=="dialog"||conversationScope==="dialog"||!conversationAddress)return;
+    let active=true;
+    void invoke<ConversationCard>("crm_contact_card",{address:conversationAddress}).then(card=>{if(active)setConversationLookup({key:conversationKey,card});}).catch(error=>{if(active)setConversationLookup({key:conversationKey,error:String(error)});});
+    return()=>{active=false;};
+  },[mailView,conversationKey,conversationScope,conversationAddress]);
+  const conversationCard=lookup?.card;
+  const conversationOrg=conversationCard?.organizations.length===1&&!conversationCard.suspectOrganizations?.length&&!conversationCard.quarantinedOrganizations?.length?conversationCard.organizations[0]:null;
+  const conversationError=conversationScope==="dialog"?"":!conversationAddress?"Выберите участника в карточке клиента и нажмите «Переписка».":lookup?.error??(conversationScope==="organization"&&conversationCard&&!conversationOrg?"Организация не определена однозначно. Проверьте связи клиента.":"");
+  const historyReady=mailView==="dialog"&&conversationScope!=="dialog"&&!!conversationCard&&!conversationError;
+  type ConversationEntry={login:string;header:IncomingHeader};
+  const historyPages=useMailPages<ConversationEntry,InboxCursor>(JSON.stringify([historyReady,conversationKey,conversationCard?.contact?.id,conversationOrg?.id,conversationAccounts]),cursor=>{
+    if(!historyReady)return Promise.resolve({items:[],next_cursor:null});
+    const args={accounts:conversationAccounts,cursor,limit:40};
+    if(conversationScope==="organization"&&conversationOrg)return invoke<Page<ConversationEntry,InboxCursor>>("crm_organization_history_page",{...args,organizationId:conversationOrg.id});
+    if(conversationCard?.contact)return invoke<Page<ConversationEntry,InboxCursor>>("crm_contact_history_page",{...args,contactId:conversationCard.contact.id});
+    return invoke<Page<ConversationEntry,InboxCursor>>("contact_history_page",{...args,address:conversationAddress});
+  },entry=>JSON.stringify([entry.login,entry.header.folder,entry.header.validity,entry.header.uid]));
+  const historyLocations=useMemo(()=>new Set(historyReady?historyPages.items.map(({login,header})=>JSON.stringify([login,header.folder,header.validity,header.uid])):[]),[historyReady,historyPages.items]);
+  useEffect(()=>{
+    if(!historyReady||!historyPages.items.length)return;
+    const incoming=historyPages.items.map(({login,header})=>fromHeader(header,login,--nextId.current));
+    setEmails(old=>{
+      const locations=new Set(old.filter(e=>e.remote).map(e=>JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid])));
+      const ids=new Set(old.map(e=>e.id));
+      const added=incoming.filter(e=>{const key=JSON.stringify([e.account,e.remote!.folder,e.remote!.validity,e.remote!.uid]);if(locations.has(key)||ids.has(e.id))return false;locations.add(key);ids.add(e.id);return true;});
+      return added.length?[...old,...added]:old;
+    });
+  },[historyReady,historyPages.items]);
+  const historyEmails=useMemo(()=>historyReady?emails.filter(e=>e.remote&&historyLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))):[],[historyReady,historyLocations,emails]);
+  const openConversation=useCallback((scope:ConversationScope,address?:string)=>{
+    if(selectedId==null)return;
+    setConversationChoice({seed:selectedId,scope,address});
+    setMailView("dialog");
+  },[selectedId]);
+  const changeConversationScope=(scope:ConversationScope)=>openConversation(scope,choice?.address);
   const [threadResult,setThreadResult]=useState<{seed:number;keys:Set<string>}|null>(null);
   const threadFolder=selectedEmail?.remote?.folder;
   const threadUid=selectedEmail?.remote?.uid;
@@ -896,7 +946,7 @@ export default function MailPage() {
   const threadAccount=selectedEmail?.account;
   useEffect(()=>{
     setThreadResult(null);
-    if(mailView!=="dialog"||selectedId==null||threadFolder===undefined||threadUid===undefined||threadValidity===undefined)return;
+    if(mailView!=="dialog"||conversationScope!=="dialog"||selectedId==null||threadFolder===undefined||threadUid===undefined||threadValidity===undefined)return;
     const owner=savedAccounts.find(a=>a.login===threadAccount);
     if(!owner)return;
     let cancelled=false;
@@ -943,7 +993,7 @@ export default function MailPage() {
     // Rare safety reconciliation for events missed while the app was suspended.
     const timer=window.setInterval(onVisibility,300000);
     return ()=>{cancelled=true;disposed=true;scheduler.cancel();window.clearInterval(timer);document.removeEventListener("visibilitychange",onVisibility);window.removeEventListener("online",onOnline);window.removeEventListener("focus",onFocus);unlisteners.forEach(off=>off());};
-  },[mailView,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
+  },[mailView,conversationScope,selectedId,threadFolder,threadUid,threadValidity,threadAccount,savedAccounts]);
   const threadEmails=useMemo(()=>{
     if(!threadResult||threadResult.seed!==selectedId)return undefined;
     const threadLocations=emails.filter(e=>e.account===threadAccount&&e.remote&&threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid])));
@@ -958,7 +1008,7 @@ export default function MailPage() {
     setEmails(old=>{
       const protectedIds=new Set<number>([...(selectedId==null?[]:[selectedId])]);
       const retained=old.filter(e=>!e.remote||protectedIds.has(e.id)||
-        pageLocations.has(e.id)||
+        pageLocations.has(e.id)||historyLocations.has(JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid]))||
         (mailView==="dialog"&&threadResult?.seed===selectedId&&e.account===threadAccount&&
           threadResult.keys.has(JSON.stringify([e.remote.folder,e.remote.validity,e.remote.uid]))));
       const ids=new Set(retained.map(e=>e.id));
@@ -966,7 +1016,7 @@ export default function MailPage() {
       const keep=new Set([...ids,...recent.map(e=>e.id)]);
       return keep.size===old.length?old:old.filter(e=>keep.has(e.id));
     });
-  },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount]);
+  },[pageEnabled,pages.loading,pages.error,pageLocations,selectedId,mailView,threadResult,threadAccount,historyLocations]);
 
   const [folderCounts,setFolderCounts]=useState<Record<string,number>>({});
   const [cachedUnread,setCachedUnread]=useState<number|null>(null);
@@ -2040,7 +2090,8 @@ export default function MailPage() {
                   focusAttachmentId={controlFocusAttachment}
                   onFocusAttachmentHandled={()=>setControlFocusAttachment(null)}
                   onContact={openContact}
-                  mode={mailView} onMode={setMailView} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
+                  mode={mailView} onMode={mode=>{setConversationChoice(null);setMailView(mode);}} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
+                  conversationScope={conversationScope} onConversationScope={changeConversationScope} historyEmails={historyEmails} historyTitle={conversationScope==="organization"?(conversationOrg?.shortName||conversationOrg?.name||"Организация"):(conversationCard?.contact?.name||conversationAddress)} historyLoading={conversationScope!=="dialog"&&(!conversationError&&(!lookup||historyPages.loading))} historyError={conversationError||historyPages.error||""} historyHasMore={historyReady&&historyPages.hasMore} onHistoryMore={()=>void historyPages.loadMore()} ownAddresses={ownAddresses}
                   email={selectedEmail}
                   folders={remoteFolders}
                   isSpam={!!selectedEmail && (folder==="spam" || remoteFolders.some(f=>f.account===selectedEmail.account && f.name===selectedEmail.localFolder && f.attributes.some(a=>a.toLowerCase().replace(/^\\\\/,"")==="junk")))}
@@ -2088,7 +2139,7 @@ export default function MailPage() {
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}
                 </div>}
-                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onOpenMail={openAiSearchEmail} onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onOpenConversation={address=>openConversation("contact",address)} onOpenMail={openAiSearchEmail} onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={handleContactSelect} onOpenCrm={openCrm}/></div></>}</div>
               </Panel>
             </PanelGroup>
           ) : (
