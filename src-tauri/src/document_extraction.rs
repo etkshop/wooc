@@ -370,7 +370,7 @@ pub(super) fn process_for_message(db: &mut Connection, message_id: Option<&str>)
             tx.execute("INSERT INTO document_blocks(extraction_id,ordinal,kind,text,locator_json) VALUES(?1,-1,'invoice-result',?2,'{}')",params![extraction,outcome.to_string()]).map_err(|e|e.to_string())?;
             // This document has already used the new invoice parser. The
             // archive retry worker must not attempt the same cached text.
-            tx.execute("INSERT OR IGNORE INTO document_jobs(document_id,extractor,version,status,attempts,error) VALUES(?1,'invoice-parse',?2,'completed',1,?3)",params![id,INVOICE_RETRY_VERSION,outcome["status"].as_str()]).map_err(|e|e.to_string())?;
+            tx.execute("INSERT OR IGNORE INTO document_jobs(document_id,extractor,version,status,attempts,error) VALUES(?1,'invoice-parse',?2,'completed',1,CASE WHEN ?3='saved' THEN NULL ELSE ?3 END)",params![id,INVOICE_RETRY_VERSION,outcome["status"].as_str()]).map_err(|e|e.to_string())?;
         }
         if let Ok(Extracted::Word(word)) = &result {
             for (index, paragraph) in word.paragraphs.iter().enumerate() {
