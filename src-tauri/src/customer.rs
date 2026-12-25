@@ -577,6 +577,74 @@ fn recent_customer_offers(db:&Connection,organization_id:i64)->Result<Vec<Value>
     offers.truncate(3);
     Ok(offers)
 }
+// Resolve the exact source message and account before reading commercial
+// facts. Saved links are used only while their source revision is current.
+fn current_commercial_context(db:&Connection,org:i64,local_id:i64)->Result<Value,String>{
+    let source:Option<(String,String)>=db.query_row("SELECT ml.message_id,l.account FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid WHERE l.id=?1",[local_id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+    let Some((message,account))=source else{return Ok(json!({"requests":[],"proposals":[],"linksReady":false}));};
+    let saved=super::commercial_memory::saved_proposal_links(db)?;
+    let links_ready=saved.is_some();
+    let mut request_ids:BTreeSet<i64>=BTreeSet::new();
+    let mut proposal_refs:BTreeSet<String>=BTreeSet::new();
+    let mut stmt=db.prepare("SELECT DISTINCT request_id FROM sales_request_sources WHERE message_id=?1 ORDER BY request_id LIMIT 12").map_err(err)?;
+    for row in stmt.query_map([&message],|r|r.get::<_,i64>(0)).map_err(err)?{request_ids.insert(row.map_err(err)?);}
+    let mut linked_requests=BTreeSet::new();
+    for link in saved.as_deref().unwrap_or(&[]){
+        if link["organizationId"].as_i64()!=Some(org)||link["accountKey"].as_str()!=Some(account.as_str()){continue;}
+        if link["requestMessageId"].as_str()!=Some(message.as_str())&&link["proposalMessageId"].as_str()!=Some(message.as_str()){continue;}
+        if let Some(id)=link["requestReference"].as_str().and_then(|s|s.strip_prefix("sales_request:")).and_then(|s|s.parse::<i64>().ok()){request_ids.insert(id);linked_requests.insert(id);}
+        if let Some(reference)=link["proposalReference"].as_str(){if proposal_refs.len()<12{proposal_refs.insert(reference.to_string());}}
+    }
+    let mut requests=Vec::new();let mut proposals=Vec::new();
+    for id in request_ids.into_iter().take(12){
+        let (facts,_)=super::commercial::canonical_sales_live(db,Some(id))?;
+        for fact in facts{
+            if fact["included"]!=true{continue;}
+            let kind=fact["documentType"].as_str().unwrap_or("");
+            if !matches!((kind,fact["direction"].as_str()),("request",Some("incoming"))|("commercial_offer",Some("outgoing_confirmed"))){continue;}
+            // Every verified organization attached to this fact must agree.
+            let (count,owner):(i64,Option<i64>)=db.query_row("SELECT count(DISTINCT organization_id),min(organization_id) FROM (SELECT v.organization_id FROM sales_request_sources s JOIN crm_verified_message_links v ON v.message_id=s.message_id WHERE s.request_id=?1 UNION SELECT v.organization_id FROM sales_request_sources s JOIN mail_locations ml ON ml.message_id=s.message_id JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid JOIN crm_verified_mail_links v ON v.local_id=l.id WHERE s.request_id=?1)",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(err)?;
+            if count!=1||owner!=Some(org){continue;}
+            let source:Option<(String,i64)>=db.query_row("SELECT h.payload,coalesce(h.date_utc,0) FROM sales_request_sources s JOIN mail_locations ml ON ml.message_id=s.message_id JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid WHERE s.request_id=?1 AND ml.account=?2 ORDER BY (s.message_id=?3) DESC,h.date_utc DESC LIMIT 1",rusqlite::params![id,account,message],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+            let Some((payload,date))=source else{continue;};
+            let Ok(header)=serde_json::from_str::<Value>(&payload)else{continue;};
+            let document:Option<(i64,String)>=db.query_row("SELECT a.id,a.filename FROM sales_requests s JOIN documents d ON d.id=s.document_id JOIN attachments a ON a.id=d.attachment_id WHERE s.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+            let items:Vec<_>=fact["items"].as_array().into_iter().flatten().take(5).map(|item|json!({"name":item["name"].as_str().or_else(||item["rawDescription"].as_str()).unwrap_or("Позиция"),"article":item["article"],"quantity":item["quantity"],"unit":item["unit"]})).collect();
+            let row=json!({"reference":fact["reference"],"kind":kind,"number":fact["externalNumber"],"date":if date>0{date_from_unix_utc(date)}else{String::new()},"subject":header["subject"],"login":account_login(&account),"header":header,"items":items,"requirements":fact["requirements"],"document":document.map(|(id,name)|json!({"attachmentId":id,"filename":name})),"linked":linked_requests.contains(&id)});
+            if kind=="request"{requests.push(row);}else{proposals.push(row);}
+        }
+    }
+    // Select invoice numbers by exact source and by saved canonical reference.
+    // No archive-wide canonical invoice scan in this automatic context.
+    let mut numbers=BTreeSet::new();
+    let mut stmt=db.prepare("SELECT DISTINCT i.number FROM invoice_sources s JOIN invoice_revisions r ON r.id=s.revision_id JOIN invoices i ON i.id=r.invoice_id WHERE s.message_id=?1 AND r.buyer_id=?2 LIMIT 12").map_err(err)?;
+    for row in stmt.query_map(rusqlite::params![message,org],|r|r.get::<_,String>(0)).map_err(err)?{numbers.insert(row.map_err(err)?);}
+    for reference in &proposal_refs{
+        if let Some(id)=reference.strip_prefix("invoice:").and_then(|s|s.split(':').next()).and_then(|s|s.parse::<i64>().ok()){
+            if let Some(number)=db.query_row("SELECT number FROM invoices WHERE id=?1",[id],|r|r.get::<_,String>(0)).optional().map_err(err)?{numbers.insert(number);}
+        }
+    }
+    for number in numbers.into_iter().take(12){
+        let (facts,_)=super::commercial::canonical_invoices_live(db,Some(&number))?;
+        for fact in &facts{
+            if fact["buyer"]["id"].as_i64()!=Some(org)||fact["accountKey"].as_str()!=Some(account.as_str())||fact["included"]!=true||fact["direction"]!="outgoing_confirmed"||fact["numberCollision"]==true||fact["documentType"]!="payment_invoice"{continue;}
+            let direct=fact["sourceMessages"].as_array().is_some_and(|a|a.iter().any(|v|v.as_str()==Some(message.as_str())));
+            let linked=fact["reference"].as_str().is_some_and(|s|proposal_refs.contains(s));
+            if !direct&&!linked{continue;}
+            let Some(revision)=fact["latestRevisionId"].as_i64()else{continue;};
+            let source:Option<(String,i64,String)>=db.query_row("SELECT h.payload,a.id,a.filename FROM invoice_sources s JOIN attachments a ON a.id=s.attachment_id JOIN mail_locations ml ON ml.message_id=s.message_id JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid WHERE s.revision_id=?1 AND ml.account=?2 ORDER BY h.date_utc DESC LIMIT 1",rusqlite::params![revision,account],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+            let Some((payload,attachment,filename))=source else{continue;};
+            let Ok(header)=serde_json::from_str::<Value>(&payload)else{continue;};
+            if linked_direction(&header,&account)!="outgoing"{continue;}
+            let items:Vec<_>=fact["items"].as_array().into_iter().flatten().take(5).map(|item|json!({"name":item["name"],"article":item["code"],"quantity":item["quantity"],"unit":item["unit"]})).collect();
+            proposals.push(json!({"reference":fact["reference"],"kind":"payment_invoice","number":fact["number"],"date":fact["invoiceDate"],"totalMinor":fact["totalMinor"],"currency":fact["currency"],"login":account_login(&account),"header":header,"items":items,"document":{"attachmentId":attachment,"filename":filename},"linked":linked}));
+            if proposals.len()>=12{break;}
+        }
+        if proposals.len()>=12{break;}
+    }
+    Ok(json!({"requests":requests,"proposals":proposals,"linksReady":links_ready}))
+}
+
 fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Result<Value,String>{
     // Resolve the source on the backend. A different or ambiguous current
     // organization must not be used to infer commercial context.
@@ -606,7 +674,8 @@ fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Re
         if recent.len()==3{break;}
     }
     let offers=recent_customer_offers(db,organization_id);
-    Ok(json!({"verified":true,"recentMessages":recent,"offers":offers.as_ref().ok(),"offersUnavailable":offers.is_err()}))
+    let current=current_commercial_context(db,organization_id,current_local_id);
+    Ok(json!({"verified":true,"recentMessages":recent,"offers":offers.as_ref().ok(),"offersUnavailable":offers.is_err(),"current":current.as_ref().ok(),"currentUnavailable":current.is_err()}))
 }
 
 #[tauri::command(async)]
@@ -616,6 +685,18 @@ pub(super) fn customer_mail_context(organization_id:i64,current_local_id:i64,app
     let result=customer_context(&tx,organization_id,current_local_id)?;
     tx.commit().map_err(err)?;
     Ok(result)
+}
+
+#[tauri::command(async)]
+pub(super) fn customer_context_payment(organization_id:i64,current_local_id:i64,reference:String,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(err)?;
+    let verified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM crm_verified_mail_links WHERE local_id=?1 AND organization_id=?2 UNION SELECT 1 FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid JOIN crm_verified_message_links v ON v.message_id=ml.message_id WHERE l.id=?1 AND v.organization_id=?2)",rusqlite::params![current_local_id,organization_id],|r|r.get(0)).map_err(err)?;
+    if !verified{return Err("Связь письма с клиентом не подтверждена".into());}
+    let current=current_commercial_context(&tx,organization_id,current_local_id)?;
+    if !current["proposals"].as_array().is_some_and(|rows|rows.iter().any(|row|row["kind"]=="payment_invoice"&&row["reference"].as_str()==Some(reference.as_str()))){return Err("Счёт больше не связан с открытым письмом".into());}
+    let detail=drilldown(&tx,&reference)?;
+    Ok(detail["payment"].clone())
 }
 
 #[tauri::command(async)]

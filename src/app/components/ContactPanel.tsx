@@ -7,6 +7,7 @@ import { useMailPages } from "../useMailPages";
 import type { MailAccount, InboxCursor, Page } from "../mailPages";
 import type { Email, AttachmentInfo } from "./EmailList";
 import { useDialogs } from "./Dialogs";
+import { InvoicePaymentPanel, type InvoicePayment } from "./PaymentImportPanel";
 
 type ContactDetails={phone:string;mobile:string;organization:string;notes:string;tags:string[]};
 const emptyDetails=():ContactDetails=>({phone:"",mobile:"",organization:"",notes:"",tags:[]});
@@ -462,7 +463,8 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
 }
 
 type ContextOffer={reference:string;number:string;date:string;totalMinor:number;currency:string;login:string;header:unknown;items:{name:string;article:string|null;quantity:string|null;unit:string|null;unitPrice:string|null}[]};
-type MailContext={verified:boolean;offers?:ContextOffer[]|null;offersUnavailable?:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
+type CurrentFact={reference:string;kind:string;number?:string|null;date:string;subject?:string|null;login:string|null;header:unknown;items:{name:string;article?:string|null;quantity?:string|null;unit?:string|null}[];document?:{attachmentId:number;filename:string}|null;linked:boolean;totalMinor?:number;currency?:string;requirements?:{kind?:string}[]};
+type MailContext={current?:{requests:CurrentFact[];proposals:CurrentFact[];linksReady:boolean}|null;currentUnavailable?:boolean;verified:boolean;offers?:ContextOffer[]|null;offersUnavailable?:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
 function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void;onHistory:()=>void}){
   const [data,setData]=useState<MailContext|null>(null);
   const [error,setError]=useState(false);
@@ -472,14 +474,30 @@ function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;ema
     return()=>{active=false;window.clearTimeout(timer);};
   },[orgId,emailId]);
   if(error)return <p className="text-[var(--muted)]">Контекст переписки недоступен. <button type="button" onClick={onHistory} className="underline">Открыть историю</button></p>;
-  if(!data||!data.verified||(!data.recentMessages.length&&!data.offers?.length&&!data.offersUnavailable))return null;
+  if(!data||!data.verified||(!data.recentMessages.length&&!data.offers?.length&&!data.offersUnavailable&&!data.current?.requests.length&&!data.current?.proposals.length&&!data.currentUnavailable))return null;
   return <section className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2.5">
     <h4 className="flex items-center gap-1.5 font-medium"><Lightbulb size={14} className="text-[var(--accent)]"/>Контекст клиента</h4>
+    {data.current&&<CurrentCommercialContext current={data.current} orgId={orgId} emailId={emailId} onOpenMail={onOpenMail}/>}
+    {data.currentUnavailable&&<p className="text-[var(--muted)]">Не удалось загрузить сведения по открытому письму.</p>}
     {!!data.offers?.length&&<div className="space-y-2"><p className="font-medium">Перед новым предложением: предыдущие счета</p>{data.offers.map(offer=><details key={offer.reference} className="rounded border border-[var(--border)] p-2"><summary className="cursor-pointer"><span className="font-medium">Счёт {offer.number}</span><span className="block text-[var(--muted)]">{offer.date} · {(offer.totalMinor/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})} {offer.currency}</span></summary><div className="mt-2 space-y-1">{offer.items.map((item,index)=><div key={index} className="border-t border-[var(--border)] pt-1"><p className="break-words">{item.name}{item.article?" · "+item.article:""}</p><p className="text-[var(--muted)]">{[item.quantity,item.unit,item.unitPrice?"Цена в счёте: "+item.unitPrice+" "+offer.currency:null].filter(Boolean).join(" · ")}</p></div>)}<button type="button" onClick={()=>onOpenMail?onOpenMail(offer.login,offer.header):onHistory()} className="text-[var(--accent)] hover:underline">Открыть исходное письмо →</button></div></details>)}<p className="text-[10px] text-[var(--muted)]">Исторические предложения, не текущие цены и не подтверждённые продажи.</p></div>}
     {data.offersUnavailable&&<p className="text-[var(--muted)]">Не удалось загрузить предыдущие счета.</p>}
     {!!data.recentMessages.length&&<p className="text-[var(--muted)]">Недавняя подтверждённая переписка организации</p>}
     {data.recentMessages.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail?onOpenMail(message.login,message.header):onHistory()} className="block w-full rounded border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]"><span className="block truncate font-medium">{message.subject}</span><span className="text-[11px] text-[var(--muted)]">{message.date} · {message.direction==="outgoing"?"Исходящее":message.direction==="incoming"?"Входящее":"Письмо"}</span></button>)}
     <p className="text-[10px] text-[var(--muted)]">Локальные данные CRM · без отправки в AI</p>
+  </section>;
+}
+
+function CurrentCommercialContext({current,orgId,emailId,onOpenMail}:{current:NonNullable<MailContext["current"]>;orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void}){
+  const [payments,setPayments]=useState<Record<string,InvoicePayment>>({});
+  const [busy,setBusy]=useState("");
+  const [error,setError]=useState("");
+  const running=useRef(false);
+  const checkPayment=async(reference:string)=>{if(running.current)return;running.current=true;setBusy(reference);setError("");try{const payment=await invoke<InvoicePayment>("customer_context_payment",{organizationId:orgId,currentLocalId:emailId,reference});if(!payment?.state)throw new Error("Сведения об оплате недоступны");setPayments(old=>({...old,[reference]:payment}));}catch(e){setError(String(e));}finally{running.current=false;setBusy("");}};
+  const preview=async(id:number)=>{try{if(!await invoke<boolean>("export_attachment",{id,preview:true}))throw new Error("Не удалось открыть оригинал");}catch(e){setError(String(e));}};
+  if(!current.requests.length&&!current.proposals.length)return null;
+  return <section className="space-y-2 border-b border-[var(--border)] pb-2"><h4 className="font-semibold">По открытому письму</h4>
+    {[...current.requests,...current.proposals].map(row=><article key={row.reference} className="rounded border border-[var(--border)] p-2 space-y-1"><div className="font-medium">{row.kind==="request"?"Заявка":row.kind==="payment_invoice"?"Счёт":"Коммерческое предложение"}{row.number?" №"+row.number:""}</div><p className="text-[var(--muted)]">{row.date}{row.linked?" · связанная переписка":""}</p>{typeof row.totalMinor==="number"&&<p>{(row.totalMinor/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})} {row.currency}</p>}{row.items.map((item,i)=><p key={i} className="break-words">{[item.name,item.article,item.quantity,item.unit].filter(Boolean).join(" · ")}</p>)}{row.kind==="request"&&!!row.requirements?.length&&<p className="text-[var(--muted)]">В запросе распознаны дополнительные требования. См. оригинал.</p>}<div className="flex flex-wrap gap-2">{row.login&&onOpenMail&&<button type="button" className="text-[var(--accent)] hover:underline" onClick={()=>onOpenMail(row.login!,row.header)}>Письмо</button>}{row.document&&<button type="button" className="text-[var(--accent)] hover:underline" title={row.document.filename} onClick={()=>void preview(row.document!.attachmentId)}>Оригинал</button>}{row.kind==="payment_invoice"&&<button type="button" disabled={!!busy} className="text-[var(--accent)] hover:underline disabled:opacity-50" onClick={()=>void checkPayment(row.reference)}>{busy===row.reference?"Проверка…":payments[row.reference]?"Обновить оплату":"Проверить оплату"}</button>}</div>{payments[row.reference]&&<InvoicePaymentPanel payment={payments[row.reference]}/>}</article>)}
+    {!current.linksReady&&<p className="text-[var(--muted)]">Связи заявок и предложений ещё не обновлены. Показаны прямые источники.</p>}{error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
   </section>;
 }
 
