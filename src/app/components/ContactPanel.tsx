@@ -1,6 +1,6 @@
 "use client";
-import { memo, useState, useEffect, useRef } from "react";
-import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, Building2, ExternalLink, Pencil, Plus, Trash2, Ban } from "lucide-react";
+import { memo, useState, useEffect, useLayoutEffect, useRef } from "react";
+import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMailPages } from "../useMailPages";
@@ -104,13 +104,14 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
   const [body,setBody]=useState("");
   const [busy,setBusy]=useState(false);
   async function add(){
-    if(!body.trim())return;
+    if(busy||!body.trim())return;
     setBusy(true);
     try{await invoke("crm_add_note",{entityType,entityId,body:body.trim()});setBody("");onChanged();}
     catch(e){dialogs.notify(String(e),"error");}
     finally{setBusy(false);}
   }
   async function remove(id:number){
+    if(!await dialogs.confirm({title:"Удалить заметку?",message:"Заметка будет удалена из CRM.",confirmLabel:"Удалить",danger:true}))return;
     try{await invoke("crm_delete_note",{id});onChanged();}catch(e){dialogs.notify(String(e),"error");}
   }
   return <div className="space-y-1.5">
@@ -138,14 +139,17 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   const [cardLoading,setCardLoading]=useState(false);
   const [cardError,setCardError]=useState("");
   const [linkQuery,setLinkQuery]=useState("");
-  const [linkResults,setLinkResults]=useState<OrgList["items"]>([]);
+  const [linkResult,setLinkResult]=useState<{address:string;query:string;items:OrgList["items"]}|null>(null);
+  const linkResults=linkResult?.address===address&&linkResult?.query===linkQuery.trim()?linkResult.items:[];
+  const searchVersion=useRef(0);
+  useLayoutEffect(()=>{searchVersion.current+=1;},[address,linkQuery]);
   const [editing,setEditing]=useState(false);
   const [editForm,setEditForm]=useState({name:"",position:"",notes:"",emails:"",phones:""});
   const [reviewChoice,setReviewChoice]=useState<Record<number,string>>({});
-  useEffect(()=>{setCard(null);setEditing(false);setLinkQuery("");setLinkResults([]);setReviewChoice({});},[address]);
+  useEffect(()=>{setCard(null);setEditing(false);setLinkQuery("");setLinkResult(null);setReviewChoice({});},[address]);
   const reloadCard=()=>setContactRefresh(v=>v+1);
   useEffect(()=>{
-    if(!address){setCard(null);return;}
+    if(!address){setCard(null);setCardLoading(false);setCardError("");return;}
     let active=true;
     setCardLoading(true);setCardError("");
     void invoke<ContactPanelCard>("crm_contact_card",{address}).then(v=>{if(active)setCard(v);}).catch(e=>{if(active)setCardError(String(e));}).finally(()=>{if(active)setCardLoading(false);});
@@ -269,13 +273,15 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
     }catch(e){await dialogs.alert({title:"Не удалось создать организацию",message:String(e),tone:"error"});}
   }
   async function searchOrganizations(){
-    try{const res=await invoke<OrgList>("crm_list_organizations",{filter:{query:linkQuery.trim()||null,limit:20}});setLinkResults(res.items);}
-    catch(e){dialogs.notify(String(e),"error");}
+    if(!address||!linkQuery.trim())return;
+    const query=linkQuery.trim(),version=++searchVersion.current;
+    try{const res=await invoke<OrgList>("crm_list_organizations",{filter:{query,limit:20}});if(version===searchVersion.current)setLinkResult({address,query,items:res.items});}
+    catch(e){if(version===searchVersion.current)dialogs.notify(String(e),"error");}
   }
   async function linkOrganization(orgId:number){
     const cid=card?.contact?.id??await ensureContact();
     if(!cid)return;
-    try{await invoke("crm_link_contact_organization",{contactId:cid,organizationId:orgId});setLinkQuery("");setLinkResults([]);reloadCard();dialogs.notify("Организация привязана","success");}
+    try{await invoke("crm_link_contact_organization",{contactId:cid,organizationId:orgId});setLinkQuery("");setLinkResult(null);reloadCard();dialogs.notify("Организация привязана","success");}
     catch(e){dialogs.notify(String(e),"error");}
   }
   async function unlinkEmployee(contactId:number,organizationId:number,name:string){
@@ -316,7 +322,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
         {tabs.map(([id,label])=><button key={id} type="button" role="tab" aria-selected={tab===id} onClick={()=>setTab(id)} className={`shrink-0 border-b-2 px-2.5 py-2 ${tab===id?"border-[var(--accent)] text-[var(--text)]":"border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{label}</button>)}
       </div>
       {candidates.length>1&&<div className="shrink-0 border-b border-[var(--border)] px-3 py-1.5"><select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-1 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select></div>}
-      {cardError&&<p role="alert" className="border-b border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--error)]">CRM: {cardError}</p>}
+      {address&&cardError&&<div role="alert" className="border-b border-[var(--border)] px-3 py-1.5 text-[11px] text-[var(--error)]">Не удалось загрузить карточку: {cardError}<button type="button" className="ml-2 underline" onClick={reloadCard}>Повторить</button></div>}
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
         {tab==="contact"&&<>
           <div className="flex items-start gap-2.5 border-b border-[var(--border)] px-3 py-3">
@@ -369,7 +375,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
             <NotePreview key={o.inn} title="Индивидуальные условия и заметки" notes={[o.notes??"",...o.noteItems.map(n=>n.body)]} legacyKey={`organization-notes:${o.inn}`} onOpen={()=>setTab("notes")}/>
             <div className="flex flex-wrap gap-1.5 border-t border-[var(--border)] pt-2">
               <button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>setTab("notes")}>Заметки</button>
-              {onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}>Счета и документы</button>}
+              {onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}>Карточка и документы</button>}
             </div>
             <details className="border-t border-[var(--border)] pt-2"><summary className="cursor-pointer text-[var(--muted)]">Реквизиты и адреса</summary><div className="mt-2 space-y-1">
               {o.ogrn&&<div>ОГРН: <span className="font-mono">{o.ogrn}</span></div>}
