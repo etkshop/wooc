@@ -1093,8 +1093,8 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     // product mention, a forwarded quotation, or a request for accounting papers.
     let markers = [
         ("invoice", &["прошу счет", "просим счет", "пришлите счет", "выставьте счет", "прошу выставить счет", "просим выставить счет", "направьте счет", "прошу выслать счет", "просим выслать счет", "можно счет", "нужен счет"][..]),
-        ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "коммерческое предложение на"][..]),
-        ("availability", &["прошу сообщить наличие", "просим сообщить наличие", "уточнить наличие", "подскажите наличие", "подскажите, есть ли", "есть ли в наличии", "интересует наличие", "прошу наличие"][..]),
+        ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "прошу коммерческое предложение", "просим коммерческое предложение"][..]),
+        ("availability", &["прошу сообщить наличие", "просим сообщить наличие", "уточнить наличие", "подскажите наличие", "есть ли в наличии", "интересует наличие", "прошу наличие"][..]),
         ("supply", &["просим поставить", "прошу поставить", "просим подобрать", "прошу подобрать", "просим рассмотреть возможность поставки"][..]),
     ];
     // These are accounting requests, not new demands. Avoid false positives
@@ -1403,6 +1403,8 @@ mod tests {
         assert!(result.items.iter().flat_map(|i|&i.evidence).all(|e|e.block_id.is_none()));
         assert!(analyze_mail_request("Спасибо!\n> Прошу выставить счет на ТЭ-50 — 4 шт.").is_none());
         assert!(analyze_mail_request("Пришлите счет-фактуру.").is_none());
+        assert!(analyze_mail_request("Коммерческое предложение на наши товары.").is_none());
+        assert!(analyze_mail_request("Подскажите, есть ли оплата?").is_none());
         assert!(analyze_mail_request("Прошу выставить счет на тормоза.").unwrap().items.is_empty());
     }
 
@@ -1444,6 +1446,9 @@ mod tests {
         assert_eq!(detail["messages"].as_array().unwrap().len(),1);
         assert_eq!(detail["fact"]["kind"],"request");
         assert!(detail["documents"].as_array().unwrap().is_empty());
+        assert_eq!(detail["fact"]["requirements"][0]["kind"],"invoice");
+        let control=crate::control::list_cases(&db,&crate::control::ControlFilter::default(),1700003600).unwrap();
+        assert!(control["cases"].as_array().unwrap().iter().any(|c|c["type"]=="request_no_response" && c["primaryMessage"]["messageId"]=="text-demand"));
     }
 
     #[test]
