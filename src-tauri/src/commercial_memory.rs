@@ -3,7 +3,7 @@
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
-pub(super) const SCHEMA_VERSION: i64 = 33;
+pub(super) const SCHEMA_VERSION: i64 = 34;
 const MAX_ENTRY: usize = 128 * 1024;
 const MAX_PAYLOAD_BYTES: i64 = 32 * 1024 * 1024;
 const MAX_LIVE_KEYS: usize = 16;
@@ -103,7 +103,7 @@ pub(super) fn migrate(mut db:Connection)->Result<Connection,String>{
     if version>=SCHEMA_VERSION{return Ok(db);}
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
     let version:i64=tx.query_row("PRAGMA user_version",[],|r|r.get(0)).map_err(err)?;
-    if version<SCHEMA_VERSION {
+    if version<33 {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS commercial_fact_cache(
                 kind TEXT NOT NULL CHECK(kind IN ('invoice','sales')),
@@ -121,8 +121,111 @@ pub(super) fn migrate(mut db:Connection)->Result<Connection,String>{
         ).map_err(err)?;
         install_triggers(&tx)?;
     }
+    if version<34 {
+        install_projection_state(&tx)?;
+        tx.execute_batch("INSERT OR IGNORE INTO storage_migrations(version) VALUES(34); PRAGMA user_version=34;").map_err(err)?;
+    }
     tx.commit().map_err(err)?;
     Ok(db)
+}
+
+// Separate revision tokens: a manual control decision does not invalidate
+// request/proposal associations. A random token also avoids reuse after a
+// database restore followed by a different sequence of changes.
+const LINK_LIMIT: usize = 2 * 1024 * 1024;
+
+fn install_projection_state(db:&Connection)->Result<(),String>{
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS commercial_projection_state(
+            kind TEXT PRIMARY KEY CHECK(kind IN ('control','links')),
+            revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+            saved_revision TEXT,
+            payload TEXT
+         ) WITHOUT ROWID;
+         INSERT OR IGNORE INTO commercial_projection_state(kind) VALUES('control'),('links');"
+    ).map_err(err)?;
+    // Source tables, not derived cache writes. This deliberately invalidates
+    // the whole relationship projection on relevant source changes: a new
+    // competing request can invalidate a previously unambiguous relationship.
+    let both="UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind IN ('control','links');";
+    let control="UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='control';";
+    fn add(db:&Connection,table:&str,event:&str,when:&str,body:&str)->Result<(),String>{
+        let name=format!("commercial_projection_{table}_{}",event.split_whitespace().next().unwrap_or("").to_ascii_lowercase());
+        db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS {name} BEFORE {event} ON {table} {when} BEGIN {body} END;")).map_err(err)
+    }
+    for table in ["invoices","invoice_revisions","invoice_items","invoice_sources","sales_requests","sales_request_items","sales_request_sources","sales_item_evidence","sales_manual_edits","document_classifications","document_extractions","document_blocks","analysis_runs",
+        "organizations","own_organizations","organization_messages","crm_local_organizations","crm_mail_org_quarantine","crm_message_org_quarantine","crm_organization_phones"] {
+        for event in ["INSERT","UPDATE","DELETE"] {
+            // Manager and display name are resolved live for analytics;
+            // a client reassignment still needs a fresh control snapshot.
+            let condition=if table=="organizations" && event=="UPDATE" {
+                "WHEN OLD.id IS NOT NEW.id OR OLD.inn IS NOT NEW.inn OR OLD.name IS NOT NEW.name OR OLD.manager_id IS NOT NEW.manager_id OR OLD.archived_at IS NOT NEW.archived_at OR OLD.merged_into_id IS NOT NEW.merged_into_id OR OLD.source IS NOT NEW.source"
+            }else{""};
+            add(db,table,event,condition,both)?;
+        }
+    }
+    for table in ["crm_managers","contacts","organization_contacts","crm_contact_emails","crm_contact_org_quarantine","crm_contact_org_exclusions","mail_thread_keys","attachments","documents","control_cases","control_link_decisions"] {
+        for event in ["INSERT","UPDATE","DELETE"] {add(db,table,event,"",control)?;}
+    }
+    // A mail move or new reply affects control, even without a commercial
+    // fact. For links, only envelopes referenced by facts matter.
+    let linked=|r:&str|format!("EXISTS(SELECT 1 FROM mail_locations l WHERE l.account={r}.account AND l.folder={r}.folder AND l.validity={r}.validity AND l.uid={r}.uid AND (EXISTS(SELECT 1 FROM invoice_sources s WHERE s.message_id=l.message_id) OR EXISTS(SELECT 1 FROM sales_request_sources s WHERE s.message_id=l.message_id)))");
+    let source=|r:&str|format!("(EXISTS(SELECT 1 FROM invoice_sources s WHERE s.message_id={r}.message_id) OR EXISTS(SELECT 1 FROM sales_request_sources s WHERE s.message_id={r}.message_id))");
+    for event in ["INSERT","UPDATE","DELETE"] {
+        let condition=match event {
+            "INSERT"=>format!("{} OR {}",source("NEW"),linked("NEW")),
+            "UPDATE"=>format!("{} OR {} OR {} OR {}",source("OLD"),source("NEW"),linked("OLD"),linked("NEW")),
+            _=>source("OLD"),
+        };
+        let body=format!("{control} UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links' AND ({condition});");
+        let when=if event=="UPDATE" {"WHEN OLD.message_id IS NOT NEW.message_id OR OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid"}else{""};
+        add(db,"mail_locations",event,when,&body)?;
+        let condition=match event {"INSERT"=>linked("NEW"),"UPDATE"=>format!("{} OR {}",linked("OLD"),linked("NEW")),_=>linked("OLD")};
+        let body=format!("{control} UPDATE commercial_projection_state SET revision=lower(hex(randomblob(16))) WHERE kind='links' AND ({condition});");
+        // Header fields used by matching/priority/navigation. Read/starred
+        // changes alone do not alter this evidence.
+        let header_when=if event=="UPDATE" {
+            "WHEN OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR OLD.date_utc IS NOT NEW.date_utc OR json_remove(OLD.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags') IS NOT json_remove(NEW.payload,'$.unread','$.read','$.seen','$.flagged','$.starred','$.isRead','$.isStarred','$.flags')"
+        }else{""};
+        add(db,"headers",event,header_when,&body)?;
+        let local_when=if event=="UPDATE" {
+            "WHEN OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account OR OLD.folder IS NOT NEW.folder OR OLD.validity IS NOT NEW.validity OR OLD.uid IS NOT NEW.uid OR OLD.date_utc IS NOT NEW.date_utc OR OLD.local_folder IS NOT NEW.local_folder"
+        }else{""};
+        add(db,"local_mail",event,local_when,&body)?;
+    }
+    add(db,"mail_messages","UPDATE OF id,account","WHEN OLD.id IS NOT NEW.id OR OLD.account IS NOT NEW.account",both)?;
+    add(db,"mail_messages","INSERT","",both)?;
+    add(db,"mail_messages","DELETE","",both)?;
+    // Only confirmed SMTP outcomes affect control. Changes to retry
+    // scheduling, error descriptions or APPEND bookkeeping need not rebuild.
+    add(db,"outgoing_operations","INSERT","WHEN NEW.status IN ('accepted','append_pending','synced')",control)?;
+    add(db,"outgoing_operations","DELETE","WHEN OLD.status IN ('accepted','append_pending','synced')",control)?;
+    add(db,"outgoing_operations","UPDATE","WHEN (OLD.status IN ('accepted','append_pending','synced')) IS NOT (NEW.status IN ('accepted','append_pending','synced')) OR ((NEW.status IN ('accepted','append_pending','synced')) AND (OLD.account_key IS NOT NEW.account_key OR OLD.created_at IS NOT NEW.created_at OR OLD.raw IS NOT NEW.raw))",control)?;
+    Ok(())
+}
+
+pub(super) fn control_revision(db:&Connection)->Result<String,String>{
+    db.query_row("SELECT revision FROM commercial_projection_state WHERE kind='control'",[],|r|r.get(0)).map_err(err)
+}
+
+pub(super) fn saved_proposal_links(db:&Connection)->Result<Option<Vec<Value>>,String>{
+    let raw:Option<String>=db.query_row("SELECT CASE WHEN saved_revision=revision THEN payload END FROM commercial_projection_state WHERE kind='links'",[],|r|r.get(0)).map_err(err)?;
+    Ok(raw.and_then(|s|serde_json::from_str(&s).ok()))
+}
+
+pub(super) fn proposal_refresh_needed(db:&Connection)->Result<bool,String>{
+    db.query_row("SELECT saved_revision IS NOT revision FROM commercial_projection_state WHERE kind='links'",[],|r|r.get(0)).map_err(err)
+}
+
+// Caller holds the same SQLite transaction that produced the links. A
+// concurrent writer cannot publish results for a different source snapshot.
+pub(super) fn save_proposal_links(db:&Connection,links:&[Value])->Result<(),String>{
+    let raw=serde_json::to_string(links).map_err(err)?;
+    let payload=(raw.len()<=LINK_LIMIT).then_some(raw);
+    // Oversized results are still computed live; remember the attempt so
+    // the idle worker does not repeatedly rebuild the same oversized set.
+    db.execute("UPDATE commercial_projection_state SET saved_revision=revision,payload=?1 WHERE kind='links'",[payload]).map_err(err)?;
+    Ok(())
 }
 
 fn missing_keys(db:&Connection,kind:Kind,limit:usize,worker:bool)->Result<Vec<String>,String>{
@@ -250,6 +353,44 @@ pub(super) fn process_selected(db:&mut Connection)->Result<usize,String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn projection_revisions_preserve_links_on_manual_control_changes_and_rollback(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        save_proposal_links(&db,&[]).unwrap();
+        let initial=control_revision(&db).unwrap();
+        assert_eq!(saved_proposal_links(&db).unwrap(),Some(vec![]));
+        db.execute("INSERT INTO control_cases(case_key,status,event_fingerprint,updated_at) VALUES('test','done','f',1)",[]).unwrap();
+        assert_ne!(control_revision(&db).unwrap(),initial);
+        assert!(!proposal_refresh_needed(&db).unwrap());
+        {
+            let tx=db.transaction().unwrap();
+            tx.execute("INSERT INTO sales_requests(status) VALUES('draft')",[]).unwrap();
+            assert!(proposal_refresh_needed(&tx).unwrap());
+            assert!(saved_proposal_links(&tx).unwrap().is_none());
+            tx.rollback().unwrap();
+        }
+        assert_eq!(saved_proposal_links(&db).unwrap(),Some(vec![]));
+        db.execute("INSERT INTO sales_requests(status) VALUES('draft')",[]).unwrap();
+        assert!(proposal_refresh_needed(&db).unwrap());
+        assert!(saved_proposal_links(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn projection_ignores_read_flags_and_unconfirmed_smtp(){
+        let db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{\"subject\":\"Test\",\"unread\":true}',1)",[]).unwrap();
+        let revision=control_revision(&db).unwrap();
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.unread',0) WHERE uid=1",[]).unwrap();
+        assert_eq!(control_revision(&db).unwrap(),revision);
+        db.execute("INSERT INTO outgoing_operations(operation_id,account_key,raw,status,created_at) VALUES('o','smtp:a',x'00','uncertain',2)",[]).unwrap();
+        assert_eq!(control_revision(&db).unwrap(),revision);
+        db.execute("UPDATE outgoing_operations SET status='accepted' WHERE operation_id='o'",[]).unwrap();
+        let accepted=control_revision(&db).unwrap();
+        assert_ne!(accepted,revision);
+        db.execute("UPDATE outgoing_operations SET status='append_pending' WHERE operation_id='o'",[]).unwrap();
+        assert_eq!(control_revision(&db).unwrap(),accepted);
+    }
+
     #[test]
     fn invoice_group_cache_matches_live_and_mail_flags_do_not_invalidate(){
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
