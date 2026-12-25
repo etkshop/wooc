@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createLatestRequestGuard } from "../customerProfileRequests";
+import { InvoicePaymentPanel, type InvoicePayment } from "./PaymentImportPanel";
 
 type MessageRef = { login: string; header: Record<string, unknown>; direction?: string; date?: string; dateUtc?: number; subject?: string; preview?: string };
 type CurrencyTotal = { count: number; totalMinor: number; averageMinor?: number };
@@ -23,6 +24,7 @@ type Profile = {
     activityPeriod: { from: string; to: string } | null;
     dynamics: Bucket[]; dynamicsGranularity?: string | null;
     recentDocuments: RecentDoc[]; isRevenue?: boolean;
+    paymentSummary?: { error?: string; invoiceCount?: number; totalsByCurrency?: Record<string, { issuedMinor: number; receivedMinor: number; coveredMinor: number; invoiceCount: number; matchedInvoiceCount: number }>; recentInvoices?: { reference: string; number: string; date: string; currency: string; totalMinor: number; payment: InvoicePayment }[] };
   };
   interests: Interest[];
   interestCategories: Category[];
@@ -198,6 +200,22 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
         </div> : <p className="text-[11px] text-[var(--muted)]">Проверка контрагента ещё не выполнялась. Откройте вкладку «Проверка контрагента» и запустите её вручную.</p>}
       </Section>
     </div>
+
+    <Section title="Оплаты по счетам">
+      {profile.commercial.paymentSummary?.error ? <p role="alert" className="text-[11px] text-[var(--error)]">Не удалось загрузить оплаты: {profile.commercial.paymentSummary.error}</p> : profile.commercial.paymentSummary ? <>
+        {Object.entries(profile.commercial.paymentSummary.totalsByCurrency ?? {}).map(([code, total]) => {
+          const percent = total.issuedMinor > 0 ? Math.max(0, Math.min(100, Math.round(100 * total.coveredMinor / total.issuedMinor))) : null;
+          return <div key={code} className="mb-2 rounded border border-[var(--border)] p-2 text-[11px]">
+            <div className="grid grid-cols-2 gap-2"><div><div className="text-[var(--muted)]">Выставлено · {code}</div><b>{fmtMoneyMinor(total.issuedMinor)}</b></div><div><div className="text-[var(--muted)]">Связанные поступления · {code}</div><b className="text-[var(--success)]">{fmtMoneyMinor(total.receivedMinor)}</b></div></div>
+            {percent !== null && <><div className="mt-2 h-1.5 overflow-hidden rounded bg-[var(--border)]"><div className="h-full rounded bg-[var(--success)]" style={{width: percent + "%"}}/></div><p className="mt-1 text-[var(--muted)]">{percent}% суммы покрыто связанными оплатами (переплаты не увеличивают покрытие).</p></>}
+            <p className="text-[var(--muted)]">Счета с найденными оплатами: {total.matchedInvoiceCount} из {total.invoiceCount}</p>
+          </div>;
+        })}
+        {!profile.commercial.paymentSummary.invoiceCount && <p className="text-[11px] text-[var(--muted)]">Подтверждённых исходящих счетов нет.</p>}
+        {!!profile.commercial.paymentSummary.recentInvoices?.length && <details className="mt-1"><summary className="cursor-pointer text-[11px]">Последние счета и платежи</summary><div className="mt-1 space-y-1">{profile.commercial.paymentSummary.recentInvoices.map(invoice => <div key={invoice.reference} className="rounded border border-[var(--border)] p-1.5"><div className="mb-1 font-medium">№{invoice.number} · {invoice.date} · {fmtMoneyMinor(invoice.totalMinor)} {invoice.currency}</div><InvoicePaymentPanel payment={invoice.payment}/></div>)}</div></details>}
+        <p className="mt-1 text-[10px] text-[var(--muted)]">За весь локальный архив. Только точные связи с импортом 1С; отсутствие оплаты не означает задолженность. Не выручка.</p>
+      </> : <p className="text-[11px] text-[var(--muted)]">Нет данных об оплатах. Обновите обзор.</p>}
+    </Section>
 
     <div>
       <Section title={`Интересы клиента (${profile.interests.length})`}>

@@ -339,6 +339,7 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
     let dynamics = analytics_value.get("dynamics").cloned().unwrap_or_else(|| json!([]));
     let facts = analytics_value.get("facts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let recent_documents = recent_commercial_documents(db, &facts)?;
+    let payment_summary = super::payments::organization_payment_summary(db, organization_id);
     let (interests, interest_categories, interest_limitations) = collect_interests(db, &facts)?;
     let activity_period = {
         let dates: Vec<i64> = facts.iter().filter_map(|f| f.get("dateUtc").and_then(|v| v.as_i64()).filter(|d| *d > 0)).collect();
@@ -413,6 +414,7 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
             "dynamics": dynamics,
             "dynamicsGranularity": analytics_value.get("dynamicsGranularity").cloned().unwrap_or(Value::Null),
             "recentDocuments": recent_documents,
+            "paymentSummary": payment_summary.unwrap_or_else(|error| json!({"error":error})),
             "isRevenue": false,
         },
         "interests": interests,

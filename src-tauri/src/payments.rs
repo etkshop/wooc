@@ -316,6 +316,10 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
 // or a newly discovered ambiguity may change a previously unallocated payment.
 // No stored "paid" flag and no modification of invoice or control data.
 pub(super) fn invoice_payment_status(db:&Connection,group:&Value,facts:&[Value])->Result<Value,String>{
+    let candidates:Vec<&Value>=facts.iter().collect();
+    invoice_payment_status_candidates(db,group,&candidates)
+}
+fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value])->Result<Value,String>{
     let unknown=||json!({"state":"unknown","receivedMinor":0,"payments":[]});
     let (Some(supplier),Some(number),Some(reference),Some(currency),Some(total))=(group["supplier"]["inn"].as_str(),group["number"].as_str(),group["reference"].as_str(),group["currency"].as_str(),group["totalMinor"].as_i64())else{return Ok(unknown());};
     if group["included"]!=true||total<=0{return Ok(unknown());}
@@ -327,12 +331,51 @@ pub(super) fn invoice_payment_status(db:&Connection,group:&Value,facts:&[Value])
     let mut received=0i64;let mut evidence=Vec::new();
     for row in rows{
         let p=row.map_err(err)?;
-        if is_own_payer(&p,&suppliers)||matches_invoice(&p,supplier,facts).as_deref()!=Some(reference){continue;}
+        if is_own_payer(&p,&suppliers)||matches_invoice(&p,supplier,facts.iter().copied()).as_deref()!=Some(reference){continue;}
         received=received.checked_add(p.amount_minor).ok_or("Слишком большая сумма")?;
         evidence.push(json!({"documentNumber":p.document_number,"bankNumber":p.bank_number,"date":p.posted_date,"amountMinor":p.amount_minor}));
     }
     let state=if received==0{"unknown"}else if received<total{"partial"}else if received==total{"paid"}else{"overpaid"};
     Ok(json!({"state":state,"receivedMinor":received,"totalMinor":total,"currency":currency,"payments":evidence}))
+}
+
+/// Aggregate all canonical customer invoices, not the limited recent-document list.
+pub(super) fn organization_payment_summary(db:&Connection,organization_id:i64)->Result<Value,String>{
+    if db.is_autocommit(){
+        let tx=db.unchecked_transaction().map_err(err)?;
+        let result=organization_payment_summary(&tx,organization_id)?;
+        tx.commit().map_err(err)?;
+        return Ok(result);
+    }
+    let (facts,_)=super::commercial::canonical_invoices(db)?;
+    let mut groups:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
+    for fact in &facts {
+        if let Some(number)=fact["number"].as_str(){
+            groups.entry(normalize(number)).or_default().push(fact);
+        }
+    }
+    let mut selected:Vec<&Value>=facts.iter().filter(|f| f["buyer"]["id"].as_i64()==Some(organization_id)
+        && f["included"]==true && f["direction"]=="outgoing_confirmed"
+        && f["documentType"]!="invoice_factura_upd").collect();
+    selected.sort_by(|a,b| b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64()).then_with(|| a["reference"].as_str().cmp(&b["reference"].as_str())));
+    let mut totals:BTreeMap<String,(i64,i64,i64,usize,usize)>=BTreeMap::new();
+    let mut recent=Vec::new();
+    for (index,group) in selected.iter().enumerate(){
+        let currency=group["currency"].as_str().unwrap_or("UNKNOWN");
+        let total=group["totalMinor"].as_i64().unwrap_or(0);
+        let candidates=group["number"].as_str().and_then(|n|groups.get(&normalize(n))).map(Vec::as_slice).unwrap_or(&[]);
+        let status=invoice_payment_status_candidates(db,group,candidates)?;
+        let received=status["receivedMinor"].as_i64().unwrap_or(0);
+        let entry=totals.entry(currency.to_string()).or_default();
+        entry.0=entry.0.checked_add(total).ok_or("Слишком большая сумма счетов")?;
+        entry.1=entry.1.checked_add(received).ok_or("Слишком большая сумма оплат")?;
+        entry.2=entry.2.checked_add(received.min(total.max(0))).ok_or("Слишком большая сумма покрытия")?;
+        entry.3+=1;
+        if received>0 {entry.4+=1;}
+        if index<6 {recent.push(json!({"reference":group["reference"],"number":group["number"],"date":group["invoiceDate"],"currency":currency,"totalMinor":total,"payment":status}));}
+    }
+    let currencies:BTreeMap<_,_>=totals.into_iter().map(|(code,(issued,received,covered,count,matched))|(code,json!({"issuedMinor":issued,"receivedMinor":received,"coveredMinor":covered,"invoiceCount":count,"matchedInvoiceCount":matched}))).collect();
+    Ok(json!({"totalsByCurrency":currencies,"recentInvoices":recent,"invoiceCount":selected.len()}))
 }
 
 #[tauri::command(async)]
