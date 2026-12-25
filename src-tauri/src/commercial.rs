@@ -1141,6 +1141,14 @@ fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value
     };
     let filtered: Vec<&AnalyticsFact> = facts.iter().filter(|fact| in_range(fact)).collect();
     let included: Vec<&AnalyticsFact> = filtered.iter().copied().filter(|fact| fact.included).collect();
+    // Receipt dates are independent of invoice issue dates. Resolve against
+    // all invoice candidates before applying owner/account/document filters.
+    let payment_facts:Vec<&Value>=facts.iter().filter(|f|f.is_invoice).map(|f|&f.value).collect();
+    let payment_scope:BTreeSet<&str>=facts.iter().filter(|f|f.is_invoice && f.included && !f.invoice_factura && matches_filter(f,filter)).map(|f|f.reference.as_str()).collect();
+    let payment_from=from_filter.map(date_from_unix_utc);
+    let payment_to=to_filter.map(date_from_unix_utc);
+    let receipts=super::payments::linked_receipts(db,&payment_facts,&payment_scope,payment_from.as_deref(),payment_to.as_deref())
+        .unwrap_or_else(|error|json!({"error":error}));
     let mut current_metrics = RangeMetrics::default();
     for fact in &included { current_metrics.add(fact); }
     let new_organizations: Option<usize> = from_filter.map(|from| {
@@ -1249,6 +1257,7 @@ fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value
             "to": to_filter.map(date_from_unix_utc),
         },
         "metrics": metrics_json,
+        "receipts": receipts,
         "comparison": comparison,
         "previousPeriod": previous_period,
         "dynamics": dynamics,

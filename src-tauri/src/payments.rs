@@ -339,6 +339,53 @@ fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value]
     Ok(json!({"state":state,"receivedMinor":received,"totalMinor":total,"currency":currency,"payments":evidence}))
 }
 
+/// Resolve each imported receipt against the full canonical invoice universe,
+/// then apply the visible scope. Period refers to bank posting, not invoice issue.
+pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::collections::BTreeSet<&str>,from:Option<&str>,to:Option<&str>)->Result<Value,String>{
+    let mut groups:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
+    let mut by_ref:BTreeMap<&str,&Value>=BTreeMap::new();
+    for &fact in facts{
+        if let Some(number)=fact["number"].as_str(){groups.entry(normalize(number)).or_default().push(fact);}
+        if let Some(reference)=fact["reference"].as_str(){by_ref.insert(reference,fact);}
+    }
+    let suppliers=own_suppliers(db)?;
+    let mut stmt=db.prepare("SELECT supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE (?1 IS NULL OR posted_date>=?1) AND (?2 IS NULL OR posted_date<=?2) ORDER BY posted_date DESC,id DESC").map_err(err)?;
+    let rows=stmt.query_map(params![from,to],|r|Ok((r.get::<_,String>(0)?,Payment{document_number:r.get(1)?,bank_number:r.get(2)?,bank_date:r.get(3)?,posted_date:r.get(4)?,amount_minor:r.get(5)?,currency:r.get(6)?,payer:r.get(7)?,payer_inn:r.get(8)?,purpose:r.get(9)?,invoice_number:r.get(10)?,invoice_date:r.get(11)?}))).map_err(err)?;
+    type Totals=BTreeMap<String,i64>;
+    fn add(totals:&mut Totals,currency:&str,amount:i64)->Result<(),String>{
+        let value=totals.entry(currency.to_string()).or_default();
+        *value=value.checked_add(amount).ok_or("Слишком большая сумма оплат")?;
+        Ok(())
+    }
+    let mut totals=Totals::new();
+    let mut managers:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
+    let mut organizations:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
+    let mut count=0usize;
+    let mut recent=Vec::new();
+    for row in rows{
+        let (supplier,p)=row.map_err(err)?;
+        if is_own_payer(&p,&suppliers){continue;}
+        let Some(candidates)=p.invoice_number.as_deref().and_then(|n|groups.get(&normalize(n)))else{continue;};
+        let Some(reference)=matches_invoice(&p,&supplier,candidates.iter().copied())else{continue;};
+        if !visible.contains(reference.as_str()){continue;}
+        let Some(&fact)=by_ref.get(reference.as_str())else{continue;};
+        if fact["documentType"]=="invoice_factura_upd" || fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
+        let manager_id=fact["managerId"].as_i64();
+        let org_id=fact["organizationId"].as_i64();
+        let manager=managers.entry(manager_id).or_insert_with(||(fact["managerName"].as_str().unwrap_or("Без ответственного").to_string(),Totals::new()));
+        let org=organizations.entry(org_id).or_insert_with(||(fact["organizationName"].as_str().unwrap_or("Организация не определена").to_string(),Totals::new()));
+        add(&mut totals,&p.currency,p.amount_minor)?;
+        add(&mut manager.1,&p.currency,p.amount_minor)?;
+        add(&mut org.1,&p.currency,p.amount_minor)?;
+        count+=1;
+        if recent.len()<100{recent.push(json!({"reference":reference,"number":fact["number"],"date":p.posted_date,"documentNumber":p.document_number,"currency":p.currency,"amountMinor":p.amount_minor,"organizationName":fact["organizationName"],"managerName":fact["managerName"]}));}
+    }
+    fn distribution(rows:BTreeMap<Option<i64>,(String,Totals)>)->Vec<Value>{
+        rows.into_iter().map(|(id,(name,totals))|json!({"id":id,"name":name,"totalsByCurrency":totals})).collect()
+    }
+    Ok(json!({"count":count,"totalsByCurrency":totals,"byManager":distribution(managers),"byOrganization":distribution(organizations),"recentPayments":recent}))
+}
+
 /// Aggregate all canonical customer invoices, not the limited recent-document list.
 pub(super) fn organization_payment_summary(db:&Connection,organization_id:i64)->Result<Value,String>{
     if db.is_autocommit(){
