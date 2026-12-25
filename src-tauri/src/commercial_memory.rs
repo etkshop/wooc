@@ -126,8 +126,12 @@ pub(super) fn migrate(mut db:Connection)->Result<Connection,String>{
 }
 
 fn missing_keys(db:&Connection,kind:Kind,limit:usize,worker:bool)->Result<Vec<String>,String>{
-    let sql=format!("SELECT k.entity_key FROM ({}) k LEFT JOIN commercial_fact_cache c ON c.kind=?1 AND c.entity_key=k.entity_key WHERE {} ORDER BY k.entity_key LIMIT ?2",
-        kind.keys(),if worker {"c.entity_key IS NULL"}else{"c.payload IS NULL"});
+    let condition=if worker {"c.entity_key IS NULL"}else{"c.payload IS NULL"};
+    // Walk the native primary key/index rather than sorting stringified IDs.
+    let sql=match kind {
+        Kind::Sales=>format!("SELECT CAST(r.id AS TEXT) FROM sales_requests r LEFT JOIN commercial_fact_cache c ON c.kind=?1 AND c.entity_key=CAST(r.id AS TEXT) WHERE {condition} ORDER BY r.id LIMIT ?2"),
+        Kind::Invoice=>format!("SELECT DISTINCT i.number FROM invoices i LEFT JOIN commercial_fact_cache c ON c.kind=?1 AND c.entity_key=i.number WHERE {condition} ORDER BY i.number LIMIT ?2"),
+    };
     let mut stmt=db.prepare(&sql).map_err(err)?;
     let rows=stmt.query_map(params![kind.name(),limit as i64],|r|r.get(0)).map_err(err)?;
     rows.collect::<Result<Vec<_>,_>>().map_err(err)
@@ -196,13 +200,19 @@ fn read(db:&Connection,kind:Kind)->Result<Facts,String>{
 pub(super) fn read_invoices(db:&Connection)->Result<Facts,String>{read(db,Kind::Invoice)}
 pub(super) fn read_sales(db:&Connection)->Result<Facts,String>{read(db,Kind::Sales)}
 
-fn fill_one(db:&mut Connection,kind:Kind)->Result<bool,String>{
+fn fill_key(db:&mut Connection,kind:Kind,key:&str)->Result<bool,String>{
     // A deferred transaction keeps the read and eventual write atomic
     // without holding the writer lock during parsing. A concurrent change
     // may make SQLite reject the upgrade; the next pass safely retries.
     let tx=db.transaction_with_behavior(TransactionBehavior::Deferred).map_err(err)?;
-    let Some(key)=missing_keys(&tx,kind,1,true)?.into_iter().next() else{return Ok(false);};
-    let facts=kind.live(&tx,Some(&key))?;
+    let already:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM commercial_fact_cache WHERE kind=?1 AND entity_key=?2)",params![kind.name(),key],|r|r.get(0)).map_err(err)?;
+    if already{return Ok(false);}
+    let exists:bool=match kind {
+        Kind::Invoice=>tx.query_row("SELECT EXISTS(SELECT 1 FROM invoices WHERE number=?1)",[key],|r|r.get(0)),
+        Kind::Sales=>tx.query_row("SELECT EXISTS(SELECT 1 FROM sales_requests WHERE id=?1)",[key.parse::<i64>().map_err(err)?],|r|r.get(0)),
+    }.map_err(err)?;
+    if !exists{return Ok(false);}
+    let facts=kind.live(&tx,Some(key))?;
     let payload=serde_json::to_string(&facts).map_err(err)?;
     let used:i64=tx.query_row("SELECT coalesce(sum(payload_bytes),0) FROM commercial_fact_cache",[],|r|r.get(0)).map_err(err)?;
     let len=payload.len();
@@ -215,16 +225,24 @@ fn fill_one(db:&mut Connection,kind:Kind)->Result<bool,String>{
     Ok(true)
 }
 
+#[cfg(test)]
+fn fill_one(db:&mut Connection,kind:Kind)->Result<bool,String>{
+    let Some(key)=missing_keys(db,kind,1,true)?.into_iter().next() else{return Ok(false);};
+    fill_key(db,kind,&key)
+}
+
 pub(super) fn process_selected(db:&mut Connection)->Result<usize,String>{
+    if super::mail_sync::background_yield(){return Ok(0);}
+    // Select a small batch once per kind. Do not repeatedly scan all keys
+    // after each individual write; the fill transaction rechecks the key.
+    let invoices=missing_keys(db,Kind::Invoice,4,true)?;
+    let sales=missing_keys(db,Kind::Sales,4,true)?;
     let mut count=0;
-    for _ in 0..4 {
-        if super::mail_sync::background_yield(){break;}
-        let invoice=fill_one(db,Kind::Invoice)?;
-        if invoice{count+=1;}
-        if super::mail_sync::background_yield(){break;}
-        let sales=fill_one(db,Kind::Sales)?;
-        if sales{count+=1;}
-        if !invoice&&!sales{break;}
+    for (kind,keys) in [(Kind::Invoice,invoices),(Kind::Sales,sales)] {
+        for key in keys {
+            if super::mail_sync::background_yield(){return Ok(count);}
+            if fill_key(db,kind,&key)?{count+=1;}
+        }
     }
     Ok(count)
 }
@@ -232,6 +250,63 @@ pub(super) fn process_selected(db:&mut Connection)->Result<usize,String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn invoice_group_cache_matches_live_and_mail_flags_do_not_invalidate(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Supplier'),(2,'500100732259','Buyer'),(3,'7728168971','Other buyer');
+            INSERT INTO own_organizations(organization_id) VALUES(1);
+            INSERT INTO invoices(id,supplier_id,number) VALUES(1,1,'T-1'),(2,1,'T-2');
+            INSERT INTO invoice_revisions(id,invoice_id,buyer_id,invoice_date,content_fingerprint,currency,total_minor,vat_minor) VALUES
+              (1,1,2,'2026-01-02','a','RUB',10000,0),(2,1,3,'2026-01-03','b','RUB',20000,0),(3,2,2,'2026-01-04','c','RUB',30000,0);
+            INSERT INTO invoice_items(revision_id,ordinal,code,name,quantity,unit,total_minor) VALUES(1,1,'A','Part A','1','шт',10000),(2,1,'B','Part B','1','шт',20000),(3,1,'C','Part C','1','шт',30000);").unwrap();
+        let account=serde_json::json!(["imap.example.test",993,"sales@example.test"]).to_string();
+        for (uid,msg) in [(1,"m1"),(2,"m2"),(3,"m3")]{
+            db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![msg,account,format!("From: sales@example.test\r\nSubject: {msg}\r\n\r\nTest").into_bytes()]).unwrap();
+            db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'Sent',1,?2,?3)",params![account,uid,msg]).unwrap();
+            db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'Sent',1,?2,?3,1700000000)",params![account,uid,serde_json::json!({"address":"sales@example.test","unread":true}).to_string()]).unwrap();
+            db.execute("INSERT INTO attachments(id,message_id,part_path,filename,mime_type,content) VALUES(?1,?2,'1','fixture.pdf','application/pdf',x'00')",params![uid,msg]).unwrap();
+            db.execute("INSERT INTO invoice_sources(revision_id,message_id,attachment_id) VALUES(?1,?2,?1)",params![uid,msg]).unwrap();
+        }
+        assert!(fill_one(&mut db,Kind::Invoice).unwrap());
+        assert!(fill_one(&mut db,Kind::Invoice).unwrap());
+        assert_eq!(read_invoices(&db).unwrap(),Kind::Invoice.live(&db,None).unwrap());
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.unread',0) WHERE uid=1",[]).unwrap();
+        assert!(missing_keys(&db,Kind::Invoice,10,true).unwrap().is_empty());
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.address','buyer@example.test') WHERE uid=1",[]).unwrap();
+        assert_eq!(missing_keys(&db,Kind::Invoice,10,true).unwrap(),vec!["T-1"]);
+        assert_eq!(read_invoices(&db).unwrap(),Kind::Invoice.live(&db,None).unwrap());
+        assert!(fill_one(&mut db,Kind::Invoice).unwrap());
+        db.execute("UPDATE invoice_items SET name='Corrected part' WHERE revision_id=3",[]).unwrap();
+        assert_eq!(missing_keys(&db,Kind::Invoice,10,true).unwrap(),vec!["T-2"]);
+        assert_eq!(read_invoices(&db).unwrap(),Kind::Invoice.live(&db,None).unwrap());
+    }
+
+    #[test]
+    fn saved_projection_is_reused_after_reopening_and_migration_is_idempotent(){
+        let name=format!("barabachka-commercial-memory-{}-{}.sqlite3",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let path=std::env::temp_dir().join(name);
+        {
+            let mut db=super::super::open_cache(&path).unwrap();
+            db.execute("INSERT INTO sales_requests(id,status,external_number) VALUES(1,'draft','A-1')",[]).unwrap();
+            // Exercise the 32 -> 33 upgrade with an existing user row.
+            db.execute_batch("PRAGMA user_version=32; DELETE FROM storage_migrations WHERE version=33;").unwrap();
+            db=migrate(db).unwrap();
+            assert!(fill_one(&mut db,Kind::Sales).unwrap());
+        }
+        {
+            let db=super::super::open_cache(&path).unwrap();
+            let version:i64=db.query_row("PRAGMA user_version",[],|r|r.get(0)).unwrap();
+            assert_eq!(version,SCHEMA_VERSION);
+            assert!(missing_keys(&db,Kind::Sales,10,true).unwrap().is_empty());
+            assert_eq!(read_sales(&db).unwrap(),Kind::Sales.live(&db,None).unwrap());
+            assert_eq!(db.query_row("SELECT count(*) FROM storage_migrations WHERE version=33",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        }
+        let _=std::fs::remove_file(&path);
+        let _=std::fs::remove_file(format!("{}-wal",path.display()));
+        let _=std::fs::remove_file(format!("{}-shm",path.display()));
+    }
+
     #[test]
     fn sales_projection_invalidates_only_changed_source_and_survives_rollback(){
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
