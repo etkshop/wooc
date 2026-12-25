@@ -115,7 +115,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
   useEffect(() => {
     setAiReport(null); setAiNotice(""); setAiError("");
     setDrilldown(null); setPath([]);
-    if (ready && tab==="analytics") void load();
+    if (ready && (tab==="analytics" || tab==="equipment")) void load();
     return () => { listGuard.current.cancel(); detailGuard.current.cancel(); aiGuard.current.cancel(); };
   }, [ready, load, tab]);
 

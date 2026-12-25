@@ -34,7 +34,7 @@ export default function SalesOpportunitiesPanel({managerIds,onOpenSource}:{manag
     <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3"><div className="mx-auto max-w-5xl space-y-3">
     {!managerIds.length&&<p className="rounded border border-[var(--border)] p-3">Выберите менеджеров своей рабочей области в разделе «Клиенты».</p>}
     {(view==="overview"||view==="returning"||view==="demand"||view==="strategy")&&loading&&<p role="status" className="text-[var(--muted)]">Анализ локальной коммерческой памяти…</p>}
-    {(view==="overview"||view==="returning"||view==="demand"||view==="strategy")&&error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
+    {(view==="overview"||view==="returning"||view==="demand"||view==="strategy")&&error&&<div role="alert" className="rounded-lg border border-[var(--border)] p-4 space-y-2"><h2 className="text-sm font-semibold">Не удалось загрузить рекомендации</h2><p className="text-[var(--muted)]">{/database is locked|database is busy/i.test(error)?"База занята фоновой обработкой. Повторите загрузку.":error}</p><button type="button" disabled={loading} onClick={()=>setRevision(v=>v+1)} className="rounded border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--hover)]">Повторить</button></div>}
     <div hidden={view!=="public"}>{view==="public"||visited.includes("public")?<PublicOpportunities key={"public-"+scope}/>:null}</div>
     <div hidden={view!=="buyers"}>{view==="buyers"||visited.includes("buyers")?<ProductBuyers key={scope} managerIds={managerIds} onOpenSource={onOpenSource}/>:null}</div>
     {result&&<>

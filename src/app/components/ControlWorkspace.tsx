@@ -345,7 +345,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     <div className="min-h-0 flex-1 overflow-y-auto p-3">
       {!data && !loading && !error && <p className="text-sm text-[var(--muted)]">Нет данных контроля.</p>}
       {data && !data.cases.length && !loading && <p className="text-sm text-[var(--muted)]">В выбранном срезе нет вопросов. Это не доказывает отсутствие оплат или завершение обсуждений — проверяйте первичные документы.</p>}
-      {data && <div className="space-y-2">
+      {data && <div className="mx-auto max-w-5xl space-y-1.5">
         {data.cases.map(item => {
           const days = snoozeDays[item.caseKey] ?? 7;
           const ai = aiState?.caseKey === item.caseKey ? aiState : null;
@@ -355,19 +355,19 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           const source=(item.reasonCode==="no_outgoing_response_after_request"||item.reasonCode==="client_followup_without_reply")?(item.primaryMessage??item.latestMessage):(item.latestMessage??item.primaryMessage);
           const isActive=item.status==="active"||item.status==="reopened";
           const isExpanded=expanded===item.caseKey||ai!==null||obligations?.caseKey===item.caseKey;
-          return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+          return <article key={item.caseKey} className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
             <div className="flex flex-wrap items-start gap-2">
               <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_CLASS[item.priority.level] ?? ""}`} title={item.priority.reasons.join("; ")}>{PRIORITY_LABEL[item.priority.level] ?? item.priority.level}</span>
               <div className="min-w-0 flex-1">
-                <h2 className="break-words text-sm font-semibold">{next.title}</h2>
-                <p className="mt-1 break-words text-xs">{item.title}</p>
+                <h2 className="break-words text-sm font-semibold">{item.title}</h2>
+                <p className="mt-0.5 text-xs text-[var(--muted)]">{item.reasonCode==="no_outgoing_response_after_request"?"Связанный ответ не найден — проверить переписку":next.title}</p>
                 <p className="mt-0.5 text-[11px] text-[var(--muted)]">
                   {item.organizationName ?? (item.organizationId != null ? `Организация #${item.organizationId}` : "Организация не определена")}{!item.organizationLinkConfirmed?" · связь требует проверки":""}
                   {item.managerName ? ` · менеджер: ${item.managerName}` : " · менеджер не назначен"}
                 </p>
               </div>
               <span className={`shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] ${item.reopened ? "text-[var(--warning)]" : "text-[var(--muted)]"}`} title={item.statusReason ?? undefined}>{STATUS_LABEL[item.status] ?? item.status}{item.snoozedUntil && item.status === "snoozed" ? ` до ${dateText(item.snoozedUntil)}` : ""}</span>
-              <span className="shrink-0 text-xs font-medium">{item.daysWaiting} дн. ожидания</span>
+              <span className="shrink-0 text-xs text-[var(--muted)]">{item.daysWaiting} дн. с события</span>
             </div>
 
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
@@ -376,12 +376,12 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               {item.dueDate&&<span className={item.dueState==="overdue"?"text-[var(--error)]":""}>Срок: {item.dueDate}</span>}
               {item.note&&<span className="max-w-full truncate" title={item.note}>Заметка: {item.note}</span>}
             </div>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               {source&&<button type="button" onClick={()=>onOpenMail(source.login,source.header)} className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Mail size={14}/>{next.action}</button>}
               {isActive?<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"done")} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Check size={14}/>Готово</button>:<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"restart")} className="rounded border border-[var(--border)] px-2 py-1.5 text-xs">Вернуть в работу</button>}
               {isActive&&<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"snooze",Math.floor(Date.now()/1000)+86400)} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)]"><Clock size={14}/>На завтра</button>}
               <button type="button" onClick={()=>createTask(item)} className="inline-flex items-center gap-1.5 rounded px-2 py-1.5 text-xs hover:bg-[var(--hover)]"><Plus size={14}/>Задача</button>
-              <button type="button" aria-expanded={isExpanded} onClick={()=>{if(isExpanded){setExpanded(null);setAiState(null);setObligations(null);aiRequestRef.current++;}else setExpanded(item.caseKey);}} className="ml-auto inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">Подробнее<ChevronDown size={14} className={isExpanded?"rotate-180":""}/></button>
+              <button type="button" aria-expanded={isExpanded} onClick={()=>{if(isExpanded){setExpanded(null);setAiState(null);setObligations(null);aiRequestRef.current++;}else setExpanded(item.caseKey);}} className="inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">Подробнее<ChevronDown size={14} className={isExpanded?"rotate-180":""}/></button>
             </div>
             {isExpanded&&<div className="mt-3 border-t border-[var(--border)] pt-2">
             <p className="text-xs text-[var(--muted)]">{item.reason || next.description}</p>

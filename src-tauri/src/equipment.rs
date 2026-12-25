@@ -95,6 +95,15 @@ struct Group {
     alias: Option<String>,
 }
 #[cfg(test)]
+// Reject obvious correspondence metadata rather than deleting extracted rows.
+fn equipment_name_is_noise(name:&str)->bool{
+    let n=name.trim().trim_start_matches(['-','–','—','№',' ']).to_lowercase();
+    if n.is_empty()||!n.chars().any(char::is_alphabetic){return true;}
+    if ["исх. №","исх №","вх. №","вх №","исходящий №","входящий №","исх. номер","вх. номер"].iter().any(|prefix|n.starts_with(prefix)){return true;}
+    let words:Vec<_>=n.split_whitespace().collect();
+    let months=["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"];
+    words.len()>=2&&words.len()<=4&&words[0].parse::<u8>().is_ok_and(|d|d>=1&&d<=31)&&months.contains(&words[1])&&words[2..].iter().all(|w|w.trim_end_matches('.').parse::<u16>().is_ok()||matches!(*w,"г"|"г."|"года"))
+}
 fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
     collect_with_aliases(facts, filter, &BTreeMap::new())
 }
@@ -123,7 +132,7 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
         let Some(items)=fact["items"].as_array() else { continue; };
         for item in items {
             let name=if field(item,"name").trim().is_empty(){field(item,"rawDescription")}else{field(item,"name")};
-            if name.trim().is_empty() { skipped+=1; continue; }
+            if equipment_name_is_noise(name) { skipped+=1; continue; }
             let article=field(item,if invoice {"code"}else{"article"});
             let maker=field(item,"manufacturer");
             let u=unit(field(item,"unit"));
@@ -328,6 +337,11 @@ mod tests {
         let text=input.to_string();
         assert!(!text.contains("SECRET") && !text.contains("PRIVATE"));
         assert_eq!(input["selectedGroups"],1);
+    }
+    #[test]
+    fn correspondence_metadata_is_not_equipment(){
+        for name in ["-26 октября","Исх. № 2607/01 от","Исх. № ОС-231-26 от","25 декабря 2026 г.","123"]{assert!(equipment_name_is_noise(name),"{name}");}
+        for name in ["ТЭ-80-М 380В","А ТУ 16-526.010-73","Бензиновый генератор Zongshen PB 12003 E","ККТ-61А"]{assert!(!equipment_name_is_noise(name),"{name}");}
     }
     #[test]
     fn exact_decimal_and_units() {

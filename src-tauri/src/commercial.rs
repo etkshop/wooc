@@ -1259,11 +1259,15 @@ fn sales_facts(db:&Connection)->Result<Vec<AnalyticsFact>,String>{
     let (facts,_)=enrich_facts(db,vec![],vec![],sales,review)?;
     Ok(facts)
 }
-fn save_sales_digest(db:&Connection,scope:&[i64],result:&Value)->Result<(),String>{
-    let payload=json!({"version":SALES_DIGEST_VERSION,"scope":scope,"revision":super::commercial_memory::control_revision(db)?,"result":result}).to_string();
-    if payload.len()>256*1024{return Err("Подборка превышает лимит хранения".into());}
-    db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![SALES_DIGEST_KEY,payload]).map_err(|e|e.to_string())?;
-    Ok(())
+// Cache is optional. Never upgrade a long read snapshot to a writer.
+fn save_sales_digest(db:&Connection,scope:&[i64],revision:&str,result:&Value)->Result<bool,String>{
+    let payload=json!({"version":SALES_DIGEST_VERSION,"scope":scope,"revision":revision,"result":result}).to_string();
+    if payload.len()>256*1024{return Ok(false);}
+    let tx=rusqlite::Transaction::new_unchecked(db,rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    if sales_scope(&tx)?!=scope||super::commercial_memory::control_revision(&tx)?!=revision{return Ok(false);}
+    tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![SALES_DIGEST_KEY,payload]).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(true)
 }
 pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
     if super::mail_sync::background_yield(){return Ok(false);}
@@ -1280,10 +1284,11 @@ pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
     }
     let facts=sales_facts(&tx)?;
     if super::mail_sync::background_yield(){return Ok(false);}
-    let result=sales_opportunities(&facts,&scope,now);
-    save_sales_digest(&tx,&scope,&result)?;
+    let revision=super::commercial_memory::control_revision(&tx)?;
     tx.commit().map_err(|e|e.to_string())?;
-    Ok(true)
+    let result=sales_opportunities(&facts,&scope,now);
+    if super::mail_sync::background_yield(){return Ok(false);}
+    save_sales_digest(db,&scope,&revision,&result)
 }
 #[tauri::command(async)]
 pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<bool>,app_handle:tauri::AppHandle)->Result<Value,String>{
@@ -1295,10 +1300,13 @@ pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<b
     if selected.is_empty(){return Ok(sales_opportunities(&[],&[],now));}
     if !force.unwrap_or(false){if let Some(mut result)=sales_digest(&tx,&selected,now)?{result["cached"]=json!(true);return Ok(result);}}
     let facts=sales_facts(&tx)?;
+    let revision=super::commercial_memory::control_revision(&tx)?;
+    tx.commit().map_err(|e|e.to_string())?;
     let mut result=sales_opportunities(&facts,&selected,now);
     result["cached"]=json!(false);
-    if selected==allowed{save_sales_digest(&tx,&selected,&result)?;}
-    tx.commit().map_err(|e|e.to_string())?;
+    // Never lose a valid calculated result because optional cache persistence failed.
+    if selected==allowed{result["cacheSaved"]=json!(save_sales_digest(&db,&selected,&revision,&result).unwrap_or(false));}
+    if sales_scope(&db)?!=allowed{return Err("Рабочая область изменилась. Обновите подборку.".into());}
     Ok(result)
 }
 #[tauri::command(async)]

@@ -25,7 +25,9 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
   const [offset,setOffset]=useState(0);
   const [revision,setRevision]=useState(0);
   const [data,setData]=useState<Result|null>(null);
-  const [loading,setLoading]=useState(true);
+  const [loading,setLoading]=useState(false);
+  const [searched,setSearched]=useState(false);
+  const [advanced,setAdvanced]=useState(false);
   const [error,setError]=useState("");
   const [selected,setSelected]=useState<string|null>(null);
   const guard=useRef(createLatestRequestGuard());
@@ -59,6 +61,7 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
     finally{groupPending.current=false;if(mounted.current)setGroupBusy(false);}
   };
   useEffect(()=>{
+    if(!searched)return;
     const request=guard.current.begin();
     setLoading(true);setError("");setData(null);setSelected(null);aiGuard.current.cancel();setAiError("");setAiReport(null);
     void invoke<Result>("equipment_list",{filter:{...filter,organizationId:filter.organizationId?Number(filter.organizationId):null,offset,limit:PAGE}})
@@ -66,26 +69,29 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
       .catch(cause=>{if(guard.current.isCurrent(request))setError(String(cause));})
       .finally(()=>{if(guard.current.isCurrent(request))setLoading(false);});
     return ()=>{guard.current.cancel();aiGuard.current.cancel();};
-  },[filter,offset,revision]);
+  },[filter,offset,revision,searched]);
   const change=(key:keyof Filters,value:string)=>setDraft(old=>({...old,[key]:value}));
   return <section className="flex min-h-0 flex-1 flex-col" aria-label="Оборудование и цены">
-    <form className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] p-3" onSubmit={e=>{e.preventDefault();setOffset(0);setFilter({...draft});}}>
+    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3"><div className="mx-auto max-w-5xl"><h1 className="text-base font-semibold">История оборудования</h1><p className="mt-1 text-xs text-[var(--muted)]">Найди товар, чтобы узнать, кому его предлагали, по какой цене и когда запрашивали.</p>
+    <form className="mt-3 flex flex-wrap items-center gap-2" onSubmit={e=>{e.preventDefault();setSearched(true);setOffset(0);setFilter({...draft});}}>
       <input className={input+" min-w-48 flex-1"} aria-label="Поиск оборудования" placeholder="Название, артикул, производитель" value={draft.query} onChange={e=>change("query",e.target.value)}/>
-      <label className="text-xs">С <input type="date" className={input} value={draft.dateFrom} onChange={e=>change("dateFrom",e.target.value)}/></label>
+      <button type="submit" className={button+" bg-[var(--selected)] font-medium"} disabled={loading}>Найти</button><button type="button" className={button} aria-expanded={advanced} onClick={()=>setAdvanced(v=>!v)}>Фильтры</button>
+      {advanced&&<div className="flex w-full flex-wrap items-center gap-2"><label className="text-xs">С <input type="date" className={input} value={draft.dateFrom} onChange={e=>change("dateFrom",e.target.value)}/></label>
       <label className="text-xs">По <input type="date" className={input} value={draft.dateTo} onChange={e=>change("dateTo",e.target.value)}/></label>
       <select aria-label="Клиент" className={input+" max-w-48"} value={draft.organizationId} onChange={e=>change("organizationId",e.target.value)}><option value="">Все клиенты</option>{organizations.map(org=><option key={org.id} value={org.id}>{org.name??org.inn}</option>)}</select>
       <input aria-label="Валюта" placeholder="Валюта" className={input+" w-20"} maxLength={3} value={draft.currency} onChange={e=>change("currency",e.target.value.toUpperCase())}/>
       <input aria-label="Ставка НДС" placeholder="НДС, % " className={input+" w-20"} value={draft.vatRate} onChange={e=>change("vatRate",e.target.value)}/>
-      <button type="submit" className={button} disabled={loading}>Найти</button>
-      <button type="button" className={button} onClick={()=>{setDraft(EMPTY);setFilter({...EMPTY});setOffset(0);}}>Сбросить</button>
-      <button type="button" className={button} disabled={loading} onClick={()=>setRevision(v=>v+1)}>Обновить</button>
-    </form>
-    <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      </div>}
+      {searched&&<><button type="button" className={button} onClick={()=>{setSearched(false);setDraft(EMPTY);setFilter({...EMPTY});setOffset(0);setData(null);setSelected(null);setError("");setLoading(false);setAiReport(null);}}>Сбросить</button>
+      <button type="button" className={button} disabled={loading} onClick={()=>setRevision(v=>v+1)}>Обновить</button></>}
+    </form></div></header>
+    <div className="min-h-0 flex-1 overflow-y-auto p-3"><div className="mx-auto max-w-5xl">
+      {!searched&&<div className="rounded-lg border border-[var(--border)] p-5 space-y-3"><h2 className="text-sm font-semibold">Что нужно узнать?</h2><p className="text-xs">Введите название или артикул, чтобы посмотреть прошлые предложения, динамику запросов и исходные документы.</p><button type="button" className={button} onClick={()=>{setSearched(true);setFilter({...EMPTY});setOffset(0);}}>Показать всю историю</button></div>}
       <p className="mb-2 text-xs text-[var(--muted)]">{data?.note??"История предложений по локальным документам. Не текущие цены и не закупочная стоимость."}</p>
       {loading&&<p role="status" className="text-xs">Загрузка оборудования…</p>}
       {error&&<p role="alert" className="text-xs text-[var(--error)]">{error}</p>}
-      {data&&<><p className="mb-2 text-xs text-[var(--muted)]">Позиций: {data.total} · пропущено строк без названия: {data.skipped}</p>
-      <div className="mb-3 rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-xs">
+      {data&&<><p className="mb-2 text-xs text-[var(--muted)]">Позиций: {data.total} · исключено служебных или пустых строк: {data.skipped}</p>
+      <details className="mb-3 rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-xs"><summary className="cursor-pointer font-medium">AI-анализ результатов</summary>
         <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">Рекомендации по оборудованию</span><button type="button" className={button} disabled={aiBusy||!data.rows.length} onClick={()=>void runAi()}>{aiBusy?"Анализ…":"AI-рекомендации"}</button></div>
         <p className="mt-1 text-[var(--muted)]">До шести позиций текущей страницы и их агрегаты передаются Zveno.ai только по кнопке. Только разрешённая бесплатная модель.</p>
         {aiError&&<p role="alert" className="mt-1 text-[var(--error)]">{aiError}</p>}
@@ -94,16 +100,16 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
           <p className="break-words">{aiReport.report.summary}</p>
           {([["Гипотезы",aiReport.report.hypotheses],["Рекомендации",aiReport.report.recommendations],["Ограничения",aiReport.report.limitations]] as const).map(([label,lines])=><div key={label}><h3 className="font-medium">{label}</h3><ul className="list-disc space-y-1 pl-4">{lines.map((line,i)=><li className="break-words" key={i}>{line}</li>)}</ul></div>)}
         </div>}
-      </div>
-      <div className="space-y-2">{data.rows.map(row=><article key={row.key} className="rounded border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
+      </details>
+      <div className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] overflow-hidden">{data.rows.map(row=><article key={row.key} className={`bg-[var(--surface)] px-3 py-2 text-xs ${selected===row.key?"bg-[var(--selected)]":""}`}>
         <button type="button" className="flex w-full items-start justify-between gap-2 text-left" aria-expanded={selected===row.key} onClick={()=>{setGroupDraft(row.manualGroup??"");setSelected(old=>old===row.key?null:row.key);}}>
           <span className="min-w-0"><span className="block break-words font-medium">{row.name}</span><span className="text-[var(--muted)]">{[row.article,row.manufacturer,row.unit,types[row.documentType],row.vatRate&&"НДС "+row.vatRate].filter(Boolean).join(" · ")}</span></span>
-          <span className="shrink-0 text-right">{row.documentCount} док. · {selected===row.key?"−":"+"}</span>
+          <span className="shrink-0 text-right"><strong>{row.priceCount?money(row.lastMinor,row.currency):row.documentCount+" заяв./док."}</strong><span className="ml-2 text-[var(--muted)]">{selected===row.key?"▾":"›"}</span></span>
         </button>
         {row.manualGroup&&<p className="mt-1 text-[var(--muted)]">Ручная группа: {row.manualGroup}</p>}
-        {row.requiresReview&&<p className="mt-1 text-[var(--muted)]">Неполная идентификация; не объединено с другими исполнениями.</p>}
-        {row.priceCount>0&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">{[["Последняя",row.lastMinor],["Минимум",row.minMinor],["Медиана",row.medianMinor],["Максимум",row.maxMinor]].map(([label,value])=><div key={String(label)}><span className="block text-[var(--muted)]">{label}</span><strong>{money(value as number|null,row.currency)}</strong></div>)}</div>}
-        {row.documentType==="request"&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
+        {selected===row.key&&row.requiresReview&&<p className="mt-1 text-[var(--muted)]">Неполная идентификация; не объединено с другими исполнениями.</p>}
+        {selected===row.key&&row.priceCount>0&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-4">{[["Последняя",row.lastMinor],["Минимум",row.minMinor],["Медиана",row.medianMinor],["Максимум",row.maxMinor]].map(([label,value])=><div key={String(label)}><span className="block text-[var(--muted)]">{label}</span><strong>{money(value as number|null,row.currency)}</strong></div>)}</div>}
+        {selected===row.key&&row.documentType==="request"&&<div className="mt-2 grid grid-cols-2 gap-2 md:grid-cols-3">
           <div><span className="block text-[var(--muted)]">Заявки</span><strong>{row.documentCount}</strong></div>
           <div><span className="block text-[var(--muted)]">Запрошено (с известным количеством и датой)</span><strong>{quantity(row.requestedQuantityMicros)} {row.unit}</strong></div>
           <div><span className="block text-[var(--muted)]">Строки без точного количества (с датой)</span><strong>{row.unknownQuantityLines}</strong></div>
@@ -126,12 +132,12 @@ export default function EquipmentPanel({organizations,onOpenSource}:{organizatio
             <p className="mt-1 text-[var(--muted)]">{row.seasonalityNote}</p>
           </div>}
           <h3 className="font-medium">Источники ({row.sources.length} из {row.observations})</h3>
-          {row.sources.map((source,index)=><button type="button" key={source.reference+":"+source.ordinal+":"+index} className="block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]" onClick={()=>onOpenSource(source.reference)}>{date(source.dateUtc)} · {source.organizationName??"Клиент не определён"} · {source.quantity??"—"} {row.unit} · {money(source.priceMinor,row.currency)} <span className="text-[var(--muted)]">{source.reference}</span></button>)}
+          {row.sources.map((source,index)=><button type="button" key={source.reference+":"+source.ordinal+":"+index} className="block w-full rounded border border-[var(--border)] p-2 text-left hover:bg-[var(--hover)]" onClick={()=>onOpenSource(source.reference)}>{date(source.dateUtc)} · {source.organizationName??"Клиент не определён"} · {source.quantity??"—"} {row.unit} · {money(source.priceMinor,row.currency)} <span className="text-[var(--accent)]">Открыть источник ›</span></button>)}
         </div>}
       </article>)}</div>
       {!data.rows.length&&<p className="text-xs text-[var(--muted)]">Нет подходящих позиций.</p>}
       <div className="mt-3 flex items-center justify-between"><button type="button" className={button} disabled={offset===0||loading} onClick={()=>setOffset(v=>Math.max(0,v-PAGE))}>Назад</button><span className="text-xs">{data.total?offset+1:0}–{Math.min(offset+PAGE,data.total)} / {data.total}</span><button type="button" className={button} disabled={offset+PAGE>=data.total||loading} onClick={()=>setOffset(v=>v+PAGE)}>Далее</button></div>
       </>}
-    </div>
+    </div></div>
   </section>;
 }
