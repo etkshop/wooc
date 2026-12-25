@@ -1100,6 +1100,70 @@ pub(super) fn refresh_proposal_projection(db: &mut Connection) -> Result<bool, S
 // One observation per organization/day for cadence; one per organization,
 // message and exact product identity for demand. Never infer a product from
 // an unstructured subject line.
+// Compare complete UTC-day windows with identical weekday composition.
+// Counts are unique source messages, not quantities, invoices or revenue.
+fn demand_insights(facts:&[AnalyticsFact],scope:&[i64],now:i64)->Value{
+    const DAY:i64=86400;
+    let end=now.div_euclid(DAY)*DAY;
+    let starts=[end-28*DAY,end-56*DAY,end-392*DAY];
+    let ends=[end,end-28*DAY,end-364*DAY];
+    let mut messages:[BTreeSet<(i64,String)>;3]=std::array::from_fn(|_|BTreeSet::new());
+    let mut organizations:BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>=BTreeMap::new();
+    let mut products:BTreeMap<(String,String,String),(String,[BTreeMap<(i64,String),(i64,String)>;3])>=BTreeMap::new();
+    let mut earliest=end;
+    let mut latest=0;
+    for fact in facts{
+        if !fact.included||fact.document_type!="request"||fact.value["direction"]!="incoming"||fact.date<end-730*DAY||fact.date>=end||!fact.manager_id.is_some_and(|id|scope.contains(&id)){continue;}
+        let Some(org)=fact.organization_id else{continue;};
+        let Some(sources)=fact.value["sourceMessages"].as_array()else{continue;};
+        if sources.len()!=1{continue;}
+        let Some(source)=sources[0].as_str().filter(|v|!v.is_empty())else{continue;};
+        earliest=earliest.min(fact.date);latest=latest.max(fact.date);
+        let Some(w)=(0..3).find(|&i|fact.date>=starts[i]&&fact.date<ends[i])else{continue;};
+        messages[w].insert((org,source.to_string()));
+        if w==0{
+            let entry=organizations.entry(org).or_insert_with(||(fact,BTreeSet::new()));
+            entry.1.insert(source.to_string());
+            if fact.date>entry.0.date{entry.0=fact;}
+        }
+        for item in fact.value["items"].as_array().into_iter().flatten(){
+            let Some(name)=item["name"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.chars().count()<=180)else{continue;};
+            let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
+            let manufacturer=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
+            let entry=products.entry((name.to_lowercase(),article,manufacturer)).or_insert_with(||(name.to_string(),std::array::from_fn(|_|BTreeMap::new())));
+            entry.1[w].entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
+        }
+    }
+    // Evidence of observed history is not proof of complete import coverage.
+    // Avoid interpreting absent historical observations as zero demand.
+    let comparable=earliest<=starts[1]&&messages[0].len()>=5&&messages[1].len()>=5;
+    let seasonal=earliest<=starts[2]&&messages[0].len()>=5&&messages[2].len()>=5;
+    let mut changes=Vec::new();
+    let mut assortment=[0usize;3];
+    let mut newly_observed=0usize;let mut no_recent=0usize;
+    for ((_,article,manufacturer),(name,windows)) in products{
+        let counts=windows.each_ref().map(|w|w.len());
+        for i in 0..3{if counts[i]>0{assortment[i]+=1;}}
+        if comparable&&counts[0]>0&&counts[1]==0{newly_observed+=1;}
+        if comparable&&counts[0]==0&&counts[1]>0{no_recent+=1;}
+        if !comparable||counts[0].max(counts[1])<3||counts[0].abs_diff(counts[1])<2{continue;}
+        let signal=if counts[0]==0{"not_observed"}else if counts[1]==0{"newly_observed"}else if counts[0]*2>=counts[1]*3{"increase"}else if counts[1]*2>=counts[0]*3{"decrease"}else{continue;};
+        let mut sources=Vec::new();
+        // Preserve evidence from both comparison windows.
+        for (i,w) in windows.iter().enumerate().take(if seasonal{3}else{2}){
+            let mut rows:Vec<_>=w.values().collect();rows.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1.cmp(&b.1)));
+            for (date,reference) in rows.into_iter().take(2){sources.push(json!({"reference":reference,"date":date_from_unix_utc(*date),"window":i}));}
+        }
+        changes.push((counts[0].abs_diff(counts[1]),json!({"name":name,"article":article,"manufacturer":manufacturer,"current":counts[0],"previous":counts[1],"yearAgo":if seasonal{Some(counts[2])}else{None},"signal":signal,"sources":sources})));
+    }
+    changes.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1["name"].as_str().cmp(&b.1["name"].as_str())));
+    let mut buyers:Vec<_>=organizations.into_iter().map(|(org,(fact,sources))|(sources.len(),json!({"organizationId":org,"name":fact.organization_name,"requests":sources.len(),"sources":[{"reference":fact.reference,"date":date_from_unix_utc(fact.date)}]}))).collect();
+    buyers.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1["organizationId"].as_i64().cmp(&b.1["organizationId"].as_i64())));
+    let buyer_count=buyers.len();
+    let top_three:usize=buyers.iter().take(3).map(|v|v.0).sum();
+    let periods:Vec<_>=(0..3).map(|i|json!({"from":date_from_unix_utc(starts[i]),"to":date_from_unix_utc(ends[i]-DAY),"requests":messages[i].len(),"products":assortment[i]})).collect();
+    json!({"periods":periods,"comparable":comparable,"seasonalComparable":seasonal,"newlyObserved":if comparable{Some(newly_observed)}else{None},"notObserved":if comparable{Some(no_recent)}else{None},"changes":changes.into_iter().take(16).map(|(_,v)|v).collect::<Vec<_>>(),"concentration":{"buyers":buyer_count,"requests":messages[0].len(),"topThreeRequests":top_three,"top":buyers.into_iter().take(5).map(|(_,v)|v).collect::<Vec<_>>()},"coverage":{"first":if earliest<end{Some(date_from_unix_utc(earliest))}else{None},"last":if latest>0{Some(date_from_unix_utc(latest))}else{None}}})
+}
 fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value{
     const DAY:i64=86400;
     let end=now.div_euclid(DAY)*DAY; // compare complete days only
@@ -1165,10 +1229,11 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
         }
     }
     demand.sort_by(|a,b|b.0.cmp(&a.0).then_with(||a.1["name"].as_str().cmp(&b.1["name"].as_str())));
-    json!({"generatedAt":now,"requestCount":request_count,"returning":returning.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"demand":demand.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"period":{"from":date_from_unix_utc(recent_start),"to":date_from_unix_utc(end-DAY),"previousFrom":date_from_unix_utc(previous_start),"previousTo":date_from_unix_utc(recent_start-DAY)},"limitations":["Только подтверждённые входящие запросы в выбранной рабочей области; неполный архив может искажать результат.","Интервал обращений не равен циклу закупок. Изменение числа запросов не равно изменению продаж.","Сезонность не учтена; сравниваются два полных периода по 28 дней."]})
+    json!({"insights":demand_insights(facts,manager_ids,now),"generatedAt":now,"requestCount":request_count,"returning":returning.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"demand":demand.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"period":{"from":date_from_unix_utc(recent_start),"to":date_from_unix_utc(end-DAY),"previousFrom":date_from_unix_utc(previous_start),"previousTo":date_from_unix_utc(recent_start-DAY)},"limitations":["Только подтверждённые входящие запросы в выбранной рабочей области; неполный архив может искажать результат.","Интервал обращений не равен циклу закупок. Изменение числа запросов не равно изменению продаж.","Сезонность не учтена; сравниваются два полных периода по 28 дней."]})
 }
 
 const SALES_DIGEST_KEY:&str="sales-opportunities-digest-v1";
+const SALES_DIGEST_VERSION:i64=2;
 const SALES_DIGEST_INTERVAL:i64=14*86400;
 fn sales_now()->i64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)}
 fn sales_scope(db:&Connection)->Result<Vec<i64>,String>{
@@ -1186,7 +1251,7 @@ fn sales_digest(db:&Connection,scope:&[i64],now:i64)->Result<Option<Value>,Strin
     let generated=value["result"]["generatedAt"].as_i64().unwrap_or(0);
     // Invalidate immediately on changed source or ownership. Do not display
     // old customer names to a newly configured manager.
-    if value["scope"]!=json!(scope)||value["revision"]!=json!(super::commercial_memory::control_revision(db)?)||generated<=0||generated>now||now-generated>=SALES_DIGEST_INTERVAL{return Ok(None);}
+    if value["version"]!=json!(SALES_DIGEST_VERSION)||value["scope"]!=json!(scope)||value["revision"]!=json!(super::commercial_memory::control_revision(db)?)||generated<=0||generated>now||now-generated>=SALES_DIGEST_INTERVAL{return Ok(None);}
     Ok(value.get("result").cloned())
 }
 fn sales_facts(db:&Connection)->Result<Vec<AnalyticsFact>,String>{
@@ -1195,7 +1260,7 @@ fn sales_facts(db:&Connection)->Result<Vec<AnalyticsFact>,String>{
     Ok(facts)
 }
 fn save_sales_digest(db:&Connection,scope:&[i64],result:&Value)->Result<(),String>{
-    let payload=json!({"scope":scope,"revision":super::commercial_memory::control_revision(db)?,"result":result}).to_string();
+    let payload=json!({"version":SALES_DIGEST_VERSION,"scope":scope,"revision":super::commercial_memory::control_revision(db)?,"result":result}).to_string();
     if payload.len()>256*1024{return Err("Подборка превышает лимит хранения".into());}
     db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![SALES_DIGEST_KEY,payload]).map_err(|e|e.to_string())?;
     Ok(())
@@ -1211,7 +1276,7 @@ pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
     let raw:Option<String>=tx.query_row("SELECT payload FROM settings WHERE key=?1",[SALES_DIGEST_KEY],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
     if let Some(old)=raw.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok()){
         let generated=old["result"]["generatedAt"].as_i64().unwrap_or(0);
-        if old["scope"]==json!(scope)&&generated>0&&generated<=now&&now-generated<SALES_DIGEST_INTERVAL{return Ok(false);}
+        if old["version"]==json!(SALES_DIGEST_VERSION)&&old["scope"]==json!(scope)&&generated>0&&generated<=now&&now-generated<SALES_DIGEST_INTERVAL{return Ok(false);}
     }
     let facts=sales_facts(&tx)?;
     if super::mail_sync::background_yield(){return Ok(false);}
@@ -1736,6 +1801,23 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    #[test]
+    fn demand_insights_deduplicates_and_keeps_scope_and_variants(){
+        fn fact(id:&str,day:i64,org:i64,manager:i64,name:&str)->AnalyticsFact{
+            AnalyticsFact{value:json!({"direction":"incoming","sourceMessages":[id],"items":[{"name":name}]}),reference:format!("sales_request:{id}"),is_invoice:false,invoice_factura:false,document_type:"request".into(),date:day*86400,currency:"UNKNOWN".into(),total_minor:0,organization_id:Some(org),organization_name:Some(format!("Org {org}")),organization_inn:None,manager_id:Some(manager),manager_name:None,account_keys:vec![],included:true}
+        }
+        let mut facts=vec![fact("a",990,1,1,"ККТ-61"),fact("a",990,1,1,"ККТ-61"),fact("other",990,2,2,"ККТ-61"),fact("b",990,1,1,"ККТ-61А"),fact("old",940,1,1,"ККТ-61")];
+        for i in 0..5{facts.push(fact(&format!("p{i}"),950,1,1,"ККТ-61"));facts.push(fact(&format!("c{i}"),980,1,1,"ККТ-61А"));}
+        let v=demand_insights(&facts,&[1],1000*86400);
+        assert_eq!(v["periods"][0]["requests"],7);
+        assert_eq!(v["periods"][0]["products"],2);
+        assert_eq!(v["periods"][1]["requests"],5);
+        assert_eq!(v["seasonalComparable"],false);
+        assert_eq!(v["concentration"]["topThreeRequests"],7);
+        assert_eq!(v["comparable"],true);
+        assert!(v["changes"].as_array().unwrap().iter().any(|r|r["name"]=="ККТ-61А"&&r["signal"]=="newly_observed"));
+        assert_eq!(demand_insights(&facts,&[],1000*86400)["periods"][0]["requests"],0);
+    }
     fn memory() -> Connection { super::super::open_cache(std::path::Path::new(":memory:")).unwrap() }
 
     fn seed_base(db: &Connection, account: &str, from: &str) -> String {
