@@ -388,6 +388,10 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           {detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress}</div></div>}
           {detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
         </div>
+        <section className="rounded border border-[var(--border)] bg-[var(--surface)] p-2" aria-label="Индивидуальные условия и заметки">
+          <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Индивидуальные условия и заметки</h3>
+          <NotesBox key={detail.id} entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />
+        </section>
         <OrganizationTasks key={detail.id} id={detail.id} onCreateTask={onCreateTask&&!detail.archivedAt?()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null}):undefined} onOpenControl={onOpenControl}/>
         <CustomerProfilePanel
           orgId={detail.id}
@@ -399,10 +403,6 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           onOpenDocs={() => setSub("docs")}
           onError={onError}
         />
-        <section className="rounded border border-[var(--border)] bg-[var(--surface)] p-2" aria-label="Заметки пользователя">
-          <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Заметки пользователя</h3>
-          <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />
-        </section>
       </div>)}
     </div>
   </div>;
