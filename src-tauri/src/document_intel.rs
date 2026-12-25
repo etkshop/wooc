@@ -1059,6 +1059,8 @@ pub(super) fn reanalyze_document(db: &mut Connection, attachment_id: i64) -> Res
 // never parses the archive again. No additional copy of the EML is stored.
 pub(super) const MAIL_REQUEST_PROMPT: &str = "mail-request-v1";
 const MAIL_REQUEST_JOB: &str = "mail-request";
+pub(super) const MAIL_FOLLOWUP_PROMPT: &str = "mail-followup-v1";
+const MAIL_REQUEST_JOB_VERSION: i64 = 2;
 const MAX_MAIL_REQUEST_RAW: i64 = 2 * 1024 * 1024;
 const MAX_MAIL_REQUEST_TEXT: usize = 32_000;
 
@@ -1176,17 +1178,133 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     Some(MailRequestDraft { requirements, items })
 }
 
-fn mail_request_plain_text(part: &mailparse::ParsedMail<'_>) -> Option<String> {
+// Deliberately conservative HTML-to-text conversion for mail analysis only.
+// No browser, script execution or network requests. Stop at quote containers;
+// do not flatten previous messages into the current request.
+fn mail_html_text(html: &str) -> Option<String> {
+    fn decode(text: &str, output: &mut String) {
+        let mut rest = text;
+        while let Some(i) = rest.find('&') {
+            output.push_str(&rest[..i]);
+            rest = &rest[i+1..];
+            let Some(end) = rest.find(';').filter(|end| *end <= 16) else {
+                output.push('&');
+                continue;
+            };
+            let entity = &rest[..end];
+            let ch = match entity {
+                "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'),
+                "quot" => Some('"'), "apos" => Some('\''), "nbsp" => Some(' '),
+                "ndash" => Some('–'), "mdash" => Some('—'), "bull" => Some('•'),
+                _ => entity.strip_prefix("#x").or_else(||entity.strip_prefix("#X"))
+                    .and_then(|v|u32::from_str_radix(v,16).ok())
+                    .or_else(||entity.strip_prefix('#').and_then(|v|v.parse::<u32>().ok()))
+                    .and_then(char::from_u32),
+            };
+            if let Some(ch) = ch {
+                output.push(if ch == '\u{a0}' { ' ' } else { ch });
+                rest = &rest[end+1..];
+            } else {
+                output.push('&');
+            }
+        }
+        output.push_str(rest);
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    let mut output = String::new();
+    while pos < html.len() {
+        let Some(rel) = html[pos..].find('<') else {
+            decode(&html[pos..], &mut output);
+            break;
+        };
+        let start = pos + rel;
+        decode(&html[pos..start], &mut output);
+        if lower[start..].starts_with("<!--") {
+            let end = lower[start+4..].find("-->")?;
+            pos = start+4+end+3;
+            continue;
+        }
+        let mut quote = None;
+        let mut end = None;
+        for (i,ch) in html[start+1..].char_indices() {
+            if let Some(q) = quote { if ch == q { quote = None; } }
+            else if ch == '"' || ch == '\'' { quote = Some(ch); }
+            else if ch == '>' { end = Some(start+1+i); break; }
+        }
+        let end = end?;
+        let tag = lower[start+1..end].trim();
+        let name = tag.trim_start_matches('/').split(|c:char| c.is_ascii_whitespace() || c=='/').next().unwrap_or("");
+        pos = end+1;
+        if !tag.starts_with('/') && (name == "blockquote" ||
+            ["gmail_quote","gmail_extra","yahoo_quoted","divrplyfwdmsg","moz-cite-prefix","moz-forward-container","outlookmessageheader","isforwardcontent","gmail_signature","moz-signature"].iter().any(|marker|tag.contains(*marker))) {
+            break;
+        }
+        if !tag.starts_with('/') && ["head","script","style","title","template"].contains(&name) {
+            let close = format!("</{name}");
+            let close_start = pos + lower[pos..].find(&close)?;
+            pos = close_start + lower[close_start..].find('>')? + 1;
+            continue;
+        }
+        // Hidden/ambiguous content is not reliable evidence of a current request.
+        let compact: String = tag.chars().filter(|c|!c.is_ascii_whitespace()).collect();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") || compact.contains("mso-hide:all") {
+            break;
+        }
+        if ["br","p","div","tr","li","hr","section"].contains(&name) { output.push('\n'); }
+        else if ["td","th"].contains(&name) { output.push(' '); }
+        if output.len() > MAX_MAIL_REQUEST_TEXT * 4 { break; }
+    }
+    Some(output)
+}
+
+fn mail_request_text_part(part: &mailparse::ParsedMail<'_>, mime: &str) -> Option<String> {
     let disposition = part.get_content_disposition();
     if disposition.disposition == mailparse::DispositionType::Attachment || disposition.params.contains_key("filename")
         || part.ctype.params.contains_key("name") || part.ctype.mimetype.eq_ignore_ascii_case("message/rfc822") {
         return None;
     }
-    if part.ctype.mimetype.eq_ignore_ascii_case("text/plain") { return part.get_body().ok(); }
-    part.subparts.iter().find_map(mail_request_plain_text)
+    if part.ctype.mimetype.eq_ignore_ascii_case(mime) { return part.get_body().ok(); }
+    part.subparts.iter().find_map(|p|mail_request_text_part(p,mime))
 }
 
-fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailRequestDraft> {
+fn mail_request_body(part: &mailparse::ParsedMail<'_>) -> Option<String> {
+    if let Some(plain) = mail_request_text_part(part,"text/plain").filter(|s|!s.trim().is_empty()) {
+        return Some(plain);
+    }
+    mail_html_text(&mail_request_text_part(part,"text/html")?)
+}
+
+fn analyze_mail_followup(text: &str) -> Vec<serde_json::Value> {
+    let current = current_mail_text(&text.chars().take(MAX_MAIL_REQUEST_TEXT).collect::<String>());
+    // Do not turn a new commercial demand or a changed equipment list into
+    // an ancillary requirement of an older purchase.
+    if analyze_mail_request(&current).is_some() || current.chars().any(|c|c.is_ascii_digit()) { return Vec::new(); }
+    let normalized = current.to_lowercase().replace('ё',"е");
+    let normalized = normalized.split(|c:char|!c.is_alphabetic()).filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" ");
+    if ["не нужно","не надо","не требуется","не присылайте","не отправляйте","не нужен","не нужна","не нужны","не интересует","отмените","вместо","другой","другая","заменить"].iter().any(|p|normalized.contains(*p)) {
+        return Vec::new();
+    }
+    let mut requirements = Vec::new();
+    for (kind, phrases) in [
+        ("photo",&["пришлите фото","пришлите фотографию","отправьте фото","отправьте фотографию","еще фото пожалуйста","фото пожалуйста","можно фото","можно фотографию","прошу фото","просим фото"][..]),
+        ("passport",&["пришлите паспорт","отправьте паспорт","паспорт пожалуйста","можно паспорт","прошу паспорт","просим паспорт"][..]),
+        ("certificate",&["пришлите сертификат","отправьте сертификат","сертификат пожалуйста","можно сертификат","прошу сертификат","просим сертификат"][..]),
+        ("delivery_time",&["подскажите срок поставки","уточните срок поставки","сообщите срок поставки","подскажите срок изготовления","уточните срок изготовления","какой срок поставки","какие сроки поставки"][..]),
+    ] {
+        if let Some(phrase)=phrases.iter().find(|p|normalized.contains(**p)) {
+            requirements.push(serde_json::json!({"kind":kind,"excerpt":phrase}));
+        }
+    }
+    requirements
+}
+
+enum MailDemand {
+    Request(MailRequestDraft),
+    Followup(serde_json::Value),
+}
+
+fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailDemand> {
     use mailparse::MailHeaderMap;
     let key: serde_json::Value = serde_json::from_str(account).ok()?;
     let login = key.get(2)?.as_str()?;
@@ -1201,14 +1319,19 @@ fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailRequestDraft> 
         || mail.headers.get_first_value("Precedence").is_some_and(|v| matches!(v.trim().to_lowercase().as_str(),"bulk"|"list"|"junk")) {
         return None;
     }
-    // A reply may be a new demand or merely an update. Until requirement-
-    // level linking is available, do not create a second standalone request.
-    if ["In-Reply-To","References"].iter().any(|field| mail.headers.get_first_value(field).is_some_and(|s|!s.trim().is_empty())) {
-        return None;
-    }
     let subject = mail.headers.get_first_value("Subject").unwrap_or_default().trim().to_lowercase();
-    if ["re:", "fw:", "fwd:", "ответ:", "пересылка:"].iter().any(|p|subject.starts_with(*p)) { return None; }
-    analyze_mail_request(&mail_request_plain_text(&mail)?)
+    if ["fw:", "fwd:", "пересылка:"].iter().any(|p|subject.starts_with(*p)) { return None; }
+    let explicit = mail.headers.get_all_values("In-Reply-To").join(" ");
+    let references = mail.headers.get_all_values("References").join(" ");
+    let body = mail_request_body(&mail)?;
+    if !explicit.trim().is_empty() || !references.trim().is_empty() {
+        let parent = crate::control::reply_parent(&explicit,&references)?;
+        let requirements = analyze_mail_followup(&body);
+        if requirements.is_empty() { return None; }
+        return Some(MailDemand::Followup(serde_json::json!({"kind":"followup","parentHeader":parent,"sender":sender,"requirements":requirements})));
+    }
+    if ["re:", "ответ:"].iter().any(|p|subject.starts_with(*p)) { return None; }
+    analyze_mail_request(&body).map(MailDemand::Request)
 }
 
 pub(super) fn process_mail_requests(db: &mut Connection) -> Result<usize, String> {
@@ -1230,10 +1353,11 @@ pub(super) fn process_mail_requests(db: &mut Connection) -> Result<usize, String
                AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
                    JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
                    WHERE l.message_id=j.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process')
-               AND NOT EXISTS(SELECT 1 FROM processing_jobs p WHERE p.message_id=j.message_id AND p.kind=?2 AND p.version=1)
+               AND NOT EXISTS(SELECT 1 FROM processing_jobs p WHERE p.message_id=j.message_id AND p.kind=?2 AND p.version=?3)
+               AND NOT EXISTS(SELECT 1 FROM analysis_runs ar WHERE ar.message_id=j.message_id AND ar.provider='local-rules' AND ar.prompt_version IN (?4,?5) AND ar.status='completed')
              ORDER BY j.id DESC LIMIT 10"
         ).map_err(|e|e.to_string())?;
-        let rows = stmt.query_map(params![MAX_MAIL_REQUEST_RAW, MAIL_REQUEST_JOB], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
+        let rows = stmt.query_map(params![MAX_MAIL_REQUEST_RAW, MAIL_REQUEST_JOB, MAIL_REQUEST_JOB_VERSION, MAIL_REQUEST_PROMPT, MAIL_FOLLOWUP_PROMPT], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(|e|e.to_string())?;
         rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
     };
     let mut processed = 0;
@@ -1244,9 +1368,14 @@ pub(super) fn process_mail_requests(db: &mut Connection) -> Result<usize, String
             classify_mail_request(&account, &raw)
         } else { None };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
-        let claimed = tx.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind,version,status,attempts) VALUES(?1,?2,1,'completed',1)", params![id, MAIL_REQUEST_JOB]).map_err(|e|e.to_string())?;
+        let claimed = tx.execute("INSERT OR IGNORE INTO processing_jobs(message_id,kind,version,status,attempts) VALUES(?1,?2,?3,'completed',1)", params![id, MAIL_REQUEST_JOB, MAIL_REQUEST_JOB_VERSION]).map_err(|e|e.to_string())?;
         if claimed == 0 { continue; }
-        if let Some(draft) = draft {
+        // Version-1 positive decisions and existing followup results are
+        // immutable here; recheck inside the writer transaction as well.
+        let already_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM analysis_runs WHERE message_id=?1 AND provider='local-rules' AND prompt_version IN (?2,?3) AND status='completed')",params![id,MAIL_REQUEST_PROMPT,MAIL_FOLLOWUP_PROMPT],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if already_exists { tx.commit().map_err(|e|e.to_string())?; continue; }
+        match draft {
+        Some(MailDemand::Request(draft)) => {
             let result = serde_json::json!({"kind":"request","requirements":draft.requirements}).to_string();
             tx.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES(?1,'local-rules','deterministic-rules',?2,'completed',?3)", params![id,MAIL_REQUEST_PROMPT,result]).map_err(|e|e.to_string())?;
             let run = tx.last_insert_rowid();
@@ -1262,6 +1391,12 @@ pub(super) fn process_mail_requests(db: &mut Connection) -> Result<usize, String
                 }
             }
             processed += 1;
+        }
+        Some(MailDemand::Followup(event)) => {
+            tx.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES(?1,'local-rules','deterministic-rules',?2,'completed',?3)",params![id,MAIL_FOLLOWUP_PROMPT,event.to_string()]).map_err(|e|e.to_string())?;
+            processed += 1;
+        }
+        None => {}
         }
         tx.commit().map_err(|e|e.to_string())?;
     }
@@ -1388,6 +1523,30 @@ mod tests {
                 params![extraction, ordinal as i64, kind, page, serde_json::json!({"page": ordinal + 1}).to_string()]).unwrap();
         }
         extraction
+    }
+
+    #[test]
+    fn html_requests_ignore_quotes_and_decode_visible_items() {
+        let html = "<html><head><style>.x {display:none}</style></head><body><p>Прошу выставить счёт на:</p><table><tr><td>ККТ-61А</td><td>1&nbsp;шт.</td></tr></table><blockquote>ТЭ-50 99 шт.</blockquote></body></html>";
+        let text = mail_html_text(html).unwrap();
+        let request = analyze_mail_request(&text).unwrap();
+        assert_eq!(request.items.len(),1);
+        assert_eq!(request.items[0].name.as_deref(),Some("ККТ-61А"));
+        assert_eq!(request.items[0].quantity.as_deref(),Some("1"));
+        assert!(analyze_mail_request(&mail_html_text("<div>Спасибо!</div><div class='gmail_quote'>Прошу счёт на ТЭ-50 4 шт.</div>").unwrap()).is_none());
+        assert!(analyze_mail_request(&mail_html_text("<p>Здравствуйте</p><div style='display: none'>Прошу счёт на ТЭ-50</div>").unwrap()).is_none());
+        assert!(mail_html_text("<div title='unfinished>").is_none());
+    }
+
+    #[test]
+    fn followups_are_explicit_and_do_not_create_new_requests() {
+        let result=analyze_mail_followup("Спасибо! Ещё фото, пожалуйста.\n> Прошу счёт на ТЭ-50 4 шт.");
+        assert_eq!(result.len(),1);
+        assert_eq!(result[0]["kind"],"photo");
+        assert!(analyze_mail_followup("Спасибо!\n> Пришлите фото").is_empty());
+        assert!(analyze_mail_followup("Не нужно, пришлите фото позже").is_empty());
+        assert!(analyze_mail_followup("Прошу счёт на ТЭ-50 и пришлите фото").is_empty());
+        assert!(analyze_mail_followup("Пришлите фото ККТ-61А").is_empty());
     }
 
     #[test]
