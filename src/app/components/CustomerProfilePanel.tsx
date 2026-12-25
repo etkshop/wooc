@@ -154,6 +154,23 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </div>
     {error && profile && <p role="alert" className="text-[var(--error)]">{error}</p>}
 
+      <Section title={`Требуют внимания (${profile.openQuestionsCount})`} action={profile.snoozedQuestionsCount > 0 ? <span className="text-[10px] text-[var(--muted)]">отложено: {profile.snoozedQuestionsCount}</span> : undefined}>
+        {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="rounded border border-[var(--border)] p-1.5">
+          <div className="flex flex-wrap items-start gap-1.5">
+            <span className={`shrink-0 rounded border px-1 text-[10px] ${PRIORITY_CLASS[question.priority?.level ?? "low"] ?? ""}`}>{PRIORITY_LABEL[question.priority?.level ?? "low"] ?? question.priority?.level ?? "—"}</span>
+            <span className="min-w-0 flex-1 font-medium">{question.title}</span>
+            <span className="shrink-0 text-[10px] text-[var(--muted)]">{question.daysWaiting} дн.</span>
+          </div>
+          <div className="mt-0.5 text-[10px] text-[var(--muted)]">{question.reason}</div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {question.primaryMessage && <button type="button" onClick={() => onOpenMail(question.primaryMessage!.login, question.primaryMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Письмо</button>}
+            {question.latestMessage && <button type="button" onClick={() => onOpenMail(question.latestMessage!.login, question.latestMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Разговор</button>}
+            <button type="button" onClick={() => onOpenControl(question.caseKey)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">В контроле</button>
+          </div>
+        </div>)}</div> : <p className="text-[11px] text-[var(--muted)]">Открытых коммерческих вопросов нет по доступным данным; это не подтверждает отсутствие оплат или завершение обсуждений.</p>}
+        <p className="mt-1 text-[10px] text-[var(--muted)]">Статусы вопросов меняются только в разделе «Контроль».</p>
+      </Section>
+
     <div className="grid grid-cols-1 gap-2 lg:grid-cols-3">
       <Section title="Переписка">
         <div className="flex flex-wrap gap-x-3 gap-y-1"><span>Входящих: <b>{profile.mail.incomingCount}</b></span><span>Исходящих: <b>{profile.mail.outgoingCount}</b></span><span>Всего: <b>{profile.mail.totalMessages}</b></span>{profile.mail.unknownDirectionCount > 0 && <span className="text-[var(--warning)]">Направление не определено: {profile.mail.unknownDirectionCount}</span>}</div>
@@ -170,7 +187,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       <Section title="Коммерческие показатели">
         <div className="flex flex-wrap gap-x-3 gap-y-1"><span>Выставленных счетов: <b>{profile.commercial.issuedInvoices.count}</b></span><span>КП: <b>{profile.commercial.commercialOffers}</b></span><span>Заявок: <b>{profile.commercial.requests}</b></span></div>
         {currencyRows.length > 0 ? <div className="mt-1 space-y-0.5 text-[11px]">{currencyRows.map(([code, total]) => <div key={code}><b>{code}</b>: {fmtMoneyMinor(total.totalMinor)} · счетов {total.count}{total.averageMinor != null ? ` · средняя ${fmtMoneyMinor(total.averageMinor)}` : ""}</div>)}<div className="text-[10px] text-[var(--muted)]">Суммы по валютам раздельно; это не выручка. Версии и дубликаты не суммируются.</div></div> : <p className="mt-1 text-[11px] text-[var(--muted)]">Выставленных счетов с суммами нет.</p>}
-        <div className="mt-2"><MiniDynamics rows={profile.commercial.dynamics} /><div className="text-[10px] text-[var(--muted)]">Период активности: {profile.commercial.activityPeriod ? `${profile.commercial.activityPeriod.from} — ${profile.commercial.activityPeriod.to}` : "нет датированных фактов"}</div></div>
+        <details className="mt-2"><summary className="cursor-pointer text-[11px] text-[var(--muted)]">Динамика и период активности</summary><MiniDynamics rows={profile.commercial.dynamics} /><div className="text-[10px] text-[var(--muted)]">Период активности: {profile.commercial.activityPeriod ? `${profile.commercial.activityPeriod.from} — ${profile.commercial.activityPeriod.to}` : "нет датированных фактов"}</div></details>
       </Section>
 
       <Section title="Проверка контрагента" action={<button type="button" onClick={onOpenCheck} className="rounded border border-[var(--border)] px-2 py-0.5 text-[10px] hover:bg-[var(--hover)]">{profile.counterparty.hasReport ? "Открыть проверку" : "Проверить"}</button>}>
@@ -182,33 +199,17 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       </Section>
     </div>
 
-    <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+    <div>
       <Section title={`Интересы клиента (${profile.interests.length})`}>
         {profile.interestCategories.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1">{profile.interestCategories.map(category => <span key={category.key} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px]" title={category.basis}>{category.label}: {category.itemCount}</span>)}</div>}
         {profile.interests.length > 0 ? <ul className="space-y-1">{profile.interests.slice(0, 8).map((item, index) => <li key={`${item.name}-${index}`} className="rounded border border-[var(--border)] p-1.5">
           <div className="font-medium">{item.name}</div>
           <div className="text-[10px] text-[var(--muted)]">{[item.article ? `арт. ${item.article}` : "", item.manufacturer ? item.manufacturer : "", item.occurrences ? `встреч: ${item.occurrences}` : "", item.lastQuantity ? `последнее кол-во: ${item.lastQuantity} ${item.unit ?? ""}` : "", item.lastSeen ? `последний раз: ${item.lastSeen}` : ""].filter(Boolean).join(" · ")}</div>
-          {item.sourceRefs.length > 0 && <div className="mt-0.5 flex flex-wrap gap-1 text-[10px] text-[var(--muted)]">{item.sourceRefs.slice(0, 4).map(ref => <span key={ref} className="rounded bg-[var(--selected)] px-1">{ref}</span>)}</div>}
+          {item.sourceRefs.length > 0 && <details className="mt-1 text-[10px] text-[var(--muted)]"><summary className="cursor-pointer">Источники ({item.sourceRefs.length})</summary><div className="flex flex-wrap gap-1 break-all">{item.sourceRefs.slice(0, 4).map(ref => <span key={ref}>{ref}</span>)}</div></details>}
         </li>)}</ul> : <p className="text-[11px] text-[var(--muted)]">Подтверждённые товарные позиции в счетах/заявках/КП не найдены; интересы клиента не определены.</p>}
         <p className="mt-1 text-[10px] text-[var(--muted)]">Интересы и категории — локальная эвристика по подтверждённым позициям, не подтверждённая потребность и не данные о парке оборудования.</p>
       </Section>
 
-      <Section title={`Открытые коммерческие вопросы (${profile.openQuestionsCount})`} action={profile.snoozedQuestionsCount > 0 ? <span className="text-[10px] text-[var(--muted)]">отложено: {profile.snoozedQuestionsCount}</span> : undefined}>
-        {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="rounded border border-[var(--border)] p-1.5">
-          <div className="flex flex-wrap items-start gap-1.5">
-            <span className={`shrink-0 rounded border px-1 text-[10px] ${PRIORITY_CLASS[question.priority?.level ?? "low"] ?? ""}`}>{PRIORITY_LABEL[question.priority?.level ?? "low"] ?? question.priority?.level ?? "—"}</span>
-            <span className="min-w-0 flex-1 font-medium">{question.title}</span>
-            <span className="shrink-0 text-[10px] text-[var(--muted)]">{question.daysWaiting} дн.</span>
-          </div>
-          <div className="mt-0.5 text-[10px] text-[var(--muted)]">{question.reason}</div>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {question.primaryMessage && <button type="button" onClick={() => onOpenMail(question.primaryMessage!.login, question.primaryMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Письмо</button>}
-            {question.latestMessage && <button type="button" onClick={() => onOpenMail(question.latestMessage!.login, question.latestMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Разговор</button>}
-            <button type="button" onClick={() => onOpenControl(question.caseKey)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">В контроле</button>
-          </div>
-        </div>)}</div> : <p className="text-[11px] text-[var(--muted)]">Открытых коммерческих вопросов нет по доступным данным; это не подтверждает отсутствие оплат или завершение обсуждений.</p>}
-        <p className="mt-1 text-[10px] text-[var(--muted)]">Статусы вопросов меняются только в разделе «Контроль».</p>
-      </Section>
     </div>
 
     <Section title="Последние коммерческие документы" action={<div className="flex gap-1">{onOpenDocs && <button type="button" onClick={onOpenDocs} className="rounded border border-[var(--border)] px-2 py-0.5 text-[10px] hover:bg-[var(--hover)]">Все документы</button>}</div>}>
