@@ -90,6 +90,7 @@ const TABS: { key: string; label: string }[] = [
 const NEXT_ACTION:Record<string,{title:string;description:string;action:string}>={
   no_outgoing_response_after_request:{title:"Ответить на заявку",description:"В локальной переписке не найден ответ на заявку.",action:"Открыть заявку"},
   client_message_without_reply:{title:"Ответить клиенту",description:"Последнее письмо клиента осталось без найденного ответа.",action:"Открыть письмо"},
+  client_followup_without_reply:{title:"Ответить на уточнение",description:"Клиент прислал дополнительный вопрос; связанный ответ не найден.",action:"Открыть уточнение"},
   no_incoming_after_invoice:{title:"Уточнить судьбу счёта",description:"После отправки счёта не найден ответ клиента. Оплата неизвестна.",action:"Открыть переписку"},
   no_incoming_after_outgoing_document:{title:"Уточнить реакцию клиента",description:"После отправки документа не найден ответ клиента.",action:"Открыть переписку"},
 };
@@ -286,17 +287,16 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
       <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи</button>
     </nav>
     {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
-    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] p-3">
+    <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <h1 className="mr-auto text-base font-semibold">Требуют внимания</h1>
+        <h1 className="mr-auto text-sm font-semibold">Требуют внимания {data&&<span className="ml-1 font-normal text-[var(--muted)]">{data.cases.length}</span>}</h1>
         <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
         <button type="button" onClick={() => { setFilter(EMPTY_FILTER); aiRequestRef.current++; setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
         <button type="button" disabled={loading} onClick={() => void load(true)} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
-      <p className="mt-1 text-xs text-[var(--muted)]">Проверьте найденные ситуации, свяжитесь с клиентом или отложите вопрос. Это подсказки по локальной переписке, а не подтверждённые долги.</p>
-      <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
         <select aria-label="Статус" className="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1" value={filter.status} onChange={e => setFilter(old => ({ ...old, status: e.target.value }))}>
           <option value="active">В работе</option>
           <option value="snoozed">Отложенные</option>
@@ -332,7 +332,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           <option value="organization">По организации</option>
         </select>
 </div>}
-      {data && <details className="mt-2 text-[11px] text-[var(--muted)]"><summary className="cursor-pointer">Охват анализа и статистика</summary><div className="mt-1 flex flex-wrap gap-2">
+      {data && <details className="mt-2 text-[11px] text-[var(--muted)]"><summary className="cursor-pointer">Охват анализа и статистика</summary><p className="mt-1">Подсказки по локальной переписке, а не подтверждённые долги.</p><div className="mt-1 flex flex-wrap gap-2">
         <span>В работе: {tabs.all ?? 0} · счетов: {tabs.invoices ?? 0} · заявок: {tabs.requests ?? 0} · открытых вопросов: {tabs.discussions ?? 0}</span>
         {confirmedTotals.map(([code, total]) => <span key={code} className="rounded border border-[var(--border)] px-1.5 py-0.5">Подтверждённые счета ({code}): {money(total)} · не выручка</span>)}
         {data.summary.coverage?.invoices && <span>Покрытие базы: счета {data.summary.coverage.invoices.includedFacts ?? 0}/{data.summary.coverage.invoices.canonicalFacts ?? 0}, коммерческие документы {data.summary.coverage.salesFacts?.includedFacts ?? 0}/{data.summary.coverage.salesFacts?.canonicalFacts ?? 0}</span>}
@@ -350,10 +350,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
           const aiMeta = ai?.data?.result ?? null;
           const aiReport = aiMeta?.report ?? null;
           const next=NEXT_ACTION[item.reasonCode]??{title:"Проверить вопрос",description:item.reason,action:"Открыть письмо"};
-          const source=item.reasonCode==="no_outgoing_response_after_request"?(item.primaryMessage??item.latestMessage):(item.latestMessage??item.primaryMessage);
+          const source=(item.reasonCode==="no_outgoing_response_after_request"||item.reasonCode==="client_followup_without_reply")?(item.primaryMessage??item.latestMessage):(item.latestMessage??item.primaryMessage);
           const isActive=item.status==="active"||item.status==="reopened";
           const isExpanded=expanded===item.caseKey||ai!==null||obligations?.caseKey===item.caseKey;
-          return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+          return <article key={item.caseKey} className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
             <div className="flex flex-wrap items-start gap-2">
               <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${PRIORITY_CLASS[item.priority.level] ?? ""}`} title={item.priority.reasons.join("; ")}>{PRIORITY_LABEL[item.priority.level] ?? item.priority.level}</span>
               <div className="min-w-0 flex-1">
@@ -368,9 +368,13 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               <span className="shrink-0 text-xs font-medium">{item.daysWaiting} дн. ожидания</span>
             </div>
 
-            <p className="mt-2 text-xs text-[var(--text-secondary)]">{next.description}</p>
-            <p className="mt-1 text-[11px] text-[var(--muted)]">Причина приоритета: {item.priority.reasons.join(" · ") || "Не определена"}</p>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
+              {item.baseDate&&<span>{item.baseDate}</span>}
+              {item.confirmedInvoices.length>0&&<span>Сумма счетов: {Object.entries(item.totalsByCurrency).map(([code,total])=>`${money(total)} ${code}`).join(" · ")} · не оплата</span>}
+              {item.dueDate&&<span className={item.dueState==="overdue"?"text-[var(--error)]":""}>Срок: {item.dueDate}</span>}
+              {item.note&&<span className="max-w-full truncate" title={item.note}>Заметка: {item.note}</span>}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
               {source&&<button type="button" onClick={()=>onOpenMail(source.login,source.header)} className="inline-flex items-center gap-1.5 rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)]"><Mail size={14}/>{next.action}</button>}
               {isActive?<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"done")} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Check size={14}/>Готово</button>:<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"restart")} className="rounded border border-[var(--border)] px-2 py-1.5 text-xs">Вернуть в работу</button>}
               {isActive&&<button type="button" disabled={!!busyKey} onClick={()=>void act(item.caseKey,"snooze",Math.floor(Date.now()/1000)+86400)} className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] px-2 py-1.5 text-xs hover:bg-[var(--hover)]"><Clock size={14}/>На завтра</button>}
@@ -378,7 +382,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               <button type="button" aria-expanded={isExpanded} onClick={()=>{if(isExpanded){setExpanded(null);setAiState(null);setObligations(null);aiRequestRef.current++;}else setExpanded(item.caseKey);}} className="ml-auto inline-flex items-center gap-1 rounded px-2 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">Подробнее<ChevronDown size={14} className={isExpanded?"rotate-180":""}/></button>
             </div>
             {isExpanded&&<div className="mt-3 border-t border-[var(--border)] pt-2">
-            <p className="text-xs text-[var(--muted)]">{item.reason}</p>
+            <p className="text-xs text-[var(--muted)]">{item.reason || next.description}</p>
             <p className="mt-1 text-xs text-[var(--muted)]">{item.organizationInn?`ИНН ${item.organizationInn} · `:""}{LINK_LABEL[item.organizationLinkStatus]??item.organizationLinkStatus}</p>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
               {item.baseDate && <span>Событие: {item.baseDate}</span>}
@@ -402,7 +406,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               {item.conversation.latestMessage && <button type="button" onClick={() => onOpenMail(item.conversation.latestMessage!.login, item.conversation.latestMessage!.header)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Последнее письмо</button>}
               {item.documents.slice(0, 3).map(doc => <button key={`${doc.documentId}-${doc.attachmentId}`} type="button" disabled={!doc.header} onClick={() => { if (doc.header) onOpenDocument(doc.login, doc.header, doc.attachmentId); }} className="max-w-44 truncate rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50" title={`Документ: ${doc.filename}`}>Документ: {doc.filename}</button>)}
               {item.organizationId != null && <button type="button" onClick={() => onOpenOrganization(item.organizationId!)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)]">Организация</button>}
-              <button type="button" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
+              <button type="button" title="Дополнительный AI-анализ по запросу" disabled={busyKey === item.caseKey} onClick={() => void analyze(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">{ai?.loading ? "AI-разбор…" : "AI-разбор"}</button>
               <button type="button" disabled={obligations?.loading} onClick={()=>void extractObligations(item.caseKey)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">AI-обязательства</button>
 
               <span className="mx-1 h-4 w-px bg-[var(--border)]" />
