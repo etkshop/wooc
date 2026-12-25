@@ -35,6 +35,7 @@ struct OrgInfo {
     active: bool,
 }
 
+#[derive(Clone)]
 struct OrgCatalog {
     by_id: BTreeMap<i64, OrgInfo>,
     by_inn: BTreeMap<String, i64>,
@@ -1012,20 +1013,24 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
         let extra = load_messages(db, &extra_ids)?;
         messages.extend(extra);
     }
+    // Each DSU member belongs to one component. Build its reverse index
+    // once instead of walking all components for every fact and message.
+    let mut thread_key_by_msg = BTreeMap::new();
+    for (root, members) in &comp_messages {
+        for id in members {
+            if messages.contains_key(id) {thread_key_by_msg.insert(id.clone(),root.clone());}
+        }
+    }
+    let all_roots: BTreeMap<&str,&str> = comp_messages.iter().flat_map(|(root,members)|members.iter().map(move |id|(id.as_str(),root.as_str()))).collect();
     let mut facts_by_root: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut fact_root = Vec::with_capacity(facts.len());
     for (index, fact) in facts.iter().enumerate() {
-        let root = fact.source_messages.iter().find_map(|id| comp_messages.iter().find(|(_, set)| set.contains(id)).map(|(root, _)| root.clone()))
+        let root = fact.source_messages.iter().find_map(|id| all_roots.get(id.as_str()).map(|r|(*r).to_string()))
             .unwrap_or_else(|| format!("fact:{}", fact.reference));
         fact_root.push(root.clone());
         facts_by_root.entry(root).or_default().push(index);
     }
-    let mut thread_key_by_msg = BTreeMap::new();
-    for msg in messages.values() {
-        if let Some(root) = comp_messages.iter().find(|(_, set)| set.contains(&msg.message_id)).map(|(r, _)| r.clone()) {
-            thread_key_by_msg.entry(msg.message_id.clone()).or_insert(root);
-        }
-    }
+    drop(all_roots);
     let local_answered_requests = confirmed_local_request_replies(db, &facts, &messages)?;
     Ok(RawContext { catalog, control_coverage, local_answered_requests, facts, messages, org_messages, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
 }
@@ -1568,6 +1573,7 @@ fn filter_options(db: &Connection, ctx: &RawContext) -> Result<Value, String> {
 }
 
 // Retain the derived cases, not the full mail/thread working set, in memory.
+#[derive(Clone)]
 struct ControlSnapshot {
     now: i64,
     catalog: OrgCatalog,
@@ -1623,27 +1629,83 @@ pub(super) fn list_cases(db: &Connection, filter: &ControlFilter, now: i64) -> R
     filter_snapshot(&build_control_snapshot(db, now)?, filter)
 }
 
-// A single snapshot per database; serialized rebuilds avoid concurrent full
-// calculations from the sidebar, filters and workspace.
-type CachedControl = (std::path::PathBuf, std::time::Instant, std::sync::Arc<ControlSnapshot>);
+// A snapshot is valid while its transactional source revision matches.
+// A clock tick changes priority/snooze state, not the commercial graph.
+type CachedControl = (std::path::PathBuf, String, std::sync::Arc<ControlSnapshot>);
 static CONTROL_CACHE: std::sync::Mutex<Option<CachedControl>> = std::sync::Mutex::new(None);
 static CONTROL_REBUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const CONTROL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(180);
 
-fn available_control_snapshot(path: &std::path::Path, filter: &ControlFilter) -> Result<Option<std::sync::Arc<ControlSnapshot>>, String> {
-    let cache = CONTROL_CACHE.lock().map_err(|e| e.to_string())?;
-    Ok(cache.as_ref().filter(|(key, at, _)| key.as_path() == path && !filter.refresh && (!filter.count_only || at.elapsed() < CONTROL_CACHE_TTL)).map(|(_, _, snapshot)| std::sync::Arc::clone(snapshot)))
+fn clock_update_needed(snapshot:&ControlSnapshot,now:i64)->bool {
+    now < snapshot.now || now.saturating_sub(snapshot.now)>=60 ||
+    snapshot.all.iter().any(|case|case.effective_status=="snoozed" && case.snoozed_until.is_some_and(|until|until<=now))
 }
 
-fn get_control_snapshot(path: &std::path::Path, filter: &ControlFilter) -> Result<std::sync::Arc<ControlSnapshot>, String> {
-    // Serve the previous completed snapshot while a background rebuild is running.
-    if let Some(snapshot) = available_control_snapshot(path, filter)? { return Ok(snapshot); }
-    let _rebuild = CONTROL_REBUILD.lock().map_err(|e| e.to_string())?;
-    if let Some(snapshot) = available_control_snapshot(path, filter)? { return Ok(snapshot); }
-    let db = super::open_cache(path)?;
-    let snapshot = std::sync::Arc::new(build_control_snapshot(&db, unix_now())?);
-    *CONTROL_CACHE.lock().map_err(|e| e.to_string())? = Some((path.to_path_buf(), std::time::Instant::now(), std::sync::Arc::clone(&snapshot)));
+fn update_snapshot_clock(snapshot:&ControlSnapshot,now:i64)->ControlSnapshot {
+    let mut result=snapshot.clone();
+    result.now=now;
+    for case in &mut result.all {
+        let days=if case.date_utc>0 {now.saturating_sub(case.date_utc).max(0)/86_400}else{0};
+        case.days_waiting=days;
+        (case.priority,case.due_state)=priority_for(&case.case_type,days,case.due_date.as_deref(),now);
+        if case.stored_status.as_deref()==Some("snoozed") && !case.reopened {
+            if case.snoozed_until.unwrap_or(0)>now {
+                case.effective_status="snoozed".into();
+                case.status_reason=None;
+            }else{
+                case.effective_status="active".into();
+                case.status_reason=Some("snooze_expired".into());
+            }
+        }
+    }
+    result
+}
+
+fn available_control_snapshot(path:&std::path::Path,revision:&str)->Result<Option<std::sync::Arc<ControlSnapshot>>,String> {
+    let cache=CONTROL_CACHE.lock().map_err(|e|e.to_string())?;
+    Ok(cache.as_ref().filter(|(key,saved,_)|key.as_path()==path && saved==revision).map(|(_,_,snapshot)|std::sync::Arc::clone(snapshot)))
+}
+
+// Call while holding the serialized rebuild lock. Read generation and data
+// under one transaction; publish only that generation. A subsequent commit
+// invalidates it, including commits from a different SQLite connection.
+fn rebuild_or_reuse(db:&Connection,path:&std::path::Path,now:i64)->Result<std::sync::Arc<ControlSnapshot>,String>{
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let revision=super::commercial_memory::control_revision(&tx)?;
+    let snapshot=if let Some(cached)=available_control_snapshot(path,&revision)? {
+        if clock_update_needed(&cached,now) {std::sync::Arc::new(update_snapshot_clock(&cached,now))}
+        else{cached}
+    }else{
+        std::sync::Arc::new(build_control_snapshot(&tx,now)?)
+    };
+    tx.commit().map_err(|e|e.to_string())?;
+    *CONTROL_CACHE.lock().map_err(|e|e.to_string())?=Some((path.to_path_buf(),revision,std::sync::Arc::clone(&snapshot)));
     Ok(snapshot)
+}
+
+fn get_control_snapshot(path:&std::path::Path,_filter:&ControlFilter)->Result<std::sync::Arc<ControlSnapshot>,String>{
+    let db=super::open_cache(path)?;
+    let revision=super::commercial_memory::control_revision(&db)?;
+    let now=unix_now();
+    if let Some(snapshot)=available_control_snapshot(path,&revision)? {
+        if !clock_update_needed(&snapshot,now){return Ok(snapshot);}
+    }
+    let _rebuild=CONTROL_REBUILD.lock().map_err(|e|e.to_string())?;
+    rebuild_or_reuse(&db,path,unix_now())
+}
+
+// Only warm control after it has actually been used in this session.
+// Avoid forcing a first full build on users who never open control, and
+// never queue behind an interactive rebuild or mutation.
+pub(super) fn refresh_used_control(db:&Connection,path:&std::path::Path)->Result<(),String>{
+    if super::mail_sync::background_yield(){return Ok(());}
+    let used=CONTROL_CACHE.lock().map_err(|e|e.to_string())?.as_ref().is_some_and(|(key,_,_)|key.as_path()==path);
+    if !used{return Ok(());}
+    let revision=super::commercial_memory::control_revision(db)?;
+    let now=unix_now();
+    if available_control_snapshot(path,&revision)?.is_some_and(|s|!clock_update_needed(&s,now)){return Ok(());}
+    let Ok(_rebuild)=CONTROL_REBUILD.try_lock() else{return Ok(());};
+    rebuild_or_reuse(db,path,now)?;
+    Ok(())
 }
 
 pub(super) fn task_source_message(db: &Connection, id: &str) -> Result<Value, String> {
@@ -1928,6 +1990,35 @@ mod tests {
         let other=crate::commercial::analytics(&db,&crate::commercial::AnalyticsFilter{manager_id:Some(101),..Default::default()}).unwrap();
         assert_eq!(other["metrics"]["linkedProposalCount"],0);
         assert_eq!(other["facts"].as_array().unwrap().len(),0);
+    }
+
+    #[test]
+    fn control_clock_changes_snooze_and_priority_without_rebuilding_source_graph(){
+        let db=memory();
+        seed_orgs(&db);
+        let account=acct("alex@example.test");
+        let day="2026-02-01";
+        seed_msg(&db,&account,1,"clock-request","buyer@a.example.test",at(day,8),"Запрос","<clock@example.test>","","","INBOX",&["clock@example.test"],"Просим счет");
+        let doc=add_document(&db,&account,1,"clock-request");
+        insert_sales_doc(&db,&account,1,doc,"request","clock-request","Покупатель А","CLOCK-1",Some("500100732259"));
+        let now=at(day,12);
+        let initial=build_control_snapshot(&db,now).unwrap();
+        let key=initial.all.iter().find(|c|c.case_type=="request_no_response").unwrap().case_key.clone();
+        let until=now+3600;
+        update_case(&db,&key,"snooze",Some(until),Some("test"),now).unwrap();
+        let saved=build_control_snapshot(&db,now).unwrap();
+        let case=saved.all.iter().find(|c|c.case_key==key).unwrap();
+        assert_eq!(case.effective_status,"snoozed");
+        assert!(clock_update_needed(&saved,until));
+        let next=update_snapshot_clock(&saved,until+14*86400);
+        let next_case=next.all.iter().find(|c|c.case_key==key).unwrap();
+        assert_eq!(next_case.effective_status,"active");
+        assert_eq!(next_case.status_reason.as_deref(),Some("snooze_expired"));
+        assert_eq!(next_case.event_fingerprint,case.event_fingerprint);
+        assert_eq!(next_case.priority["level"],"high");
+        assert_eq!(next_case.note.as_deref(),Some("test"));
+        let fresh=build_control_snapshot(&db,next.now).unwrap();
+        assert_eq!(filter_snapshot(&next,&ControlFilter::default()).unwrap(),filter_snapshot(&fresh,&ControlFilter::default()).unwrap());
     }
 
     #[test]
