@@ -10,6 +10,7 @@ import TemplatePicker, { renderTemplate } from "./TemplatePicker";
 import type { MailTemplate, Signature } from "./workspaceTypes";
 import { sanitizeHtml, textToHtml } from "./sanitize";
 import { useDialogs } from "./Dialogs";
+import { confirmInvoiceSend } from "./invoicePreflight";
 import { addDraftAttachments, type DraftAttachment } from "./draftAttachments";
 
 export interface Draft {
@@ -67,8 +68,8 @@ export default function ComposeModal({
 
   async function send(){
     if(lock.current||operation||!account||!draft.to.trim())return;
-    if(!await dialogs.confirm({title:"Отправить письмо?",message:"Получатель: "+draft.to,confirmLabel:"Отправить"}))return;
     lock.current=true;setBusy(true);setNotice("");
+    try{if(!await confirmInvoiceSend(dialogs,account,draft.inReplyTo,draft.to,draft.attachments)){lock.current=false;setBusy(false);return;}}catch{lock.current=false;setBusy(false);return;}
     const id=crypto.randomUUID();setOperation(id);
     try{
       await saveQueue.current.catch(()=>{});

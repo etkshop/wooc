@@ -137,6 +137,14 @@ fn extract_pdf(bytes: &[u8]) -> Result<Extracted,String> {
     Ok(Extracted::Pages(result))
 }
 
+// Read-only bounded preflight for an unsent attachment. No archive writes.
+pub(super) fn draft_invoice(bytes:&[u8])->Result<Option<super::invoice_parser::Invoice>,String>{
+    if bytes.len()>4*1024*1024{return Err("PDF слишком большой для предварительной проверки".into());}
+    let Extracted::Pages(pages)=extract_pdf(bytes)? else{return Ok(None);};
+    let text=pages.into_iter().map(|(_,text)|text).collect::<Vec<_>>().join("\n");
+    Ok(super::invoice_parser::parse(&text))
+}
+
 // Preserve historical duplicates (including referenced evidence), but prevent new ones.
 fn ensure_queue_guards(db: &Connection) -> Result<(), String> {
     let ready:bool=db.query_row("SELECT count(*)=3 FROM sqlite_master WHERE name IN ('document_extractions_no_duplicate','document_extractions_lookup','document_jobs')",[],|r|r.get(0)).map_err(|e|e.to_string())?;

@@ -48,6 +48,7 @@ import type { ImapConfig } from "./components/ConnectModal";
 import SettingsModal from "./components/SettingsModal";
 import type { SettingsTab } from "./components/SettingsModal";
 import ComposeModal from "./components/ComposeModal";
+import { confirmInvoiceSend } from "./components/invoicePreflight";
 import type { Draft } from "./components/ComposeModal";
 import InlineReply from "./components/InlineReply";
 import { addDraftAttachments } from "./components/draftAttachments";
@@ -1422,8 +1423,8 @@ export default function MailPage() {
     if(inlineSendLock.current||inlineOperations[email.id])return;
     const account=savedAccounts.find(a=>JSON.stringify([a.host,a.port,a.login])===inlineAccount);
     if(!account){setInlineError("Выберите аккаунт отправителя");return;}
-    if(!await dialogs.confirm({title:"Отправить письмо?",message:"Получатель: "+draft.to,confirmLabel:"Отправить"}))return;
     inlineSendLock.current=true;setInlineSaving(true);setInlineError("");
+    try{if(!await confirmInvoiceSend(dialogs,inlineAccount,email.messageId,draft.to,draft.attachments)){inlineSendLock.current=false;setInlineSaving(false);return;}}catch{inlineSendLock.current=false;setInlineSaving(false);return;}
     const operationId=crypto.randomUUID();
     setInlineOperations(old=>({...old,[email.id]:operationId}));
     try{

@@ -16,6 +16,7 @@ mod docx_extraction;
 mod identification;
 mod inn;
 mod invoice_parser;
+mod send_preflight;
 mod local;
 mod mail_identity;
 mod mail_sync;
@@ -1388,6 +1389,7 @@ pub fn run() {
             customer::customer_profile,
             customer::customer_mail_context,
             customer::customer_context_payment,
+            send_preflight::check_draft_invoice,
             customer::customer_ai_summary,
             equipment::equipment_list,
             equipment::equipment_set_group,
