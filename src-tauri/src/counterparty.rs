@@ -949,6 +949,10 @@ mod tests {
         db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-web-search-consent',?1)", [if web_consent { "true" } else { "false" }]).unwrap();
     }
 
+    fn allow_paid_web(db: &Connection) {
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-paid-allowed','true'),('ai-monthly-paid-requests','20')", []).unwrap();
+    }
+
     fn web_content(identity_inn: &str) -> Value {
         json!({
             "identity": {"inn": identity_inn, "ogrn": "1027700132195", "name": "ООО Тестовый Завод"},
@@ -1042,6 +1046,7 @@ mod tests {
         seed_contact(&db, "secret@example.test");
         seed_dadata(&db, dadata_payload(), now - 86_400, now + 20 * 86_400);
         enable_zveno(&db, true);
+        allow_paid_web(&db);
         let content = web_content("7707083893");
         let transport = MockTransport::ok(web_http(&content, citations()));
         let result = check_with_transport(&db, org, false, now, &transport, Some("test-token")).unwrap();
@@ -1122,6 +1127,7 @@ mod tests {
 
         // Identity mismatch in web answer is rejected entirely; no same-name facts are mixed.
         enable_zveno(&db, true);
+        allow_paid_web(&db);
         let mismatch = MockTransport::ok(web_http(&web_content("7728168971"), citations()));
         let mismatch_result = check_with_transport(&db, org, true, now, &mismatch, Some("test-token")).unwrap();
         assert!(mismatch_result["report"]["limitations"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("относится к другой организации")));
@@ -1155,6 +1161,11 @@ mod tests {
         enable_zveno(&db, true);
         let input = json!({"inn":"7707083893","ogrn":"1027700132195","kpp":"773601001","name":"ООО Тестовый Завод"});
         let transport = MockTransport::ok(web_http(&web_content("7707083893"), citations()));
+        // Even a free model incurs a potentially paid web plugin request.
+        let denied = crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, false).unwrap_err();
+        assert!(denied.contains("Платные AI-запросы"));
+        assert!(transport.requests.lock().unwrap().is_empty());
+        allow_paid_web(&db);
         let first = crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, false).unwrap();
         assert_eq!(first["cached"], false);
         assert_eq!(first["paidModelUsed"], false);
@@ -1163,13 +1174,18 @@ mod tests {
         assert_eq!(second["cached"], true);
         assert_eq!(second["webSearch"]["cost"]["estimatedCostRub"], 0.0);
         assert_eq!(transport.requests.lock().unwrap().len(), 1, "AI response cache used");
-        // Paid/analytic model is not used without explicit paid permission; web consent alone does not unlock it.
-        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-mode','analytic')", []).unwrap();
+        // Exhausted budget blocks new requests but not identical cached results.
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-monthly-paid-requests','1')", []).unwrap();
+        assert!(crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, true).is_err());
+        assert_eq!(crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, false).unwrap()["cached"], true);
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+        // Renew explicit test allowance; economy mode continues to use free model.
+        allow_paid_web(&db);
         let third = crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, true).unwrap();
         assert_eq!(third["paidModelUsed"], false);
         assert_eq!(third["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
-        // Explicit analytic + paid permission switches model and marks paid usage (still only on explicit call).
-        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-paid-allowed','true')", []).unwrap();
+        // Explicit analytic + paid permission switches model.
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('ai-mode','analytic')", []).unwrap();
         let paid = crate::ai::counterparty_web_search_with_transport(&db, &transport, Some("test-token"), &input, true).unwrap();
         assert_eq!(paid["paidModelUsed"], true);
         assert_eq!(paid["model"], "deepseek/deepseek-v4.1-flash-1214");
