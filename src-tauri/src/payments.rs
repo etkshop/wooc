@@ -261,7 +261,9 @@ fn matches_invoice<'a>(p:&Payment,supplier:&str,facts:impl IntoIterator<Item=&'a
         && if let Some(inn)=&p.payer_inn {f["buyer"]["inn"].as_str()==Some(inn.as_str())}
         else {f["buyer"]["name"].as_str().is_some_and(|s|normalized_payer(s)==payer)});
     let f=matches.next()?;
-    if matches.next().is_some()||f["included"]!=true||f["direction"]!="outgoing_confirmed"{return None;}
+    if matches.next().is_some()||f["included"]!=true||f["direction"]!="outgoing_confirmed"
+        ||f["documentType"]=="invoice_factura_upd"
+        ||f["totalMinor"].as_i64().unwrap_or(0)<=0{return None;}
     f["reference"].as_str().map(str::to_string)
 }
 #[derive(Clone)]
@@ -330,6 +332,11 @@ fn correct_payment(db:&mut Connection,bytes:Vec<u8>,supplier:&str,report_hash:&s
     let mut matches=parsed.payments.iter().filter(|p|p.document_number==old.document_number&&p.year()==old.year());
     let new=matches.next().ok_or("Платёж не найден в отчёте")?;
     if matches.next().is_some(){return Err("В отчёте несколько записей с одним номером".into());}
+    if parsed.payments.iter().any(|other|other.document_number!=new.document_number
+        &&other.bank_date==new.bank_date&&other.bank_number==new.bank_number&&other.currency==new.currency
+        &&(normalized_payer(&other.payer)==normalized_payer(&new.payer)||(new.payer_inn.is_some()&&other.payer_inn==new.payer_inn))){
+        return Err("В отчёте конфликтующие банковские операции. Запись не изменена.".into());
+    }
     let new_fp=new.fingerprint()?;
     if new_fp!=expected_new||new_fp==actual||!correction_allowed(&old,new)||is_own_payer(new,&own_suppliers(&tx)?)||correction_blocked(&tx,id,new,supplier,&new_fp)?{
         return Err("Неоднозначное исправление или устаревшая выгрузка. Запись не изменена.".into());
@@ -449,7 +456,8 @@ pub(super) fn invoice_payment_status(db:&Connection,group:&Value,facts:&[Value])
 fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value])->Result<Value,String>{
     let unknown=||json!({"state":"unknown","receivedMinor":0,"payments":[]});
     let (Some(supplier),Some(number),Some(reference),Some(currency),Some(total))=(group["supplier"]["inn"].as_str(),group["number"].as_str(),group["reference"].as_str(),group["currency"].as_str(),group["totalMinor"].as_i64())else{return Ok(unknown());};
-    if group["included"]!=true||total<=0{return Ok(unknown());}
+    if group["included"]!=true||group["direction"]!="outgoing_confirmed"
+        ||group["documentType"]=="invoice_factura_upd"||total<=0{return Ok(unknown());}
     // Normalize invoice number in the same restricted namespace as import.
     let number=invoice_hint(number).0;
     let mut stmt=db.prepare("SELECT p.id,p.document_number,p.bank_number,p.bank_date,p.posted_date,p.amount_minor,p.currency,p.payer,p.payer_inn,p.purpose,p.invoice_number,p.invoice_date,m.invoice_reference,m.buyer_inn,m.invoice_date FROM customer_payments p LEFT JOIN payment_manual_links m ON m.payment_id=p.id WHERE p.supplier_inn=?1 AND p.currency=?3 AND (m.invoice_reference=?4 OR (m.payment_id IS NULL AND p.invoice_number=?2)) ORDER BY p.posted_date,p.id").map_err(err)?;
@@ -464,7 +472,7 @@ fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value]
         let (p,manual)=row.map_err(err)?;
         if is_own_payer(&p,&suppliers){continue;}
         let linked=match &manual{
-            Some(link)=>manual_reference(&p,supplier,link,&[group]),
+            Some(link)=>manual_reference(&p,supplier,link,facts),
             None=>matches_invoice(&p,supplier,facts.iter().copied())
         };
         if linked.as_deref()!=Some(reference){continue;}
@@ -482,7 +490,10 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
     let mut by_ref:BTreeMap<&str,&Value>=BTreeMap::new();
     for &fact in facts{
         if let Some(number)=fact["number"].as_str(){groups.entry(normalize(number)).or_default().push(fact);}
-        if let Some(reference)=fact["reference"].as_str(){by_ref.insert(reference,fact);}
+        if let Some(reference)=fact["reference"].as_str(){
+            // A repeated canonical reference cannot be safely allocated.
+            by_ref.entry(reference).and_modify(|v|*v=&Value::Null).or_insert(fact);
+        }
     }
     let suppliers=own_suppliers(db)?;
     let links=manual_links(db)?;
@@ -510,6 +521,7 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
         let Some(reference)=linked else{continue;};
         if !visible.contains(reference.as_str()){continue;}
         let Some(&fact)=by_ref.get(reference.as_str())else{continue;};
+        if fact.is_null(){continue;}
         if fact["documentType"]=="invoice_factura_upd" || fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
         let manager_id=fact["managerId"].as_i64();
         let org_id=fact["organizationId"].as_i64();
@@ -712,7 +724,7 @@ mod tests{
     #[test]
     fn xlsx_preview_commit_reimport_and_conflict_are_transactional(){
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
-        db.execute_batch("PRAGMA user_version=34; DELETE FROM storage_migrations WHERE version=35;").unwrap();
+        db.execute_batch("DROP TABLE payment_correction_history; DROP TABLE payment_link_history; DROP TABLE payment_manual_links; DROP TABLE customer_payments; DROP TABLE payment_import_batches; DELETE FROM storage_migrations WHERE version>=35; PRAGMA user_version=34;").unwrap();
         db=super::super::commercial_memory::migrate(db).unwrap();
         assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),37);
         db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
@@ -775,6 +787,70 @@ mod tests{
         assert_eq!(stale["corrections"].as_array().unwrap().len(),0);
     }
     #[test]
+    fn manual_link_has_single_owner_in_invoice_and_period_analytics(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
+        let file=fixture_xlsx(&[header(),receipt("TEST-1","1","50.00")]);
+        let hash=super::super::ocr::sha256_hex(&file);
+        import_report(&mut db,file,"0000000000",true,Some(&hash)).unwrap();
+        let id:i64=db.query_row("SELECT id FROM customer_payments",[],|r|r.get(0)).unwrap();
+        let auto=json!({"reference":"invoice:auto","included":true,"direction":"outgoing_confirmed","documentType":"payment_invoice","number":"УТ-123","invoiceDate":"2026-12-04","totalMinor":10000,"currency":"RUB","supplier":{"inn":"0000000000"},"buyer":{"name":"ООО «Покупатель»","inn":"1111111111"},"organizationId":2,"managerId":7});
+        let mut manual=auto.clone();manual["reference"]=json!("invoice:manual");manual["number"]=json!("УТ-124");
+        let facts=vec![auto.clone(),manual.clone()];
+        let refs:Vec<&Value>=facts.iter().collect();
+        let scope=std::collections::BTreeSet::from(["invoice:auto","invoice:manual"]);
+        assert_eq!(invoice_payment_status(&db,&auto,&facts).unwrap()["receivedMinor"],5000);
+        // Seed an existing manual decision, then let an automatic match appear.
+        db.execute("INSERT INTO payment_manual_links(payment_id,invoice_reference,buyer_inn,invoice_date,reason) VALUES(?1,'invoice:manual','1111111111','2026-12-04','test')",params![id]).unwrap();
+        assert_eq!(invoice_payment_status(&db,&auto,&facts).unwrap()["receivedMinor"],0);
+        assert_eq!(invoice_payment_status(&db,&manual,&facts).unwrap()["receivedMinor"],5000);
+        let all=linked_receipts(&db,&refs,&scope,Some("2026-12-07"),Some("2026-12-07")).unwrap();
+        assert_eq!(all["count"],1);
+        assert_eq!(all["totalsByCurrency"]["RUB"],5000);
+        assert_eq!(all["recentPayments"][0]["reference"],"invoice:manual");
+        assert_eq!(linked_receipts(&db,&refs,&scope,None,Some("2026-12-06")).unwrap()["count"],0);
+        let restricted=std::collections::BTreeSet::from(["invoice:auto"]);
+        assert_eq!(linked_receipts(&db,&refs,&restricted,None,None).unwrap()["count"],0);
+        let mut changed=manual.clone();changed["buyer"]["inn"]=json!("2222222222");
+        let invalid=vec![auto.clone(),changed];
+        assert_eq!(invoice_payment_status(&db,&manual,&invalid).unwrap()["receivedMinor"],0);
+        let invalid_refs:Vec<&Value>=invalid.iter().collect();
+        assert_eq!(linked_receipts(&db,&invalid_refs,&scope,None,None).unwrap()["count"],0);
+        assert!(change_link(&mut db,id,None,Some("wrong"),"test").is_err());
+        change_link(&mut db,id,None,Some("invoice:manual"),"test").unwrap();
+        assert_eq!(invoice_payment_status(&db,&auto,&facts).unwrap()["receivedMinor"],5000);
+        assert_eq!(db.query_row("SELECT count(*) FROM payment_link_history",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+    #[test]
+    fn correction_cannot_use_conflicting_bank_rows_and_preserves_or_revokes_manual_link(){
+        let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
+        let file=fixture_xlsx(&[header(),receipt("TEST-1","1","50.00")]);
+        let hash=super::super::ocr::sha256_hex(&file);
+        import_report(&mut db,file,"0000000000",true,Some(&hash)).unwrap();
+        let id:i64=db.query_row("SELECT id FROM customer_payments",[],|r|r.get(0)).unwrap();
+        db.execute("INSERT INTO payment_manual_links(payment_id,invoice_reference,buyer_inn,invoice_date,reason) VALUES(?1,'invoice:manual','1111111111','2026-12-04','test')",params![id]).unwrap();
+        let conflicting=fixture_xlsx(&[header(),receipt("TEST-1","1","75.00"),receipt("TEST-2","1","75.00")]);
+        let parsed=parse_xlsx(conflicting.clone()).unwrap();
+        let old=load_payment(&db,id).unwrap().1.fingerprint().unwrap();
+        let new=parsed.payments[0].fingerprint().unwrap();
+        let hash=super::super::ocr::sha256_hex(&conflicting);
+        assert!(correct_payment(&mut db,conflicting,"0000000000",&hash,id,&old,&new,"test").is_err());
+        assert_eq!(load_payment(&db,id).unwrap().1.amount_minor,5000);
+        let revised=fixture_xlsx(&[header(),receipt("TEST-1","1","75.00")]);
+        let hash=super::super::ocr::sha256_hex(&revised);
+        correct_payment(&mut db,revised,"0000000000",&hash,id,&old,&new,"test").unwrap();
+        assert_eq!(manual_links(&db).unwrap().len(),1);
+        let mut row=receipt("TEST-1","1","75.00");row[6]="Оплата по счёту УТ-124 от 04.12.2026";
+        let revised=fixture_xlsx(&[header(),row]);
+        let hash=super::super::ocr::sha256_hex(&revised);
+        let new2=parse_xlsx(revised.clone()).unwrap().payments[0].fingerprint().unwrap();
+        correct_payment(&mut db,revised,"0000000000",&hash,id,&new,&new2,"test").unwrap();
+        assert!(manual_links(&db).unwrap().is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM payment_link_history",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(db.query_row("SELECT count(*) FROM payment_correction_history",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
     fn russian_amounts_and_invoice_dates_are_exact(){
         assert_eq!(amount("12 300,05"),Some(1230005));
         assert_eq!(amount("1.234"),None);
@@ -788,7 +864,7 @@ mod tests{
     #[test]
     fn exact_customer_currency_and_date_only_no_ambiguous_allocation(){
         let p=Payment{document_number:"TEST-1".into(),bank_number:"1".into(),bank_date:"2026-12-07".into(),posted_date:"2026-12-07".into(),amount_minor:5000,currency:"RUB".into(),payer:"Покупатель ООО".into(),payer_inn:None,purpose:"Оплата УТ-123 от 04.12.2026".into(),invoice_number:Some("УТ-123".into()),invoice_date:Some("2026-12-04".into())};
-        let fact=json!({"reference":"invoice:1:УТ-123","included":true,"direction":"outgoing_confirmed","number":"УТ-123","invoiceDate":"2026-12-04","currency":"RUB","supplier":{"inn":"0000000000"},"buyer":{"name":"ООО «Покупатель»","inn":"1111111111"}});
+        let fact=json!({"reference":"invoice:1:УТ-123","included":true,"direction":"outgoing_confirmed","number":"УТ-123","invoiceDate":"2026-12-04","totalMinor":10000,"currency":"RUB","supplier":{"inn":"0000000000"},"buyer":{"name":"ООО «Покупатель»","inn":"1111111111"}});
         assert_eq!(matches_invoice(&p,"0000000000",&[fact.clone()]),Some("invoice:1:УТ-123".into()));
         assert!(matches_invoice(&p,"0000000000",&[fact.clone(),fact.clone()]).is_none());
         let mut wrong=p.clone();wrong.currency="EUR".into();
