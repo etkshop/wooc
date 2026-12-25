@@ -1147,6 +1147,19 @@ pub fn run() {
                                 Ok(_) => {},
                                 Err(e) => {log::warn!("Client resolution: {}", e);return true;}
                             }
+                            // Refresh derived relationships only after other
+                            // archive work has settled; never compete with MIME
+                            // processing or interactive mail operations.
+                            if db.total_changes()==before && !mail_sync::background_yield() {
+                                if let Err(e)=commercial::refresh_proposal_projection(&mut db) {
+                                    log::warn!("Commercial links: {}",e);
+                                }
+                                if !mail_sync::background_yield() {
+                                    if let Err(e)=control::refresh_used_control(&db,&p) {
+                                        log::warn!("Control snapshot: {}",e);
+                                    }
+                                }
+                            }
                             db.total_changes()!=before
                         }
                         Err(e) => {log::warn!("Document cache: {}", e);true}
@@ -2589,7 +2602,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == commercial_memory::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2645,7 +2658,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == commercial_memory::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
