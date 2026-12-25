@@ -667,6 +667,7 @@ pub(super) struct AnalyticsFilter {
     pub account_key: Option<String>,
     pub manager_id: Option<i64>,
     pub manager_names: Option<Vec<String>>,
+    pub manager_ids: Option<Vec<i64>>,
     pub organization_id: Option<i64>,
     pub document_type: Option<String>,
     pub currency: Option<String>,
@@ -925,6 +926,7 @@ fn matches_filter(fact: &AnalyticsFact, filter: &AnalyticsFilter) -> bool {
         if !fact.account_keys.iter().any(|key| key == account) { return false; }
     }
     if let Some(manager) = filter.manager_id { if fact.manager_id != Some(manager) { return false; } }
+    if let Some(ids) = &filter.manager_ids { if !fact.manager_id.is_some_and(|id|ids.contains(&id)) { return false; } }
     if let Some(names) = &filter.manager_names { if !fact.manager_name.as_deref().is_some_and(|name| names.iter().any(|allowed| name.trim().to_lowercase() == allowed.trim().to_lowercase())) { return false; } }
     if let Some(org) = filter.organization_id { if fact.organization_id != Some(org) { return false; } }
     if let Some(doc_type) = filter.document_type.as_deref().filter(|v| !v.is_empty()) {
