@@ -1,6 +1,6 @@
 //! Stage 9.4: aggregated client profile built from existing CRM, canonical
 //! commercial read-model, control cases, counterparty reports and local mail.
-use crate::commercial::{analytics, date_from_unix_utc, drilldown, AnalyticsFilter};
+use crate::commercial::{date_from_unix_utc, drilldown, AnalyticsFilter};
 use crate::control::{list_cases, ControlFilter};
 use crate::counterparty::get_report_with;
 use rusqlite::{Connection, OptionalExtension};

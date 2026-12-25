@@ -1,6 +1,6 @@
 //! Advisory check only: exact reply source, bounded local PDF parser.
 //! Never tests completeness or mutates a draft or SMTP operation.
-use rusqlite::{Connection,OptionalExtension,params};
+use rusqlite::{Connection,params};
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::collections::BTreeSet;

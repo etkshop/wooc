@@ -94,7 +94,6 @@ struct Group {
     seen_lines: BTreeSet<String>,
     alias: Option<String>,
 }
-#[cfg(test)]
 // Reject obvious correspondence metadata rather than deleting extracted rows.
 fn equipment_name_is_noise(name:&str)->bool{
     let n=name.trim().trim_start_matches(['-','–','—','№',' ']).to_lowercase();
@@ -104,6 +103,7 @@ fn equipment_name_is_noise(name:&str)->bool{
     let months=["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"];
     words.len()>=2&&words.len()<=4&&words[0].parse::<u8>().is_ok_and(|d|d>=1&&d<=31)&&months.contains(&words[1])&&words[2..].iter().all(|w|w.trim_end_matches('.').parse::<u16>().is_ok()||matches!(*w,"г"|"г."|"года"))
 }
+#[cfg(test)]
 fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
     collect_with_aliases(facts, filter, &BTreeMap::new())
 }
