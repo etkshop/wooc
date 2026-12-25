@@ -1263,6 +1263,53 @@ pub(super) fn commercial_sales_strategy(manager_ids:Vec<i64>,force:Option<bool>,
     if let Some(actions)=response["actions"].as_array_mut(){for action in actions{if let Some(source)=action["id"].as_str().and_then(|id|local.get(id)){action["title"]=source["title"].clone();action["sources"]=source["sources"].clone();}}}
     Ok(response)
 }
+fn sales_regions(db:&Connection)->Result<Vec<String>,String>{
+    let scope=sales_scope(db)?;
+    let mut stmt=db.prepare("SELECT region,manager_id FROM crm_assignment_rules WHERE enabled=1 AND kind='territory' AND region IS NOT NULL AND trim(region)<>''").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).map_err(|e|e.to_string())?;
+    let mut regions:BTreeMap<String,BTreeSet<i64>>=BTreeMap::new();
+    for row in rows{let (region,id)=row.map_err(|e|e.to_string())?;regions.entry(region).or_default().insert(id);}
+    Ok(regions.into_iter().filter(|(_,ids)|ids.len()==1&&ids.iter().all(|id|scope.contains(id))).map(|(region,_)|region).collect())
+}
+#[tauri::command(async)]
+pub(super) fn commercial_public_regions(app_handle:tauri::AppHandle)->Result<Vec<String>,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    sales_regions(&db)
+}
+#[tauri::command(async)]
+pub(super) fn commercial_public_search(kind:String,query:String,region:String,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    if !matches!(kind.as_str(),"clients"|"tenders")||query.trim().is_empty()||query.chars().count()>180||query.contains('@')||query.contains('\n')||query.contains('\r'){return Err("Укажите только публичное название оборудования (до 180 символов)".into());}
+    if !sales_regions(&db)?.contains(&region){return Err("Регион не закреплён однозначно за вашей рабочей областью".into());}
+    // Only public user-entered product and territory; no archive or CRM payload.
+    let response=super::ai::sales_public_search_with_transport(&db,&super::ai::CurlTransport,&json!({"kind":kind,"equipment":query.trim(),"region":region,"asOf":date_from_unix_utc(sales_now())}))?;
+    if !sales_regions(&db)?.contains(&region){return Err("Рабочая область изменилась".into());}
+    let parsed=super::ai::parse_json_content(response["content"].as_str().unwrap_or("")).ok_or("Некорректный результат поиска")?;
+    let urls:BTreeSet<&str>=response["annotations"].as_array().into_iter().flatten().filter_map(|row|row["url"].as_str()).collect();
+    let mut seen=BTreeSet::new();let mut result=Vec::new();
+    for row in parsed["candidates"].as_array().into_iter().flatten(){
+        let Some(url)=row["sourceUrl"].as_str().filter(|url|urls.contains(url))else{continue;};
+        let Some(name)=row["name"].as_str().map(str::trim).filter(|v|!v.is_empty())else{continue;};
+        if row["region"].as_str().map(str::trim)!=Some(region.as_str()){continue;}
+        let inn=row["inn"].as_str().filter(|s|matches!(s.len(),10|12)&&s.bytes().all(|b|b.is_ascii_digit()));
+        // Existing organizations, even archived or owned by other managers,
+        // are never suggested as new. Missing INN remains unverified.
+        if kind=="clients"{
+            if let Some(inn)=inn{if db.query_row("SELECT EXISTS(SELECT 1 FROM organizations WHERE inn=?1)",[inn],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())?{continue;}}
+        }
+        let number=row["number"].as_str().unwrap_or("").trim();
+        if kind=="tenders"&&number.is_empty(){continue;}
+        let key=if kind=="clients"{inn.unwrap_or(url).to_string()}else{number.to_lowercase()};
+        if !seen.insert(key){continue;}
+        let text=|key:&str|row[key].as_str().map(|s|s.chars().take(500).collect::<String>());
+        let deadline=row["deadline"].as_str().and_then(date_to_unix_utc);
+        if kind=="tenders"&&deadline.is_some_and(|d|d+86399<sales_now()){continue;}
+        result.push(json!({"name":name.chars().take(180).collect::<String>(),"inn":inn,"region":region,"sourceUrl":url,"evidence":text("evidence"),"sourceDate":text("sourceDate"),"number":text("number"),"deadline":text("deadline"),"payment":text("payment"),"delivery":text("delivery"),"requirements":text("requirements"),"uncertainty":text("uncertainty"),"identityChecked":false}));
+        if result.len()==5{break;}
+    }
+    Ok(json!({"candidates":result,"cached":response["cached"],"model":response["model"],"checkedAt":sales_now(),"limitations":["Сведения извлечены AI из открытых источников, не проверены независимо. Регион и ИНН требуют проверки по оригиналу.","Контакты, действительность тендера, условия и пригодность оборудования не подтверждены."]}))
+}
+
 fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
     let q=query.trim().to_lowercase();
     if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}

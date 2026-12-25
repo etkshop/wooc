@@ -1365,6 +1365,8 @@ pub fn run() {
             commercial::commercial_analytics,
             commercial::commercial_sales_opportunities,
             commercial::commercial_sales_strategy,
+            commercial::commercial_public_regions,
+            commercial::commercial_public_search,
             commercial::commercial_product_buyers,
             payments::payment_import_suppliers,
             payments::payment_import_xlsx,
