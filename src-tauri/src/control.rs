@@ -449,6 +449,83 @@ fn combine_message_ids(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String
     set.into_iter().collect()
 }
 
+// References contains the entire conversation history, not a list of
+// requests answered by this message. Prefer the explicit immediate parent;
+// use only the last References entry when In-Reply-To is absent.
+fn reply_parent(in_reply_to: &str, references: &str) -> Option<String> {
+    let explicit = crate::thread_ids(in_reply_to);
+    if explicit.len() == 1 { return explicit.into_iter().next(); }
+    if !in_reply_to.trim().is_empty() { return None; }
+    crate::thread_ids(references).pop()
+}
+
+fn header_text<'a>(msg: &'a Msg, field: &str) -> &'a str {
+    msg.header.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+fn header_addresses(msg: &Msg, fields: &[&str]) -> Vec<String> {
+    let mut result = Vec::new();
+    for field in fields {
+        match msg.header.get(*field) {
+            Some(Value::Array(values)) => {
+                for value in values.iter().filter_map(Value::as_str) {
+                    result.extend(crate::parse_participant_addresses(value));
+                }
+            }
+            Some(Value::String(value)) => result.extend(crate::parse_participant_addresses(value)),
+            _ => {}
+        }
+    }
+    result
+}
+
+fn sender_addresses(msg: &Msg) -> Vec<String> {
+    let mut result = crate::parse_participant_addresses(&msg.address);
+    if result.is_empty() { result = crate::parse_participant_addresses(&msg.sender); }
+    result
+}
+
+fn addresses_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().any(|left| b.iter().any(|right| left.eq_ignore_ascii_case(right)))
+}
+
+fn directly_replies_to(reply: &Msg, source: &Msg) -> bool {
+    if reply.message_id == source.message_id || reply.account_key != source.account_key
+        || reply.account_key.is_empty() || source.date_utc <= 0 || reply.date_utc <= source.date_utc {
+        return false;
+    }
+    let Some(parent) = reply_parent(header_text(reply, "in_reply_to"), header_text(reply, "references")) else { return false; };
+    let ids = crate::thread_ids(header_text(source, "message_id"));
+    if ids.len() != 1 || ids[0] != parent { return false; }
+    // Old cached envelopes may lack To/Cc. Do not invent recipients; when
+    // present, a conflicting participant invalidates even a matching parent.
+    if reply.outgoing && source.incoming {
+        let recipients = header_addresses(reply, &["to", "cc"]);
+        let mut senders = sender_addresses(source);
+        senders.extend(header_addresses(source, &["reply_to"]));
+        if !recipients.is_empty() && !addresses_overlap(&recipients, &senders) { return false; }
+    } else if reply.incoming && source.outgoing {
+        let recipients = header_addresses(source, &["to", "cc"]);
+        if !recipients.is_empty() && !addresses_overlap(&recipients, &sender_addresses(reply)) { return false; }
+    } else if reply.incoming && source.incoming {
+        if !addresses_overlap(&sender_addresses(reply), &sender_addresses(source)) { return false; }
+    }
+    true
+}
+
+fn replies_to_fact(reply: &Msg, fact: &FactDoc, messages: &BTreeMap<String, Msg>) -> bool {
+    fact.source_messages.iter().filter_map(|id| messages.get(id)).any(|source| directly_replies_to(reply, source))
+}
+
+// Organization membership and thread components only discover candidates;
+// neither alone establishes that a specific request or invoice was answered.
+fn related_fact_messages<'a>(fact: &FactDoc, candidate_ids: &[String], messages: &'a BTreeMap<String, Msg>) -> Vec<&'a Msg> {
+    let ids: Vec<String> = candidate_ids.iter().filter(|id| {
+        fact.source_messages.contains(id) || messages.get(*id).is_some_and(|msg| replies_to_fact(msg, fact, messages))
+    }).cloned().collect();
+    scope_messages(&ids, messages)
+}
+
 fn priority_for(kind: &str, days: i64, due_date: Option<&str>, now: i64) -> (Value, String) {
     let due_utc = due_date.and_then(date_to_unix_utc).map(|d| d + 86_399);
     let due_state = match due_utc {
@@ -637,8 +714,11 @@ fn confirmed_local_request_replies(db: &Connection, facts: &[FactDoc], messages:
             let Some(header_id) = msg.header.get("message_id").and_then(Value::as_str) else { continue; };
             let mut senders = crate::parse_participant_addresses(&msg.address);
             if senders.is_empty() { senders = crate::parse_participant_addresses(&msg.sender); }
+            senders.extend(header_addresses(msg, &["reply_to"]));
             if senders.is_empty() { continue; }
-            for id in crate::thread_ids(header_id) {
+            let ids = crate::thread_ids(header_id);
+            if ids.len() != 1 { continue; }
+            for id in ids {
                 targets.entry((format!("smtp:{}", msg.account_key), id)).or_default().push((fact.reference.as_str(), date, senders.clone()));
                 earliest = earliest.min(date);
             }
@@ -658,14 +738,12 @@ fn confirmed_local_request_replies(db: &Connection, facts: &[FactDoc], messages:
         for field in ["To", "Cc", "Bcc"] {
             for value in headers.get_all_values(field) { recipients.extend(crate::parse_participant_addresses(&value)); }
         }
-        let mut refs = BTreeSet::new();
-        for field in ["In-Reply-To", "References"] {
-            for value in headers.get_all_values(field) { refs.extend(crate::thread_ids(&value)); }
-        }
-        for reference in refs {
+        let explicit = headers.get_all_values("In-Reply-To").join(" ");
+        let references = headers.get_all_values("References").join(" ");
+        if let Some(reference) = reply_parent(&explicit, &references) {
             if let Some(matches) = targets.get(&(account.clone(), reference)) {
                 for (fact, date, senders) in matches {
-                    if sent_at > *date && senders.iter().any(|sender| recipients.iter().any(|to| to.eq_ignore_ascii_case(sender))) {
+                    if sent_at > *date && addresses_overlap(senders, &recipients) {
                         answered.insert((*fact).to_string());
                     }
                 }
@@ -682,7 +760,6 @@ struct RawContext {
     facts: Vec<FactDoc>,
     messages: BTreeMap<String, Msg>,
     org_messages: BTreeMap<i64, BTreeSet<String>>,
-    org_docs: BTreeMap<i64, Vec<usize>>,
     comp_messages: BTreeMap<String, BTreeSet<String>>,
     facts_by_root: BTreeMap<String, Vec<usize>>,
     fact_root: Vec<String>,
@@ -758,10 +835,6 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
         fact_root.push(root.clone());
         facts_by_root.entry(root).or_default().push(index);
     }
-    let mut org_docs: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    for (index, fact) in facts.iter().enumerate() {
-        if let Some(org) = fact.org_id { org_docs.entry(org).or_default().push(index); }
-    }
     let mut thread_key_by_msg = BTreeMap::new();
     for msg in messages.values() {
         if let Some(root) = comp_messages.iter().find(|(_, set)| set.contains(&msg.message_id)).map(|(r, _)| r.clone()) {
@@ -769,7 +842,7 @@ fn load_context(db: &Connection) -> Result<RawContext, String> {
         }
     }
     let local_answered_requests = confirmed_local_request_replies(db, &facts, &messages)?;
-    Ok(RawContext { catalog, control_coverage, local_answered_requests, facts, messages, org_messages, org_docs, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
+    Ok(RawContext { catalog, control_coverage, local_answered_requests, facts, messages, org_messages, comp_messages, facts_by_root, fact_root, verified_orgs: verified, thread_key_by_msg })
 }
 
 fn confirmed_invoices(ctx: &RawContext, fact_indices: &[usize]) -> Vec<ConfirmedInvoice> {
@@ -823,8 +896,8 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
         let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
         let scope_ids = combine_message_ids(&comp, &org_scope);
-        let scope = scope_messages(&scope_ids, &ctx.messages);
-        let reacted = scope.iter().any(|m| m.incoming && m.date_utc > fact.date_utc);
+        let scope = related_fact_messages(fact, &scope_ids, &ctx.messages);
+        let reacted = scope.iter().any(|m| m.incoming && replies_to_fact(m, fact, &ctx.messages));
         if reacted { continue; }
         let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
         let (priority, due_state) = priority_for("invoice_reaction", days, None, now);
@@ -832,12 +905,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let totals_map = totals(&confirmed);
         let primary = pick_primary_message(&scope, true).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
         let latest = latest_of(&scope).cloned();
-        let mut parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
-        if let Some(org) = fact.org_id {
-            if let Some(docs) = ctx.org_docs.get(&org) {
-                for d in docs.iter().take(30) { parts.push(doc_signature(&ctx.facts[*d])); }
-            }
-        }
+        let parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
         let docs = case_documents(db, &[fact], &ctx.messages)?;
         let org = fact.org_id.and_then(|id| ctx.catalog.by_id.get(&id));
         let fact_refs = [fact];
@@ -847,7 +915,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             case_type: "invoice_reaction".into(),
             title: format!("Счёт №{} — нет наблюдаемой реакции", fact.number.as_deref().unwrap_or("б/н")),
             reason_code: "no_incoming_after_invoice".into(),
-            reason: "После выставленного счёта не найдено входящих сообщений клиента. Отсутствие реакции не означает отсутствие оплаты; статус оплаты неизвестен.".into(),
+            reason: "Не найдено входящего письма, непосредственно связанного с отправкой этого счёта. Отсутствие найденной реакции не означает отсутствие оплаты; статус оплаты неизвестен.".into(),
             base_date: fact.date_text.clone(),
             date_utc: fact.date_utc,
             due_date: None,
@@ -890,21 +958,13 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
         let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
         let scope_ids = combine_message_ids(&comp, &org_scope);
-        let scope = scope_messages(&scope_ids, &ctx.messages);
-        let answered_by_message = scope.iter().any(|m| m.outgoing && m.date_utc > fact.date_utc);
-        let answered_by_thread_doc = ctx.facts_by_root.get(root).map(|indices| indices.iter().any(|i| {
-            let other = &ctx.facts[*i];
-            other.kind != "request" && other.date_utc > fact.date_utc
-        })).unwrap_or(false);
-        let answered_by_org_doc = fact.org_id.and_then(|org| ctx.org_docs.get(&org)).map(|indices| indices.iter().any(|i| {
-            let other = &ctx.facts[*i];
-            other.kind != "request" && other.date_utc > fact.date_utc
-        })).unwrap_or(false);
-        if answered_by_message || answered_by_thread_doc || answered_by_org_doc || ctx.local_answered_requests.contains(&fact.reference) { continue; }
+        let scope = related_fact_messages(fact, &scope_ids, &ctx.messages);
+        let answered_by_message = scope.iter().any(|m| m.outgoing && replies_to_fact(m, fact, &ctx.messages));
+        if answered_by_message || ctx.local_answered_requests.contains(&fact.reference) { continue; }
         let mut candidates = fact.candidate_orgs.clone();
         let mut org_id = fact.org_id;
         if org_id.is_none() {
-            for id in &scope_ids {
+            for id in &comp {
                 if let Some(orgs) = ctx.verified_orgs.get(id) { candidates.extend(orgs.iter().copied()); }
             }
         }
@@ -923,12 +983,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let (priority, due_state) = priority_for("request_no_response", days, fact.due_date.as_deref(), now);
         let primary = fact.source_messages.iter().filter_map(|id| ctx.messages.get(id)).filter(|msg| msg.incoming).max_by_key(|msg| msg.date_utc).cloned().or_else(|| fact.source_messages.iter().find_map(|id| ctx.messages.get(id)).cloned()).or_else(|| pick_primary_message(&scope, false));
         let latest = latest_of(&scope).cloned();
-        let mut parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
-        if let Some(org) = org_id {
-            if let Some(docs) = ctx.org_docs.get(&org) {
-                for d in docs.iter().take(30) { parts.push(doc_signature(&ctx.facts[*d])); }
-            }
-        }
+        let parts = vec![fact.reference.clone(), doc_signature(fact), msg_signature(latest.as_ref()), scope.len().to_string()];
         let docs = case_documents(db, &[fact], &ctx.messages)?;
         let org = org_id.and_then(|id| ctx.catalog.by_id.get(&id));
         let fact_refs = [fact];
@@ -936,9 +991,9 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             case_key: format!("request_no_response:{}", fact.reference),
             tab: "requests".into(),
             case_type: "request_no_response".into(),
-            title: format!("Заявка №{} — нет ответа", fact.number.as_deref().unwrap_or("б/н")),
+            title: format!("Заявка №{} — связанный ответ не найден", fact.number.as_deref().unwrap_or("б/н")),
             reason_code: "no_outgoing_response_after_request".into(),
-            reason: "На входящую заявку не найдено исходящего ответа (письма, КП или счёта). Отсутствие ответа клиента не означает отсутствие оплаты.".into(),
+            reason: "Не найден исходящий ответ, непосредственно связанный с этой заявкой. Ответы по другим запросам организации не учитываются.".into(),
             base_date: fact.date_text.clone(),
             date_utc: fact.date_utc,
             due_date: fact.due_date.clone(),
@@ -975,35 +1030,33 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         });
     }
     // 3. Unfinished commercial discussions where a client message is the last significant event.
-    let mut discussion_roots: BTreeSet<String> = BTreeSet::new();
     for (root, indices) in &ctx.facts_by_root {
         let has_outgoing_doc = indices.iter().any(|i| {
             let f = &ctx.facts[*i];
-            f.kind != "request" && matches!(f.document_type.as_str(), "commercial_offer" | "payment_invoice" | "contract" | "specification")
+            f.kind != "request" && f.direction == "outgoing_confirmed" && matches!(f.document_type.as_str(), "commercial_offer" | "payment_invoice" | "contract" | "specification")
         });
         if !has_outgoing_doc { continue; }
         let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
         let comp_msgs = scope_messages(&comp.iter().cloned().collect::<Vec<_>>(), &ctx.messages);
         let Some(latest) = latest_of(&comp_msgs) else { continue; };
         if !latest.incoming || latest.date_utc == 0 { continue; }
-        let outgoing_before = indices.iter().any(|i| {
+        let related_indices: Vec<usize> = indices.iter().copied().filter(|i| {
             let f = &ctx.facts[*i];
-            f.kind != "request" && f.date_utc > 0 && f.date_utc <= latest.date_utc
-        });
-        if !outgoing_before { continue; }
-        let related: Vec<&FactDoc> = indices.iter().map(|i| &ctx.facts[*i]).filter(|f| f.kind != "request").collect();
+            f.kind != "request" && f.direction == "outgoing_confirmed" && replies_to_fact(latest, f, &ctx.messages)
+        }).collect();
+        let related: Vec<&FactDoc> = related_indices.iter().map(|i| &ctx.facts[*i]).collect();
         if related.is_empty() { continue; }
         let first_fact = related.iter().max_by_key(|f| f.date_utc).copied().unwrap_or(related[0]);
-        let c_invoices = confirmed_invoices(ctx, indices);
+        let c_invoices = confirmed_invoices(ctx, &related_indices);
         let totals_map = totals(&c_invoices);
         let days = ((now - latest.date_utc).max(0)) / 86_400;
-        let due = indices.iter().filter_map(|i| ctx.facts[*i].due_date.clone()).min();
+        let due = related_indices.iter().filter_map(|i| ctx.facts[*i].due_date.clone()).min();
         let (priority, due_state) = priority_for("open_discussion", days, due.as_deref(), now);
-        let org_id = first_fact.org_id.or_else(|| indices.iter().find_map(|i| ctx.facts[*i].org_id));
+        let org_id = first_fact.org_id.or_else(|| related_indices.iter().find_map(|i| ctx.facts[*i].org_id));
         let mut candidates: BTreeSet<i64> = first_fact.candidate_orgs.clone();
         if org_id.is_none() {
             for id in &comp { if let Some(orgs) = ctx.verified_orgs.get(id) { candidates.extend(orgs.iter().copied()); } }
-            for i in indices { candidates.extend(ctx.facts[*i].candidate_orgs.iter().copied()); }
+            for i in &related_indices { candidates.extend(ctx.facts[*i].candidate_orgs.iter().copied()); }
         }
         let link_status = if org_id.is_some() { "known" } else if candidates.len() == 1 { "derived_verified" } else if candidates.len() > 1 { "ambiguous" } else { "unlinked" };
         let org_id = if link_status == "derived_verified" { candidates.iter().next().copied() } else { org_id };
@@ -1011,9 +1064,9 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
         let source_ids: Vec<String> = related.iter().flat_map(|f| f.source_messages.iter().cloned()).collect();
         let primary = comp_msgs.iter().rev().find(|m| m.incoming).or(Some(&latest)).map(|m| (*m).clone()).or_else(|| source_ids.first().and_then(|id| ctx.messages.get(id)).cloned());
         let mut parts = vec!["discussion".into(), root.clone(), msg_signature(Some(latest)), comp.len().to_string()];
-        for i in indices { parts.push(doc_signature(&ctx.facts[*i])); }
+        for i in &related_indices { parts.push(doc_signature(&ctx.facts[*i])); }
         let docs = case_documents(db, &related, &ctx.messages)?;
-        let fact_refs: Vec<&FactDoc> = indices.iter().map(|i| &ctx.facts[*i]).collect();
+        let fact_refs: Vec<&FactDoc> = related_indices.iter().map(|i| &ctx.facts[*i]).collect();
         let reason = if first_fact.document_type == "payment_invoice" {
             "Последнее сообщение в обсуждении — входящее от клиента после счёта; исходящего ответа после него не найдено. Это не означает отсутствие оплаты."
         } else {
@@ -1060,26 +1113,18 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             thread_key: Some(root.clone()),
             source_fact_type: Some(first_fact.document_type.clone()),
         });
-        discussion_roots.insert(root.clone());
     }
-    // 4. Outgoing offers/contracts/specifications without any incoming answer.
-    let mut offers_by_root: BTreeMap<String, usize> = BTreeMap::new();
+    // 4. Each outgoing offer is evaluated separately, not by the latest
+    // unrelated document within the same conversation component.
     for (index, fact) in ctx.facts.iter().enumerate() {
         if fact.kind != "sales" || !matches!(fact.document_type.as_str(), "commercial_offer" | "contract" | "specification") { continue; }
-        if fact.direction != "outgoing_confirmed" && fact.direction != "outgoing" { continue; }
+        if fact.direction != "outgoing_confirmed" { continue; }
         let root = &ctx.fact_root[index];
-        if discussion_roots.contains(root) { continue; }
-        let replace = offers_by_root.get(root).map(|cur| fact.date_utc >= ctx.facts[*cur].date_utc).unwrap_or(true);
-        if replace { offers_by_root.insert(root.clone(), index); }
-    }
-    for (root, index) in offers_by_root {
-        if discussion_roots.contains(&root) { continue; }
-        let fact = &ctx.facts[index];
-        let comp: BTreeSet<String> = ctx.comp_messages.get(&root).cloned().unwrap_or_default();
+        let comp: BTreeSet<String> = ctx.comp_messages.get(root).cloned().unwrap_or_default();
         let org_scope: BTreeSet<String> = fact.org_id.and_then(|org| ctx.org_messages.get(&org).cloned()).unwrap_or_default();
         let scope_ids = combine_message_ids(&comp, &org_scope);
-        let scope = scope_messages(&scope_ids, &ctx.messages);
-        if scope.iter().any(|m| m.incoming && m.date_utc > fact.date_utc) { continue; }
+        let scope = related_fact_messages(fact, &scope_ids, &ctx.messages);
+        if scope.iter().any(|m| m.incoming && replies_to_fact(m, fact, &ctx.messages)) { continue; }
         let days = if fact.date_utc > 0 { ((now - fact.date_utc).max(0)) / 86_400 } else { 0 };
         let (priority, due_state) = priority_for("open_discussion", days, fact.due_date.as_deref(), now);
         let primary = pick_primary_message(&scope, true).or_else(|| fact.source_messages.first().and_then(|id| ctx.messages.get(id)).cloned());
@@ -1100,7 +1145,7 @@ fn build_raw_cases(db: &Connection, ctx: &RawContext, now: i64) -> Result<Vec<Ca
             case_type: "offer_without_response".into(),
             title: format!("{label} №{} — нет ответа", fact.number.as_deref().unwrap_or("б/н")),
             reason_code: "no_incoming_after_outgoing_document".into(),
-            reason: format!("После исходящего документа ({label}) не найдено входящих сообщений клиента. Статус заказа и оплаты неизвестен."),
+            reason: format!("Не найдено входящего письма, непосредственно связанного с отправкой этого документа ({label}). Статус заказа и оплаты неизвестен."),
             base_date: fact.date_text.clone(),
             date_utc: fact.date_utc,
             due_date: fact.due_date.clone(),
