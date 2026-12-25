@@ -1099,15 +1099,19 @@ pub(super) fn refresh_proposal_projection(db: &mut Connection) -> Result<bool, S
 pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
     // All facts, owner scope and persisted links must be from one read
     // snapshot, not mixed across concurrent mail/CRM commits.
-    if db.is_autocommit() {
-        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
-        let result=analytics_snapshot(&tx,filter)?;
-        tx.commit().map_err(|e|e.to_string())?;
-        Ok(result)
-    }else{analytics_snapshot(db,filter)}
+    analytics_with_profile(db,filter,None)
 }
 
-fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
+pub(super) fn analytics_with_profile(db:&Connection,filter:&AnalyticsFilter,profile_org:Option<i64>)->Result<Value,String>{
+    if db.is_autocommit() {
+        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+        let result=analytics_snapshot(&tx,filter,profile_org)?;
+        tx.commit().map_err(|e|e.to_string())?;
+        Ok(result)
+    }else{analytics_snapshot(db,filter,profile_org)}
+}
+
+fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter, profile_org:Option<i64>) -> Result<Value, String> {
     let from_filter = match filter.date_from.as_deref().filter(|v| !v.trim().is_empty()) {
         Some(date) => Some(date_to_unix_utc(date).ok_or_else(|| "Некорректная дата начала периода".to_string())?),
         None => None,
@@ -1147,8 +1151,10 @@ fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value
     let payment_scope:BTreeSet<&str>=facts.iter().filter(|f|f.is_invoice && f.included && !f.invoice_factura && matches_filter(f,filter)).map(|f|f.reference.as_str()).collect();
     let payment_from=from_filter.map(date_from_unix_utc);
     let payment_to=to_filter.map(date_from_unix_utc);
-    let receipts=super::payments::linked_receipts(db,&payment_facts,&payment_scope,payment_from.as_deref(),payment_to.as_deref())
-        .unwrap_or_else(|error|json!({"error":error}));
+    let receipts=if profile_org.is_none(){
+        super::payments::linked_receipts(db,&payment_facts,&payment_scope,payment_from.as_deref(),payment_to.as_deref()).unwrap_or_else(|error|json!({"error":error}))
+    }else{Value::Null};
+    let payment_summary=profile_org.map(|org|super::payments::organization_payment_summary(db,org,&payment_facts).unwrap_or_else(|error|json!({"error":error})));
     let mut current_metrics = RangeMetrics::default();
     for fact in &included { current_metrics.add(fact); }
     let new_organizations: Option<usize> = from_filter.map(|from| {
@@ -1258,6 +1264,7 @@ fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value
         },
         "metrics": metrics_json,
         "receipts": receipts,
+        "paymentSummary": payment_summary,
         "comparison": comparison,
         "previousPeriod": previous_period,
         "dynamics": dynamics,

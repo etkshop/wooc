@@ -334,12 +334,12 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
         "branchesCount": detail.branches.len(), "notesCount": detail.note_items.len(),
     });
     let mail = mail_stats(db, organization_id)?;
-    let analytics_value = analytics(db, &AnalyticsFilter { organization_id: Some(organization_id), ..Default::default() })?;
+    let analytics_value = super::commercial::analytics_with_profile(db, &AnalyticsFilter { organization_id: Some(organization_id), ..Default::default() },Some(organization_id))?;
     let metrics = analytics_value.get("metrics").cloned().unwrap_or_else(|| json!({}));
     let dynamics = analytics_value.get("dynamics").cloned().unwrap_or_else(|| json!([]));
     let facts = analytics_value.get("facts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let recent_documents = recent_commercial_documents(db, &facts)?;
-    let payment_summary = super::payments::organization_payment_summary(db, organization_id);
+    let payment_summary = analytics_value.get("paymentSummary").cloned().unwrap_or(Value::Null);
     let (interests, interest_categories, interest_limitations) = collect_interests(db, &facts)?;
     let activity_period = {
         let dates: Vec<i64> = facts.iter().filter_map(|f| f.get("dateUtc").and_then(|v| v.as_i64()).filter(|d| *d > 0)).collect();
@@ -414,7 +414,7 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
             "dynamics": dynamics,
             "dynamicsGranularity": analytics_value.get("dynamicsGranularity").cloned().unwrap_or(Value::Null),
             "recentDocuments": recent_documents,
-            "paymentSummary": payment_summary.unwrap_or_else(|error| json!({"error":error})),
+            "paymentSummary": payment_summary,
             "isRevenue": false,
         },
         "interests": interests,

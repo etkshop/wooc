@@ -485,7 +485,8 @@ fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value]
 
 /// Resolve each imported receipt against the full canonical invoice universe,
 /// then apply the visible scope. Period refers to bank posting, not invoice issue.
-pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::collections::BTreeSet<&str>,from:Option<&str>,to:Option<&str>)->Result<Value,String>{
+fn visit_linked_receipts(db:&Connection,facts:&[&Value],visible:&std::collections::BTreeSet<&str>,from:Option<&str>,to:Option<&str>,mut visit:impl FnMut(&Value,&Payment,bool)->Result<(),String>)->Result<(),String>{
+    if visible.is_empty(){return Ok(());}
     let mut groups:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
     let mut by_ref:BTreeMap<&str,&Value>=BTreeMap::new();
     for &fact in facts{
@@ -497,19 +498,14 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
     }
     let suppliers=own_suppliers(db)?;
     let links=manual_links(db)?;
-    let mut stmt=db.prepare("SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE (?1 IS NULL OR posted_date>=?1) AND (?2 IS NULL OR posted_date<=?2) ORDER BY posted_date DESC,id DESC").map_err(err)?;
+    let sql=match (from,to){
+        (Some(_),Some(_))=>"SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE posted_date>=?1 AND posted_date<=?2 ORDER BY posted_date DESC,id DESC",
+        (Some(_),None)=>"SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE posted_date>=?1 AND ?2 IS NULL ORDER BY posted_date DESC,id DESC",
+        (None,Some(_))=>"SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE ?1 IS NULL AND posted_date<=?2 ORDER BY posted_date DESC,id DESC",
+        (None,None)=>"SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE ?1 IS NULL AND ?2 IS NULL ORDER BY posted_date DESC,id DESC"
+    };
+    let mut stmt=db.prepare(sql).map_err(err)?;
     let rows=stmt.query_map(params![from,to],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,payment_row(r,2)?))).map_err(err)?;
-    type Totals=BTreeMap<String,i64>;
-    fn add(totals:&mut Totals,currency:&str,amount:i64)->Result<(),String>{
-        let value=totals.entry(currency.to_string()).or_default();
-        *value=value.checked_add(amount).ok_or("Слишком большая сумма оплат")?;
-        Ok(())
-    }
-    let mut totals=Totals::new();
-    let mut managers:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
-    let mut organizations:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
-    let mut count=0usize;
-    let mut recent=Vec::new();
     for row in rows{
         let (id,supplier,p)=row.map_err(err)?;
         if is_own_payer(&p,&suppliers){continue;}
@@ -523,6 +519,25 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
         let Some(&fact)=by_ref.get(reference.as_str())else{continue;};
         if fact.is_null(){continue;}
         if fact["documentType"]=="invoice_factura_upd" || fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
+        visit(fact,&p,links.contains_key(&id))?;
+    }
+    Ok(())
+}
+
+pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::collections::BTreeSet<&str>,from:Option<&str>,to:Option<&str>)->Result<Value,String>{
+    type Totals=BTreeMap<String,i64>;
+    fn add(totals:&mut Totals,currency:&str,amount:i64)->Result<(),String>{
+        let value=totals.entry(currency.to_string()).or_default();
+        *value=value.checked_add(amount).ok_or("Слишком большая сумма оплат")?;
+        Ok(())
+    }
+    let mut totals=Totals::new();
+    let mut managers:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
+    let mut organizations:BTreeMap<Option<i64>,(String,Totals)>=BTreeMap::new();
+    let mut count=0usize;
+    let mut recent=Vec::new();
+    visit_linked_receipts(db,facts,visible,from,to,|fact,p,manual|{
+        let reference=fact["reference"].as_str().unwrap_or("");
         let manager_id=fact["managerId"].as_i64();
         let org_id=fact["organizationId"].as_i64();
         let manager=managers.entry(manager_id).or_insert_with(||(fact["managerName"].as_str().unwrap_or("Без ответственного").to_string(),Totals::new()));
@@ -531,8 +546,9 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
         add(&mut manager.1,&p.currency,p.amount_minor)?;
         add(&mut org.1,&p.currency,p.amount_minor)?;
         count+=1;
-        if recent.len()<100{recent.push(json!({"reference":reference,"number":fact["number"],"date":p.posted_date,"documentNumber":p.document_number,"currency":p.currency,"amountMinor":p.amount_minor,"organizationName":fact["organizationName"],"managerName":fact["managerName"],"manual":links.contains_key(&id)}));}
-    }
+        if recent.len()<100{recent.push(json!({"reference":reference,"number":fact["number"],"date":p.posted_date,"documentNumber":p.document_number,"currency":p.currency,"amountMinor":p.amount_minor,"organizationName":fact["organizationName"],"managerName":fact["managerName"],"manual":manual}));}
+        Ok(())
+    })?;
     fn distribution(rows:BTreeMap<Option<i64>,(String,Totals)>)->Vec<Value>{
         rows.into_iter().map(|(id,(name,totals))|json!({"id":id,"name":name,"totalsByCurrency":totals})).collect()
     }
@@ -540,39 +556,44 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
 }
 
 /// Aggregate all canonical customer invoices, not the limited recent-document list.
-pub(super) fn organization_payment_summary(db:&Connection,organization_id:i64)->Result<Value,String>{
-    if db.is_autocommit(){
-        let tx=db.unchecked_transaction().map_err(err)?;
-        let result=organization_payment_summary(&tx,organization_id)?;
-        tx.commit().map_err(err)?;
-        return Ok(result);
-    }
-    let (facts,_)=super::commercial::canonical_invoices(db)?;
-    let mut groups:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
-    for fact in &facts {
-        if let Some(number)=fact["number"].as_str(){
-            groups.entry(normalize(number)).or_default().push(fact);
-        }
-    }
-    let mut selected:Vec<&Value>=facts.iter().filter(|f| f["buyer"]["id"].as_i64()==Some(organization_id)
+pub(super) fn organization_payment_summary(db:&Connection,organization_id:i64,facts:&[&Value])->Result<Value,String>{
+    let mut selected:Vec<&Value>=facts.iter().copied().filter(|f| f["buyer"]["id"].as_i64()==Some(organization_id)
         && f["included"]==true && f["direction"]=="outgoing_confirmed"
         && f["documentType"]!="invoice_factura_upd").collect();
     selected.sort_by(|a,b| b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64()).then_with(|| a["reference"].as_str().cmp(&b["reference"].as_str())));
+    let visible:std::collections::BTreeSet<&str>=selected.iter().filter_map(|f|f["reference"].as_str()).collect();
+    let recent_refs:std::collections::BTreeSet<&str>=selected.iter().take(6).filter_map(|f|f["reference"].as_str()).collect();
+    let mut received:BTreeMap<String,i64>=BTreeMap::new();
+    let mut evidence:BTreeMap<String,Vec<Value>>=BTreeMap::new();
+    visit_linked_receipts(db,facts,&visible,None,None,|fact,p,manual|{
+        let reference=fact["reference"].as_str().unwrap_or("");
+        let value=received.entry(reference.to_string()).or_default();
+        *value=value.checked_add(p.amount_minor).ok_or("Слишком большая сумма оплат")?;
+        if recent_refs.contains(reference){
+            evidence.entry(reference.to_string()).or_default().push(json!({"documentNumber":p.document_number,"bankNumber":p.bank_number,"date":p.posted_date,"amountMinor":p.amount_minor,"manual":manual}));
+        }
+        Ok(())
+    })?;
     let mut totals:BTreeMap<String,(i64,i64,i64,usize,usize)>=BTreeMap::new();
     let mut recent=Vec::new();
     for (index,group) in selected.iter().enumerate(){
         let currency=group["currency"].as_str().unwrap_or("UNKNOWN");
         let total=group["totalMinor"].as_i64().unwrap_or(0);
-        let candidates=group["number"].as_str().and_then(|n|groups.get(&normalize(n))).map(Vec::as_slice).unwrap_or(&[]);
-        let status=invoice_payment_status_candidates(db,group,candidates)?;
-        let received=status["receivedMinor"].as_i64().unwrap_or(0);
+        let reference=group["reference"].as_str().unwrap_or("");
+        let amount=received.get(reference).copied().unwrap_or(0);
         let entry=totals.entry(currency.to_string()).or_default();
         entry.0=entry.0.checked_add(total).ok_or("Слишком большая сумма счетов")?;
-        entry.1=entry.1.checked_add(received).ok_or("Слишком большая сумма оплат")?;
-        entry.2=entry.2.checked_add(received.min(total.max(0))).ok_or("Слишком большая сумма покрытия")?;
+        entry.1=entry.1.checked_add(amount).ok_or("Слишком большая сумма оплат")?;
+        entry.2=entry.2.checked_add(amount.min(total.max(0))).ok_or("Слишком большая сумма покрытия")?;
         entry.3+=1;
-        if received>0 {entry.4+=1;}
-        if index<6 {recent.push(json!({"reference":group["reference"],"number":group["number"],"date":group["invoiceDate"],"currency":currency,"totalMinor":total,"payment":status}));}
+        if amount>0 {entry.4+=1;}
+        if index<6 {
+            let state=if amount==0{"unknown"}else if amount<total{"partial"}else if amount==total{"paid"}else{"overpaid"};
+            let mut payments=evidence.remove(reference).unwrap_or_default();
+            payments.reverse();
+            let status=json!({"state":state,"receivedMinor":amount,"totalMinor":total,"currency":currency,"payments":payments});
+            recent.push(json!({"reference":group["reference"],"number":group["number"],"date":group["invoiceDate"],"currency":currency,"totalMinor":total,"payment":status}));
+        }
     }
     let currencies:BTreeMap<_,_>=totals.into_iter().map(|(code,(issued,received,covered,count,matched))|(code,json!({"issuedMinor":issued,"receivedMinor":received,"coveredMinor":covered,"invoiceCount":count,"matchedInvoiceCount":matched}))).collect();
     Ok(json!({"totalsByCurrency":currencies,"recentInvoices":recent,"invoiceCount":selected.len()}))
