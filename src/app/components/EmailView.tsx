@@ -261,6 +261,14 @@ function MessageMenu({
 
 const EmailView = memo(EmailViewImpl);
 
+function conversationDirection(e:Email,ownAddresses:string[],folders:RemoteFolder[]):"outgoing"|"incoming"|"unknown"{
+  const raw=e.address.trim();
+  const sender=(raw.match(/<([^<>]+)>\s*$/)?.[1]??raw).trim().toLowerCase();
+  const own=new Set([...ownAddresses,e.account??""].map(a=>a.trim().toLowerCase()).filter(Boolean));
+  if(own.has(sender)||e.folder==="local-sent"||folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a))))return "outgoing";
+  return /^[^\s@<>]+@[^\s@<>]+$/.test(sender)?"incoming":"unknown";
+}
+
 interface ThreadMessageCardProps {
   email: Email;
   ownAddresses:string[];
@@ -319,11 +327,8 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
   onToggleLabel,
   onOpenRules,
 }: ThreadMessageCardProps) {
-  const raw=e.address.trim();
-  const sender=(raw.match(/<([^<>]+)>\s*$/)?.[1]??raw).trim().toLowerCase();
-  const own=new Set([...ownAddresses,e.account??""].map(a=>a.trim().toLowerCase()).filter(Boolean));
-  const outgoing=own.has(sender)||e.folder==="local-sent"||folders.some(f=>f.account===e.account&&f.name===e.remote?.folder&&f.attributes.some(a=>/sent/i.test(a)));
-  const unknown=!outgoing&&!/^[^\s@<>]+@[^\s@<>]+$/.test(sender);
+  const direction=conversationDirection(e,ownAddresses,folders);
+  const outgoing=direction==="outgoing",unknown=direction==="unknown";
   const isSpam = folders.some(f => f.account === e.account && f.name === e.remote?.folder && f.attributes.some(a => /junk/i.test(a)));
   const count = e.attachments?.length;
   const urgent = labelsFor.some(isUrgentLabel);
@@ -568,11 +573,12 @@ function EmailViewImpl({
     };
   },[email?.id,email?.html,textMode,compact,mode,showOriginal,light]);
   useEffect(() => { setTextMode(compact); }, [email?.id,compact]);
+  const [directionFilter,setDirectionFilter]=useState<"all"|"incoming"|"outgoing">("all");
   const [expanded,setExpanded]=useState<Set<number>>(new Set());
-  useEffect(()=>{setExpanded(new Set(email?[email.id]:[]));setMenu(null);setThreadMenu(null);},[email?.id,mode,conversationScope]);
+  useEffect(()=>{setExpanded(new Set(email?[email.id]:[]));setMenu(null);setThreadMenu(null);setDirectionFilter("all");},[email?.id,mode,conversationScope]);
   const expandedRef=useRef(expanded);
   expandedRef.current=expanded;
-  const thread=useMemo(()=>{
+  const conversationMessages=useMemo(()=>{
     if(mode!=="dialog")return [];
     if(conversationScope==="dialog")return buildThread(email,resolvedThread,allEmails);
     const unique=new Map<string,Email>();
@@ -582,6 +588,7 @@ function EmailViewImpl({
     }
     return [...unique.values()].sort((a,b)=>(a.timestamp??0)-(b.timestamp??0)||a.id-b.id);
   },[email,resolvedThread,allEmails,mode,conversationScope,historyEmails]);
+  const thread=useMemo(()=>directionFilter==="all"?conversationMessages:conversationMessages.filter(e=>conversationDirection(e,ownAddresses,folders)===directionFilter),[conversationMessages,directionFilter,ownAddresses,folders]);
   const hideCompactQuotes=compact&&!showOriginal&&!quoteVisible;
   const hideCompactSignatures=compact&&!showOriginal&&!signatureVisible;
   const htmlDocument=useMemo(()=>email?.html?compactMailDocument(email.html,light,hideCompactQuotes,hideCompactSignatures):"",[email?.html,light,hideCompactQuotes,hideCompactSignatures]);
@@ -699,18 +706,21 @@ function EmailViewImpl({
         <div className="relative" data-thread-menu>
           <button type="button" className={iconButton} title="Действия разговора" aria-label="Действия разговора" aria-haspopup="menu" aria-expanded={!!threadMenu} onClick={openThreadMenu}><MoreHorizontal size={18}/></button>
           {threadMenu&&<div role="menu" className="fixed z-50 w-52 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]" style={{left:Math.max(8,Math.min(threadMenu.x,window.innerWidth-220)),top:Math.max(8,Math.min(threadMenu.y,window.innerHeight-130))}}>
-            <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);const was=expandedRef.current;setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!was.has(e.id))onLoad?.(e);});}}>Раскрыть все</button>
+            {conversationScope==="dialog"&&<button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);const was=expandedRef.current;setExpanded(new Set(thread.map(e=>e.id)));thread.forEach(e=>{if(!was.has(e.id))onLoad?.(e);});}}>Раскрыть все</button>}
             <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set());}}>Свернуть все</button>
           </div>}
         </div>
+        {onContact&&<button type="button" title="Карточка клиента" aria-label="Карточка клиента" onClick={onContact} className={iconButton}><UserRound size={17}/></button>}
         <button type="button" aria-label="Закрыть письмо" title="Закрыть письмо" className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button>
       </header>
       <div className="shrink-0 border-b border-[var(--border)] px-3 py-2 space-y-2">
         {onConversationScope&&<div role="group" aria-label="Масштаб переписки" className="flex flex-wrap gap-1">{([["dialog","Диалог"],["contact","С контактом"],["organization","С организацией"]] as const).map(([scope,label])=><button type="button" key={scope} aria-pressed={conversationScope===scope} className={`rounded px-2.5 py-1 text-xs ${conversationScope===scope?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`} onClick={()=>onConversationScope(scope)}>{label}</button>)}</div>}
+        <div className="flex flex-wrap items-center gap-1" aria-label="Направление писем">{([["all","Все"],["incoming","Входящие"],["outgoing","Исходящие"]] as const).map(([id,label])=><button type="button" key={id} aria-pressed={directionFilter===id} className={`rounded px-2 py-1 text-[11px] ${directionFilter===id?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`} onClick={()=>setDirectionFilter(id)}>{label}</button>)}{conversationScope!=="dialog"&&directionFilter!=="all"&&<span className="text-[10px] text-[var(--muted)]">По загруженным письмам</span>}</div>
         <h1 className="truncate text-sm font-semibold text-[var(--text)]" title={conversationScope==="dialog"?email.subject:historyTitle}>{conversationScope==="dialog"?email.subject:historyTitle||"Переписка"}</h1>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-3"><div className="mx-auto max-w-4xl">
-        {conversationScope!=="dialog"&&<>{historyError&&<p role="alert" className="mb-2 text-xs text-[var(--error)]">{historyError}</p>}{historyHasMore&&!historyLoading&&<button type="button" onClick={onHistoryMore} className="mb-3 w-full rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">Загрузить более ранние письма</button>}{historyLoading&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">Загрузка переписки…</p>}{!historyLoading&&!historyError&&!thread.length&&<p className="text-xs text-[var(--muted)]">Нет писем в локальном архиве.</p>}</>}
+        {conversationScope!=="dialog"&&<>{historyError&&<p role="alert" className="mb-2 text-xs text-[var(--error)]">{historyError}</p>}{historyHasMore&&!historyLoading&&<button type="button" onClick={onHistoryMore} className="mb-3 w-full rounded border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)]">Загрузить более ранние письма</button>}{historyLoading&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">Загрузка переписки…</p>}{!historyLoading&&!historyError&&!thread.length&&<p className="text-xs text-[var(--muted)]">{directionFilter==="all"?"Нет писем в локальном архиве.":"В загруженной истории нет писем выбранного направления."}</p>}</>}
+        {conversationScope==="dialog"&&!thread.length&&<p className="text-xs text-[var(--muted)]">Нет писем выбранного направления.</p>}
         {thread.map(e=>
         <ThreadMessageCard key={e.id} email={e} ownAddresses={ownAddresses} mailManagers={mailManagers} managerColors={managerColors} isCurrent={e.id===email.id} expanded={expanded.has(e.id)} menuOpen={menu?.emailId===e.id} labels={labels} mailLabels={e.id===email.id?mailLabels:(allMailLabels[e.id]??EMPTY_LABELS)} folders={folders} showQuote={showQuotes.has(e.id)} showSignature={showSignatures.has(e.id)} showOriginal={showOriginals.has(e.id)} onToggle={toggleMessage} onOpenMenu={openMenu} onToggleQuote={toggleQuoteFor} onToggleSignature={toggleSignatureFor} onLoad={onLoad} onExportRemote={onExportRemote} onStar={onStar} onUnread={onUnread} onRead={onRead} onUrgent={onUrgent} onMove={onMove} onReply={onReply} onToggleLabel={onToggleLabel} onOpenRules={onOpenRules}/>
       )}</div></div>

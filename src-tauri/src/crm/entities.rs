@@ -2328,16 +2328,16 @@ mod tests {
         assert_eq!(org_page2.items[0].header.uid, 1);
         assert!(org_page2.next_cursor.is_none());
 
-        let contact_page1 = contact_history_page(&db, &accounts, contact.id, None, 2).unwrap();
-        assert_eq!(contact_page1.items.len(), 2);
-        assert_eq!(contact_page1.items[0].header.uid, 3);
-        assert_eq!(contact_page1.items[1].header.uid, 2);
+        let contact_page1 = contact_history_page(&db, &accounts, contact.id, None, 1).unwrap();
+        assert_eq!(contact_page1.items.len(), 1);
+        assert_eq!(contact_page1.items[0].header.uid, 2);
         let contact_cursor = contact_page1.next_cursor.as_ref().unwrap();
-        let contact_page2 = contact_history_page(&db, &accounts, contact.id, Some(contact_cursor), 2).unwrap();
+        let contact_page2 = contact_history_page(&db, &accounts, contact.id, Some(contact_cursor), 1).unwrap();
         assert_eq!(contact_page2.items.len(), 1);
         assert_eq!(contact_page2.items[0].header.uid, 1);
         assert!(contact_page2.next_cursor.is_none());
         let all_uids: Vec<u32> = contact_page1.items.iter().chain(contact_page2.items.iter()).map(|i| i.header.uid).collect();
+        assert!(!all_uids.contains(&3), "colleague mail belongs to organization history, not contact history");
         assert!(!all_uids.contains(&4), "unrelated message must not appear in contact history");
         assert_eq!(m1 > 0 && m3 > 0, true);
 
