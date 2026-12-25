@@ -78,8 +78,8 @@ struct InvoiceRevisionRow {
     attachment_id: Option<i64>,
 }
 
-fn load_invoice_rows(db: &Connection) -> Result<Vec<InvoiceRevisionRow>, String> {
-    let mut stmt = db.prepare(
+fn load_invoice_rows(db: &Connection, number: Option<&str>) -> Result<Vec<InvoiceRevisionRow>, String> {
+    let sql = format!(
         "SELECT i.id,i.number,i.supplier_id,o.name,o.inn,r.id,r.buyer_id,b.inn,b.name,r.buyer_kpp,r.supplier_kpp,
                 r.invoice_date,r.currency,r.total_minor,r.vat_minor,r.content_fingerprint,r.supplier_inn,
                 s.message_id,m.account,s.attachment_id,
@@ -92,9 +92,12 @@ fn load_invoice_rows(db: &Connection) -> Result<Vec<InvoiceRevisionRow>, String>
          JOIN organizations b ON b.id=r.buyer_id
          LEFT JOIN invoice_sources s ON s.revision_id=r.id
          LEFT JOIN mail_messages m ON m.id=s.message_id
+         WHERE {}
          ORDER BY i.id,r.id,s.id",
-    ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| Ok(InvoiceRevisionRow {
+        if number.is_some() { "i.number=?1" } else { "?1 IS NULL" },
+    );
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([number], |r| Ok(InvoiceRevisionRow {
         invoice_id: r.get(0)?, number: r.get(1)?, supplier_id: r.get(2)?, supplier_name: r.get(3)?, supplier_inn: r.get(16)?,
         revision_id: r.get(5)?, buyer_id: r.get(6)?, buyer_inn: r.get(7)?, buyer_name: r.get(8)?,
         buyer_kpp: r.get(9)?, supplier_kpp: r.get(10)?, invoice_date: r.get(11)?, currency: r.get(12)?,
@@ -116,7 +119,11 @@ fn invoice_items(db: &Connection, revision_id: i64) -> Result<Vec<Value>, String
 
 /// Build canonical invoice facts. Versions and duplicate attachments are never summed.
 pub(super) fn canonical_invoices(db: &Connection) -> Result<(Vec<Value>, Vec<Value>), String> {
-    let rows = load_invoice_rows(db)?;
+    crate::commercial_memory::read_invoices(db)
+}
+
+pub(super) fn canonical_invoices_live(db: &Connection, number: Option<&str>) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let rows = load_invoice_rows(db, number)?;
     #[derive(Default)]
     struct Group {
         invoice_id: i64, number: String, supplier_id: i64, supplier_name: Option<String>, supplier_inn: Option<String>,
@@ -270,16 +277,22 @@ fn classification_kind(db: &Connection, document_id: Option<i64>, kind: &str) ->
 
 /// Canonical sales/commercial document facts from existing document_intel/sales_* tables.
 pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>), String> {
-    let mut stmt = db.prepare(
+    crate::commercial_memory::read_sales(db)
+}
+
+pub(super) fn canonical_sales_live(db: &Connection, request: Option<i64>) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let sql = format!(
         "SELECT r.id,r.document_id,r.status,r.customer_name,r.external_number,r.requested_delivery_date,r.comment,
                 c.kind,c.confidence,c.status,c.fields_json,c.extraction_id,
                 (SELECT count(*) FROM sales_manual_edits m WHERE m.document_id=r.document_id),
                 (SELECT count(*) FROM sales_request_sources s WHERE s.request_id=r.id),
                 CASE WHEN r.document_id IS NULL AND ar.provider='local-rules' AND ar.prompt_version='mail-request-v1' AND ar.status='completed' THEN ar.result_json ELSE NULL END
          FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id
-         LEFT JOIN analysis_runs ar ON ar.id=r.analysis_run_id ORDER BY r.id",
-    ).map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |r| Ok((
+         LEFT JOIN analysis_runs ar ON ar.id=r.analysis_run_id WHERE {} ORDER BY r.id",
+        if request.is_some() { "r.id=?1" } else { "?1 IS NULL" },
+    );
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([request], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<String>>(3)?, r.get::<_,Option<String>>(4)?,
         r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?, r.get::<_,Option<f64>>(8)?,
         r.get::<_,Option<String>>(9)?, r.get::<_,Option<String>>(10)?, r.get::<_,Option<i64>>(11)?, r.get::<_,i64>(12)?, r.get::<_,i64>(13)?, r.get::<_,Option<String>>(14)?,
