@@ -706,7 +706,7 @@ mod tests {
             "request_no_response:sales_request:1",
             "invoice_reaction:invoice:1:101",
             "invoice_reaction:invoice:2:102",
-            "offer_without_response:sales_request:2",
+            "open_discussion:offer:sales_request:2",
         ]));
         let request = questions.iter().find(|q| q["caseKey"] == "request_no_response:sales_request:1").unwrap();
         assert!(request["primaryMessage"]["login"].is_string());
