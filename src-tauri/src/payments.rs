@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value,json};
-use std::collections::{BTreeMap,BTreeSet};
+use std::collections::BTreeMap;
 
 const MAX_BYTES:usize=4*1024*1024;
 const MAX_ROWS:usize=20_000;
@@ -101,20 +101,32 @@ fn amount(s:&str)->Option<i64>{
 // intentionally left unallocated: never distribute by amount or proximity.
 fn invoice_hint(purpose:&str)->(Option<String>,Option<String>){
     let text=normalize(purpose).replace(['–','—','−'],"-");
-    let re=regex::Regex::new(r"(?i)ут\s*-\s*([0-9]{1,12})(?:\b)").expect("constant regex");
-    let hits:Vec<_>=re.captures_iter(&text).collect();
-    let numbers:BTreeSet<_>=hits.iter().filter_map(|m|m.get(1)).map(|m|format!("УТ-{}",m.as_str())).collect();
-    if numbers.len()!=1||hits.len()!=1{return(None,None);}
-    let Some(hit)=hits[0].get(0) else{return(None,None);};
-    let tail=&text[hit.end()..];
-    let dt=regex::Regex::new(r"^\s*\.?\s*от\s+([0-9]{1,2}\.[0-9]{1,2}\.[0-9]{2,4})(?:\b)").expect("constant regex");
-    let words=regex::Regex::new(r"^\s*\.?\s*от\s+([0-9]{1,2})\s+([а-я]+)\s+([0-9]{4})(?:\b)").expect("constant regex");
-    let invoice_date=dt.captures(tail).and_then(|c|date(&c[1])).or_else(||{
-        let c=words.captures(tail)?;
-        let m=["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"].iter().position(|m|*m==&c[2])?+1;
-        iso_date(c[3].parse().ok()?,m as u32,c[1].parse().ok()?)
-    });
-    (numbers.into_iter().next(),invoice_date)
+    let mut hits=Vec::new();
+    for (offset,_) in text.match_indices("ут"){
+        if text[..offset].chars().next_back().is_some_and(|c|c.is_alphanumeric()&&c!='n'){continue;}
+        let tail=text[offset+"ут".len()..].trim_start();
+        let Some(tail)=tail.strip_prefix('-')else{continue;};
+        let tail=tail.trim_start();
+        let n=tail.bytes().take_while(|b|b.is_ascii_digit()).count();
+        if n==0||n>12||tail[n..].chars().next().is_some_and(char::is_alphanumeric){continue;}
+        hits.push((format!("УТ-{}",&tail[..n]),&tail[n..]));
+    }
+    if hits.len()!=1{return(None,None);}
+    let (number,tail)=hits.pop().unwrap();
+    let invoice_date=(||{
+        let tail=tail.trim_start_matches(|c:char|c.is_whitespace()||c=='.').strip_prefix("от")?.trim_start();
+        let n=tail.bytes().take_while(|b|b.is_ascii_digit()||*b==b'.').count();
+        if n==0{return None;}
+        if let Some(value)=date(tail[..n].trim_end_matches('.')){return Some(value);}
+        let mut words=tail.split_whitespace();
+        let day:u32=words.next()?.parse().ok()?;
+        let month=words.next()?;
+        let year=words.next()?.trim_end_matches('.');
+        if year.len()!=4{return None;}
+        let m=["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"].iter().position(|m|*m==month)?+1;
+        iso_date(year.parse().ok()?,m as u32,day)
+    })();
+    (Some(number),invoice_date)
 }
 fn non_customer(purpose:&str)->bool{
     let n=normalize(purpose);
