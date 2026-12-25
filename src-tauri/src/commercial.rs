@@ -274,19 +274,24 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
         "SELECT r.id,r.document_id,r.status,r.customer_name,r.external_number,r.requested_delivery_date,r.comment,
                 c.kind,c.confidence,c.status,c.fields_json,c.extraction_id,
                 (SELECT count(*) FROM sales_manual_edits m WHERE m.document_id=r.document_id),
-                (SELECT count(*) FROM sales_request_sources s WHERE s.request_id=r.id)
-         FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id ORDER BY r.id",
+                (SELECT count(*) FROM sales_request_sources s WHERE s.request_id=r.id),
+                CASE WHEN r.document_id IS NULL AND ar.provider='local-rules' AND ar.prompt_version='mail-request-v1' AND ar.status='completed' THEN ar.result_json ELSE NULL END
+         FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id
+         LEFT JOIN analysis_runs ar ON ar.id=r.analysis_run_id ORDER BY r.id",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((
         r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<String>>(3)?, r.get::<_,Option<String>>(4)?,
         r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?, r.get::<_,Option<f64>>(8)?,
-        r.get::<_,Option<String>>(9)?, r.get::<_,Option<String>>(10)?, r.get::<_,Option<i64>>(11)?, r.get::<_,i64>(12)?, r.get::<_,i64>(13)?,
+        r.get::<_,Option<String>>(9)?, r.get::<_,Option<String>>(10)?, r.get::<_,Option<i64>>(11)?, r.get::<_,i64>(12)?, r.get::<_,i64>(13)?, r.get::<_,Option<String>>(14)?,
     ))).map_err(|e| e.to_string())?;
     let mut facts = Vec::new();
     let mut review = Vec::new();
     for row in rows {
-        let (request_id, document_id, req_status, customer, number, delivery, comment, kind, confidence, class_status, fields_json, _extraction, manual_edits, source_count) = row.map_err(|e| e.to_string())?;
-        let kind = kind.unwrap_or_else(|| "unknown".into());
+        let (request_id, document_id, req_status, customer, number, delivery, comment, kind, confidence, class_status, fields_json, _extraction, manual_edits, source_count, mail_result) = row.map_err(|e| e.to_string())?;
+        let mail_analysis = mail_result.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["kind"] == "request" && v["requirements"].as_array().is_some_and(|r| !r.is_empty()));
+        let mail_request = mail_analysis.is_some();
+        let kind = if mail_request { "request".into() } else { kind.unwrap_or_else(|| "unknown".into()) };
+        let class_status = if mail_request { Some("auto".into()) } else { class_status };
         let doc_type = classification_kind(db, document_id, &kind)?;
         let fields: Vec<Value> = fields_json.as_deref().and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok()).unwrap_or_default();
         let manual = manual_edits > 0 || fields.iter().any(|f| f.get("manual").and_then(|v| v.as_bool()).unwrap_or(false));
@@ -335,14 +340,22 @@ pub(super) fn canonical_sales(db: &Connection) -> Result<(Vec<Value>, Vec<Value>
         if class_status.as_deref() == Some("rejected") || req_status == "rejected" { reasons.push("rejected_by_user".into()); }
         if kind == "unknown" { reasons.push("classification_unknown".into()); }
         if source_count == 0 { reasons.push("missing_source".into()); }
-        if kind != "unknown" && number.as_deref().unwrap_or("").trim().is_empty() { reasons.push("missing_number".into()); }
-        if kind != "unknown" && customer.as_deref().unwrap_or("").trim().is_empty() { reasons.push("missing_customer".into()); }
-        if matches!(kind.as_str(), "request" | "commercial_offer" | "specification") && items.is_empty() { reasons.push("items_missing".into()); }
+        if mail_request {
+            // A plain mail request is a demand, not an invoice or a formally
+            // numbered document. Missing customer/line items do not disprove it.
+            if direction != "incoming" { reasons.push("direction_not_confirmed".into()); }
+            if source_messages.is_empty() || date_utc <= 0 { reasons.push("missing_mail_source".into()); }
+        } else {
+            if kind != "unknown" && number.as_deref().unwrap_or("").trim().is_empty() { reasons.push("missing_number".into()); }
+            if kind != "unknown" && customer.as_deref().unwrap_or("").trim().is_empty() { reasons.push("missing_customer".into()); }
+            if matches!(kind.as_str(), "request" | "commercial_offer" | "specification") && items.is_empty() { reasons.push("items_missing".into()); }
+        }
         let included = reasons.is_empty();
         let fact = json!({
             "type": "sales_document",
             "documentType": doc_type,
-            "origin": "document_intel",
+            "origin": if mail_request { "mail_text" } else { "document_intel" },
+            "requirements": mail_analysis.as_ref().and_then(|v| v.get("requirements")).cloned().unwrap_or_else(|| json!([])),
             "included": included,
             "exclusionReasons": reasons,
             "requiresReview": !included || class_status.as_deref() == Some("auto") && manual == false && kind == "unknown",
@@ -1251,7 +1264,7 @@ pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, Strin
     if let Some(rest) = reference.strip_prefix("sales_request:") {
         let request_id: i64 = rest.parse().map_err(|_| "Некорректная ссылка".to_string())?;
         let row: Option<String> = db.query_row(
-            "SELECT json_object('requestId',r.id,'documentId',r.document_id,'status',r.status,'customerName',r.customer_name,'externalNumber',r.external_number,'requestedDeliveryDate',r.requested_delivery_date,'kind',c.kind,'classificationStatus',c.status,'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id WHERE r.id=?1",
+            "SELECT json_object('requestId',r.id,'documentId',r.document_id,'status',r.status,'customerName',r.customer_name,'externalNumber',r.external_number,'requestedDeliveryDate',r.requested_delivery_date,'kind',CASE WHEN r.document_id IS NULL AND ar.provider='local-rules' AND ar.prompt_version='mail-request-v1' AND ar.status='completed' THEN 'request' ELSE c.kind END,'classificationStatus',CASE WHEN r.document_id IS NULL AND ar.provider='local-rules' AND ar.prompt_version='mail-request-v1' AND ar.status='completed' THEN 'auto' ELSE c.status END,'requirements',json(CASE WHEN r.document_id IS NULL AND ar.provider='local-rules' AND ar.prompt_version='mail-request-v1' AND ar.status='completed' THEN coalesce(json_extract(ar.result_json,'$.requirements'),'[]') ELSE '[]' END),'reasons',json(c.reasons_json),'fields',json(c.fields_json)) FROM sales_requests r LEFT JOIN document_classifications c ON c.document_id=r.document_id LEFT JOIN analysis_runs ar ON ar.id=r.analysis_run_id WHERE r.id=?1",
             [request_id], |r| r.get(0),
         ).optional().map_err(|e| e.to_string())?;
         let Some(fact) = row else { return Err("Коммерческий документ не найден".into()); };
