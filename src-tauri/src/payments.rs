@@ -41,6 +41,26 @@ pub(super) fn install(db:&Connection)->Result<(),String>{
     CREATE INDEX IF NOT EXISTS customer_payment_bank ON customer_payments(supplier_inn,bank_date,bank_number,currency);
     ").map_err(err)
 }
+pub(super) fn install_manual_links(db:&Connection)->Result<(),String>{
+    db.execute_batch("CREATE TABLE IF NOT EXISTS payment_manual_links(
+        payment_id INTEGER PRIMARY KEY REFERENCES customer_payments(id),
+        invoice_reference TEXT NOT NULL,
+        buyer_inn TEXT NOT NULL,
+        invoice_date TEXT NOT NULL,
+        reason TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS payment_manual_invoice ON payment_manual_links(invoice_reference);
+    CREATE TABLE IF NOT EXISTS payment_link_history(
+        id INTEGER PRIMARY KEY,
+        payment_id INTEGER NOT NULL REFERENCES customer_payments(id),
+        invoice_reference TEXT NOT NULL,
+        action TEXT NOT NULL CHECK(action IN ('link','unlink')),
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE INDEX IF NOT EXISTS payment_link_history_payment ON payment_link_history(payment_id,id);
+    ").map_err(err)
+}
 fn err(e:impl ToString)->String{e.to_string()}
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -229,6 +249,34 @@ fn matches_invoice<'a>(p:&Payment,supplier:&str,facts:impl IntoIterator<Item=&'a
     if matches.next().is_some()||f["included"]!=true||f["direction"]!="outgoing_confirmed"{return None;}
     f["reference"].as_str().map(str::to_string)
 }
+#[derive(Clone)]
+struct ManualLink{reference:String,buyer_inn:String,invoice_date:String}
+fn manual_links(db:&Connection)->Result<BTreeMap<i64,ManualLink>,String>{
+    let mut stmt=db.prepare("SELECT payment_id,invoice_reference,buyer_inn,invoice_date FROM payment_manual_links").map_err(err)?;
+    let rows=stmt.query_map([],|r|Ok((r.get(0)?,ManualLink{reference:r.get(1)?,buyer_inn:r.get(2)?,invoice_date:r.get(3)?}))).map_err(err)?;
+    rows.collect::<Result<BTreeMap<_,_>,_>>().map_err(err)
+}
+fn manual_eligible(p:&Payment,supplier:&str,f:&Value)->bool{
+    f["included"]==true && f["direction"]=="outgoing_confirmed"
+        && f["documentType"]!="invoice_factura_upd"
+        && f["totalMinor"].as_i64().unwrap_or(0)>0
+        && f["supplier"]["inn"].as_str()==Some(supplier)
+        && f["currency"].as_str()==Some(p.currency.as_str())
+        && f["invoiceDate"].as_str().is_some_and(|d|d<=p.bank_date.as_str())
+        && f["buyer"]["inn"].as_str().is_some_and(|inn|!inn.is_empty() && p.payer_inn.as_deref().map_or_else(
+            ||f["buyer"]["name"].as_str().is_some_and(|name|normalized_payer(name)==normalized_payer(&p.payer)),|known|known==inn))
+}
+fn manual_reference(p:&Payment,supplier:&str,link:&ManualLink,facts:&[&Value])->Option<String>{
+    let mut candidates=facts.iter().copied().filter(|f|f["reference"].as_str()==Some(link.reference.as_str()));
+    let fact=candidates.next()?;
+    if candidates.next().is_some()||!manual_eligible(p,supplier,fact)
+        ||fact["buyer"]["inn"].as_str()!=Some(link.buyer_inn.as_str())
+        ||fact["invoiceDate"].as_str()!=Some(link.invoice_date.as_str()){return None;}
+    Some(link.reference.clone())
+}
+fn payment_row(r:&rusqlite::Row<'_>,offset:usize)->rusqlite::Result<Payment>{
+    Ok(Payment{document_number:r.get(offset)?,bank_number:r.get(offset+1)?,bank_date:r.get(offset+2)?,posted_date:r.get(offset+3)?,amount_minor:r.get(offset+4)?,currency:r.get(offset+5)?,payer:r.get(offset+6)?,payer_inn:r.get(offset+7)?,purpose:r.get(offset+8)?,invoice_number:r.get(offset+9)?,invoice_date:r.get(offset+10)?})
+}
 fn is_own_payer(p:&Payment,suppliers:&[Value])->bool{
     suppliers.iter().any(|s| p.payer_inn.as_deref().is_some_and(|inn|s["inn"].as_str()==Some(inn))
         || s["name"].as_str().is_some_and(|name|normalized_payer(name)==normalized_payer(&p.payer)))
@@ -324,16 +372,25 @@ fn invoice_payment_status_candidates(db:&Connection,group:&Value,facts:&[&Value]
     let (Some(supplier),Some(number),Some(reference),Some(currency),Some(total))=(group["supplier"]["inn"].as_str(),group["number"].as_str(),group["reference"].as_str(),group["currency"].as_str(),group["totalMinor"].as_i64())else{return Ok(unknown());};
     if group["included"]!=true||total<=0{return Ok(unknown());}
     // Normalize invoice number in the same restricted namespace as import.
-    let (Some(number),_)=invoice_hint(number)else{return Ok(unknown());};
-    let mut stmt=db.prepare("SELECT document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE supplier_inn=?1 AND invoice_number=?2 AND currency=?3 ORDER BY posted_date,id").map_err(err)?;
-    let rows=stmt.query_map(params![supplier,number,currency],|r|Ok(Payment{document_number:r.get(0)?,bank_number:r.get(1)?,bank_date:r.get(2)?,posted_date:r.get(3)?,amount_minor:r.get(4)?,currency:r.get(5)?,payer:r.get(6)?,payer_inn:r.get(7)?,purpose:r.get(8)?,invoice_number:r.get(9)?,invoice_date:r.get(10)?})).map_err(err)?;
+    let number=invoice_hint(number).0;
+    let mut stmt=db.prepare("SELECT p.id,p.document_number,p.bank_number,p.bank_date,p.posted_date,p.amount_minor,p.currency,p.payer,p.payer_inn,p.purpose,p.invoice_number,p.invoice_date,m.invoice_reference,m.buyer_inn,m.invoice_date FROM customer_payments p LEFT JOIN payment_manual_links m ON m.payment_id=p.id WHERE p.supplier_inn=?1 AND p.currency=?3 AND (m.invoice_reference=?4 OR (m.payment_id IS NULL AND p.invoice_number=?2)) ORDER BY p.posted_date,p.id").map_err(err)?;
+    let rows=stmt.query_map(params![supplier,number,currency,reference],|r|{
+        let link:Option<String>=r.get(12)?;
+        let manual=match link{Some(reference)=>Some(ManualLink{reference,buyer_inn:r.get(13)?,invoice_date:r.get(14)?}),None=>None};
+        Ok((payment_row(r,1)?,manual))
+    }).map_err(err)?;
     let suppliers=own_suppliers(db)?;
     let mut received=0i64;let mut evidence=Vec::new();
     for row in rows{
-        let p=row.map_err(err)?;
-        if is_own_payer(&p,&suppliers)||matches_invoice(&p,supplier,facts.iter().copied()).as_deref()!=Some(reference){continue;}
+        let (p,manual)=row.map_err(err)?;
+        if is_own_payer(&p,&suppliers){continue;}
+        let linked=match &manual{
+            Some(link)=>manual_reference(&p,supplier,link,&[group]),
+            None=>matches_invoice(&p,supplier,facts.iter().copied())
+        };
+        if linked.as_deref()!=Some(reference){continue;}
         received=received.checked_add(p.amount_minor).ok_or("Слишком большая сумма")?;
-        evidence.push(json!({"documentNumber":p.document_number,"bankNumber":p.bank_number,"date":p.posted_date,"amountMinor":p.amount_minor}));
+        evidence.push(json!({"documentNumber":p.document_number,"bankNumber":p.bank_number,"date":p.posted_date,"amountMinor":p.amount_minor,"manual":manual.is_some()}));
     }
     let state=if received==0{"unknown"}else if received<total{"partial"}else if received==total{"paid"}else{"overpaid"};
     Ok(json!({"state":state,"receivedMinor":received,"totalMinor":total,"currency":currency,"payments":evidence}))
@@ -349,8 +406,9 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
         if let Some(reference)=fact["reference"].as_str(){by_ref.insert(reference,fact);}
     }
     let suppliers=own_suppliers(db)?;
-    let mut stmt=db.prepare("SELECT supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE (?1 IS NULL OR posted_date>=?1) AND (?2 IS NULL OR posted_date<=?2) ORDER BY posted_date DESC,id DESC").map_err(err)?;
-    let rows=stmt.query_map(params![from,to],|r|Ok((r.get::<_,String>(0)?,Payment{document_number:r.get(1)?,bank_number:r.get(2)?,bank_date:r.get(3)?,posted_date:r.get(4)?,amount_minor:r.get(5)?,currency:r.get(6)?,payer:r.get(7)?,payer_inn:r.get(8)?,purpose:r.get(9)?,invoice_number:r.get(10)?,invoice_date:r.get(11)?}))).map_err(err)?;
+    let links=manual_links(db)?;
+    let mut stmt=db.prepare("SELECT id,supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE (?1 IS NULL OR posted_date>=?1) AND (?2 IS NULL OR posted_date<=?2) ORDER BY posted_date DESC,id DESC").map_err(err)?;
+    let rows=stmt.query_map(params![from,to],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,payment_row(r,2)?))).map_err(err)?;
     type Totals=BTreeMap<String,i64>;
     fn add(totals:&mut Totals,currency:&str,amount:i64)->Result<(),String>{
         let value=totals.entry(currency.to_string()).or_default();
@@ -363,10 +421,14 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
     let mut count=0usize;
     let mut recent=Vec::new();
     for row in rows{
-        let (supplier,p)=row.map_err(err)?;
+        let (id,supplier,p)=row.map_err(err)?;
         if is_own_payer(&p,&suppliers){continue;}
-        let Some(candidates)=p.invoice_number.as_deref().and_then(|n|groups.get(&normalize(n)))else{continue;};
-        let Some(reference)=matches_invoice(&p,&supplier,candidates.iter().copied())else{continue;};
+        let linked=if let Some(link)=links.get(&id){
+            by_ref.get(link.reference.as_str()).and_then(|f|manual_reference(&p,&supplier,link,&[*f]))
+        }else{
+            p.invoice_number.as_deref().and_then(|n|groups.get(&normalize(n))).and_then(|candidates|matches_invoice(&p,&supplier,candidates.iter().copied()))
+        };
+        let Some(reference)=linked else{continue;};
         if !visible.contains(reference.as_str()){continue;}
         let Some(&fact)=by_ref.get(reference.as_str())else{continue;};
         if fact["documentType"]=="invoice_factura_upd" || fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
@@ -378,7 +440,7 @@ pub(super) fn linked_receipts(db:&Connection,facts:&[&Value],visible:&std::colle
         add(&mut manager.1,&p.currency,p.amount_minor)?;
         add(&mut org.1,&p.currency,p.amount_minor)?;
         count+=1;
-        if recent.len()<100{recent.push(json!({"reference":reference,"number":fact["number"],"date":p.posted_date,"documentNumber":p.document_number,"currency":p.currency,"amountMinor":p.amount_minor,"organizationName":fact["organizationName"],"managerName":fact["managerName"]}));}
+        if recent.len()<100{recent.push(json!({"reference":reference,"number":fact["number"],"date":p.posted_date,"documentNumber":p.document_number,"currency":p.currency,"amountMinor":p.amount_minor,"organizationName":fact["organizationName"],"managerName":fact["managerName"],"manual":links.contains_key(&id)}));}
     }
     fn distribution(rows:BTreeMap<Option<i64>,(String,Totals)>)->Vec<Value>{
         rows.into_iter().map(|(id,(name,totals))|json!({"id":id,"name":name,"totalsByCurrency":totals})).collect()
@@ -423,6 +485,93 @@ pub(super) fn organization_payment_summary(db:&Connection,organization_id:i64)->
     }
     let currencies:BTreeMap<_,_>=totals.into_iter().map(|(code,(issued,received,covered,count,matched))|(code,json!({"issuedMinor":issued,"receivedMinor":received,"coveredMinor":covered,"invoiceCount":count,"matchedInvoiceCount":matched}))).collect();
     Ok(json!({"totalsByCurrency":currencies,"recentInvoices":recent,"invoiceCount":selected.len()}))
+}
+
+fn review_page(db:&Connection,supplier:&str,before:Option<i64>)->Result<Value,String>{
+    verify_supplier(db,supplier)?;
+    let (facts,_)=super::commercial::canonical_invoices(db)?;
+    let refs:Vec<&Value>=facts.iter().collect();
+    let mut groups:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
+    for &f in &refs{if let Some(n)=f["number"].as_str(){groups.entry(normalize(n)).or_default().push(f);}}
+    let links=manual_links(db)?;
+    let suppliers=own_suppliers(db)?;
+    let mut stmt=db.prepare("SELECT id,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE supplier_inn=?1 AND (?2 IS NULL OR id<?2) ORDER BY id DESC LIMIT 200").map_err(err)?;
+    let rows=stmt.query_map(params![supplier,before],|r|Ok((r.get::<_,i64>(0)?,payment_row(r,1)?))).map_err(err)?;
+    let mut scanned=0;let mut last=None;let mut items=Vec::new();
+    for row in rows{
+        let (id,p)=row.map_err(err)?;scanned+=1;last=Some(id);
+        if is_own_payer(&p,&suppliers){continue;}
+        let manual=links.get(&id);
+        let auto=p.invoice_number.as_deref().and_then(|n|groups.get(&normalize(n))).and_then(|g|matches_invoice(&p,supplier,g.iter().copied()));
+        if manual.is_none()&&auto.is_some(){continue;}
+        let linked=manual.and_then(|link|manual_reference(&p,supplier,link,&refs));
+        items.push(json!({"id":id,"payment":p,"manualReference":manual.map(|l|&l.reference),"valid":linked.is_some()}));
+    }
+    Ok(json!({"items":items,"nextCursor":if scanned==200{last}else{None}}))
+}
+fn load_payment(db:&Connection,id:i64)->Result<(String,Payment),String>{
+    db.query_row("SELECT supplier_inn,document_number,bank_number,bank_date,posted_date,amount_minor,currency,payer,payer_inn,purpose,invoice_number,invoice_date FROM customer_payments WHERE id=?1",params![id],|r|Ok((r.get(0)?,payment_row(r,1)?))).map_err(err)
+}
+fn link_candidates(db:&Connection,id:i64,query:&str)->Result<Value,String>{
+    let (supplier,p)=load_payment(db,id)?;
+    let (facts,_)=super::commercial::canonical_invoices(db)?;
+    let query=normalize(query);
+    let mut candidates:Vec<_>=facts.iter().filter(|f|manual_eligible(&p,&supplier,f)&&
+        (query.is_empty()||f["number"].as_str().is_some_and(|n|normalize(n).contains(&query)))).collect();
+    candidates.sort_by(|a,b|b["invoiceDate"].as_str().cmp(&a["invoiceDate"].as_str()).then_with(||a["reference"].as_str().cmp(&b["reference"].as_str())));
+    let count=candidates.len();
+    let items:Vec<_>=candidates.into_iter().take(100).map(|f|json!({"reference":f["reference"],"number":f["number"],"date":f["invoiceDate"],"totalMinor":f["totalMinor"],"currency":f["currency"],"buyer":f["buyer"]["name"]})).collect();
+    Ok(json!({"items":items,"total":count}))
+}
+fn change_link(db:&mut Connection,id:i64,reference:Option<&str>,expected:Option<&str>,reason:&str)->Result<(),String>{
+    let reason=reason.trim();
+    if reason.is_empty()||reason.len()>2048{return Err("Укажите основание (до 2048 байт)".into());}
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+    let (supplier,p)=load_payment(&tx,id)?;
+    verify_supplier(&tx,&supplier)?;
+    let existing:Option<String>=tx.query_row("SELECT invoice_reference FROM payment_manual_links WHERE payment_id=?1",params![id],|r|r.get(0)).optional().map_err(err)?;
+    if existing.as_deref()!=expected{return Err("Связь уже изменилась. Обновите список.".into());}
+    if let Some(reference)=reference{
+        if existing.is_some(){return Err("Сначала отмените прежнюю ручную связь".into());}
+        if is_own_payer(&p,&own_suppliers(&tx)?){return Err("Собственный перевод".into());}
+        let (facts,_)=super::commercial::canonical_invoices(&tx)?;
+        if matches_invoice(&p,&supplier,&facts).is_some(){return Err("Платёж уже связан автоматически. Обновите список.".into());}
+        let mut candidates=facts.iter().filter(|f|f["reference"].as_str()==Some(reference));
+        let fact=candidates.next().ok_or("Счёт больше не найден")?;
+        if candidates.next().is_some()||!manual_eligible(&p,&supplier,fact){return Err("Счёт не соответствует получателю, покупателю, валюте или дате платежа".into());}
+        tx.execute("INSERT INTO payment_manual_links(payment_id,invoice_reference,buyer_inn,invoice_date,reason) VALUES(?1,?2,?3,?4,?5)",params![id,reference,fact["buyer"]["inn"].as_str(),fact["invoiceDate"].as_str(),reason]).map_err(err)?;
+        tx.execute("INSERT INTO payment_link_history(payment_id,invoice_reference,action,reason) VALUES(?1,?2,'link',?3)",params![id,reference,reason]).map_err(err)?;
+    }else{
+        let old=existing.ok_or("Нет ручной связи")?;
+        tx.execute("DELETE FROM payment_manual_links WHERE payment_id=?1",params![id]).map_err(err)?;
+        tx.execute("INSERT INTO payment_link_history(payment_id,invoice_reference,action,reason) VALUES(?1,?2,'unlink',?3)",params![id,old,reason]).map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+#[tauri::command(async)]
+pub(super) fn payment_review_page(supplier_inn:String,before:Option<i64>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(err)?;
+    let result=review_page(&tx,&supplier_inn,before)?;
+    tx.commit().map_err(err)?;Ok(result)
+}
+#[tauri::command(async)]
+pub(super) fn payment_link_candidates(payment_id:i64,query:String,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(err)?;
+    let result=link_candidates(&tx,payment_id,&query)?;
+    tx.commit().map_err(err)?;Ok(result)
+}
+#[tauri::command(async)]
+pub(super) fn payment_change_link(payment_id:i64,reference:Option<String>,expected:Option<String>,reason:String,app_handle:tauri::AppHandle)->Result<(),String>{
+    change_link(&mut super::open_cache(&super::cache_path(&app_handle)?)?,payment_id,reference.as_deref(),expected.as_deref(),&reason)
+}
+#[tauri::command(async)]
+pub(super) fn payment_link_history(payment_id:i64,app_handle:tauri::AppHandle)->Result<Vec<Value>,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let mut stmt=db.prepare("SELECT invoice_reference,action,reason,created_at FROM payment_link_history WHERE payment_id=?1 ORDER BY id DESC LIMIT 100").map_err(err)?;
+    let rows=stmt.query_map(params![payment_id],|r|Ok(json!({"reference":r.get::<_,String>(0)?,"action":r.get::<_,String>(1)?,"reason":r.get::<_,String>(2)?,"createdAt":r.get::<_,i64>(3)?}))).map_err(err)?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(err)
 }
 
 #[tauri::command(async)]
@@ -472,7 +621,7 @@ mod tests{
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
         db.execute_batch("PRAGMA user_version=34; DELETE FROM storage_migrations WHERE version=35;").unwrap();
         db=super::super::commercial_memory::migrate(db).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),35);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),36);
         db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
         let mut deposit=receipt("TEST-2","2","999.00");deposit[6]="Возврат средств по депозитному договору";
         let mut unposted=receipt("TEST-3","3","100.00");unposted[2]="";

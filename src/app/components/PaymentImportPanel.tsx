@@ -8,14 +8,69 @@ type Payment={documentNumber:string;postedDate:string;amountMinor:number;currenc
 type ImportResult={rows:number;ignored:Record<string,number>;newCount:number;duplicates:number;conflicts:number;matched:number;unallocated:number;totalsByCurrency:Record<string,number>;preview:{payment:Payment;state:string;invoiceReference?:string|null}[];inserted:number;committed:boolean;reportHash:string};
 const labels:Record<string,string>={other_operation:"Другие операции",counterparty_error:"Ошибка контрагента",non_customer:"Депозиты, возвраты и прочее",not_posted:"Не проведено банком",invalid_date:"Некорректная дата",invalid_amount:"Некорректная сумма",unsupported_currency:"Неподдерживаемая валюта",missing_fields:"Не хватает реквизитов",own_transfer:"Собственные переводы"};
 const money=(n:number,code:string)=> (n/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
-export type InvoicePayment={state:"unknown"|"partial"|"paid"|"overpaid";receivedMinor:number;totalMinor?:number;currency?:string;payments:{documentNumber:string;bankNumber:string;date:string;amountMinor:number}[]};
+export type InvoicePayment={state:"unknown"|"partial"|"paid"|"overpaid";receivedMinor:number;totalMinor?:number;currency?:string;payments:{documentNumber:string;bankNumber:string;date:string;amountMinor:number;manual?:boolean}[]};
 export function InvoicePaymentPanel({payment}:{payment:InvoicePayment}){
   const state={unknown:"Подтверждённая оплата не найдена",partial:"Частичная оплата",paid:"Оплачен по выгрузке",overpaid:"Получено больше суммы счёта"}[payment.state];
   return <section className="mt-3 rounded border border-[var(--border)] p-2 text-xs">
     <div className="flex items-center justify-between gap-2"><span className="font-medium">Оплата</span><span className={payment.state==="paid"?"text-[var(--success)]":payment.state==="unknown"?"text-[var(--muted)]":"text-[var(--warning)]"}>{state}</span></div>
     {payment.state!=="unknown"&&<><p className="mt-1">Получено: <strong>{money(payment.receivedMinor,payment.currency??"")}</strong> из {money(payment.totalMinor??0,payment.currency??"")}</p>
-    <details className="mt-2"><summary className="cursor-pointer">Платежи ({payment.payments.length})</summary>{payment.payments.map(p=><div key={p.documentNumber+"-"+p.date} className="mt-1 border-t border-[var(--border)] pt-1">{p.date} · {money(p.amountMinor,payment.currency??"")} · документ 1С {p.documentNumber}</div>)}</details></>}
+    <details className="mt-2"><summary className="cursor-pointer">Платежи ({payment.payments.length})</summary>{payment.payments.map(p=><div key={p.documentNumber+"-"+p.date} className="mt-1 border-t border-[var(--border)] pt-1">{p.date} · {money(p.amountMinor,payment.currency??"")} · документ 1С {p.documentNumber}{p.manual?" · ручная связь":""}</div>)}</details></>}
     <p className="mt-1 text-[var(--muted)]">По импортированным поступлениям 1С. Не подтверждает отгрузку; отсутствие оплаты в файлах не означает задолженность.</p>
+  </section>;
+}
+type ReviewRow={id:number;payment:Payment;manualReference:string|null;valid:boolean};
+type ReviewPage={items:ReviewRow[];nextCursor:number|null};
+type Candidate={reference:string;number:string;date:string;totalMinor:number;currency:string;buyer:string};
+type HistoryRow={reference:string;action:string;reason:string;createdAt:number};
+function ManualPaymentReview({supplier}:{supplier:string}){
+  const [page,setPage]=useState<ReviewPage|null>(null);
+  const [cursor,setCursor]=useState<number|null>(null);
+  const [selected,setSelected]=useState<ReviewRow|null>(null);
+  const [candidates,setCandidates]=useState<{items:Candidate[];total:number}|null>(null);
+  const [query,setQuery]=useState("");
+  const [reference,setReference]=useState("");
+  const [reason,setReason]=useState("");
+  const [history,setHistory]=useState<HistoryRow[]|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const running=useRef(false);
+  const run=async(action:()=>Promise<void>)=>{
+    if(running.current)return;
+    running.current=true;setBusy(true);setError("");
+    try{await action();}catch(e){setError(String(e));}finally{running.current=false;setBusy(false);}
+  };
+  const load=async(before:number|null)=>{
+    const data=await invoke<ReviewPage>("payment_review_page",{supplierInn:supplier,before});
+    setPage(data);setCursor(before);setSelected(null);setCandidates(null);setHistory(null);
+  };
+  const choose=(row:ReviewRow)=>void run(async()=>{
+    setSelected(row);setReference("");setReason("");setQuery("");setCandidates(null);setHistory(null);
+    if(!row.manualReference)setCandidates(await invoke("payment_link_candidates",{paymentId:row.id,query:""}));
+  });
+  const save=(unlink:boolean)=>void run(async()=>{
+    if(!selected)return;
+    await invoke("payment_change_link",{paymentId:selected.id,reference:unlink?null:reference,expected:selected.manualReference,reason});
+    await load(cursor);
+  });
+  return <section className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+    <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-medium">Сопоставление платежей</h2><button disabled={busy} type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void run(()=>load(null))}>Обновить список</button></div>
+    <p className="text-[var(--muted)]">Несвязанные платежи и ручные решения. Один платёж — один счёт; только совпадающие получатель, покупатель и валюта. Исходная банковская запись не меняется.</p>
+    {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
+    {busy&&<p role="status">Загрузка…</p>}
+    {page&&<><div className="divide-y divide-[var(--border)]">{page.items.map(row=><button type="button" disabled={busy} key={row.id} onClick={()=>choose(row)} className="flex w-full items-center gap-2 py-2 text-left hover:bg-[var(--hover)]"><span className="min-w-0 flex-1"><span className="block truncate">{row.payment.payer}</span><span className="text-[var(--muted)]">{row.payment.postedDate} · {row.payment.documentNumber} · {row.manualReference?(row.valid?"Ручная связь":"Связь требует проверки"):"Без связи"}</span></span><strong>{money(row.payment.amountMinor,row.payment.currency)}</strong></button>)}</div>
+    {!page.items.length&&<p>На этой странице нет платежей для проверки.</p>}
+    <div className="flex gap-2">{cursor!==null&&<button disabled={busy} type="button" onClick={()=>void run(()=>load(null))}>В начало</button>}{page.nextCursor!==null&&<button disabled={busy} type="button" onClick={()=>void run(()=>load(page.nextCursor))}>Следующая страница →</button>}</div></>}
+    {selected&&<div className="space-y-2 rounded border border-[var(--border)] p-2">
+      <strong>{selected.payment.payer} · {money(selected.payment.amountMinor,selected.payment.currency)}</strong>
+      <p className="whitespace-pre-wrap break-words">{selected.payment.purpose}</p>
+      {selected.manualReference?<p>Ручная связь: {selected.manualReference}</p>:<>
+        <form className="flex gap-2" onSubmit={e=>{e.preventDefault();void run(async()=>{setReference("");setCandidates(await invoke("payment_link_candidates",{paymentId:selected.id,query}));});}}><input aria-label="Номер счёта" placeholder="Поиск по номеру" disabled={busy} value={query} onChange={e=>setQuery(e.target.value)} className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] p-1"/><button disabled={busy} type="submit">Найти</button></form>
+        {candidates&&<><select aria-label="Счёт для привязки" disabled={busy} value={reference} onChange={e=>setReference(e.target.value)} className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2"><option value="">Выберите счёт</option>{candidates.items.map(c=><option key={c.reference} value={c.reference}>{c.number} · {c.date} · {money(c.totalMinor,c.currency)} · {c.buyer}</option>)}</select><p className="text-[var(--muted)]">Показано {candidates.items.length} из {candidates.total}. Уточните номер при необходимости.</p></>}
+      </>}
+      <label className="block">Основание решения<textarea disabled={busy} value={reason} onChange={e=>setReason(e.target.value)} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-1" rows={2}/></label>
+      <div className="flex flex-wrap gap-2"><button type="button" disabled={busy||!reason.trim()||(!selected.manualReference&&!reference)} onClick={()=>save(!!selected.manualReference)} className="rounded bg-[var(--accent)] px-2 py-1 text-[var(--on-accent)] disabled:opacity-50">{selected.manualReference?"Отменить ручную связь":"Подтвердить привязку"}</button><button type="button" disabled={busy} onClick={()=>void run(async()=>setHistory(await invoke<HistoryRow[]>("payment_link_history",{paymentId:selected.id})))}>История решений</button><button type="button" disabled={busy} onClick={()=>setSelected(null)}>Закрыть</button></div>
+      {history&&<div className="space-y-1">{history.length?history.map((h,i)=><p key={i}>{new Date(h.createdAt*1000).toLocaleString("ru-RU")} · {h.action==="link"?"Привязка":"Отмена"} · {h.reference} · {h.reason}</p>):<p>История пуста.</p>}</div>}
+    </div>}
   </section>;
 }
 export default function PaymentImportPanel(){
@@ -66,6 +121,7 @@ export default function PaymentImportPanel(){
         <p className="text-[var(--muted)]">Связь требует точного номера и даты счёта, валюты, получателя и покупателя (ИНН либо название). Неоднозначные оплаты сохраняются без привязки.</p>
         {!!result.preview.length&&<details open><summary className="cursor-pointer font-medium">Первые {result.preview.length} записей</summary><div className="mt-2 overflow-x-auto"><table className="w-full text-left"><thead><tr className="text-[var(--muted)]"><th className="p-2">Дата / документ</th><th className="p-2">Плательщик</th><th className="p-2 text-right">Сумма</th><th className="p-2">Счёт</th><th className="p-2">Связь</th></tr></thead><tbody>{result.preview.map((r,i)=><tr key={i} className="border-t border-[var(--border)]"><td className="p-2 whitespace-nowrap">{r.payment.postedDate}<span className="block text-[var(--muted)]">{r.payment.documentNumber}</span></td><td className="p-2 break-words">{r.payment.payer}</td><td className="p-2 whitespace-nowrap text-right">{money(r.payment.amountMinor,r.payment.currency)}</td><td className="p-2" title={r.payment.purpose}>{r.payment.invoiceNumber??"—"}<span className="block text-[var(--muted)]">{r.payment.invoiceDate??""}</span></td><td className="p-2">{r.state==="matched"?"Найдена":r.state==="conflict"?"Конфликт":"Нет точной связи"}</td></tr>)}</tbody></table></div></details>}
       </section>}
+      {supplier&&<ManualPaymentReview key={supplier} supplier={supplier}/>}
     </div>
   </div>;
 }

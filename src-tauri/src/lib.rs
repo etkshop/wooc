@@ -1364,6 +1364,10 @@ pub fn run() {
             commercial::commercial_analytics,
             payments::payment_import_suppliers,
             payments::payment_import_xlsx,
+            payments::payment_review_page,
+            payments::payment_link_candidates,
+            payments::payment_change_link,
+            payments::payment_link_history,
             commercial::commercial_analytics_drilldown,
             commercial::commercial_ai_report,
             control::control_list,
@@ -2605,7 +2609,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == 34 || version == commercial_memory::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == 34 || version == 35 || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
@@ -2661,7 +2665,7 @@ fn open_cache(path: &std::path::Path) -> Result<Connection, String> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == 34 || version == commercial_memory::SCHEMA_VERSION {
+    if version == 29 || version == 30 || version == 31 || version == tasks::SCHEMA_VERSION || version == 33 || version == 34 || version == 35 || version == commercial_memory::SCHEMA_VERSION {
         return finish_cache_migrations(db);
     }
     if version == 28 || version == 27 {
