@@ -698,9 +698,18 @@ mod tests {
         let cats = profile["interestCategories"].as_array().unwrap();
         assert!(cats.iter().any(|c| c["key"] == "crane") && cats.iter().any(|c| c["key"] == "electrical"));
         let questions = profile["openQuestions"].as_array().unwrap();
-        assert_eq!(profile["openQuestionsCount"], 1);
-        assert_eq!(questions[0]["caseKey"], "request_no_response:sales_request:1");
-        assert!(questions[0]["primaryMessage"]["login"].is_string());
+        // Unrelated later messages from the same organization do not
+        // establish a response to either invoice or to the offer.
+        assert_eq!(profile["openQuestionsCount"], 4);
+        let keys: std::collections::BTreeSet<&str> = questions.iter().filter_map(|q| q["caseKey"].as_str()).collect();
+        assert_eq!(keys, std::collections::BTreeSet::from([
+            "request_no_response:sales_request:1",
+            "invoice_reaction:invoice:1:101",
+            "invoice_reaction:invoice:2:102",
+            "offer_without_response:sales_request:2",
+        ]));
+        let request = questions.iter().find(|q| q["caseKey"] == "request_no_response:sales_request:1").unwrap();
+        assert!(request["primaryMessage"]["login"].is_string());
         assert_eq!(profile["counterparty"]["hasReport"], true);
         assert!(profile["counterparty"]["reportId"].as_i64().is_some());
         assert!(profile["dataQuality"]["includedFacts"].as_i64().unwrap() >= 3);
