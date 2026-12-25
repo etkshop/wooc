@@ -5,7 +5,7 @@ import {FileSpreadsheet,Upload,CheckCircle2} from "lucide-react";
 
 type Supplier={inn:string;name:string|null};
 type Payment={documentNumber:string;postedDate:string;amountMinor:number;currency:string;payer:string;purpose:string;invoiceNumber:string|null;invoiceDate:string|null};
-type ImportResult={rows:number;ignored:Record<string,number>;newCount:number;duplicates:number;conflicts:number;matched:number;unallocated:number;totalsByCurrency:Record<string,number>;preview:{payment:Payment;state:string;invoiceReference?:string|null}[];inserted:number;committed:boolean};
+type ImportResult={rows:number;ignored:Record<string,number>;newCount:number;duplicates:number;conflicts:number;matched:number;unallocated:number;totalsByCurrency:Record<string,number>;preview:{payment:Payment;state:string;invoiceReference?:string|null}[];inserted:number;committed:boolean;reportHash:string};
 const labels:Record<string,string>={other_operation:"Другие операции",counterparty_error:"Ошибка контрагента",non_customer:"Депозиты, возвраты и прочее",not_posted:"Не проведено банком",invalid_date:"Некорректная дата",invalid_amount:"Некорректная сумма",unsupported_currency:"Неподдерживаемая валюта",missing_fields:"Не хватает реквизитов",own_transfer:"Собственные переводы"};
 const money=(n:number,code:string)=> (n/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
 export type InvoicePayment={state:"unknown"|"partial"|"paid"|"overpaid";receivedMinor:number;totalMinor?:number;currency?:string;payments:{documentNumber:string;bankNumber:string;date:string;amountMinor:number}[]};
@@ -34,12 +34,12 @@ export default function PaymentImportPanel(){
     return()=>{active=false;};
   },[]);
   const run=async(commit:boolean)=>{
-    if(!file||!supplier||running.current)return;
+    if(!file||!supplier||running.current||(commit&&(!result||result.committed||result.conflicts>0)))return;
     if(file.size>4*1024*1024||!file.name.toLowerCase().endsWith(".xlsx")){setError("Выберите XLSX не более 4 МиБ.");return;}
     running.current=true;setBusy(true);setError("");
     try{
       const bytes=Array.from(new Uint8Array(await file.arrayBuffer()));
-      const next=await invoke<ImportResult>("payment_import_xlsx",{bytes,supplierInn:supplier,commit});
+      const next=await invoke<ImportResult>("payment_import_xlsx",{bytes,supplierInn:supplier,commit,expectedHash:commit?result?.reportHash??null:null});
       setResult(next);
     }catch(e){setError(String(e));}finally{running.current=false;setBusy(false);}
   };
