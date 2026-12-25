@@ -1076,10 +1076,10 @@ fn current_mail_text(text: &str) -> String {
         if segment.kind != "body" { break; }
         for line in segment.text.lines() {
             let lower = line.trim().to_lowercase();
-            if ["с уважением", "с наилучшими пожеланиями", "best regards", "kind regards", "отправлено с"].iter().any(|prefix| lower.starts_with(prefix)) {
+            if ["с уважением", "с наилучшими пожеланиями", "best regards", "kind regards", "отправлено с"].iter().any(|prefix| lower.starts_with(*prefix)) {
                 return result.join("\n");
             }
-            result.push(line);
+            result.push(line.to_string());
         }
     }
     result.join("\n")
@@ -1092,19 +1092,19 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     // Require explicit purchasing intent. Do not infer demand from a mere
     // product mention, a forwarded quotation, or a request for accounting papers.
     let markers = [
-        ("invoice", &["прошу счет", "просим счет", "пришлите счет", "выставьте счет", "выставить счет", "направьте счет", "выслать счет", "можно счет", "нужен счет"][..]),
+        ("invoice", &["прошу счет", "просим счет", "пришлите счет", "выставьте счет", "прошу выставить счет", "просим выставить счет", "направьте счет", "прошу выслать счет", "просим выслать счет", "можно счет", "нужен счет"][..]),
         ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "коммерческое предложение на"][..]),
         ("availability", &["прошу сообщить наличие", "просим сообщить наличие", "уточнить наличие", "подскажите наличие", "подскажите, есть ли", "есть ли в наличии", "интересует наличие", "прошу наличие"][..]),
         ("supply", &["просим поставить", "прошу поставить", "просим подобрать", "прошу подобрать", "просим рассмотреть возможность поставки"][..]),
     ];
     // These are accounting requests, not new demands. Avoid false positives
     // from substrings such as "прошу счет-фактуру".
-    if ["счет-фактур", "счет фактур", "счет не нужен", "не нужен счет", "не выставляйте счет", "не нужно выставлять счет", "отмените счет", "прошу отменить счет"].iter().any(|x| normalized.contains(x)) {
+    if ["счет-фактур", "счет фактур", "счет не нужен", "не нужен счет", "не выставляйте счет", "не нужно выставлять счет", "отмените счет", "прошу отменить счет"].iter().any(|x| normalized.contains(*x)) {
         return None;
     }
     let mut requirements = Vec::new();
     for (kind, phrases) in markers {
-        if phrases.iter().any(|phrase| normalized.contains(phrase)) {
+        if phrases.iter().any(|phrase| normalized.contains(*phrase)) {
             requirements.push(serde_json::json!({"kind":kind}));
         }
     }
@@ -1115,7 +1115,7 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
         ("passport", &["паспорт"][..]),
         ("certificate", &["сертификат"][..]),
     ] {
-        if needles.iter().any(|needle| normalized.contains(needle)) {
+        if needles.iter().any(|needle| normalized.contains(*needle)) {
             requirements.push(serde_json::json!({"kind":kind}));
         }
     }
@@ -1128,14 +1128,14 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
         let line = line.trim();
         if line.len() > 500 { continue; }
         let lower_line = line.to_lowercase();
-        if ["тел.", "телефон", "инн", "кпп", "адрес", "грузополучатель", "срок", "оплата", "доставка", "фото", "паспорт", "сертификат", "цена", "стоимость", "итого", "всего"].iter().any(|prefix| lower_line.starts_with(prefix))
+        if ["тел.", "телефон", "инн", "кпп", "адрес", "грузополучатель", "срок", "оплата", "доставка", "фото", "паспорт", "сертификат", "цена", "стоимость", "итого", "всего"].iter().any(|prefix| lower_line.starts_with(*prefix))
             || lower_line.contains("цена") || lower_line.contains("руб.") || lower_line.contains("₽") {
             continue;
         }
         let mut item_line = line;
         if let Some((prefix, tail)) = line.split_once(':') {
             let p = prefix.to_lowercase();
-            if ["прошу", "просим", "выставьте", "пришлите", "поставить", "необходимо", "требуется", "позиции", "перечень"].iter().any(|x| p.contains(x)) {
+            if ["прошу", "просим", "выставьте", "пришлите", "поставить", "необходимо", "требуется", "позиции", "перечень"].iter().any(|x| p.contains(*x)) {
                 item_line = tail.trim();
             }
         }
@@ -1195,7 +1195,7 @@ fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailRequestDraft> 
     let senders = super::parse_participant_addresses(&from);
     if senders.len() != 1 || senders[0].eq_ignore_ascii_case(login) || senders[0].is_empty() { return None; }
     let sender = senders[0].to_lowercase();
-    if ["no-reply", "noreply", "mailer-daemon", "postmaster"].iter().any(|s|sender.contains(s)) { return None; }
+    if ["no-reply", "noreply", "mailer-daemon", "postmaster"].iter().any(|s|sender.contains(*s)) { return None; }
     if mail.headers.get_first_value("Auto-Submitted").is_some_and(|v| !v.trim().eq_ignore_ascii_case("no"))
         || mail.headers.get_first_value("List-Id").is_some()
         || mail.headers.get_first_value("Precedence").is_some_and(|v| matches!(v.trim().to_lowercase().as_str(),"bulk"|"list"|"junk")) {
@@ -1207,7 +1207,7 @@ fn classify_mail_request(account: &str, raw: &[u8]) -> Option<MailRequestDraft> 
         return None;
     }
     let subject = mail.headers.get_first_value("Subject").unwrap_or_default().trim().to_lowercase();
-    if ["re:", "fw:", "fwd:", "ответ:", "пересылка:"].iter().any(|p|subject.starts_with(p)) { return None; }
+    if ["re:", "fw:", "fwd:", "ответ:", "пересылка:"].iter().any(|p|subject.starts_with(*p)) { return None; }
     analyze_mail_request(&mail_request_plain_text(&mail)?)
 }
 
