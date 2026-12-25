@@ -15,7 +15,9 @@ pub(super) struct ControlFilter {
     pub account_key: Option<String>,
     pub manager_id: Option<i64>,
     pub manager_names: Option<Vec<String>>,
+    pub manager_ids: Option<Vec<i64>>,
     pub count_only: bool,
+    pub include_mail_markers: bool,
     pub refresh: bool,
     pub organization_id: Option<i64>,
     pub currency: Option<String>,
@@ -1485,6 +1487,9 @@ fn matches_scope(case: &Case, filter: &ControlFilter, ignore_tab: bool, ignore_s
     if let Some(manager) = filter.manager_id {
         if case.manager_id != Some(manager) { return false; }
     }
+    if let Some(ids) = &filter.manager_ids {
+        if !case.manager_id.is_some_and(|id| ids.contains(&id)) { return false; }
+    }
     if let Some(names) = &filter.manager_names {
         if !case.manager_name.as_deref().is_some_and(|name| names.iter().any(|allowed| name.trim().to_lowercase() == allowed.trim().to_lowercase())) { return false; }
     }
@@ -1604,7 +1609,27 @@ fn filter_snapshot(snapshot: &ControlSnapshot, filter: &ControlFilter) -> Result
     }
     let all = &snapshot.all;
     let status_base: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, false, false, date_from, date_to)).collect();
-    if filter.count_only { return Ok(json!({"count": status_base.len()})); }
+    if filter.count_only {
+        if !filter.include_mail_markers { return Ok(json!({"count": status_base.len()})); }
+        // Only the actual action/source message gets a marker, not every
+        // message in a conversation or every message from an organization.
+        let mut markers: BTreeMap<i64, (&Case, usize)> = BTreeMap::new();
+        for case in &status_base {
+            if !matches!(case.effective_status.as_str(), "active" | "reopened") {continue;}
+            let source = if matches!(case.reason_code.as_str(), "no_outgoing_response_after_request" | "client_followup_without_reply") {
+                case.primary_message.as_ref().or(case.latest_message.as_ref())
+            } else {case.latest_message.as_ref().or(case.primary_message.as_ref())};
+            let Some(id) = source.and_then(|m| m.local_id) else {continue;};
+            let entry = markers.entry(id).or_insert((case,0));
+            entry.1 += 1;
+            let rank = |c: &Case| (c.priority["score"].as_i64().unwrap_or(0), c.days_waiting, c.date_utc);
+            if rank(case)>rank(entry.0) {entry.0=case;}
+        }
+        let markers: Vec<Value> = markers.into_iter().map(|(id,(case,count))|json!({
+            "mailId":id,"caseKey":case.case_key,"title":case.title,"level":case.priority["level"],"count":count
+        })).collect();
+        return Ok(json!({"count":status_base.len(),"mailMarkers":markers}));
+    }
     let mut filtered: Vec<Case> = status_base.iter().map(|c| (*c).clone()).collect();
     sort_cases(&mut filtered, filter.sort.as_deref());
     let scoped: Vec<&Case> = all.iter().filter(|c| matches_scope(c, filter, true, true, date_from, date_to)).collect();
