@@ -530,6 +530,7 @@ pub(super) fn proposal_request_links(db: &Connection, facts: &[&Value]) -> Resul
     let is_request=|fact: &Value| fact["included"]==true && fact["documentType"]=="request" && fact["direction"]=="incoming";
     let is_proposal=|fact: &Value| fact["included"]==true && fact["direction"]=="outgoing_confirmed"
         && matches!(fact["documentType"].as_str(),Some("payment_invoice"|"commercial_offer"));
+    if !facts.iter().any(|f|is_request(f)) || !facts.iter().any(|f|is_proposal(f)) { return Ok(Vec::new()); }
     let ids:BTreeSet<String>=facts.iter().copied().filter(|f|is_request(f)||is_proposal(f))
         .flat_map(source_ids).map(str::to_string).collect();
     let messages=load_messages(db,&ids)?;
@@ -1917,7 +1918,6 @@ mod tests {
         seed_msg(&db,&other,1,"sent-other","other@example.test",at(day,13),"Re: Запрос","<other@example.test>","<a@example.test>","<a@example.test>","Sent",&["a@example.test"],"Другой аккаунт");
         for (acc,uid,recipient) in [(&account,3,customer),(&account,4,"wrong@example.test"),(&account,5,customer),(&other,1,customer)] {
             db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json_array(?3)) WHERE account=?1 AND uid=?2",params![acc,uid,recipient]).unwrap();
-            db.execute("UPDATE local_headers SET payload=json_set(payload,'$.to',json_array(?3)) WHERE account=?1 AND uid=?2",params![acc,uid,recipient]).unwrap();
         }
         let request=|reference:&str,id:&str,org:Option<i64>|json!({"reference":reference,"documentType":"request","direction":"incoming","included":true,"organizationId":org,"sourceMessages":[id]});
         let offer=|reference:&str,kind:&str,id:&str,org:i64|json!({"reference":reference,"documentType":kind,"direction":"outgoing_confirmed","included":true,"organizationId":org,"sourceMessages":[id]});
@@ -1957,7 +1957,6 @@ mod tests {
         seed_msg(&db,&account,2,"follow-answer","alex@example.test",at(day,9),"Re: Запрос","<answer@example.test>","<root@example.test>","<root@example.test>","Sent",&["root@example.test","answer@example.test"],"Цена 21000");
         // New inference needs actual recipient evidence.
         db.execute("UPDATE headers SET payload=json_set(payload,'$.to',json('[\"buyer@a.example.test\"]')) WHERE account=?1 AND uid=2",[&account]).unwrap();
-        db.execute("UPDATE local_headers SET payload=json_set(payload,'$.to',json('[\"buyer@a.example.test\"]')) WHERE id IN (SELECT id FROM local_mail WHERE account=?1 AND uid=2)",[&account]).unwrap();
         seed_msg(&db,&account,3,"follow-photo","buyer@a.example.test",at(day,10),"Re: Запрос","<photo@example.test>","<answer@example.test>","<root@example.test> <answer@example.test>","INBOX",&["root@example.test","answer@example.test","photo@example.test"],"Еще фото, пожалуйста");
         let event=json!({"kind":"followup","parentHeader":"answer@example.test","sender":"buyer@a.example.test","requirements":[{"kind":"photo"}]});
         db.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES('follow-photo','local-rules','deterministic-rules',?1,'completed',?2)",params![crate::document_intel::MAIL_FOLLOWUP_PROMPT,event.to_string()]).unwrap();
