@@ -176,9 +176,14 @@ fn install_projection_state(db:&Connection)->Result<(),String>{
         };
         add(db,"analysis_runs",event,&format!("WHEN {condition}"),both)?;
     }
-    for table in ["crm_managers","contacts","organization_contacts","crm_contact_emails","crm_contact_org_quarantine","crm_contact_org_exclusions","mail_thread_keys","attachments","documents","control_cases","control_link_decisions"] {
+    for table in ["crm_managers","contacts","organization_contacts","crm_contact_emails","crm_contact_org_quarantine","crm_contact_org_exclusions","mail_thread_keys","attachments","documents","control_cases","control_link_decisions","sent_links","missing_mail_locations","mailbox_epochs"] {
         for event in ["INSERT","UPDATE","DELETE"] {add(db,table,event,"",control)?;}
     }
+    // The local_headers view adds the current move phase and Sent link.
+    // Retry counters alone should not rebuild the control snapshot.
+    add(db,"move_jobs","INSERT","",control)?;
+    add(db,"move_jobs","DELETE","",control)?;
+    add(db,"move_jobs","UPDATE","WHEN OLD.mail_id IS NOT NEW.mail_id OR OLD.phase IS NOT NEW.phase",control)?;
     // A mail move or new reply affects control, even without a commercial
     // fact. For links, only envelopes referenced by facts matter.
     let linked=|r:&str|format!("EXISTS(SELECT 1 FROM mail_locations l WHERE l.account={r}.account AND l.folder={r}.folder AND l.validity={r}.validity AND l.uid={r}.uid AND (EXISTS(SELECT 1 FROM invoice_sources s WHERE s.message_id=l.message_id) OR EXISTS(SELECT 1 FROM sales_request_sources s WHERE s.message_id=l.message_id)))");
