@@ -1135,7 +1135,34 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
         None => json!([]),
     };
     let (manager_rows, top_organizations) = build_distributions(&included, usize::MAX, filter.currency.as_deref());
-    let mut fact_rows: Vec<Value> = included.iter().map(|fact| fact_summary(fact)).collect();
+    // Resolve links using the entire eligible read model, before period or
+    // manager filters. Export only relations with both ends in the requested
+    // scope; an excluded rival request must still prevent a false match.
+    let link_inputs: Vec<&Value> = facts.iter().filter(|fact| fact.included).map(|fact| &fact.value).collect();
+    let visible_refs: BTreeSet<&str> = included.iter().map(|fact| fact.reference.as_str()).collect();
+    let proposal_links: Vec<Value> = crate::control::proposal_request_links(db, &link_inputs)?
+        .into_iter().filter(|link| {
+            link["requestReference"].as_str().is_some_and(|r| visible_refs.contains(r))
+                && link["proposalReference"].as_str().is_some_and(|r| visible_refs.contains(r))
+        }).collect();
+    let mut links_by_request: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    let mut links_by_proposal: BTreeMap<&str, &Value> = BTreeMap::new();
+    for link in &proposal_links {
+        if let (Some(request), Some(proposal)) = (link["requestReference"].as_str(), link["proposalReference"].as_str()) {
+            links_by_request.entry(request).or_default().push(link);
+            links_by_proposal.insert(proposal, link);
+        }
+    }
+    let mut fact_rows: Vec<Value> = included.iter().map(|fact| {
+        let mut row = fact_summary(fact);
+        if let Some(links) = links_by_request.get(fact.reference.as_str()) {
+            row["linkedProposals"] = json!(links);
+        }
+        if let Some(link) = links_by_proposal.get(fact.reference.as_str()) {
+            row["linkedRequest"] = (*link).clone();
+        }
+        row
+    }).collect();
     fact_rows.sort_by(|a, b| b["dateUtc"].as_i64().unwrap_or(0).cmp(&a["dateUtc"].as_i64().unwrap_or(0)));
     let facts_total = fact_rows.len();
     fact_rows.truncate(2000);
@@ -1165,6 +1192,9 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
     let mut metrics_json = current_metrics.json();
     if let Some(obj) = metrics_json.as_object_mut() {
         obj.insert("newOrganizationsCount".into(), json!(new_organizations));
+        // These are observed links, not a conversion or fulfillment rate.
+        obj.insert("requestsWithLinkedProposal".into(), json!(links_by_request.len()));
+        obj.insert("linkedProposalCount".into(), json!(links_by_proposal.len()));
     }
     Ok(json!({
         "filter": filter,
@@ -1184,6 +1214,7 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
         "topOrganizations": top_organizations,
         "facts": fact_rows,
         "factsTotal": facts_total,
+        "proposalLinkNote": "Только подтверждённые связи заявки и исходящего предложения в выбранной выборке; не показатель выполнения, оплаты или продаж.",
         "unlinkedFacts": included.iter().filter(|f| f.organization_id.is_none()).count(),
         "quality": quality,
         "filterOptions": {
