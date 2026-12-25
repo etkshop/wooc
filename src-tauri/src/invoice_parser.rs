@@ -44,61 +44,226 @@ fn columns(s: &str) -> Vec<String> {
     if !field.is_empty() { result.push(field); }
     result
 }
-pub(super) fn parse(text: &str) -> Option<Invoice> {
-    let (_, body) = text.split_once("Счет на оплату №")?;
-    let (number, date) = body.lines().next()?.trim().split_once(" от ")?;
+// The contract and bank details may precede the actual invoice form. Match
+// a standalone heading, not an invoice number quoted in contract prose.
+fn invoice_body(text: &str) -> Option<(&str, &str)> {
+    let mut offset = 0;
+    let mut found = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(title) = trimmed.strip_prefix("Счет на оплату").or_else(|| trimmed.strip_prefix("Счёт на оплату")) {
+            if let Some(heading) = title.trim_start().strip_prefix('№') {
+                if found.is_some() { return None; } // multiple forms in one PDF
+                found = Some((heading.trim(), &text[offset+line.len()..]));
+            }
+        }
+        offset += line.len();
+    }
+    found
+}
+
+pub(super) fn has_invoice_heading(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix("Счет на оплату").or_else(||line.strip_prefix("Счёт на оплату"))
+            .is_some_and(|tail|tail.trim_start().starts_with('№'))
+    })
+}
+
+fn invoice_date(date: &str) -> Option<String> {
     let d: Vec<_> = date.split_whitespace().collect();
     if d.len()!=4 || d[3]!="г." { return None; }
     let month = ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"].iter().position(|m| *m==d[1])?+1;
     let day:u32=d[0].parse().ok()?;
     let year:u32=d[2].parse().ok()?;
-    if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) || number.is_empty() { return None; }
-    let header=body.split("Товары (работы, услуги)").next()?;
-    let buyer_block=header.split_once("Покупатель")?.1;
-    let buyer=labeled_inn(buyer_block)?;
-    let supplier_block=header.split_once("Поставщик")?.1;
-    let supplier_block=supplier_block.split("Покупатель").next().unwrap_or(supplier_block);
-    let supplier=labeled_inn(supplier_block);
-    if supplier.as_deref() == Some(buyer.as_str()) { return None; }
-    let buyer_kpp=labeled_kpp(buyer_block);
-    let supplier_kpp=labeled_kpp(supplier_block);
+    if !(1900..=9999).contains(&year) { return None; }
+    let leap=year%4==0 && (year%100!=0 || year%400==0);
+    let max_day=match month {2 if leap=>29,2=>28,4|6|9|11=>30,_=>31};
+    if !(1..=max_day).contains(&day) { return None; }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn unique_inn(block: &str) -> Option<String> {
+    let mut inns=std::collections::BTreeSet::new();
+    for (pos,_) in block.match_indices("ИНН") {
+        if let Some(inn)=labeled_inn(&block[pos..]) { inns.insert(inn); }
+    }
+    if inns.len()==1 { inns.into_iter().next() } else { None }
+}
+
+fn table_header(line: &str) -> bool {
+    let words=line.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(words.as_str(),"№"|"Код"|"№ Код"|"Количество"|"Цена"|"Ставка"|"НДС"|"Ставка НДС"|"Сумма НДС"|"Сумма"|"Вес"|"Объем"|"Объём"|"Ед."|"Ед. изм.")
+        || (!words.is_empty() && words.split_whitespace().all(|w| matches!(w,"№"|"Код"|"Количество"|"Цена"|"Ставка"|"НДС"|"Сумма"|"Вес"|"Объем"|"Объём"|"Ед."|"изм.")))
+}
+
+fn decimal(s: &str) -> bool {
+    !s.is_empty() && s.len()<=24 && s.chars().all(|c|c.is_ascii_digit()||c==','||c=='.')
+        && s.replace(',',".").parse::<f64>().is_ok_and(|v|v.is_finite()&&v>=0.0)
+}
+
+fn valid_quantity(s: &str) -> bool {
+    decimal(s) && s.replace(',',".").parse::<f64>().is_ok_and(|v|v>0.0)
+}
+
+fn valid_unit(s: &str) -> bool {
+    matches!(s.trim_end_matches('.').to_lowercase().as_str(),"шт"|"компл"|"комплект"|"ед"|"кг"|"м"|"м2"|"м3"|"упак"|"набор"|"пара"|"усл"|"т"|"л")
+}
+
+fn valid_code(s: &str) -> bool {
+    !s.is_empty() && s.len()<=80 && s.chars().any(|c|c.is_ascii_digit())
+        && s.chars().all(|c|c.is_alphanumeric()||matches!(c,'-'|'_'|'.'|'/'))
+}
+
+fn item_from_fields(code: &str, name: &str, quantity: &str, unit: &str, price: &str, rate: &str, vat: &str, total: &str) -> Option<Item> {
+    if !valid_code(code) || name.trim().is_empty() || name.len()>2000 || !valid_quantity(quantity) || !valid_unit(unit) {return None;}
+    if !rate.strip_suffix('%').is_some_and(decimal) && !matches!(rate,"Без НДС"|"без НДС") {return None;}
+    let price=money(price)?;
+    let vat=money(vat)?;
+    let total=money(total)?;
+    if vat>total {return None;}
+    // Do not infer price, tax, weight or volume from neighbouring cells.
+    Some(Item{code:code.into(),name:name.trim().into(),quantity:quantity.into(),unit:unit.into(),price,vat_rate:rate.into(),vat,total})
+}
+
+fn row_start(line: &str, expected: usize) -> Option<&str> {
+    let mut head=line.split_whitespace();
+    if head.next()?.parse::<usize>().ok()?!=expected {return None;}
+    let code=head.next()?;
+    if head.next().is_some() || !valid_code(code) {return None;}
+    Some(code)
+}
+
+fn parse_layout_rows(lines: &[&str]) -> Option<Vec<Item>> {
     let mut items=Vec::new();
     let mut prefix=String::new();
-    let mut in_table=false;
-    let mut total=None;
-    let mut vat=None;
-    let mut count=None;
-    let mut currency=None;
-    for line in body.lines() {
+    for line in lines {
         let t=line.trim();
-        if t.contains("Товары (работы, услуги)") { in_table=true; continue; }
-        if let Some(s)=t.strip_prefix("Итого с НДС:") { total=money(s); }
-        if t.starts_with("В т.ч. НДС") { vat=money(t.split_once(':')?.1); }
-        if let Some(s)=t.strip_prefix("Всего наименований ") {
-            count=s.split_once(',')?.0.parse::<usize>().ok();
-            currency=s.split_whitespace().last().filter(|token| token.len()==3 && token.chars().all(|c| c.is_ascii_alphabetic())).map(|token| token.to_ascii_uppercase());
-        }
-        if t.starts_with("Итого:") { in_table=false; }
-        if !in_table || t.is_empty() || t=="НДС" || t=="Ставка" { continue; }
+        if t.is_empty() || table_header(t) {continue;}
         let cols=columns(line);
         let first=cols.first()?;
-        let mut head=first.split_whitespace();
-        if let Some(n)=head.next().and_then(|s|s.parse::<usize>().ok()) {
-            let code=head.next()?;
-            if head.next().is_some() || n!=items.len()+1 || cols.len()<8 { return None; }
-            let name=if prefix.is_empty(){cols[1].clone()}else{format!("{} {}",std::mem::take(&mut prefix),cols[1])};
-            if !cols[5].ends_with('%') { return None; }
-            items.push(Item{code:code.into(),name,quantity:cols[2].clone(),unit:cols[3].clone(),price:money(&cols[4])?,vat_rate:cols[5].clone(),vat:money(&cols[6])?,total:money(&cols[7])?});
-        } else {
-            if cols.len()!=1 { return None; }
+        let n=items.len()+1;
+        let (code,name_index)=if let Some(code)=row_start(first,n) {(code,1)}
+        else if first.parse::<usize>().ok()==Some(n) && cols.get(1).is_some_and(|s|valid_code(s)) {(cols[1].as_str(),2)}
+        else {
+            // Legacy layout extractor can emit a wrapped product-name line
+            // before the numeric row. Do not treat numbers as name fragments.
+            if cols.len()!=1 || t.chars().next()?.is_ascii_digit() {return None;}
             if !prefix.is_empty(){prefix.push(' ');}
             prefix.push_str(t);
-        }
+            continue;
+        };
+        let name=if prefix.is_empty(){cols.get(name_index)?.clone()}else{format!("{} {}",std::mem::take(&mut prefix),cols.get(name_index)?)};
+        let tail=&cols[name_index+1..];
+        let (quantity,unit,values)=if let Some((q,u))=tail.first()?.split_once(' ').filter(|(q,u)|valid_quantity(q)&&valid_unit(u)) {
+            (q,u,&tail[1..])
+        } else {
+            (tail.first()?.as_str(),tail.get(1)?.as_str(),&tail[2..])
+        };
+        if !(4..=6).contains(&values.len()) || !values[4..].iter().all(|v|decimal(v)) {return None;}
+        items.push(item_from_fields(code,&name,quantity,unit,&values[0],&values[1],&values[2],&values[3])?);
     }
-    let total=total?;
-    let vat=vat?;
-    if items.is_empty() || !prefix.is_empty() || count?!=items.len() || items.iter().try_fold(0i64,|a,i|a.checked_add(i.total))?!=total || items.iter().try_fold(0i64,|a,i|a.checked_add(i.vat))?!=vat { return None; }
-    Some(Invoice{number:number.into(),date:format!("{year:04}-{month:02}-{day:02}"),buyer,supplier,buyer_kpp,supplier_kpp,currency,total,vat,items})
+    if !prefix.is_empty() || items.is_empty(){return None;}
+    Some(items)
+}
+
+// Fallback for extractors that emit the same table one cell per line.
+// Only accept ordered rows with explicit quantity/unit/price/tax/amount;
+// optional weight and volume cells are never interpreted as monetary data.
+fn parse_vertical_rows(lines: &[&str], has_dimensions: bool) -> Option<Vec<Item>> {
+    let lines:Vec<&str>=lines.iter().map(|l|l.trim()).filter(|l|!l.is_empty()&&!table_header(l)).collect();
+    let mut items=Vec::new();
+    let mut pos=0;
+    while pos<lines.len() {
+        let ordinal=items.len()+1;
+        let code=if let Some(code)=row_start(lines[pos],ordinal) {pos+=1;code}
+        else if lines[pos].parse::<usize>().ok()==Some(ordinal) {
+            let code=*lines.get(pos+1)?;
+            if !valid_code(code) {return None;}
+            pos+=2;code
+        } else {return None;};
+        let start=pos;
+        let mut candidates=Vec::new();
+        for end in start+1..=(start+6).min(lines.len()) {
+            let Some(values)=lines.get(end..end+6) else {continue;};
+            let name=lines[start..end].join(" ");
+            if let Some(item)=item_from_fields(code,&name,values[0],values[1],values[2],values[3],values[4],values[5]) {
+                candidates.push((end+6,item));
+            }
+        }
+        if candidates.len()!=1 {return None;}
+        let (next,item)=candidates.pop()?;
+        items.push(item);
+        pos=next;
+        if has_dimensions {
+            // The final rows sometimes omit these cells. A row marker has
+            // precedence over optional dimensions; never skip another row.
+            for _ in 0..2 {
+                let Some(line)=lines.get(pos) else {break;};
+                if row_start(line,items.len()+1).is_some() || line.parse::<usize>().ok()==Some(items.len()+1) {break;}
+                if !decimal(line) {break;}
+                pos+=1;
+            }
+        }
+        if items.len()>10_000{return None;}
+    }
+    if items.is_empty(){None}else{Some(items)}
+}
+
+fn total_after(lines: &[&str], label: &str) -> Option<i64> {
+    let mut found=None;
+    for (index,line) in lines.iter().enumerate() {
+        if !line.starts_with(label){continue;}
+        let (_,tail)=line.split_once(':')?;
+        let value=if tail.trim().is_empty(){*lines.get(index+1)?}else{tail.trim()};
+        let value=money(value)?;
+        if found.is_some_and(|old|old!=value){return None;}
+        found=Some(value);
+    }
+    found
+}
+
+pub(super) fn parse(text: &str) -> Option<Invoice> {
+    let (heading,body)=invoice_body(text)?;
+    let (number,date)=heading.split_once(" от ")?;
+    let number=number.trim();
+    if number.is_empty() || number.len()>100 || number.chars().any(char::is_whitespace) {return None;}
+    let date=invoice_date(date)?;
+    let (header,table)=body.split_once("Товары (работы, услуги)")?;
+    // Only the explicit party block after the actual heading is used.
+    // Contract parties, bank payment instructions and the receiver of the
+    // invitation above that heading must not become the buyer.
+    let supplier_block=header.split_once("Поставщик")?.1;
+    let (supplier_block,buyer_block)=supplier_block.split_once("Покупатель")?;
+    let buyer=unique_inn(buyer_block)?;
+    let supplier=unique_inn(supplier_block);
+    if supplier.is_none() && supplier_block.contains("ИНН") {return None;}
+    if supplier.as_deref()==Some(buyer.as_str()){return None;}
+    let buyer_kpp=labeled_kpp(buyer_block);
+    let supplier_kpp=labeled_kpp(supplier_block);
+    // Ignore the remaining column names on the same line as the table title.
+    let rows=table.split_once('\n')?.1;
+    let (rows,summary)=rows.split_once("Итого:")?;
+    let lines:Vec<_>=rows.lines().collect();
+    let has_dimensions=lines.iter().any(|l|l.contains("Вес")) || table.lines().next().is_some_and(|l|l.contains("Вес"));
+    let summary=format!("Итого:{summary}");
+    let totals:Vec<_>=summary.lines().map(str::trim).filter(|l|!l.is_empty()).collect();
+    let total=total_after(&totals,"Итого с НДС:")?;
+    let vat=total_after(&totals,"В т.ч. НДС")?;
+    let count_line=totals.iter().find_map(|l|l.strip_prefix("Всего наименований "))?;
+    let (count,rest)=count_line.split_once(',')?;
+    let count=count.trim().parse::<usize>().ok()?;
+    let amount=rest.trim().strip_prefix("на сумму ")?;
+    let currency=amount.split_whitespace().last().filter(|token|token.len()==3 && token.chars().all(|c|c.is_ascii_alphabetic())).map(|s|s.to_ascii_uppercase());
+    let amount=if currency.is_some(){amount.rsplit_once(char::is_whitespace)?.0.trim()}else{amount.trim()};
+    if money(amount)?!=total{return None;}
+    let valid=|items:&Vec<Item>|->bool{
+        count==items.len() && !items.is_empty() &&
+        items.iter().try_fold(0i64,|a,i|a.checked_add(i.total))==Some(total) &&
+        items.iter().try_fold(0i64,|a,i|a.checked_add(i.vat))==Some(vat)
+    };
+    let items=parse_layout_rows(&lines).filter(&valid).or_else(||parse_vertical_rows(&lines,has_dimensions).filter(&valid))?;
+    Some(Invoice{number:number.into(),date,buyer,supplier,buyer_kpp,supplier_kpp,currency,total,vat,items})
 }
 // Persist outgoing invoices in a single internal catalog namespace.
 pub(super) fn save(db: &rusqlite::Connection, extraction: i64, invoice: &Invoice) -> rusqlite::Result<()> {
@@ -166,6 +331,35 @@ mod tests {
         assert_eq!(count("invoice_revisions"),2);
         assert_eq!(count("products"),1);
     }
+    #[test]
+    fn contract_preface_and_vertical_table_keep_roles_and_exact_amounts() {
+        let text="Договор поставки. Счет на оплату № ЧУЖОЙ от 1 января 2025 г.\nПолучатель: ИНН 7728168971\nСчёт на оплату № Т-42 от 22 декабря 2026 г.\nПоставщик:\nООО Поставщик, ИНН 7707083893 КПП 773601001\nПокупатель:\nООО Покупатель, ИНН 500100732259 КПП 500101001\n№\nКод\nТовары (работы, услуги)\nКоличество\nЦена\nСтавка\nНДС\nСумма НДС\nСумма\nВес\nОбъем\n1 УТ00001\nГидротолкатель ТЭ-50\n4\nшт\n100,00\n22%\n72,13\n400,00\n80\n0,172\n2 УТ00002\nКомандоконтроллер ККТ-61А\n1\nшт\n200,00\n22%\n36,07\n200,00\nИтого:\n600,00\n80\n0,172\nВ т.ч. НДС (22%):\n108,20\nИтого с НДС:\n600,00\nВсего наименований 2, на сумму 600,00 RUB\nДиректор";
+        let invoice=parse(text).unwrap();
+        assert_eq!(invoice.number,"Т-42");
+        assert_eq!(invoice.date,"2026-12-22");
+        assert_eq!(invoice.buyer,"500100732259");
+        assert_eq!(invoice.supplier.as_deref(),Some("7707083893"));
+        assert_eq!(invoice.items.len(),2);
+        assert_eq!(invoice.items[0].quantity,"4");
+        assert_eq!(invoice.items[1].name,"Командоконтроллер ККТ-61А");
+        assert_eq!(invoice.total,60000);
+        assert_eq!(invoice.vat,10820);
+        assert!(parse(&text.replace("600,00 RUB","601,00 RUB")).is_none());
+        assert!(parse(&text.replace("36,07","36,08")).is_none());
+        assert!(parse(&text.replace("22 декабря","31 февраля")).is_none());
+        assert!(parse(&text.replace("КПП 500101001","КПП 500101001 ИНН 7728168971")).is_none());
+    }
+
+    #[test]
+    fn layout_columns_allow_separate_code_and_combined_quantity_with_dimensions() {
+        let text="Счет на оплату № Т-9 от 12 марта 2026 г.\nПоставщик ИНН 7707083893\nПокупатель ИНН 500100732259\n№   Код   Товары (работы, услуги)   Количество   Цена   Ставка НДС   Сумма НДС   Сумма   Вес   Объем\n1   УТ00001   ККТ-61А   1 шт   200,00   22%   36,07   200,00   13   0,025\nИтого: 200,00   13   0,025\nВ т.ч. НДС (22%): 36,07\nИтого с НДС: 200,00\nВсего наименований 1, на сумму 200,00 RUB";
+        let i=parse(text).unwrap();
+        assert_eq!(i.items[0].name,"ККТ-61А");
+        assert_eq!(i.items[0].total,20000);
+        assert_eq!(i.items[0].quantity,"1");
+        assert!(parse(&format!("{text}\n{text}")).is_none());
+    }
+
     #[test]
     fn one_item_and_reject_wrong_total() {
         let s="Счет на оплату № Т-1 от 12 марта 2026 г.\nПоставщик ИНН 7707083893 КПП 773601001\nПокупатель ИНН 500100732259 КПП 500101001\nТовары (работы, услуги)\n1 00001   Деталь   2   шт   920,00   22%   331,80   1 840,00\nИтого: 1 840,00\nВ т.ч. НДС (22%): 331,80\nИтого с НДС: 1 840,00\nВсего наименований 1, на сумму 1 840,00 RUB";
