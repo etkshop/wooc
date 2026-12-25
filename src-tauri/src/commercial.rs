@@ -1077,7 +1077,35 @@ fn fact_summary(fact: &AnalyticsFact) -> Value {
     out
 }
 
+// Build the saved associations on the same unfiltered canonical input as
+// analytics. This runs only in the existing idle document worker.
+pub(super) fn refresh_proposal_projection(db: &mut Connection) -> Result<bool, String> {
+    if super::mail_sync::background_yield() || !super::commercial_memory::proposal_refresh_needed(db)? {return Ok(false);}
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred).map_err(|e|e.to_string())?;
+    if !super::commercial_memory::proposal_refresh_needed(&tx)? {return Ok(false);}
+    let (invoices, invoice_review)=canonical_invoices(&tx)?;
+    let (sales, sales_review)=canonical_sales(&tx)?;
+    let (facts,_)=enrich_facts(&tx,invoices,invoice_review,sales,sales_review)?;
+    if super::mail_sync::background_yield(){return Ok(false);}
+    let inputs:Vec<&Value>=facts.iter().filter(|f|f.included).map(|f|&f.value).collect();
+    let links=super::control::proposal_request_links(&tx,&inputs)?;
+    super::commercial_memory::save_proposal_links(&tx,&links)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(true)
+}
+
 pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
+    // All facts, owner scope and persisted links must be from one read
+    // snapshot, not mixed across concurrent mail/CRM commits.
+    if db.is_autocommit() {
+        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+        let result=analytics_snapshot(&tx,filter)?;
+        tx.commit().map_err(|e|e.to_string())?;
+        Ok(result)
+    }else{analytics_snapshot(db,filter)}
+}
+
+fn analytics_snapshot(db: &Connection, filter: &AnalyticsFilter) -> Result<Value, String> {
     let from_filter = match filter.date_from.as_deref().filter(|v| !v.trim().is_empty()) {
         Some(date) => Some(date_to_unix_utc(date).ok_or_else(|| "Некорректная дата начала периода".to_string())?),
         None => None,
@@ -1153,8 +1181,11 @@ pub(super) fn analytics(db: &Connection, filter: &AnalyticsFilter) -> Result<Val
     // scope; an excluded rival request must still prevent a false match.
     let link_inputs: Vec<&Value> = facts.iter().filter(|fact| fact.included).map(|fact| &fact.value).collect();
     let visible_refs: BTreeSet<&str> = included.iter().map(|fact| fact.reference.as_str()).collect();
-    let proposal_links: Vec<Value> = crate::control::proposal_request_links(db, &link_inputs)?
-        .into_iter().filter(|link| {
+    let unfiltered_links=match super::commercial_memory::saved_proposal_links(db)? {
+        Some(links)=>links,
+        None=>crate::control::proposal_request_links(db, &link_inputs)?,
+    };
+    let proposal_links: Vec<Value> = unfiltered_links.into_iter().filter(|link| {
             link["requestReference"].as_str().is_some_and(|r| visible_refs.contains(r))
                 && link["proposalReference"].as_str().is_some_and(|r| visible_refs.contains(r))
         }).collect();
