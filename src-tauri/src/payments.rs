@@ -212,13 +212,13 @@ fn verify_supplier(db:&Connection,inn:&str)->Result<(),String>{
     if !own_suppliers(db)?.iter().any(|s|s["inn"].as_str()==Some(inn)){return Err("Выберите собственную организацию — получателя платежей".into());}
     Ok(())
 }
-fn matches_invoice(p:&Payment,supplier:&str,facts:&[Value])->Option<String>{
+fn matches_invoice<'a>(p:&Payment,supplier:&str,facts:impl IntoIterator<Item=&'a Value>)->Option<String>{
     let number=p.invoice_number.as_deref()?;
     // Require explicit date; no guessing a year from an incomplete purpose.
     let date=p.invoice_date.as_deref()?;
     let payer=normalized_payer(&p.payer);
     if payer.is_empty(){return None;}
-    let mut matches=facts.iter().filter(|f| f["supplier"]["inn"].as_str()==Some(supplier)
+    let mut matches=facts.into_iter().filter(|f| f["supplier"]["inn"].as_str()==Some(supplier)
         && f["number"].as_str().is_some_and(|s|normalize(s)==normalize(number))
         && f["invoiceDate"].as_str()==Some(date)
         && f["currency"].as_str()==Some(p.currency.as_str())
@@ -240,10 +240,19 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
     let parsed=parse_xlsx(bytes)?;
     // No DB writes on preview. Commit reparses the same bytes and
     // rechecks all keys within a single writer transaction.
-    let tx=db.transaction_with_behavior(if commit{TransactionBehavior::Immediate}else{TransactionBehavior::Deferred}).map_err(err)?;
+    // A competing writer can invalidate a deferred read snapshot; SQLite
+    // then aborts the upgrade. The user can retry safely, without holding
+    // the mail-cache writer lock throughout invoice matching.
+    let tx=db.transaction_with_behavior(TransactionBehavior::Deferred).map_err(err)?;
     verify_supplier(&tx,supplier)?;
     let suppliers=own_suppliers(&tx)?;
     let (facts,_)=super::commercial::canonical_invoices(&tx)?;
+    let mut by_number:BTreeMap<String,Vec<&Value>>=BTreeMap::new();
+    for fact in &facts {
+        if fact["supplier"]["inn"].as_str()==Some(supplier) {
+            if let Some(number)=fact["number"].as_str(){by_number.entry(normalize(number)).or_default().push(fact);}
+        }
+    }
     let mut ignored=parsed.ignored;
     let mut duplicates=0usize;
     let mut conflicts=0usize;
@@ -281,7 +290,7 @@ fn import_report(db:&mut Connection,bytes:Vec<u8>,supplier:&str,commit:bool,expe
         if local_conflict||db_conflict{conflicts+=1;if preview.len()<100{preview.push(json!({"payment":p,"state":"conflict"}));}continue;}
         bank_seen.insert(bank_key,p.document_number.clone());
         seen.insert(key,fp.clone());
-        let reference=matches_invoice(&p,supplier,&facts);
+        let reference=p.invoice_number.as_deref().and_then(|number|by_number.get(&normalize(number))).and_then(|facts|matches_invoice(&p,supplier,facts.iter().copied()));
         if reference.is_some(){matched+=1;}
         let total=totals.entry(p.currency.clone()).or_default();
         *total=total.checked_add(p.amount_minor).ok_or("Слишком большая сумма")?;
@@ -371,6 +380,9 @@ mod tests{
     #[test]
     fn xlsx_preview_commit_reimport_and_conflict_are_transactional(){
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch("PRAGMA user_version=34; DELETE FROM storage_migrations WHERE version=35;").unwrap();
+        db=super::super::commercial_memory::migrate(db).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),35);
         db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
         let mut deposit=receipt("TEST-2","2","999.00");deposit[6]="Возврат средств по депозитному договору";
         let mut unposted=receipt("TEST-3","3","100.00");unposted[2]="";
