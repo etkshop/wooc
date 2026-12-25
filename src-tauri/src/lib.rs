@@ -6416,7 +6416,7 @@ mod persistent_processing_tests {
         for _ in 0..2 {
             let db = open_cache(&path).unwrap();
             for (table, expected) in [
-                ("storage_migrations", 31),
+                ("storage_migrations", commercial_memory::SCHEMA_VERSION),
                 ("mail_messages", 1),
                 ("mail_locations", 2),
                 ("raw_messages", 0),
@@ -6432,7 +6432,7 @@ mod persistent_processing_tests {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
-                31
+                commercial_memory::SCHEMA_VERSION
                 );
             assert_eq!(
                 db.query_row(
@@ -6672,7 +6672,7 @@ mod persistent_processing_tests {
             db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(count("storage_migrations"), 31);
+        assert_eq!(count("storage_migrations"), commercial_memory::SCHEMA_VERSION);
         assert_eq!(count("raw_messages"), 0);
         assert_eq!(count("mail_messages"), 1);
         assert_eq!(count("mail_locations"), 2);
