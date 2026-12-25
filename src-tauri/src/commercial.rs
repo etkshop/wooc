@@ -1332,6 +1332,17 @@ fn messages_for_ids(db: &Connection, message_ids: Vec<String>) -> Result<Vec<Val
 }
 
 pub(super) fn drilldown(db: &Connection, reference: &str) -> Result<Value, String> {
+    // Invoice versions, allocation candidates and imported bank receipts
+    // must describe the same SQLite snapshot.
+    if db.is_autocommit(){
+        let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+        let result=drilldown_snapshot(&tx,reference)?;
+        tx.commit().map_err(|e|e.to_string())?;
+        Ok(result)
+    }else{drilldown_snapshot(db,reference)}
+}
+
+fn drilldown_snapshot(db: &Connection, reference: &str) -> Result<Value, String> {
     let reference = reference.trim();
     let messages = if reference.starts_with("invoice:") {
         Vec::new()
