@@ -1168,20 +1168,118 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
     json!({"generatedAt":now,"requestCount":request_count,"returning":returning.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"demand":demand.into_iter().take(12).map(|(_,v)|v).collect::<Vec<_>>(),"period":{"from":date_from_unix_utc(recent_start),"to":date_from_unix_utc(end-DAY),"previousFrom":date_from_unix_utc(previous_start),"previousTo":date_from_unix_utc(recent_start-DAY)},"limitations":["Только подтверждённые входящие запросы в выбранной рабочей области; неполный архив может искажать результат.","Интервал обращений не равен циклу закупок. Изменение числа запросов не равно изменению продаж.","Сезонность не учтена; сравниваются два полных периода по 28 дней."]})
 }
 
+const SALES_DIGEST_KEY:&str="sales-opportunities-digest-v1";
+const SALES_DIGEST_INTERVAL:i64=14*86400;
+fn sales_now()->i64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)}
+fn sales_scope(db:&Connection)->Result<Vec<i64>,String>{
+    let raw:Option<String>=db.query_row("SELECT payload FROM settings WHERE key='commercial-work-manager-ids'",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    let ids:Vec<i64>=raw.as_deref().and_then(|v|serde_json::from_str(v).ok()).unwrap_or_default();
+    let mut active=Vec::new();
+    for id in ids.into_iter().filter(|id|*id>0).collect::<BTreeSet<_>>(){
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM crm_managers WHERE id=?1 AND active=1)",[id],|row|row.get::<_,bool>(0)).map_err(|e|e.to_string())?{active.push(id);}
+    }
+    Ok(active)
+}
+fn sales_digest(db:&Connection,scope:&[i64],now:i64)->Result<Option<Value>,String>{
+    let raw:Option<String>=db.query_row("SELECT payload FROM settings WHERE key=?1",[SALES_DIGEST_KEY],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    let Some(value)=raw.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok())else{return Ok(None);};
+    let generated=value["result"]["generatedAt"].as_i64().unwrap_or(0);
+    // Invalidate immediately on changed source or ownership. Do not display
+    // old customer names to a newly configured manager.
+    if value["scope"]!=json!(scope)||value["revision"]!=json!(super::commercial_memory::control_revision(db)?)||generated<=0||generated>now||now-generated>=SALES_DIGEST_INTERVAL{return Ok(None);}
+    Ok(value.get("result").cloned())
+}
+fn sales_facts(db:&Connection)->Result<Vec<AnalyticsFact>,String>{
+    let (sales,review)=canonical_sales(db)?;
+    let (facts,_)=enrich_facts(db,vec![],vec![],sales,review)?;
+    Ok(facts)
+}
+fn save_sales_digest(db:&Connection,scope:&[i64],result:&Value)->Result<(),String>{
+    let payload=json!({"scope":scope,"revision":super::commercial_memory::control_revision(db)?,"result":result}).to_string();
+    if payload.len()>256*1024{return Err("Подборка превышает лимит хранения".into());}
+    db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",rusqlite::params![SALES_DIGEST_KEY,payload]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
+    if super::mail_sync::background_yield(){return Ok(false);}
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred).map_err(|e|e.to_string())?;
+    let scope=sales_scope(&tx)?;
+    let now=sales_now();
+    if scope.is_empty(){return Ok(false);}
+    // Do not rebuild after every incoming message: the saved digest is
+    // replaced on schedule, or explicitly when opened and invalidated.
+    let raw:Option<String>=tx.query_row("SELECT payload FROM settings WHERE key=?1",[SALES_DIGEST_KEY],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
+    if let Some(old)=raw.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok()){
+        let generated=old["result"]["generatedAt"].as_i64().unwrap_or(0);
+        if old["scope"]==json!(scope)&&generated>0&&generated<=now&&now-generated<SALES_DIGEST_INTERVAL{return Ok(false);}
+    }
+    let facts=sales_facts(&tx)?;
+    if super::mail_sync::background_yield(){return Ok(false);}
+    let result=sales_opportunities(&facts,&scope,now);
+    save_sales_digest(&tx,&scope,&result)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(true)
+}
 #[tauri::command(async)]
-pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,app_handle:tauri::AppHandle)->Result<Value,String>{
+pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<bool>,app_handle:tauri::AppHandle)->Result<Value,String>{
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;
     let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
-    // Intersect requested IDs with the persisted personal workspace; an
-    // empty or invalid scope never broadens to other managers.
-    let raw:Option<String>=tx.query_row("SELECT payload FROM settings WHERE key='commercial-work-manager-ids'",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
-    let allowed:Vec<i64>=raw.as_deref().and_then(|v|serde_json::from_str(v).ok()).unwrap_or_default();
-    let selected:Vec<i64>=manager_ids.into_iter().filter(|id|*id>0&&allowed.contains(id)).collect();
-    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0);
+    let allowed=sales_scope(&tx)?;
+    let selected:Vec<i64>=manager_ids.into_iter().filter(|id|allowed.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+    let now=sales_now();
     if selected.is_empty(){return Ok(sales_opportunities(&[],&[],now));}
-    let (sales,review)=canonical_sales(&tx)?;
-    let (facts,_)=enrich_facts(&tx,vec![],vec![],sales,review)?;
-    let result=sales_opportunities(&facts,&selected,now);
+    if !force.unwrap_or(false){if let Some(mut result)=sales_digest(&tx,&selected,now)?{result["cached"]=json!(true);return Ok(result);}}
+    let facts=sales_facts(&tx)?;
+    let mut result=sales_opportunities(&facts,&selected,now);
+    result["cached"]=json!(false);
+    if selected==allowed{save_sales_digest(&tx,&selected,&result)?;}
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
+    let q=query.trim().to_lowercase();
+    if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}
+    let mut products:BTreeMap<(String,String,String),(String,BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>)>=BTreeMap::new();
+    for fact in facts{
+        if !fact.included||fact.document_type!="request"||fact.value["direction"]!="incoming"||fact.date<now-730*86400||fact.date>now||!fact.manager_id.is_some_and(|id|scope.contains(&id)){continue;}
+        let Some(org)=fact.organization_id else{continue;};
+        let Some(sources)=fact.value["sourceMessages"].as_array()else{continue;};
+        if sources.len()!=1{continue;}
+        let Some(source)=sources[0].as_str().filter(|s|!s.is_empty())else{continue;};
+        for item in fact.value["items"].as_array().into_iter().flatten(){
+            let Some(name)=item["name"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=180)else{continue;};
+            let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
+            let maker=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
+            let normalized=name.to_lowercase();
+            if !normalized.contains(&q)&&!article.contains(&q){continue;}
+            let key=(normalized,article,maker);
+            let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
+            let buyer=entry.1.entry(org).or_insert_with(||(fact,BTreeSet::new()));
+            buyer.1.insert(source.to_string());
+            if fact.date>buyer.0.date{buyer.0=fact;}
+        }
+    }
+    let total=products.len();
+    let mut groups:Vec<Value>=products.into_iter().map(|((_,article,maker),(name,buyers))|{
+        let count=buyers.len();
+        let mut rows:Vec<_>=buyers.into_iter().map(|(org,(fact,sources))|json!({"organizationId":org,"organizationName":fact.organization_name,"managerName":fact.manager_name,"lastDate":date_from_unix_utc(fact.date),"dateUtc":fact.date,"requests":sources.len(),"reference":fact.reference})).collect();
+        rows.sort_by(|a,b|b["requests"].as_u64().cmp(&a["requests"].as_u64()).then_with(||b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64())).then_with(||a["organizationId"].as_i64().cmp(&b["organizationId"].as_i64())));
+        rows.truncate(20);
+        json!({"name":name,"article":article,"manufacturer":maker,"buyerCount":count,"buyers":rows})
+    }).collect();
+    groups.sort_by(|a,b|b["buyerCount"].as_u64().cmp(&a["buyerCount"].as_u64()).then_with(||a["name"].as_str().cmp(&b["name"].as_str())));
+    groups.truncate(20);
+    json!({"products":groups,"total":total,"periodDays":730})
+}
+#[tauri::command(async)]
+pub(super) fn commercial_product_buyers(query:String,manager_ids:Vec<i64>,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let allowed=sales_scope(&tx)?;
+    let scope:Vec<_>=manager_ids.into_iter().filter(|id|allowed.contains(id)).collect();
+    if scope.is_empty()||query.trim().is_empty(){return Ok(json!({"products":[],"total":0,"periodDays":730}));}
+    let facts=sales_facts(&tx)?;
+    let result=product_buyers(&facts,&scope,&query,sales_now());
     tx.commit().map_err(|e|e.to_string())?;
     Ok(result)
 }

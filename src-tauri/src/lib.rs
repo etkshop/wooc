@@ -1156,6 +1156,7 @@ pub fn run() {
                                     log::warn!("Commercial links: {}",e);
                                 }
                                 if !mail_sync::background_yield() {
+                                    if let Err(e)=commercial::refresh_sales_digest(&mut db) {log::warn!("Sales digest: {}",e);}
                                     if let Err(e)=control::refresh_used_control(&db,&p) {
                                         log::warn!("Control snapshot: {}",e);
                                     }
@@ -1363,6 +1364,7 @@ pub fn run() {
             commercial::commercial_coverage,
             commercial::commercial_analytics,
             commercial::commercial_sales_opportunities,
+            commercial::commercial_product_buyers,
             payments::payment_import_suppliers,
             payments::payment_import_xlsx,
             payments::payment_review_page,
