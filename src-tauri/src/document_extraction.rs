@@ -189,14 +189,17 @@ pub(super) fn recover_cached_invoices(db: &mut Connection) -> Result<usize,Strin
             "SELECT d.id,e.id
              FROM documents d JOIN attachments a ON a.id=d.attachment_id
              JOIN document_extractions e ON e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id AND x.extractor='pdf' AND x.status='completed')
-             WHERE NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.attachment_id=a.id)
+             WHERE NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.message_id=a.message_id AND i.attachment_id=a.id)
                AND NOT EXISTS(SELECT 1 FROM document_jobs j WHERE j.document_id=d.id AND j.extractor='invoice-parse' AND j.version=?1)
                AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
                    JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
                    WHERE l.message_id=a.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process')
-               AND EXISTS(SELECT 1 FROM document_blocks b WHERE b.extraction_id=e.id AND
-                   ((b.kind='invoice-result' AND json_valid(b.text) AND json_extract(b.text,'$.status')='validation_failed')
-                   OR (b.kind='page' AND (instr(b.text,'Счет на оплату')>0 OR instr(b.text,'Счёт на оплату')>0))))
+               AND (EXISTS(SELECT 1 FROM document_blocks b WHERE b.extraction_id=e.id AND b.kind='invoice-result'
+                    AND json_valid(b.text) AND json_extract(b.text,'$.status')='validation_failed')
+                    OR instr(a.filename,'Счет')>0 OR instr(a.filename,'счет')>0
+                    OR instr(a.filename,'Счёт')>0 OR instr(a.filename,'счёт')>0
+                    OR instr(a.filename,'СЧЕТ')>0 OR instr(a.filename,'СЧЁТ')>0
+                    OR instr(lower(a.filename),'invoice')>0)
              ORDER BY d.id DESC LIMIT 2"
         ).map_err(|e|e.to_string())?;
         let rows=stmt.query_map([INVOICE_RETRY_VERSION],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
@@ -225,7 +228,7 @@ pub(super) fn recover_cached_invoices(db: &mut Connection) -> Result<usize,Strin
             "SELECT EXISTS(SELECT 1 FROM documents d JOIN attachments a ON a.id=d.attachment_id
              JOIN document_extractions e ON e.id=?2 AND e.document_id=d.id AND e.extractor='pdf' AND e.status='completed'
              WHERE d.id=?1 AND e.id=(SELECT max(x.id) FROM document_extractions x WHERE x.document_id=d.id AND x.extractor='pdf' AND x.status='completed')
-             AND NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.attachment_id=a.id)
+             AND NOT EXISTS(SELECT 1 FROM invoice_sources i WHERE i.message_id=a.message_id AND i.attachment_id=a.id)
              AND EXISTS(SELECT 1 FROM mail_locations l JOIN settings s ON s.key='processing-folders'
                JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=l.account AND json_extract(f.value,'$.folder')=l.folder
                WHERE l.message_id=a.message_id AND coalesce(json_extract(f.value,'$.mode'),'process')='process'))",
