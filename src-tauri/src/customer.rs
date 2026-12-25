@@ -612,32 +612,6 @@ pub(super) fn ai_summary_with_transport(
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
 
-fn recent_customer_offers(db:&Connection,organization_id:i64)->Result<Vec<Value>,String>{
-    let mut stmt=db.prepare("SELECT i.number,max(r.invoice_date) FROM invoice_revisions r JOIN invoices i ON i.id=r.invoice_id WHERE r.buyer_id=?1 GROUP BY i.number ORDER BY max(r.invoice_date) DESC,i.number LIMIT 12").map_err(err)?;
-    let numbers=stmt.query_map([organization_id],|row|row.get::<_,String>(0)).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-    let mut offers=Vec::new();
-    for number in numbers{
-        let (facts,_)=super::commercial::canonical_invoices_live(db,Some(&number))?;
-        for fact in &facts{
-            if fact["buyer"]["id"].as_i64()!=Some(organization_id)||fact["included"]!=true||fact["direction"]!="outgoing_confirmed"||fact["numberCollision"]==true||fact["documentType"]!="payment_invoice"||fact["totalMinor"].as_i64().unwrap_or(0)<=0{continue;}
-            let Some(revision)=fact["latestRevisionId"].as_i64() else{continue;};
-            // Only a source belonging to the exact selected revision and
-            // canonical account; never choose another version by invoice ID.
-            let Some(account)=fact["accountKey"].as_str() else{continue;};
-            let source:Option<(String,String)>=db.query_row("SELECT h.account,h.payload FROM invoice_sources s JOIN mail_locations l ON l.message_id=s.message_id JOIN headers h ON h.account=l.account AND h.folder=l.folder AND h.validity=l.validity AND h.uid=l.uid WHERE s.revision_id=?1 AND l.account=?2 ORDER BY h.date_utc DESC,l.folder,l.uid LIMIT 1",rusqlite::params![revision,account],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(err)?;
-            let Some((source_account,payload))=source else{continue;};
-            let Ok(header)=serde_json::from_str::<Value>(&payload) else{continue;};
-            let Some(login)=account_login(&source_account) else{continue;};
-            if login.is_empty()||linked_direction(&header,&source_account)!="outgoing"{continue;}
-            let mut items_stmt=db.prepare("SELECT name,code,quantity,unit,unit_price FROM invoice_items WHERE revision_id=?1 ORDER BY ordinal LIMIT 3").map_err(err)?;
-            let items=items_stmt.query_map([revision],|row|Ok(json!({"name":row.get::<_,String>(0)?,"article":row.get::<_,Option<String>>(1)?,"quantity":row.get::<_,Option<String>>(2)?,"unit":row.get::<_,Option<String>>(3)?,"unitPrice":row.get::<_,Option<String>>(4)?}))).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-            offers.push(json!({"reference":fact["reference"],"number":fact["number"],"date":fact["invoiceDate"],"totalMinor":fact["totalMinor"],"currency":fact["currency"],"items":items,"login":login,"header":header}));
-        }
-    }
-    offers.sort_by(|a,b|b["date"].as_str().cmp(&a["date"].as_str()).then_with(||a["reference"].as_str().cmp(&b["reference"].as_str())));
-    offers.truncate(3);
-    Ok(offers)
-}
 // Resolve the exact source message and account before reading commercial
 // facts. Saved links are used only while their source revision is current.
 fn current_commercial_context(db:&Connection,org:i64,local_id:i64)->Result<Value,String>{
@@ -706,37 +680,17 @@ fn current_commercial_context(db:&Connection,org:i64,local_id:i64)->Result<Value
     Ok(json!({"requests":requests,"proposals":proposals,"linksReady":links_ready}))
 }
 
+fn context_org_verified(db:&Connection,organization_id:i64,current_local_id:i64)->Result<bool,String>{
+    let (count,owner):(i64,Option<i64>)=db.query_row("SELECT count(DISTINCT organization_id),min(organization_id) FROM (
+        SELECT organization_id FROM crm_verified_mail_links WHERE local_id=?1
+        UNION SELECT v.organization_id FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid JOIN crm_verified_message_links v ON v.message_id=ml.message_id WHERE l.id=?1
+    )",[current_local_id],|row|Ok((row.get(0)?,row.get(1)?))).map_err(err)?;
+    Ok(count==1&&owner==Some(organization_id))
+}
 fn customer_context(db:&Connection,organization_id:i64,current_local_id:i64)->Result<Value,String>{
-    // Resolve the source on the backend. A different or ambiguous current
-    // organization must not be used to infer commercial context.
-    let verified:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM crm_verified_mail_links WHERE local_id=?1 AND organization_id=?2 UNION SELECT 1 FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid JOIN crm_verified_message_links v ON v.message_id=ml.message_id WHERE l.id=?1 AND v.organization_id=?2)",rusqlite::params![current_local_id,organization_id],|row|row.get(0)).map_err(err)?;
-    if !verified{return Ok(json!({"verified":false,"recentMessages":[]}));}
-    let mut stmt=db.prepare("WITH linked AS (
-        SELECT message_id FROM crm_verified_message_links WHERE organization_id=?1
-        UNION SELECT ml.message_id FROM crm_verified_mail_links v JOIN local_mail l ON l.id=v.local_id JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid WHERE v.organization_id=?1
-    ), current_message AS (
-        SELECT ml.message_id FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid WHERE l.id=?2
-    )
-    SELECT ml.message_id,h.account,h.payload,coalesce(h.date_utc,l.date_utc,0)
-    FROM linked v JOIN mail_locations ml ON ml.message_id=v.message_id
-    JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid
-    JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
-    WHERE l.id<>?2 AND ml.message_id NOT IN (SELECT message_id FROM current_message)
-    ORDER BY coalesce(h.date_utc,l.date_utc,0) DESC,ml.message_id DESC,l.id DESC LIMIT 40").map_err(err)?;
-    let rows=stmt.query_map(rusqlite::params![organization_id,current_local_id],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?))).map_err(err)?;
-    let mut seen=BTreeSet::new();let mut recent=Vec::new();
-    for row in rows{
-        let (id,account,payload,date)=row.map_err(err)?;
-        if !seen.insert(id){continue;}
-        let Ok(header)=serde_json::from_str::<Value>(&payload) else{continue;};
-        let Some(login)=account_login(&account) else{continue;};
-        if login.is_empty(){continue;}
-        recent.push(json!({"login":login,"header":header,"dateUtc":date,"date":if date>0{date_from_unix_utc(date)}else{String::new()},"subject":header["subject"].as_str().unwrap_or("Без темы"),"direction":linked_direction(&header,&account)}));
-        if recent.len()==3{break;}
-    }
-    let offers=recent_customer_offers(db,organization_id);
+    if !context_org_verified(db,organization_id,current_local_id)?{return Ok(json!({"verified":false}));}
     let current=current_commercial_context(db,organization_id,current_local_id);
-    Ok(json!({"verified":true,"recentMessages":recent,"offers":offers.as_ref().ok(),"offersUnavailable":offers.is_err(),"current":current.as_ref().ok(),"currentUnavailable":current.is_err()}))
+    Ok(json!({"verified":true,"current":current.as_ref().ok(),"currentUnavailable":current.is_err()}))
 }
 
 #[tauri::command(async)]
@@ -752,8 +706,7 @@ pub(super) fn customer_mail_context(organization_id:i64,current_local_id:i64,app
 pub(super) fn customer_context_payment(organization_id:i64,current_local_id:i64,reference:String,app_handle:tauri::AppHandle)->Result<Value,String>{
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;
     let tx=db.unchecked_transaction().map_err(err)?;
-    let verified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM crm_verified_mail_links WHERE local_id=?1 AND organization_id=?2 UNION SELECT 1 FROM local_mail l JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid JOIN crm_verified_message_links v ON v.message_id=ml.message_id WHERE l.id=?1 AND v.organization_id=?2)",rusqlite::params![current_local_id,organization_id],|r|r.get(0)).map_err(err)?;
-    if !verified{return Err("Связь письма с клиентом не подтверждена".into());}
+    if !context_org_verified(&tx,organization_id,current_local_id)?{return Err("Связь письма с клиентом не подтверждена однозначно".into());}
     let current=current_commercial_context(&tx,organization_id,current_local_id)?;
     if !current["proposals"].as_array().is_some_and(|rows|rows.iter().any(|row|row["kind"]=="payment_invoice"&&row["reference"].as_str()==Some(reference.as_str()))){return Err("Счёт больше не связан с открытым письмом".into());}
     let detail=drilldown(&tx,&reference)?;
@@ -812,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn context_rejects_unlinked_mail_and_excludes_current_message(){
+    fn context_rejects_unlinked_and_ambiguous_mail(){
         let db=memory();seed_orgs(&db);
         let account=acct("manager@example.test");
         seed_msg(&db,&account,1,"ctx-current","secret@example.test",at("2026-02-10",10),"Current","<ctx-current>","INBOX",Some(2));
@@ -823,8 +776,9 @@ mod tests {
         assert_eq!(customer_context(&db,1,local_id(1)).unwrap()["verified"],false);
         let context=customer_context(&db,2,local_id(1)).unwrap();
         assert_eq!(context["verified"],true);
-        assert_eq!(context["recentMessages"].as_array().unwrap().len(),1);
-        assert_eq!(context["recentMessages"][0]["subject"],"Previous");
+        assert!(context.get("recentMessages").is_none());
+        db.execute("INSERT INTO organization_messages(organization_id,message_id) VALUES(1,'ctx-current')",[]).unwrap();
+        assert_eq!(customer_context(&db,2,local_id(1)).unwrap()["verified"],false);
     }
 
     #[allow(clippy::too_many_arguments)]

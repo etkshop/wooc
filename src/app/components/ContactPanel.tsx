@@ -1,6 +1,6 @@
 "use client";
 import { memo, useState, useEffect, useLayoutEffect, useRef } from "react";
-import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban, Lightbulb } from "lucide-react";
+import { X, Paperclip, Mail, UserRound, Pin, PinOff, Copy, Check, ExternalLink, Pencil, Plus, Trash2, Ban, ArrowDownLeft, ArrowUpRight } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useMailPages } from "../useMailPages";
@@ -319,7 +319,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
       <button type="button" title="Скрыть панель" aria-label="Скрыть панель" onClick={onClose} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><X size={15}/></button>
     </header>
     {!email?<div className="p-5 text-center text-sm text-[var(--muted)]"><UserRound className="mx-auto mb-3" size={28}/>Выберите письмо</div>:<>
-      <div role="tablist" aria-label="Разделы карточки" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] text-[11px]">
+      <div role="tablist" aria-label="Разделы карточки" className="flex shrink-0 flex-wrap border-b border-[var(--border)] text-[11px]">
         {tabs.map(([id,label])=><button key={id} type="button" role="tab" aria-selected={tab===id} onClick={()=>setTab(id)} className={`shrink-0 border-b-2 px-2.5 py-2 ${tab===id?"border-[var(--accent)] text-[var(--text)]":"border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{label}</button>)}
       </div>
       {candidates.length>1&&<div className="shrink-0 border-b border-[var(--border)] px-3 py-1.5"><select aria-label="Участник переписки" value={address} onChange={e=>setChosen(e.target.value)} className="w-full rounded bg-[var(--input)] p-1 text-xs">{candidates.map(a=><option key={a}>{a}</option>)}</select></div>}
@@ -332,7 +332,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
             <NotePreview key={card.organizations[0].inn} title="Индивидуальные условия" notes={[card.organizations[0].notes??"",...card.organizations[0].noteItems.map(n=>n.body)]} legacyKey={"organization-notes:"+card.organizations[0].inn} onOpen={()=>setTab("notes")}/>
           </section>:card&&<section className="rounded border border-[var(--border)] p-2"><p>{card.organizations.length>1?"У контакта несколько организаций.":"Организация пока не определена."}</p><button type="button" onClick={()=>setTab("org")} className="mt-1 text-[var(--accent)] hover:underline">Открыть связи и реквизиты →</button></section>}
           {address&&<section className="border-t border-[var(--border)] pt-2"><button type="button" onClick={()=>setTab("contact")} className="flex w-full items-center gap-2 text-left"><UserRound size={15}/><span className="min-w-0 flex-1"><strong className="block break-words">{displayName||address}</strong><span className="break-all text-[var(--muted)]">{address}</span></span></button>{card?.contact?.phones.slice(0,1).map(phone=><div key={phone.id} className="flex items-center gap-1">{phone.phone}<CopyButton value={phone.phone} label="телефон"/></div>)}</section>}
-          {card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length&&emailId!==undefined&&<MailContextHints key={JSON.stringify([card.organizations[0].id,emailId,contactRefresh])} orgId={card.organizations[0].id} emailId={emailId} onOpenMail={onOpenMail} onHistory={()=>setTab("history")}/>}
+          {card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length&&emailId!==undefined&&<MailContextHints key={JSON.stringify([card.organizations[0].id,emailId,contactRefresh])} orgId={card.organizations[0].id} emailId={emailId} onOpenMail={onOpenMail}/>}
           <div className="grid grid-cols-2 gap-1.5 border-t border-[var(--border)] pt-2">{([["history","История"],["files","Документы"],["notes","Заметки"],["org","Реквизиты"]] as const).map(([id,label])=><button type="button" key={id} onClick={()=>setTab(id)} className="rounded border border-[var(--border)] px-2 py-2 text-left hover:bg-[var(--hover)]">{label} →</button>)}</div>
         </div>}
         {tab==="contact"&&<>
@@ -433,14 +433,7 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
           </div>}
         </div>}
 
-        {tab==="history"&&<div className="min-w-0">
-          <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Письма участника из локального архива</p>
-          {history.map(e=><button type="button" key={JSON.stringify([e.account,e.remote])} onClick={()=>onSelect(e)} className="block w-full border-b border-[var(--border)] px-3 py-2.5 text-left hover:bg-[var(--hover)]"><span className="flex items-center gap-2 text-[11px] text-[var(--muted)]"><Mail size={12}/>{e.date}</span><span className="mt-1 block truncate text-sm font-medium">{e.subject}</span><span className="mt-0.5 line-clamp-2 text-xs text-[var(--muted)]">{e.preview}</span></button>)}
-          {pages.error&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
-          {pages.loading&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка…</p>}
-          {!pages.loading&&!pages.error&&history.length===0&&<p className="p-3 text-xs text-[var(--muted)]">В локальном архиве нет писем этого участника.</p>}
-          {pages.hasMore&&!pages.loading&&<button type="button" className="w-full p-3 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>void pages.loadMore()}>Загрузить ещё</button>}
-        </div>}
+        {tab==="history"&&<ContactHistory key={address} history={history} ownAddresses={ownAddresses} address={address??""} selectedEmail={email} onSelect={onSelect} loading={pages.loading} error={pages.error} hasMore={pages.hasMore} onMore={()=>void pages.loadMore()}/>}
 
         {tab==="files"&&<div className="min-w-0">
           <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки</p>
@@ -462,10 +455,9 @@ function ContactPanelImpl({pinned,onTogglePin,email,emails,ownAddresses,accounts
   </aside>;
 }
 
-type ContextOffer={reference:string;number:string;date:string;totalMinor:number;currency:string;login:string;header:unknown;items:{name:string;article:string|null;quantity:string|null;unit:string|null;unitPrice:string|null}[]};
 type CurrentFact={reference:string;kind:string;number?:string|null;date:string;subject?:string|null;login:string|null;header:unknown;items:{name:string;article?:string|null;quantity?:string|null;unit?:string|null}[];document?:{attachmentId:number;filename:string}|null;linked:boolean;totalMinor?:number;currency?:string;requirements?:{kind?:string}[]};
-type MailContext={current?:{requests:CurrentFact[];proposals:CurrentFact[];linksReady:boolean}|null;currentUnavailable?:boolean;verified:boolean;offers?:ContextOffer[]|null;offersUnavailable?:boolean;recentMessages:{login:string;header:unknown;date:string;dateUtc:number;subject:string;direction:string}[]};
-function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void;onHistory:()=>void}){
+type MailContext={current?:{requests:CurrentFact[];proposals:CurrentFact[];linksReady:boolean}|null;currentUnavailable?:boolean;verified:boolean};
+function MailContextHints({orgId,emailId,onOpenMail}:{orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void}){
   const [data,setData]=useState<MailContext|null>(null);
   const [error,setError]=useState(false);
   useEffect(()=>{
@@ -473,17 +465,55 @@ function MailContextHints({orgId,emailId,onOpenMail,onHistory}:{orgId:number;ema
     const timer=window.setTimeout(()=>{void invoke<MailContext>("customer_mail_context",{organizationId:orgId,currentLocalId:emailId}).then(value=>{if(active)setData(value);}).catch(()=>{if(active)setError(true);});},250);
     return()=>{active=false;window.clearTimeout(timer);};
   },[orgId,emailId]);
-  if(error)return <p className="text-[var(--muted)]">Контекст переписки недоступен. <button type="button" onClick={onHistory} className="underline">Открыть историю</button></p>;
-  if(!data||!data.verified||(!data.recentMessages.length&&!data.offers?.length&&!data.offersUnavailable&&!data.current?.requests.length&&!data.current?.proposals.length&&!data.currentUnavailable))return null;
-  return <section className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2.5">
-    <h4 className="flex items-center gap-1.5 font-medium"><Lightbulb size={14} className="text-[var(--accent)]"/>Контекст клиента</h4>
-    {data.current&&<CurrentCommercialContext current={data.current} orgId={orgId} emailId={emailId} onOpenMail={onOpenMail}/>}
-    {data.currentUnavailable&&<p className="text-[var(--muted)]">Не удалось загрузить сведения по открытому письму.</p>}
-    {!!data.offers?.length&&<details className="space-y-2"><summary className="cursor-pointer font-medium">Предыдущие счета ({data.offers.length})</summary>{data.offers.map(offer=><details key={offer.reference} className="rounded border border-[var(--border)] p-2"><summary className="cursor-pointer"><span className="font-medium">Счёт {offer.number}</span><span className="block text-[var(--muted)]">{offer.date} · {(offer.totalMinor/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})} {offer.currency}</span></summary><div className="mt-2 space-y-1">{offer.items.map((item,index)=><div key={index} className="border-t border-[var(--border)] pt-1"><p className="break-words">{item.name}{item.article?" · "+item.article:""}</p><p className="text-[var(--muted)]">{[item.quantity,item.unit,item.unitPrice?"Цена в счёте: "+item.unitPrice+" "+offer.currency:null].filter(Boolean).join(" · ")}</p></div>)}<button type="button" onClick={()=>onOpenMail?onOpenMail(offer.login,offer.header):onHistory()} className="text-[var(--accent)] hover:underline">Открыть исходное письмо →</button></div></details>)}<p className="text-[10px] text-[var(--muted)]">Исторические предложения, не текущие цены и не подтверждённые продажи.</p></details>}
-    {data.offersUnavailable&&<p className="text-[var(--muted)]">Не удалось загрузить предыдущие счета.</p>}
-    {!!data.recentMessages.length&&<p className="text-[var(--muted)]">Недавняя подтверждённая переписка организации</p>}
-    {data.recentMessages.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail?onOpenMail(message.login,message.header):onHistory()} className="block w-full rounded border-t border-[var(--border)] py-1.5 text-left hover:bg-[var(--hover)]"><span className="block truncate font-medium">{message.subject}</span><span className="text-[11px] text-[var(--muted)]">{message.date} · {message.direction==="outgoing"?"Исходящее":message.direction==="incoming"?"Входящее":"Письмо"}</span></button>)}
-    <p className="text-[10px] text-[var(--muted)]">Локальные данные CRM · без отправки в AI</p>
+  if(error)return <p className="text-[var(--muted)]">Сведения по письму временно недоступны.</p>;
+  if(!data?.verified)return null;
+  if(data.currentUnavailable)return <p className="text-[var(--muted)]">Не удалось загрузить сведения по открытому письму.</p>;
+  if(!data.current?.requests.length&&!data.current?.proposals.length)return null;
+  return <CurrentCommercialContext current={data.current!} orgId={orgId} emailId={emailId} onOpenMail={onOpenMail}/>;
+}
+
+function historyAddress(raw:string|undefined){
+  const value=(raw??"").trim();
+  const match=value.match(/<([^<>]+)>\s*$/);
+  const address=(match?.[1]??value).trim().toLowerCase();
+  return /^[^\s<>,;@]+@[^\s<>,;@]+$/.test(address)?address:"";
+}
+function historyDirection(e:Email,own:Set<string>){
+  const sender=historyAddress(e.address)||historyAddress(e.sender);
+  if(!sender)return "unknown";
+  return own.has(sender)?"outgoing":"incoming";
+}
+function ContactHistory({history,ownAddresses,address,selectedEmail,onSelect,loading,error,hasMore,onMore}:{history:Email[];ownAddresses:string[];address:string;selectedEmail?:Email|null;onSelect:(e:Email)=>void;loading:boolean;error?:string|null;hasMore:boolean;onMore:()=>void}){
+  const [filter,setFilter]=useState<"all"|"incoming"|"outgoing">("all");
+  const own=new Set(ownAddresses.map(historyAddress).filter(Boolean));
+  const rows=history.map(e=>({e,direction:historyDirection(e,own)}));
+  const visible=rows.filter(row=>filter==="all"||row.direction===filter);
+  const day=(e:Email)=>e.timestamp&&Number.isFinite(e.timestamp)?new Date(e.timestamp).toLocaleDateString("ru-RU",{day:"numeric",month:"long",year:"numeric"}):"Дата не определена";
+  const clock=(e:Email)=>e.timestamp&&Number.isFinite(e.timestamp)?new Date(e.timestamp).toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"}):e.date;
+  return <section className="min-w-0 text-xs">
+    <div className="sticky top-0 z-10 space-y-2 border-b border-[var(--border)] bg-[var(--list)] px-2.5 py-2">
+      <div className="min-w-0"><h3 className="font-medium">Переписка с контактом</h3><p className="truncate text-[var(--muted)]" title={address}>{address}</p></div>
+      <div className="flex flex-wrap gap-1" aria-label="Направление писем">{([["all","Все"],["incoming","Входящие"],["outgoing","Исходящие"]] as const).map(([id,label])=><button type="button" key={id} aria-pressed={filter===id} onClick={()=>setFilter(id)} className={`rounded px-2 py-1 ${filter===id?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{label}</button>)}</div>
+      {filter!=="all"&&<p className="text-[10px] text-[var(--muted)]">Фильтр по загруженным письмам{hasMore?" · можно загрузить ещё":""}</p>}
+    </div>
+    {visible.map(({e,direction},i)=>{
+      const outgoing=direction==="outgoing",incoming=direction==="incoming";
+      const from=e.sender?.trim()||e.address||"Отправитель неизвестен";
+      const to=(e.to??[]).filter(Boolean).join(", ");
+      const actor=outgoing?(to?"Кому: "+to:"Из нашего ящика"):incoming?"От: "+from:from;
+      const active=!!selectedEmail&&e.account===selectedEmail.account&&!!e.remote&&e.remote.folder===selectedEmail.remote?.folder&&e.remote.validity===selectedEmail.remote?.validity&&e.remote.uid===selectedEmail.remote?.uid;
+      return <div key={JSON.stringify([e.account,e.remote])}>
+        {(i===0||day(visible[i-1].e)!==day(e))&&<div className="border-b border-[var(--border)] bg-[var(--list)] px-2.5 py-1.5 text-[10px] font-medium text-[var(--muted)]">{day(e)}</div>}
+        <button type="button" onClick={()=>onSelect(e)} aria-current={active?"true":undefined} className={`flex w-full min-w-0 items-start gap-2 border-b border-[var(--border)] px-2.5 py-2 text-left hover:bg-[var(--hover)] ${active?"bg-[var(--selected)]":""}`}>
+          <span title={outgoing?"Исходящее":incoming?"Входящее":"Направление неизвестно"} className={`mt-0.5 shrink-0 rounded p-1 ${outgoing?"text-[var(--success)]":incoming?"text-[var(--accent)]":"text-[var(--muted)]"}`}>{outgoing?<ArrowUpRight size={14}/>:incoming?<ArrowDownLeft size={14}/>:<Mail size={14}/>}</span>
+          <span className="min-w-0 flex-1"><span className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate font-medium" title={actor}>{actor}</span><span className="shrink-0 text-[10px] tabular-nums text-[var(--muted)]">{clock(e)}</span></span><span className="mt-0.5 block truncate" title={e.subject}>{e.subject}</span><span className="mt-0.5 flex min-w-0 items-center gap-1 text-[10px] text-[var(--muted)]"><span className="shrink-0">{outgoing?"Исходящее":incoming?"Входящее":"Не определено"}</span>{e.attachment&&<Paperclip size={11} className="shrink-0"/>}{e.preview&&<span className="truncate">{e.preview}</span>}</span></span>
+        </button>
+      </div>;
+    })}
+    {error&&<p role="alert" className="p-3 text-[var(--error)]">Не удалось загрузить историю: {error}</p>}
+    {loading&&<p role="status" className="p-3 text-[var(--muted)]">Загрузка…</p>}
+    {!loading&&!error&&!visible.length&&<p className="p-3 text-[var(--muted)]">{history.length?"В загруженных письмах нет выбранного направления.":"В локальном архиве нет писем этого контакта."}</p>}
+    {hasMore&&!loading&&<button type="button" className="w-full p-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={onMore}>Загрузить ещё письма</button>}
   </section>;
 }
 
