@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowDownLeft, ArrowUpRight, Mail, RefreshCw, Sparkles, ShieldCheck, ChevronRight } from "lucide-react";
 import { createLatestRequestGuard } from "../customerProfileRequests";
+import HelpHint from "./HelpHint";
 import { InvoicePaymentPanel, type InvoicePayment } from "./PaymentImportPanel";
 
 type MessageRef = { login: string; header: Record<string, unknown>; direction?: string; date?: string; dateUtc?: number; subject?: string; preview?: string };
@@ -183,9 +184,9 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   const recent=profile.mail.recentMessages.length?profile.mail.recentMessages.slice(0,4):profile.mail.lastContact?[profile.mail.lastContact]:[];
   const directionLabel=(direction?:string)=>direction==="outgoing"?"Исходящее":direction==="incoming"?"Входящее":"Направление неизвестно";
 
-  return <div className="min-w-0 space-y-5">
+  return <div className="min-w-0 space-y-3">
     <div className="flex flex-wrap items-center gap-2">
-      <h2 className="mr-auto text-base font-semibold">Работа с клиентом</h2>
+      <h2 className="mr-auto text-base font-semibold">Обзор работы</h2>
       <button type="button" disabled={ai?.loading||memoryBusy} onClick={()=>void runAiSummary()} className="ui-button"><Sparkles size={14}/>{ai?.loading?"Анализ…":"AI-анализ клиента"}</button>
       <button type="button" aria-label="Обновить обзор" title="Обновить обзор" onClick={()=>void load(orgId,false)} className="ui-icon"><RefreshCw size={15}/></button>
     </div>
@@ -194,10 +195,32 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       {[[profile.mail.totalMessages,"Письма",onOpenHistory],[profile.commercial.requests,"Заявки",onOpenDocs],[profile.commercial.commercialOffers,"КП",onOpenDocs],[profile.commercial.issuedInvoices.count,"Счета",onOpenDocs]].map(([value,label,action])=>
         <div key={String(label)} className="min-w-0"><button type="button" disabled={!action} onClick={typeof action==="function"?action:undefined} className="block text-left disabled:opacity-100"><span className="block text-xl font-semibold tabular-nums">{String(value)}</span><span className="text-[11px] text-[var(--muted)]">{String(label)}</span></button></div>)}
     </div>
+    {profile.openQuestionsCount>0||profile.openQuestions.length>0?<><Section title={`Требует внимания (${profile.openQuestionsCount})`} action={<><HelpHint label="Коммерческий контроль">Вопросы найдены по локальным данным. Отсутствие найденного ответа не доказывает, что ответа не было.</HelpHint>{profile.snoozedQuestionsCount>0&&<span className="text-[11px] text-[var(--muted)]">Отложено: {profile.snoozedQuestionsCount}</span>}</>}>
+        {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="border-b border-[var(--border)] py-2 last:border-b-0">
+          <div className="flex flex-wrap items-start gap-1.5">
+            <span className={`shrink-0 rounded border px-1 text-[10px] ${PRIORITY_CLASS[question.priority?.level ?? "low"] ?? ""}`}>{PRIORITY_LABEL[question.priority?.level ?? "low"] ?? question.priority?.level ?? "—"}</span>
+            <span className="min-w-0 flex-1 font-medium">{question.title}</span>
+            <span className="shrink-0 text-[10px] text-[var(--muted)]">{question.daysWaiting} дн. с события</span>
+          </div>
+          <div className="mt-0.5 text-[10px] text-[var(--muted)]">{question.reason}</div>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {question.primaryMessage && <button type="button" onClick={() => onOpenMail(question.primaryMessage!.login, question.primaryMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Письмо</button>}
+            {question.latestMessage && <button type="button" onClick={() => onOpenMail(question.latestMessage!.login, question.latestMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Последнее письмо</button>}
+            <button type="button" onClick={() => onOpenControl(question.caseKey)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">В контроле</button>
+          </div>
+        </div>)}</div> : <p className="text-[11px] text-[var(--muted)]">Открытых коммерческих вопросов нет по доступным данным; это не подтверждает отсутствие оплат или завершение обсуждений.</p>}
+      </Section></>:<div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]"><span className="inline-flex items-center gap-1">Нет найденных открытых вопросов</span>{profile.snoozedQuestionsCount>0&&<span>· Отложено: {profile.snoozedQuestionsCount}</span>}</div>}
+    <Section title="Последняя переписка" action={onOpenHistory&&<button type="button" onClick={onOpenHistory} className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline">Все письма <ChevronRight size={13}/></button>}>
+      <p className="text-[11px] text-[var(--muted)]">Входящие: {profile.mail.incomingCount} · Исходящие: {profile.mail.outgoingCount}{profile.mail.unknownDirectionCount>0?" · Не определено: "+profile.mail.unknownDirectionCount:""}</p>
+      {recent.length?<div className="divide-y divide-[var(--border)]">{recent.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail(message.login,message.header)} className="flex w-full min-w-0 items-center gap-2 rounded-md py-2 text-left hover:bg-[var(--hover)]">
+        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--hover)] text-[var(--muted)]">{message.direction==="incoming"?<ArrowDownLeft size={17}/>:message.direction==="outgoing"?<ArrowUpRight size={17}/>:<Mail size={16}/>}</span>
+        <span className="min-w-0 flex-1"><span className="block truncate font-medium">{message.subject||"Без темы"}</span><span className="block truncate text-[11px] text-[var(--muted)]">{directionLabel(message.direction)} · {message.dateUtc?fmtDateTime(message.dateUtc):message.date||"Дата неизвестна"}</span></span><ChevronRight size={14} className="shrink-0 text-[var(--muted)]"/>
+      </button>)}</div>:<p className="text-[var(--muted)]">Связанных писем пока нет.</p>}
+    </Section>
     {profile.memory&&<details className="rounded border border-[var(--border)] p-2 text-xs">
-      <summary className="cursor-pointer font-medium">Память клиента · {profile.memory.processed} из {profile.memory.total} писем</summary>
+      <summary className="cursor-pointer font-medium">AI-память · {profile.memory.processed} из {profile.memory.total} писем</summary>
       <div className="mt-2 space-y-2">
-        <p className="text-[var(--muted)]">До 3 локальных писем за один запрос к бесплатной модели. Передаются ограниченные фрагменты текста. Повторно неизменённые письма не обрабатываются.</p>
+        <div className="flex items-center gap-1 text-[var(--muted)]"><span>Нужна настроенная бесплатная модель.</span><HelpHint label="AI-память">До 3 локальных писем за запрос. Передаются ограниченные фрагменты текста. Неизменённые письма повторно не обрабатываются.</HelpHint></div>
         <button type="button" className="ui-button" disabled={memoryBusy||ai?.loading||profile.memory.processed>=profile.memory.total} onClick={()=>void refreshMemory()}>{memoryBusy?"Анализ истории…":"Обработать следующую порцию"}</button>
         {memoryNotice&&<p role="status">{memoryNotice}</p>}{memoryError&&<p role="alert" className="break-words text-[var(--error)]">{memoryError}</p>}
         {profile.memory.sources.slice(0,6).map(source=><div key={source.messageId} className="space-y-1 border-t border-[var(--border)] pt-2">
@@ -208,7 +231,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </details>}
     {ai&&<Section title="AI-анализ клиента" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
       {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
-      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button> <button type="button" className="ui-button" disabled={memoryBusy} onClick={()=>void runAiSummary(true)}>Бесплатной моделью</button><p className="text-[11px] text-[var(--muted)]">Модель не переключается автоматически. Повторный запрос выполняется только вручную.</p></div>}
+      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button> <HelpHint label="Повтор анализа">Используется выбранная модель. Повтор выполняется вручную и может расходовать лимит платных запросов.</HelpHint></div>}
       {aiData&&aiInner&&<div className="space-y-3">
         <p className="text-[11px] text-[var(--muted)] break-words">{providerLabel(aiData.provider,aiData.providerName)} · {aiData.model} · Требуется проверка</p>
         {aiInner.summary?.trim()&&<p className="break-words text-sm font-medium leading-relaxed">{aiInner.summary}</p>}
@@ -233,35 +256,12 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
         </details>
       </div>}
     </Section>}
-    {profile.openQuestionsCount>0||profile.openQuestions.length>0?<><Section title={`Вопросы к проверке (${profile.openQuestionsCount})`} action={profile.snoozedQuestionsCount > 0 ? <span className="text-[10px] text-[var(--muted)]">отложено: {profile.snoozedQuestionsCount}</span> : undefined}>
-        {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="border-b border-[var(--border)] py-2 last:border-b-0">
-          <div className="flex flex-wrap items-start gap-1.5">
-            <span className={`shrink-0 rounded border px-1 text-[10px] ${PRIORITY_CLASS[question.priority?.level ?? "low"] ?? ""}`}>{PRIORITY_LABEL[question.priority?.level ?? "low"] ?? question.priority?.level ?? "—"}</span>
-            <span className="min-w-0 flex-1 font-medium">{question.title}</span>
-            <span className="shrink-0 text-[10px] text-[var(--muted)]">{question.daysWaiting} дн. с события</span>
-          </div>
-          <div className="mt-0.5 text-[10px] text-[var(--muted)]">{question.reason}</div>
-          <div className="mt-1 flex flex-wrap gap-1">
-            {question.primaryMessage && <button type="button" onClick={() => onOpenMail(question.primaryMessage!.login, question.primaryMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Письмо</button>}
-            {question.latestMessage && <button type="button" onClick={() => onOpenMail(question.latestMessage!.login, question.latestMessage!.header)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">Последнее письмо</button>}
-            <button type="button" onClick={() => onOpenControl(question.caseKey)} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--hover)]">В контроле</button>
-          </div>
-        </div>)}</div> : <p className="text-[11px] text-[var(--muted)]">Открытых коммерческих вопросов нет по доступным данным; это не подтверждает отсутствие оплат или завершение обсуждений.</p>}
-        <p className="text-[11px] text-[var(--muted)]">Отсутствие найденного ответа не доказывает, что ответа не было.</p>
-      </Section></>:<div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]"><span className="inline-flex items-center gap-1">Нет найденных открытых вопросов</span>{profile.snoozedQuestionsCount>0&&<span>· Отложено: {profile.snoozedQuestionsCount}</span>}</div>}
-    <Section title="Последняя переписка" action={onOpenHistory&&<button type="button" onClick={onOpenHistory} className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline">Все письма <ChevronRight size={13}/></button>}>
-      <p className="text-[11px] text-[var(--muted)]">Входящие: {profile.mail.incomingCount} · Исходящие: {profile.mail.outgoingCount}{profile.mail.unknownDirectionCount>0?" · Не определено: "+profile.mail.unknownDirectionCount:""}</p>
-      {recent.length?<div className="divide-y divide-[var(--border)]">{recent.map((message,index)=><button type="button" key={index} onClick={()=>onOpenMail(message.login,message.header)} className="flex w-full min-w-0 items-center gap-2 rounded-md py-2 text-left hover:bg-[var(--hover)]">
-        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-[var(--hover)] text-[var(--muted)]">{message.direction==="incoming"?<ArrowDownLeft size={17}/>:message.direction==="outgoing"?<ArrowUpRight size={17}/>:<Mail size={16}/>}</span>
-        <span className="min-w-0 flex-1"><span className="block truncate font-medium">{message.subject||"Без темы"}</span><span className="block truncate text-[11px] text-[var(--muted)]">{directionLabel(message.direction)} · {message.dateUtc?fmtDateTime(message.dateUtc):message.date||"Дата неизвестна"}</span></span><ChevronRight size={14} className="shrink-0 text-[var(--muted)]"/>
-      </button>)}</div>:<p className="text-[var(--muted)]">Связанных писем пока нет.</p>}
-    </Section>
-    {hasCommercial&&<Section title="Коммерческая активность" action={onOpenDocs&&<button type="button" onClick={onOpenDocs} className="text-[var(--accent)] hover:underline">Документы →</button>}>
+    {hasCommercial&&<Section title="Выставленные счета" action={<><HelpHint label="Суммы счетов">Суммы подтверждённых исходящих счетов, не выручка. Валюты не суммируются.</HelpHint>{onOpenDocs&&<button type="button" onClick={onOpenDocs} className="text-[var(--accent)] hover:underline">Документы →</button>}</>}>
       {currencyRows.map(([code,total])=><div key={code} className="flex flex-wrap items-baseline gap-2"><strong className="text-base tabular-nums">{fmtMoneyMinor(total.totalMinor)} {code}</strong><span className="text-[var(--muted)]">выставлено · {total.count} сч.</span></div>)}
       <p className="text-[11px] text-[var(--muted)]">Договоры: {profile.commercial.contracts} · Спецификации: {profile.commercial.specifications}{profile.commercial.invoiceFacturaUpd?.count?" · УПД/счета-фактуры: "+profile.commercial.invoiceFacturaUpd.count:""}. Суммы счетов — не выручка.</p>
       {!!profile.commercial.dynamics.length&&<details><summary className="cursor-pointer text-[var(--muted)]">Динамика выставления счетов</summary><MiniDynamics rows={profile.commercial.dynamics}/><p className="text-[11px] text-[var(--muted)]">{profile.commercial.activityPeriod?profile.commercial.activityPeriod.from+" — "+profile.commercial.activityPeriod.to:""}</p></details>}
     </Section>}
-    {hasPayments&&<><Section title="Оплаты по счетам">
+    {hasPayments&&<><Section title="Оплаты по счетам" action={<HelpHint label="Оплаты">Только точные связи с импортом 1С за весь локальный архив. Отсутствие найденной оплаты не означает задолженность. Переплаты не увеличивают покрытие.</HelpHint>}>
       {profile.commercial.paymentSummary?.error ? <p role="alert" className="text-[11px] text-[var(--error)]">Не удалось загрузить оплаты: {profile.commercial.paymentSummary.error}</p> : profile.commercial.paymentSummary ? <>
         {Object.entries(profile.commercial.paymentSummary.totalsByCurrency ?? {}).map(([code, total]) => {
           const percent = total.issuedMinor > 0 ? Math.max(0, Math.min(100, Math.round(100 * total.coveredMinor / total.issuedMinor))) : null;
@@ -273,11 +273,11 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
         })}
         {!profile.commercial.paymentSummary.invoiceCount && <p className="text-[11px] text-[var(--muted)]">Подтверждённых исходящих счетов нет.</p>}
         {!!profile.commercial.paymentSummary.recentInvoices?.length && <details className="mt-1"><summary className="cursor-pointer text-[11px]">Последние счета и платежи</summary><div className="mt-1 space-y-1">{profile.commercial.paymentSummary.recentInvoices.map(invoice => <div key={invoice.reference} className="rounded border border-[var(--border)] p-1.5"><div className="mb-1 font-medium">№{invoice.number} · {invoice.date} · {fmtMoneyMinor(invoice.totalMinor)} {invoice.currency}</div><InvoicePaymentPanel payment={invoice.payment}/></div>)}</div></details>}
-        <p className="mt-1 text-[10px] text-[var(--muted)]">За весь локальный архив. Только точные связи с импортом 1С; отсутствие оплаты не означает задолженность. Не выручка.</p>
+        <p className="mt-1 text-[11px] text-[var(--muted)]">Отсутствие найденной оплаты не означает долг.</p>
       </> : <p className="text-[11px] text-[var(--muted)]">Нет данных об оплатах. Обновите обзор.</p>}
     </Section></>}
-    {!!profile.interests.length&&<><div>
-      <Section title={`Оборудование в документах (${profile.interests.length})`}>
+    {!!profile.interests.length&&<details className="border-t border-[var(--border)] pt-3"><summary className="cursor-pointer font-medium">Оборудование в документах ({profile.interests.length})</summary><div className="mt-2">
+      <Section title="Товарные позиции">
         {profile.interestCategories.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1">{profile.interestCategories.map(category => <span key={category.key} className="rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px]" title={category.basis}>{category.label}: {category.itemCount}</span>)}</div>}
         {profile.interests.length > 0 ? <ul className="space-y-1">{profile.interests.slice(0, 8).map((item, index) => <li key={`${item.name}-${index}`} className="border-b border-[var(--border)] py-2 last:border-b-0">
           <div className="font-medium">{item.name}</div>
@@ -287,7 +287,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
         <p className="mt-1 text-[10px] text-[var(--muted)]">Интересы и категории — локальная эвристика по подтверждённым позициям, не подтверждённая потребность и не данные о парке оборудования.</p>
       </Section>
 
-    </div></>}
+    </div></details>}
     {!!profile.commercial.recentDocuments.length&&<><Section title="Последние коммерческие документы" action={<div className="flex gap-1">{onOpenDocs && <button type="button" onClick={onOpenDocs} className="rounded border border-[var(--border)] px-2 py-0.5 text-[10px] hover:bg-[var(--hover)]">Все документы</button>}</div>}>
       {profile.commercial.recentDocuments.length > 0 ? <div className="space-y-1">{profile.commercial.recentDocuments.slice(0, 6).map(doc => <div key={doc.reference} className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] py-2 last:border-b-0">
         <span className="min-w-0 flex-1"><span className="font-medium">{TYPE_LABEL[doc.documentType] ?? doc.documentType}{doc.number ? ` №${doc.number}` : ""}</span><span className="ml-1 text-[10px] text-[var(--muted)]">{doc.date ?? ""}{doc.currency && doc.totalMinor != null ? ` · ${doc.currency} ${fmtMoneyMinor(doc.totalMinor)}` : ""}{doc.documentType === "payment_invoice" ? " · не выручка" : ""}</span></span>

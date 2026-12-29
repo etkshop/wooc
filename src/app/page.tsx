@@ -379,10 +379,7 @@ export default function MailPage() {
   },[]);
   const openAnalytics=useCallback(()=>{setCrmOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
   const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskStatus(undefined);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
-  const openTaskEditor=useCallback((seed:TaskSeed)=>{
-    setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);
-    setControlFocusCaseKey(null);setInitialTaskStatus(undefined);setInitialTaskSeed(seed);setTaskNavigationKey(v=>v+1);setControlOpen(true);
-  },[]);
+  const openTaskEditor=useCallback((seed:TaskSeed)=>{setMailTaskSeed(seed);},[]);
   const openTaskList=useCallback((status:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(null);setInitialTaskSeed(null);setInitialTaskStatus(status);setTaskNavigationKey(v=>v+1);setControlOpen(true);},[]);
   const createMailTask=async(email:Email)=>{
     if(taskMailPending.current)return;

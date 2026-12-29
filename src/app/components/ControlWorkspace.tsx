@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { Check, Clock, ChevronDown, ChevronRight, Mail, SlidersHorizontal, Plus } from "lucide-react";
 import TasksPanel, { TaskModal, type TaskSeed } from "./TasksPanel";
+import HelpHint from "./HelpHint";
 
 type Account = { host: string; port: number; login: string };
 type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
@@ -293,17 +294,17 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
 
   return <section className="flex h-full min-h-0 flex-col bg-[var(--background)] text-[var(--text)]" aria-label="Контроль счетов и заявок">
     <nav className="flex shrink-0 gap-1 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1.5" aria-label="Рабочее пространство контроля">
-      <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Контроль работы</button>
+      <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Требует внимания</button>
       <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи{taskSummary?.open?` (${taskSummary.open})`:""}{(taskSummary?.reminders??0)>0?<span className="ml-1 text-[var(--warning)]">· {taskSummary?.reminders} напомин.</span>:(taskSummary?.overdue??0)>0?<span className="ml-1 text-[var(--error)]">· {taskSummary?.overdue} проср.</span>:null}</button>
     </nav>
     {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <h1 className="mr-auto text-sm font-semibold">Коммерческий контроль {currentData&&<span className="ml-1 font-normal text-[var(--muted)]">{currentData.cases.length}</span>}</h1>
+        <div className="mr-auto flex items-center gap-1"><h1 className="text-sm font-semibold">Коммерческие вопросы {currentData&&<span className="ml-1 font-normal text-[var(--muted)]">{currentData.cases.length}</span>}</h1><HelpHint label="Коммерческие вопросы">Автоматически найденные события, которые стоит проверить. Это не список долгов и не личные задачи.</HelpHint></div>
         <div role="tablist" aria-label="Разделы контроля" className="flex flex-wrap gap-1">
           {TABS.map(tab => <button key={tab.key} type="button" role="tab" aria-selected={filter.tab === tab.key} onClick={() => setFilter(old => ({ ...old, tab: tab.key }))} className={`rounded border px-2 py-1 text-xs ${filter.tab === tab.key ? "border-[var(--accent)] bg-[var(--selected)] font-medium" : "border-[var(--border)] hover:bg-[var(--hover)]"}`}>{tab.label}{tab.key !== "all" && tabs[tab.key] != null ? ` (${tabs[tab.key]})` : ""}</button>)}
         </div>
-        <button type="button" onClick={() => { setFilter(EMPTY_FILTER);setQueryInput(""); aiRequestRef.current++; setAiState(null); }} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)]">Сбросить</button>
+        <button type="button" title="Сбросить фильтры" onClick={() => { setFilter(EMPTY_FILTER);setQueryInput(""); aiRequestRef.current++; setAiState(null); }} className="ui-button">Сбросить</button>
         <button type="button" disabled={loading} onClick={() => void load(true)} className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50">{loading ? "Загрузка…" : "Обновить"}</button>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
@@ -405,11 +406,9 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
 
             </div>
             <div className="mt-3 border-t border-[var(--border)] pt-2">
-            <h3 className="mb-1 text-xs font-semibold">Почему вопрос здесь</h3><p className="text-xs text-[var(--muted)]">{item.reason || next.description}</p>
+            <div className="mb-1 flex items-center gap-1"><h3 className="text-xs font-semibold">Основание</h3><HelpHint label="Основание контроля">{item.noteDisclaimer}</HelpHint></div><p className="text-xs text-[var(--muted)]">{item.reason || next.description}</p>
             <p className="mt-1 text-xs text-[var(--muted)]">{item.organizationInn?`ИНН ${item.organizationInn} · `:""}{LINK_LABEL[item.organizationLinkStatus]??item.organizationLinkStatus}</p>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]">
-              {item.baseDate && <span>Событие: {item.baseDate}</span>}
-              {item.dueDate && <span className={item.dueState === "overdue" ? "text-[var(--error)]" : item.dueState === "soon" ? "text-[var(--warning)]" : ""}>Срок поставки: {item.dueDate}{item.dueState === "overdue" ? " (прошёл)" : ""}</span>}
               {item.confirmedInvoices.length > 0 && <span>Подтверждённые счета: {item.confirmedInvoices.map(inv => `${inv.number ?? inv.reference} ${inv.currency} ${money(inv.totalMinor)}`).join("; ")} — не выручка</span>}
               {item.conversation.messageCount > 0 && <span>Сообщений в разговоре: {item.conversation.messageCount}</span>}
               <span>{item.priority.reasons.join(" · ")}</span>
@@ -441,7 +440,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
               </select>
               <button type="button" disabled={busyKey === item.caseKey} onClick={() => void act(item.caseKey, "snooze", Math.floor(Date.now() / 1000) + days * 86400)} className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:bg-[var(--hover)] disabled:opacity-50">Отложить</button></>}
             </div></details>
-            <p className="mt-1.5 text-[10px] text-[var(--muted)]">{item.noteDisclaimer}</p>
+
 
             {obligations?.caseKey===item.caseKey&&<section className="mt-2 space-y-2 rounded border border-[var(--border)] p-2 text-xs">
               <strong>Возможные обязательства · проверьте оригинал письма</strong>
