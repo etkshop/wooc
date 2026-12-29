@@ -104,9 +104,10 @@ export function compactMailDocument(
     entry = { variants: new Map() };
   }
   const doc = COMPACT_HTML_CSP + html + compactMailStyle(light, hideQuotes, hideSignatures);
+  if(html.length+doc.length>MAX_DOCUMENT_CACHE_CHARS)return doc;
   entry.variants.set(variantKey, doc);
   documentCache.set(html, entry);
-  while ((documentCache.size > 24 || totalDocumentChars() > MAX_DOCUMENT_CACHE_CHARS) && documentCache.size > 1) {
+  while (documentCache.size > 24 || totalDocumentChars() > MAX_DOCUMENT_CACHE_CHARS) {
     const oldest = documentCache.keys().next().value;
     if (oldest === undefined) break;
     documentCache.delete(oldest);

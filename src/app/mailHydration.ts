@@ -104,6 +104,24 @@ export function applyMailHydration(email: Email, data: HydratedMail): Email {
   };
 }
 
+/** Only the currently open reader keeps full remote content in React.
+ * SQLite and the bounded hydration cache still own the original data.
+ * Local drafts and outgoing-operation copies must never be dehydrated here. */
+export function releaseInactiveMailBody(email:Email,protectedIds:ReadonlySet<number>):Email {
+  if(!email.remote||email.localDraft||email.outgoingId||protectedIds.has(email.id))return email;
+  if(!email.body&&!email.html&&!email.segments?.length&&email.bodyPending!==false)return email;
+  return {...email,body:"",html:null,segments:undefined,bodyPending:true};
+}
+export function releaseInactiveMailBodies(emails:Email[],protectedIds:ReadonlySet<number>):Email[]{
+  let changed=false;
+  const next=emails.map(email=>{
+    const released=releaseInactiveMailBody(email,protectedIds);
+    if(released!==email)changed=true;
+    return released;
+  });
+  return changed?next:emails;
+}
+
 export function estimateHydrationChars(data: HydratedMail): number {
   let size = data.text.length + (data.html?.length ?? 0);
   for (const segment of data.segments) size += segment.text.length + segment.kind.length;
@@ -283,6 +301,14 @@ export class MailHydrationCache {
       if (entry.id !== id) continue;
       if (keepKey !== undefined && entry.key === keepKey) continue;
       this.cancelQueued(entry);
+    }
+  }
+
+  /** Drop queued reader requests after leaving their selection; active reads
+   * may finish and populate the bounded cache. Background work is untouched. */
+  cancelInactiveReaderLoads(protectedIds:ReadonlySet<number>){
+    for(const entry of [...this.foregroundQueue]){
+      if(!protectedIds.has(entry.id))this.cancelQueued(entry);
     }
   }
 

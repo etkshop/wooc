@@ -12,7 +12,7 @@ import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages"
 import type { FolderCursor, InboxCursor, Page } from "./mailPages";
 import { useMailPages } from "./useMailPages";
 import { useWorkspace } from "./useWorkspace";
-import { MailHydrationCache, applyMailHydration, createRefreshScheduler, mailCacheKey } from "./mailHydration";
+import { MailHydrationCache, applyMailHydration, createRefreshScheduler, mailCacheKey, releaseInactiveMailBody, releaseInactiveMailBodies } from "./mailHydration";
 import { beginSentRefresh, canApplySentResponse, sentCopyReplacePredicate, mergeSentCopies, handoffLocalSentCopy, handoffSelectedId } from "./sentState";
 import type { HydratedMail } from "./mailHydration";
 
@@ -183,7 +183,7 @@ export default function MailPage() {
   }, [accounts]);
   const [emails, setEmails] = useState<Email[]>([]);
   const emailsRef=useRef<Email[]>([]);
-  useEffect(()=>{emailsRef.current=emails;},[emails]);
+  useLayoutEffect(()=>{emailsRef.current=emails;},[emails]);
   const accountsRef=useRef<ImapConfig[]>([]);
   useEffect(()=>{accountsRef.current=accounts;},[accounts]);
   const [aiEnabled,setAiEnabled]=useState(false);
@@ -829,9 +829,10 @@ export default function MailPage() {
       return emails.filter(e=>pageLocations.has(e.id)).sort((a,b)=>timestamp(b)-timestamp(a)||(b.remote?.uid??0)-(a.remote?.uid??0));
     }
     const query = debouncedSearch.trim().toLowerCase();
-
+    const mailbox=folder.startsWith("mailbox:")?JSON.parse(folder.slice(8)) as [string,string]:null;
     return emails
-      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : folder.startsWith("mailbox:") ? (()=>{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.localFolder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : (email.folder === folder || (folder==="sent"&&(email.folder==="local-sent"||!!email.outgoingId||remoteFolders.some(f=>f.account===email.account&&f.name===email.localFolder&&(f.attributes.some(a=>/sent/i.test(a))||/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(f.name)))))) && (folder !== "inbox" || email.account === session?.login)))
+      .filter(email=>!email.remote||!pageEnabled||pageLocations.has(email.id)||email.id===selectedId)
+      .filter((email) => !!query || (folder === "all-inbox" ? email.folder === "inbox" : folder.startsWith("account:") ? email.folder === "inbox" && email.account === folder.slice(8) : mailbox ? (()=>{const [login,name]=mailbox;return email.account===login && (name.toUpperCase()==="INBOX"?email.folder==="inbox":(email.localFolder===name||(email.folder==="local-sent"&&(/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(name)||remoteFolders.some(f=>f.account===login&&f.name===name&&f.attributes.some(a=>/sent/i.test(a)))))));})() : (email.folder === folder || (folder==="sent"&&(email.folder==="local-sent"||!!email.outgoingId||remoteFolders.some(f=>f.account===email.account&&f.name===email.localFolder&&(f.attributes.some(a=>/sent/i.test(a))||/^(sent|sent items|sent messages|inbox[./]sent)$/i.test(f.name)))))) && (folder !== "inbox" || email.account === session?.login)))
       .filter((email) => {
         if (!query) return true;
         if(email.remote)return pageLocations.has(email.id);
@@ -847,9 +848,9 @@ export default function MailPage() {
         );
       })
       .sort((a, b) => timestamp(b)-timestamp(a) || (b.remote?.uid ?? 0)-(a.remote?.uid ?? 0));
-  }, [emails, folder, debouncedSearch, session, pageLocations, remoteFolders, filtersActive]);
+  }, [emails, folder, debouncedSearch, session, pageLocations, remoteFolders, filtersActive,pageEnabled,selectedId]);
 
-  const visibleEmails=useMemo(()=>filtersActive?filteredEmails:filteredEmails.filter(e=>!e.remote||!pageEnabled||pageLocations.has(e.id)||e.id===selectedId),[filteredEmails,pageEnabled,pageLocations,filtersActive,selectedId]);
+  const visibleEmails=filteredEmails;
   const activeLabel = useMemo(()=>labels.find(l=>l.id===activeLabelId) ?? null,[labels,activeLabelId]);
   const labelIdsSig = useMemo(()=>[...new Set([...visibleEmails.filter(e=>e.id>0).map(e=>e.id),...(selectedId&&selectedId>0?[selectedId]:[])])].join(","),[visibleEmails,selectedId]);
   useEffect(()=>{
@@ -1064,14 +1065,19 @@ export default function MailPage() {
 
   const manualUnread=useRef<number|null>(null);
   const readInFlight=useRef(new Map<number,Promise<unknown>>());
-  useEffect(()=>{visibleMailIds.current=selectedId==null?new Set():new Set([selectedId]);},[selectedId]);
+  useLayoutEffect(()=>{
+    const ids=new Set<number>(selectedId==null?[]:[selectedId]);
+    visibleMailIds.current=ids;
+    hydrationCache.current?.cancelInactiveReaderLoads(ids);
+    setEmails(old=>releaseInactiveMailBodies(old,ids));
+  },[selectedId,mailView,conversationScope]);
 
   const applyHydratedMail=useCallback((id:number,key:string,data:HydratedMail)=>{
     setEmails(previous=>{
       let changed=false;
       const next=previous.map(item=>{
         if(item.id!==id||mailCacheKey(item)!==key)return item;
-        const updated=applyMailHydration(item,data);
+        const updated=releaseInactiveMailBody(applyMailHydration(item,data),visibleMailIds.current);
         if(updated===item)return item;
         changed=true;
         return updated;
@@ -1110,7 +1116,7 @@ export default function MailPage() {
           setEmails(previous=>{
             let changed=false;
             const next=previous.map(item=>{
-              if(item.id!==email.id||mailCacheKey(item)!==key||item.bodyPending===false)return item;
+              if(!visibleMailIds.current.has(email.id)||item.id!==email.id||mailCacheKey(item)!==key||item.bodyPending===false)return item;
               changed=true;
               return {...item,body:"Не удалось загрузить письмо. Откройте его повторно.",bodyPending:false};
             });
@@ -1144,11 +1150,11 @@ export default function MailPage() {
       const current=emailsRef.current.find(item=>item.id===email.id);
       if(!current||mailCacheKey(current)!==key)return;
       applyHydratedMail(email.id,key,result.data);
-      if(!result.data.body_cached)void downloadMailBody(email,owner,key);
+      if(!result.data.body_cached&&visibleMailIds.current.has(email.id))void downloadMailBody(email,owner,key);
     }).catch(error=>{
       console.error("Mail hydration failed",error);
       // A local read failure must not leave the UI in an eternal loading state.
-      setEmails(previous=>previous.map(item=>item.id===email.id&&mailCacheKey(item)===key&&item.bodyPending!==false?{...item,body:"Не удалось загрузить письмо. Откройте его повторно.",bodyPending:false}:item));
+      setEmails(previous=>previous.map(item=>visibleMailIds.current.has(email.id)&&item.id===email.id&&mailCacheKey(item)===key&&item.bodyPending!==false?{...item,body:"Не удалось загрузить письмо. Откройте его повторно.",bodyPending:false}:item));
     });
   },[savedAccounts,applyHydratedMail,downloadMailBody]);
 
@@ -1509,6 +1515,9 @@ export default function MailPage() {
     for(const [id] of completed){const original=emailsRef.current.find(e=>e.id===Number(id));if(original)void markReplyAccepted(original);closeInline(Number(id));}
     setInlineOperations(old=>{const next={...old};for(const [id,op] of completed)if(next[Number(id)]===op)delete next[Number(id)];return next;});
   },[outboxOperations,inlineOperations]);
+  const quoteLoading=useRef(false);
+  const quoteContext=useRef({selectedId,composeOpen});
+  useLayoutEffect(()=>{quoteContext.current={selectedId,composeOpen};},[selectedId,composeOpen]);
   const handleReply = useCallback((email:Email,mode:"reply"|"all"|"forward")=>{
     const forward=mode==="forward";
     const own=new Set(accounts.map(a=>a.login.trim().toLowerCase()));
@@ -1526,11 +1535,30 @@ export default function MailPage() {
       setInlineError("");
       setInlineStatuses(old=>{const next={...old};if(!inlineOperations[email.id])delete next[email.id];return next;});
     }else{
-      const quoted="\n\n---------- Исходное сообщение ----------\n"+email.body.split("\n").map(line=>"> "+line).join("\n");
-      setInitialDraft({...draft,inReplyTo:forward?undefined:email.messageId,references:forward?undefined:[email.references,email.messageId].filter(Boolean).join(" "),body:quoted,html:textToHtml(quoted)});
-      setComposeOpen(true);
+      const openWithBody=(body:string)=>{
+        const quoted="\n\n---------- Исходное сообщение ----------\n"+body.split("\n").map(line=>"> "+line).join("\n");
+        setInitialDraft({...draft,body:quoted,html:textToHtml(quoted)});
+        setComposeOpen(true);
+      };
+      if(!email.remote||(!email.bodyPending&&email.body!=="Не удалось загрузить письмо. Откройте его повторно.")){openWithBody(email.body);return;}
+      if(quoteLoading.current)return;
+      if(!owner){void dialogs.alert({title:"Не удалось подготовить ответ",message:"Почтовый аккаунт недоступен.",tone:"error"});return;}
+      quoteLoading.current=true;
+      const seed=selectedId;
+      const remote=email.remote;
+      void (async()=>{
+        try{
+          const cache=hydrationCache.current!;
+          const result=await cache.load(email,()=>invoke<HydratedMail>("hydrate_mail",{host:owner.host,port:owner.port,login:owner.login,...remote}),undefined,true);
+          if(result.stale)return;
+          if(quoteContext.current.selectedId!==seed||quoteContext.current.composeOpen)return;
+          const body=result.data.body_cached?result.data.text:(await invoke<{text:string;html:string|null}>("read_email",{...owner,...remote,retainOriginal:false})).text;
+          if(quoteContext.current.selectedId===seed&&!quoteContext.current.composeOpen)openWithBody(body);
+        }catch(error){if(quoteContext.current.selectedId===seed&&!quoteContext.current.composeOpen)void dialogs.alert({title:"Не удалось подготовить исходное письмо",message:String(error),tone:"error"});}
+        finally{quoteLoading.current=false;}
+      })();
     }
-  },[selectedId,accounts,inlineOperations]);
+  },[selectedId,accounts,inlineOperations,dialogs]);
   const inlineDraft=selectedId!==null?inlineReplies[selectedId]:undefined;
   const updateInline=(key:keyof Draft,value:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId], [key]:value}}));};
   const updateInlineBody=(html:string,text:string)=>{if(selectedId===null)return;setInlineReplies(old=>({...old,[selectedId]:{...old[selectedId],html,body:text}}));};

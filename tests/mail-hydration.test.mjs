@@ -6,6 +6,7 @@ import {
   createRefreshScheduler,
   estimateHydrationChars,
   mailCacheKey,
+  releaseInactiveMailBodies,
 } from "../src/app/mailHydration.ts";
 import { COMPACT_HTML_CSP, compactMailDocument } from "../src/app/components/compactMail.ts";
 
@@ -459,4 +460,41 @@ test("a queued message changing location cancels its old queued task", async () 
   assert.equal(c.stale, false);
   assert.deepEqual(oldCalls, ["new"]);
   assert.equal(cache.get(moved).text, "moved");
+});
+
+test("inactive reader bodies are released without touching message metadata or local originals",()=>{
+  const active=applyMailHydration(makeEmail(1),hydration());
+  const inactive=applyMailHydration(makeEmail(2),hydration({attachments:[{id:7,filename:"invoice.pdf",mime_type:"application/pdf",size:12,section:"1",stored:true}]}));
+  const outgoing=makeEmail(3,{outgoingId:"operation",body:"retained SMTP",bodyPending:false});
+  const local=makeEmail(4,{remote:undefined,body:"local draft",bodyPending:false});
+  const rows=[active,inactive,outgoing,local];
+  const released=releaseInactiveMailBodies(rows,new Set([1]));
+  assert.equal(released[0],active);
+  assert.equal(released[1].body,"");
+  assert.equal(released[1].html,null);
+  assert.equal(released[1].segments,undefined);
+  assert.equal(released[1].bodyPending,true);
+  assert.equal(released[1].attachments,inactive.attachments);
+  assert.equal(released[1].attachment,true);
+  assert.equal(released[1].preview,inactive.preview);
+  assert.equal(released[1].remote,inactive.remote);
+  assert.equal(released[2],outgoing);
+  assert.equal(released[3],local);
+  assert.equal(releaseInactiveMailBodies(released,new Set([1])),released);
+});
+test("leaving a reader cancels queued foreground loads but keeps background and active reads",async()=>{
+  const cache=new MailHydrationCache(10,100000,1);
+  const gate=deferred();
+  const active=cache.load(makeEmail(1),()=>gate.promise,undefined,true);
+  let abandonedCalled=false;
+  const abandoned=cache.load(makeEmail(2),async()=>{abandonedCalled=true;return hydration();},undefined,true);
+  const background=cache.load(makeEmail(3),async()=>hydration());
+  const current=cache.load(makeEmail(4),async()=>hydration(),undefined,true);
+  cache.cancelInactiveReaderLoads(new Set([4]));
+  assert.equal((await abandoned).stale,true);
+  gate.resolve(hydration());
+  assert.equal((await active).stale,false);
+  assert.equal((await current).stale,false);
+  assert.equal((await background).stale,false);
+  assert.equal(abandonedCalled,false);
 });

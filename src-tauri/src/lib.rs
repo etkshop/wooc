@@ -4297,6 +4297,10 @@ async fn compact_storage(app_handle: tauri::AppHandle) -> Result<(), String> {
         if busy != 0 {
             return Err("Database busy; retry later".into());
         }
+        // A WAL-only maintenance request must not rewrite a multi-gigabyte
+        // archive when there are no free pages to reclaim.
+        let free_pages:u64=db.query_row("PRAGMA freelist_count",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+        if free_pages==0{return Ok(());}
         let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let dir = path
             .parent()
