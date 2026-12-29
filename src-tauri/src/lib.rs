@@ -1352,6 +1352,8 @@ pub fn run() {
             ai::ai_analyze_mail,
             ai::ai_edit_draft,
             ai::ai_usage_summary,
+            ai::ai_preferences,
+            ai::ai_save_preferences,
             ai::zveno_key_status,
             ai::save_zveno_key,
             ai::clear_zveno_key,

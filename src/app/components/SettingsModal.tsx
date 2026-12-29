@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Plug,
   Activity,
+  Sparkles,
   Check,
 } from "lucide-react";
 import SmtpSettings from "./SmtpSettings";
@@ -60,6 +61,7 @@ export type SettingsTab =
   | "sync"
   | "processing"
   | "integrations"
+  | "ai"
   | "storage"
   | "diagnostics";
 
@@ -85,11 +87,17 @@ const TAB_GROUPS: { label: string; items: SettingsTabDef[] }[] = [
     ],
   },
   {
-    label: "ДАННЫЕ И СИСТЕМА",
+    label: "ДАННЫЕ И AI",
     items: [
-      { id: "processing", label: "Обработка данных", Icon: FolderCog },
-      { id: "storage", label: "Хранилище", Icon: Database },
-      { id: "integrations", label: "Интеграции", Icon: Plug },
+      { id: "integrations", label: "Реквизиты (DaData)", Icon: Plug },
+      { id: "ai", label: "AI-помощник", Icon: Sparkles },
+      { id: "processing", label: "Хранение по папкам", Icon: FolderCog },
+    ],
+  },
+  {
+    label: "ОБСЛУЖИВАНИЕ",
+    items: [
+      { id: "storage", label: "Место на диске", Icon: Database },
       { id: "diagnostics", label: "Диагностика", Icon: Activity },
     ],
   },
@@ -157,18 +165,33 @@ export default function SettingsModal({
  const [aiMonthlyPaid,setAiMonthlyPaid]=useState("0");
  const [aiStyle,setAiStyle]=useState("");
  const [aiUsageText,setAiUsageText]=useState("");
+ const [aiSaved,setAiSaved]=useState<Record<string,string>|null>(null);
+ const [aiLoadError,setAiLoadError]=useState("");
+ const [aiRevision,setAiRevision]=useState(0);
+ const aiConfig={"ai-provider":aiProvider,"ai-mode":aiMode,"ai-model-free":aiModelFree,"ai-model-analytic":aiModelAnalytic,"ai-max-context-chars":aiMaxContext,"ai-max-response-tokens":aiMaxResponse,"ai-monthly-requests":aiMonthly,"ai-monthly-paid-requests":aiMonthlyPaid,"ai-style":aiStyle,"ai-web-search-max-results":aiWebMax,"ai-data-consent":String(aiDataConsent),"ai-paid-allowed":String(aiPaidAllowed),"ai-web-search-consent":String(aiWebConsent)};
+ const aiDirty=!!aiSaved&&Object.entries(aiConfig).some(([key,value])=>aiSaved[key]!==value);
+ const applyAi=useCallback((v:Record<string,string>)=>{setAiProvider(v["ai-provider"]);setAiMode(v["ai-mode"]);setAiModelFree(v["ai-model-free"]);setAiModelAnalytic(v["ai-model-analytic"]);setAiMaxContext(v["ai-max-context-chars"]);setAiMaxResponse(v["ai-max-response-tokens"]);setAiMonthly(v["ai-monthly-requests"]);setAiMonthlyPaid(v["ai-monthly-paid-requests"]);setAiStyle(v["ai-style"]);setAiWebMax(v["ai-web-search-max-results"]);setAiDataConsent(v["ai-data-consent"]==="true");setAiPaidAllowed(v["ai-paid-allowed"]==="true");setAiWebConsent(v["ai-web-search-consent"]==="true");},[]);
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
- useEffect(()=>{if(open){setSection(initialTab);setSignatureAccount(accounts[0]?.login??"");}}, [open,initialTab,accounts]);
+ useEffect(()=>{if(open)setSection(initialTab);}, [open,initialTab]);
+ useEffect(()=>{if(open)setSignatureAccount(old=>accounts.some(a=>a.login===old)?old:accounts[0]?.login??"");},[open,accounts]);
  const refreshKeyStatus=async()=>{try{const status=await invoke<{configured:boolean}>("dadata_key_status");setKeyConfigured(status.configured);}catch{setKeyConfigured(null);}};
  const refreshZvenoStatus=async()=>{try{const status=await invoke<{configured:boolean}>("zveno_key_status");setZvenoKeyConfigured(status.configured);}catch{setZvenoKeyConfigured(null);}};
  const refreshAiUsage=async()=>{try{const u=await invoke<{requests:number;totalTokens:number;cachedRequests:number;failedRequests:number;budget?:{total:number;paid:number};monthlyLimit?:number;monthlyPaidLimit?:number}>("ai_usage_summary");setAiUsageText(`Запросов: ${u.requests} · токенов: ${u.totalTokens} · из кеша: ${u.cachedRequests} · ошибок: ${u.failedRequests} · месяц: ${u.budget?.total??0}/${u.monthlyLimit??0}, платные: ${u.budget?.paid??0}/${u.monthlyPaidLimit??0}`);}catch{setAiUsageText("");}};
- useEffect(()=>{if(!open)return;setToken("");setZvenoToken("");setCrmNotice("");void refreshKeyStatus();void refreshZvenoStatus();void refreshAiUsage();
-  const loads:[string,(v:string)=>void][]=[["ai-provider",setAiProvider],["ai-mode",setAiMode],["ai-model-free",setAiModelFree],["ai-model-analytic",setAiModelAnalytic],["ai-max-context-chars",setAiMaxContext],["ai-max-response-tokens",setAiMaxResponse],["ai-monthly-requests",setAiMonthly],["ai-monthly-paid-requests",setAiMonthlyPaid],["ai-style",setAiStyle],["ai-web-search-max-results",setAiWebMax]];
-  for(const [key,setter] of loads)void invoke<string|null>("load_setting",{key}).then(v=>{if(v!==null&&v!==undefined)setter(v);}).catch(()=>{});
-  for(const [key,setter] of [["ai-data-consent",setAiDataConsent],["ai-paid-allowed",setAiPaidAllowed],["ai-web-search-consent",setAiWebConsent]] as const)void invoke<string|null>("load_setting",{key}).then(v=>setter(v==="true")).catch(()=>{});
- },[open]);
+ useEffect(()=>{if(!open)return;setToken("");setZvenoToken("");setCrmNotice("");void refreshKeyStatus();void refreshZvenoStatus();},[open]);
+ useEffect(()=>{if(!open)return;let active=true;setAiSaved(null);setAiLoadError("");
+  void invoke<Record<string,string>>("ai_preferences").then(v=>{if(active){applyAi(v);setAiSaved(v);}}).catch(e=>{if(active)setAiLoadError(String(e));});
+  return()=>{active=false;};
+ },[open,aiRevision,applyAi]);
+ useEffect(()=>{if(open&&section==="ai")void refreshAiUsage();},[open,section]);
+ const saveAi=async():Promise<boolean>=>{
+  if(!aiSaved||aiSaving)return false;
+  setAiSaving(true);setCrmNotice("");
+  try{const values=await invoke<Record<string,string>>("ai_save_preferences",{values:aiConfig});applyAi(values);setAiSaved(values);setCrmNotice("Настройки AI сохранены");void refreshAiUsage();return true;}
+  catch(e){setCrmNotice("Не удалось сохранить настройки AI: "+String(e));return false;}
+  finally{setAiSaving(false);}
+ };
  useEffect(()=>{if(!open)return;let active=true;void invoke<string|null>("load_setting",{key:"crm-dadata-auto-enabled"}).then(v=>{if(active)setAutoEnrich(v==="true");}).catch(()=>{if(active)setAutoEnrich(false);});void invoke<string|null>("load_setting",{key:"ai-enabled"}).then(v=>{if(active)setAiEnabled(v==="true");}).catch(()=>{if(active)setAiEnabled(false);});return()=>{active=false;};},[open]);
  const [viewError,setViewError]=useState("");
  const [viewSaving,setViewSaving]=useState(false);
@@ -185,6 +208,7 @@ export default function SettingsModal({
  const [savedProcessing,setSavedProcessing]=useState<ProcessingFolder[]>([]);
  const [archiveFolders,setArchiveFolders]=useState<{account:string;folder:string;mode:string}[]>([]);
  const [archiveSaving,setArchiveSaving]=useState(false);
+ const [archiveReady,setArchiveReady]=useState(false);
  const [archiveNotice,setArchiveNotice]=useState("");
  const [ready,setReady]=useState(false);
  const [saving,setSaving]=useState(false);
@@ -212,7 +236,7 @@ export default function SettingsModal({
  const refreshDiagnostics=async()=>{setDiagnosticsLoading(true);setDiagnosticsError("");try{setDiagnostics(await invoke<StorageDiagnostics>("storage_diagnostics"));}catch(e){setDiagnosticsError("Не удалось выполнить диагностику: "+String(e));}finally{setDiagnosticsLoading(false);}};
  const compact=async()=>{setCompacting(true);setUsageError("");setCompactNotice("");try{await invoke("compact_storage");setCompactNotice("Сжатие базы завершено");await refreshUsage();}catch(e){setUsageError("Не удалось завершить уплотнение: "+String(e));}finally{setCompacting(false);}};
 
- useEffect(()=>{if(!open)return;let activeFlag=true;setReady(false);setError("");setArchiveNotice("");void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setSelected(rows);setSavedProcessing(rows);setReady(true);}}).catch(()=>{if(activeFlag)setError("Не удалось загрузить настройки обработки");});void invoke<string|null>("load_setting",{key:"document-archive-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setArchiveFolders(Array.isArray(rows)?rows:[]);}}).catch(()=>{});return()=>{activeFlag=false;};},[open]);
+ useEffect(()=>{if(!open)return;let activeFlag=true;setReady(false);setArchiveReady(false);setError("");setArchiveNotice("");void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];setSelected(rows);setSavedProcessing(rows);setReady(true);}}).catch(()=>{if(activeFlag)setError("Не удалось загрузить настройки обработки");});void invoke<string|null>("load_setting",{key:"document-archive-folders"}).then(raw=>{if(activeFlag){const rows=raw?JSON.parse(raw):[];if(!Array.isArray(rows))throw Error("Некорректный список папок");setArchiveFolders(rows);setArchiveReady(true);}}).catch(()=>{if(activeFlag)setArchiveNotice("Не удалось загрузить офлайн-архив. Изменения отключены до повторного открытия настроек.");});return()=>{activeFlag=false;};},[open]);
  const saveProcessing=async():Promise<boolean>=>{setSaving(true);setError("");try{await invoke("save_setting",{key:"processing-folders",payload:JSON.stringify(selected)});onProcessingSaved(selected);setSavedProcessing(selected);return true;}catch{setError("Не удалось сохранить настройки");return false;}finally{setSaving(false);}};
  const updateWorkspace=async(next:{width:number;pinned:boolean})=>{
   setWorkspaceBusy(true);setWorkspaceNotice("");
@@ -231,19 +255,22 @@ export default function SettingsModal({
  const [confirmRemove,setConfirmRemove]=useState<string|null>(null);
  const [compactConfirm,setCompactConfirm]=useState(false);
  const [keyClearConfirm,setKeyClearConfirm]=useState(false);
- const dirty=processingDirty||templatesDirty||rulesDirty||Object.values(childDirty).some(Boolean);
+ const dirty=aiDirty||processingDirty||templatesDirty||rulesDirty||Object.values(childDirty).some(Boolean);
+ const navigationPending=useRef(false);
  const discardChanges=()=>{
   setSelected(savedProcessing);
+  if(aiSaved)applyAi(aiSaved);
   setTemplatesDirty(false);setRulesDirty(false);setChildDirty({});setPanelResetKey(k=>k+1);
  };
  const saveAllDirty=async():Promise<boolean>=>{
+  if(aiDirty&&!await saveAi())return false;
   if(processingDirty&&!await saveProcessing())return false;
-  if(templatesDirty){const handler=saveHandlers.current.get("templates");if(handler&&!await handler())return false;setTemplatesDirty(false);}
-  if(rulesDirty){const handler=saveHandlers.current.get("rules");if(handler&&!await handler())return false;setRulesDirty(false);}
+  if(templatesDirty){const handler=saveHandlers.current.get("templates");if(!handler||!await handler())return false;setTemplatesDirty(false);}
+  if(rulesDirty){const handler=saveHandlers.current.get("rules");if(!handler||!await handler())return false;setRulesDirty(false);}
   for(const [id,isDirty] of Object.entries(childDirty)){
    if(!isDirty)continue;
    const handler=saveHandlers.current.get(id);
-   if(handler&&!await handler())return false;
+   if(!handler||!await handler())return false;
   }
   setChildDirty({});
   return true;
@@ -256,14 +283,14 @@ export default function SettingsModal({
   return await saveAllDirty();
  };
  const requestClose=async()=>{
-  if(!await guardUnsaved("Закрыть настройки?","Есть несохранённые изменения. Сохранить их перед закрытием?"))return;
-  onClose();
+  if(navigationPending.current||aiSaving||saving||archiveSaving||keySaving||zvenoClearing||autoSaving)return;
+  navigationPending.current=true;
+  try{if(await guardUnsaved("Закрыть настройки?","Есть несохранённые изменения. Сохранить их перед закрытием?"))onClose();}finally{navigationPending.current=false;}
  };
  const selectSection=async(next:SettingsTab)=>{
-  if(next===section)return;
-  if(!await guardUnsaved("Перейти в другой раздел?","Есть несохранённые изменения. Сохранить их перед переходом?"))return;
-  setSection(next);
-  if(next==="storage")void refreshUsage();
+  if(next===section||navigationPending.current||aiSaving||saving||archiveSaving||keySaving||zvenoClearing||autoSaving)return;
+  navigationPending.current=true;
+  try{if(await guardUnsaved("Перейти в другой раздел?","Есть несохранённые изменения. Сохранить их перед переходом?")){setSection(next);setCrmNotice("");}}finally{navigationPending.current=false;}
  };
  const onTabKeyDown=(event:React.KeyboardEvent<HTMLButtonElement>)=>{
   const index=TABS.findIndex(t=>t.id===section);
@@ -279,6 +306,7 @@ export default function SettingsModal({
   window.requestAnimationFrame(()=>navRef.current?.querySelector<HTMLButtonElement>(`[data-tab="${target}"]`)?.focus());
  };
 
+ useEffect(()=>{if(open&&section==="storage")void refreshUsage();},[open,section]);
  useEffect(()=>{const d=ref.current;if(open&&!d?.open)d?.showModal();else if(!open&&d?.open)d.close();},[open]);
  const action="flex items-center gap-2 rounded-md px-3 py-2 text-xs text-[var(--text)] hover:bg-[var(--hover)]";
  const input="w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm text-[var(--text)]";
@@ -305,7 +333,7 @@ export default function SettingsModal({
       <h3 className="text-base font-semibold">Основные</h3>
       <label className="mt-5 block max-w-sm text-sm">Режим просмотра по умолчанию
        <select disabled={viewSaving} value={defaultView} className={input+" mt-2"} onChange={async e=>{const mode=e.target.value as "mail"|"dialog";setViewSaving(true);setViewError("");try{await invoke("save_setting",{key:"default-mail-view",payload:mode});onDefaultViewSaved(mode);}catch{setViewError("Не удалось сохранить настройку");}finally{setViewSaving(false);}}}>
-        <option value="mail">Письмо</option><option value="dialog">Диалог</option>
+        <option value="mail">Письмо</option><option value="dialog">Переписка</option>
        </select>
       </label>
       <p className="mt-2 text-xs text-[var(--muted)]">Применяется при запуске приложения.</p>
@@ -347,7 +375,7 @@ export default function SettingsModal({
        <p className="mt-2 text-xs text-[var(--muted)]">{a.host}:{a.port} · IMAP</p>
        <p className="mt-2 text-xs text-[var(--muted)]">{active.includes(a.login)?"● Подключение проверено":"○ Не подключён"} · {a.password?"Пароль сохранён":"Пароль не сохранён"}</p>
        <div className="mt-3 flex flex-wrap gap-2 border-t border-[var(--border)] pt-2"><button className={action} onClick={()=>onEdit(a)}><Pencil size={14}/>Изменить / подключить</button><button className={action} onClick={()=>setConfirmRemove(a.login)}><Trash2 size={14}/>Удалить</button></div>
-       {open&&<SmtpSettings key={`${panelResetKey}:${JSON.stringify([a.host,a.port,a.login])}`} account={a} folders={folders.filter(f=>f.account===a.login)} showSignatures={false} onDirtyChange={dirty=>{const id="smtp:"+JSON.stringify([a.host,a.port,a.login]);setMemberDirty(id,dirty);}} onRegisterSave={handler=>registerHandler("smtp:"+JSON.stringify([a.host,a.port,a.login]),handler)}/>}
+       {open&&<details className="mt-2 border-t border-[var(--border)]"><summary className="cursor-pointer py-2 text-xs font-medium">Исходящая почта (SMTP){childDirty["smtp:"+JSON.stringify([a.host,a.port,a.login])]?" · есть изменения":""}</summary><SmtpSettings key={`${panelResetKey}:${JSON.stringify([a.host,a.port,a.login])}`} account={a} folders={folders.filter(f=>f.account===a.login)} showSignatures={false} onDirtyChange={dirty=>{const id="smtp:"+JSON.stringify([a.host,a.port,a.login]);setMemberDirty(id,dirty);}} onRegisterSave={handler=>registerHandler("smtp:"+JSON.stringify([a.host,a.port,a.login]),handler)}/></details>}
        {confirmRemove===a.login&&<div className="mt-2 rounded border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Удалить аккаунт из приложения? Письма на сервере останутся.<div className="mt-2 flex gap-3"><button className="text-[var(--error)]" onClick={()=>{onRemove(a.login);setConfirmRemove(null);}}>Удалить</button><button onClick={()=>setConfirmRemove(null)}>Отмена</button></div></div>}
       </article>)}
       <button onClick={onAdd} className="flex w-full items-center justify-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent)] p-3 text-sm text-[var(--on-accent)] hover:bg-[var(--accent-hover)]"><Plus size={16}/>Добавить аккаунт</button>
@@ -427,9 +455,9 @@ export default function SettingsModal({
        <p><strong className="text-[var(--text)]">Только индекс</strong> — локально хранятся заголовки и индекс; оригинал письма и вложения загружаются с сервера при открытии или скачивании.</p>
        <p><strong className="text-[var(--text)]">Хранение файлов</strong> — оригинал письма (EML) и вложения сохраняются локально; автоматическая обработка MIME, документов и CRM не запускается.</p>
        <p><strong className="text-[var(--text)]">Хранение и обработка</strong> — оригинал сохраняется локально, дополнительно выполняются фоновая обработка MIME, извлечение документов и анализ для CRM.</p>
-       <p>Режимы «Хранение файлов» и «Хранение и обработка» удерживают содержимое папки локально (folder keeps content); смена режима применяется после сохранения.</p>
+       <p>Хранение оригиналов занимает место на диске. Смена режима применяется после сохранения и не удаляет уже сохранённые файлы автоматически.</p>
       </div>
-      {accounts.map(a=>{const account=JSON.stringify([a.host,a.port,a.login]);const names=Array.from(new Set(["INBOX",...folders.filter(f=>f.account===a.login&&!f.attributes.some(x=>x.toLowerCase().includes("noselect"))).map(f=>f.name)]));return <article key={account} className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4"><h4 className="mb-3 text-sm font-medium">{a.login}</h4>{names.map(folder=><div key={folder} className="flex flex-wrap items-center gap-2 py-1 text-sm text-[var(--text)]"><span className="min-w-0 flex-1 break-all">{folderDisplayName(folder)}</span><select aria-label={`Режим обработки ${folder}`} className="max-w-[210px] rounded-md border border-[var(--border)] bg-[var(--input)] p-2 text-xs" disabled={!ready||saving} value={selected.find(f=>f.account===account&&f.folder===folder)?.mode??(selected.some(f=>f.account===account&&f.folder===folder)?"process":"index")} onChange={e=>{const mode=e.target.value;setSelected(old=>{const rest=old.filter(f=>f.account!==account||f.folder!==folder);return mode==="store"||mode==="process"?[...rest,{account,folder,mode}]:rest;});}}><option value="index">Только индекс</option><option value="store">Хранение файлов</option><option value="process">Хранение и обработка</option></select><label className="flex items-center gap-1 text-[11px] text-[var(--muted)]"><input type="checkbox" disabled={archiveSaving} checked={archiveFolders.some(f=>f.account===account&&f.folder===folder&&f.mode==="commercial")} onChange={async e=>{const enabled=e.target.checked;setArchiveSaving(true);setArchiveNotice("");try{const next=[...archiveFolders.filter(f=>f.account!==account||f.folder!==folder),...(enabled?[{account,folder,mode:"commercial"}]:[])];await invoke("save_setting",{key:"document-archive-folders",payload:JSON.stringify(next)});setArchiveFolders(next);setArchiveNotice(enabled?"Офлайн-архив включён для папки":"Офлайн-архив выключен для папки");}catch(err){setError("Не удалось сохранить офлайн-архив: "+String(err));}finally{setArchiveSaving(false);}}}/>офлайн-архив</label></div>)}</article>})}
+      {accounts.map(a=>{const account=JSON.stringify([a.host,a.port,a.login]);const names=Array.from(new Set(["INBOX",...folders.filter(f=>f.account===a.login&&!f.attributes.some(x=>x.toLowerCase().includes("noselect"))).map(f=>f.name)]));return <article key={account} className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4"><h4 className="mb-3 text-sm font-medium">{a.login}</h4>{names.map(folder=><div key={folder} className="flex flex-wrap items-center gap-2 py-1 text-sm text-[var(--text)]"><span className="min-w-0 flex-1 break-all">{folderDisplayName(folder)}</span><select aria-label={`Режим обработки ${folder}`} className="max-w-[210px] rounded-md border border-[var(--border)] bg-[var(--input)] p-2 text-xs" disabled={!ready||saving} value={selected.find(f=>f.account===account&&f.folder===folder)?.mode??(selected.some(f=>f.account===account&&f.folder===folder)?"process":"index")} onChange={e=>{const mode=e.target.value;setSelected(old=>{const rest=old.filter(f=>f.account!==account||f.folder!==folder);return mode==="store"||mode==="process"?[...rest,{account,folder,mode}]:rest;});}}><option value="index">Только индекс</option><option value="store">Хранение файлов</option><option value="process">Хранение и обработка</option></select><label className="flex items-center gap-1 text-[11px] text-[var(--muted)]"><input type="checkbox" disabled={!archiveReady||archiveSaving} checked={archiveFolders.some(f=>f.account===account&&f.folder===folder&&f.mode==="commercial")} onChange={async e=>{const enabled=e.target.checked;setArchiveSaving(true);setArchiveNotice("");try{const next=[...archiveFolders.filter(f=>f.account!==account||f.folder!==folder),...(enabled?[{account,folder,mode:"commercial"}]:[])];await invoke("save_setting",{key:"document-archive-folders",payload:JSON.stringify(next)});setArchiveFolders(next);setArchiveNotice(enabled?"Офлайн-архив включён для папки":"Офлайн-архив выключен для папки");}catch(err){setError("Не удалось сохранить офлайн-архив: "+String(err));}finally{setArchiveSaving(false);}}}/>офлайн-архив</label></div>)}</article>})}
       <p className="mb-3 text-xs text-[var(--muted)]">Офлайн-архив коммерческих документов (PDF, Office, сканы) включается отдельно для папки. По умолчанию выключен; при включении фоново скачиваются только документы выбранной папки, с дедупликацией и возобновлением. Массовое скачивание всех вложений не выполняется.</p>
       {archiveNotice&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">{archiveNotice}</p>}
       {error&&<p role="alert" className="mb-3 text-xs text-[var(--error)]">{error}</p>}
@@ -437,7 +465,7 @@ export default function SettingsModal({
      </div>}
 
      {section==="integrations"&&<div className="max-w-md">
-      <h3 className="text-base font-semibold">Интеграции</h3>
+      <h3 className="text-base font-semibold">Реквизиты организаций · DaData</h3>
       <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится в системном хранилище секретов (macOS Keychain / Windows Credential Manager) и не записывается в SQLite.</p>
       <p className="mb-2 text-xs" role="status">{keyConfigured===null?"Состояние ключа недоступно":keyConfigured?"Ключ DaData сохранён в Keychain":"Ключ DaData не задан"}</p>
       <label className="block text-sm">{keyConfigured?"Заменить API-ключ DaData":"API-ключ DaData"}
@@ -452,15 +480,20 @@ export default function SettingsModal({
        <input type="checkbox" className="mt-0.5" checked={autoEnrich===true} disabled={autoSaving||!keyConfigured} onChange={async e=>{const next=e.target.checked;setAutoSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"crm-dadata-auto-enabled",payload:String(next)});setAutoEnrich(next);setCrmNotice(next?"Автоматическое обогащение включено":"Автоматическое обогащение выключено");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAutoSaving(false);}}}/>
        <span>Автоматически уточнять реквизиты организаций по ИНН<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только ИНН и КПП. Ручные поля, фактические адреса и связи сохраняются; письма и документы не отправляются. Работает в фоне с ограничением частоты запросов.</small></span>
       </label>}
-      <div className="mt-4 space-y-3 border-t border-[var(--border)] pt-4 text-xs">
+      {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
+     </div>}
+
+     {section==="ai"&&<div className="max-w-xl"><h3 className="text-base font-semibold">AI-помощник</h3><p className="mt-1 text-xs text-[var(--muted)]">Управление доступом, расходами и стилем ответов.</p>
+      <div className="mt-4 space-y-3 text-xs">
        <label className="flex items-start gap-2 text-sm">
-        <input type="checkbox" className="mt-0.5" checked={aiEnabled} disabled={aiSaving} onChange={async e=>{const next=e.target.checked;setAiSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"ai-enabled",payload:String(next)});setAiEnabled(next);setCrmNotice(next?"AI-функции включены":"AI-функции отключены");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAiSaving(false);}}}/>
+        <input type="checkbox" className="mt-0.5" checked={aiEnabled} disabled={aiSaving||(!aiEnabled&&(!aiSaved||aiDirty))} onChange={async e=>{const next=e.target.checked;setAiSaving(true);setCrmNotice("");try{await invoke("save_setting",{key:"ai-enabled",payload:String(next)});setAiEnabled(next);setCrmNotice(next?"AI-функции включены":"AI-функции отключены");}catch(error){setCrmNotice("Не удалось сохранить настройку: "+String(error));}finally{setAiSaving(false);}}}/>
         <span>Включить AI-функции<small className="mt-1 block text-[var(--muted)]">Явное включение. Черновики никогда не отправляются автоматически.</small></span>
        </label>
-       <p className="text-[11px] text-[var(--muted)]">Провайдер и модели по умолчанию: Zveno.ai (OpenAI-совместимый API), бесплатная модель используется всегда; аналитическая — только при явном разрешении и режиме «Аналитический». Идентификаторы моделей можно изменить.</p>
+       {!aiSaved&&<p role="status" className="text-[var(--muted)]">{aiLoadError?"Не удалось загрузить настройки AI: "+aiLoadError:"Загрузка настроек AI…"}{aiLoadError&&<button type="button" className="ml-2 underline" onClick={()=>setAiRevision(v=>v+1)}>Повторить</button>}</p>}
+       <fieldset disabled={!aiSaved||aiSaving||zvenoClearing} className="min-w-0 space-y-3 border-0 p-0 disabled:opacity-60"><h4 className="font-medium">Подключение и разрешения</h4>
        <label className="block">Провайдер
         <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiProvider} onChange={e=>setAiProvider(e.target.value)}>
-         <option value="mock">Локальный mock (без сети)</option>
+         <option value="mock">Локальная демонстрация (без сети)</option>
          <option value="zveno">Zveno.ai</option>
         </select>
        </label>
@@ -470,7 +503,7 @@ export default function SettingsModal({
         <input type="password" autoComplete="off" placeholder="Введите ключ Zveno.ai" className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={zvenoToken} onChange={e=>setZvenoToken(e.target.value)} disabled={aiSaving||zvenoClearing}/>
         <div className="mt-2 flex flex-wrap gap-2">
          <button type="button" disabled={aiSaving||zvenoClearing||!zvenoToken.trim()} className="rounded border border-[var(--border)] px-2 py-1 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{await invoke("save_zveno_key",{token:zvenoToken.trim()});setZvenoToken("");await refreshZvenoStatus();setCrmNotice("Ключ Zveno.ai сохранён в системном хранилище");}catch(error){setCrmNotice("Не удалось сохранить ключ: "+String(error));}finally{setAiSaving(false);}}}>{zvenoKeyConfigured?"Заменить ключ":"Сохранить ключ"}</button>
-         {zvenoKeyConfigured&&<button type="button" disabled={aiSaving||zvenoClearing} className="rounded border border-[var(--border)] px-2 py-1 text-[var(--error)] disabled:opacity-50" onClick={async()=>{setZvenoClearing(true);setCrmNotice("");try{await invoke("clear_zveno_key");await refreshZvenoStatus();setCrmNotice("Ключ Zveno.ai удалён");}catch(error){setCrmNotice("Не удалось удалить ключ: "+String(error));}finally{setZvenoClearing(false);}}}>Удалить ключ</button>}
+         {zvenoKeyConfigured&&<button type="button" disabled={aiSaving||zvenoClearing} className="rounded border border-[var(--border)] px-2 py-1 text-[var(--error)] disabled:opacity-50" onClick={async()=>{if(!await dialogs.confirm({title:"Удалить ключ Zveno.ai?",message:"Внешний AI будет недоступен до ввода нового ключа.",confirmLabel:"Удалить",danger:true}))return;setZvenoClearing(true);setCrmNotice("");try{await invoke("clear_zveno_key");await refreshZvenoStatus();setCrmNotice("Ключ Zveno.ai удалён");}catch(error){setCrmNotice("Не удалось удалить ключ: "+String(error));}finally{setZvenoClearing(false);}}}>Удалить ключ</button>}
         </div>
        </div>
        <label className="flex items-start gap-2">
@@ -483,9 +516,9 @@ export default function SettingsModal({
        </label>
        <label className="flex items-start gap-2">
         <input type="checkbox" className="mt-0.5" checked={aiWebConsent} disabled={!aiDataConsent||aiProvider!=="zveno"} onChange={e=>setAiWebConsent(e.target.checked)}/>
-        <span>Разрешить платный веб-поиск Zveno.ai для проверки контрагентов (отдельное согласие)<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только публичные ИНН/ОГРН/КПП/название/сайт; переписка, документы и заметки не отправляются. Только по кнопке, без автоматических запросов. Для бесплатной модели поиск стоит 1,8 ₽ за запрос; для платной — оценка/фактическая стоимость провайдера. Ответственность за проверку остаётся на пользователе.</small></span>
+        <span>Разрешить платный веб-поиск Zveno.ai для проверки контрагентов (отдельное согласие)<small className="mt-1 block text-xs text-[var(--muted)]">Передаются только публичные ИНН/ОГРН/КПП/название/сайт; переписка, документы и заметки не отправляются. Только по кнопке, без автоматических запросов. Веб-поиск может тарифицироваться даже при использовании бесплатной модели. Стоимость зависит от тарифа провайдера. Ответственность за проверку остаётся на пользователе.</small></span>
        </label>
-       <label className="block">Максимум результатов веб-поиска (1–5)<input inputMode="numeric" className="mt-1 w-24 rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiWebMax} onChange={e=>setAiWebMax(e.target.value)}/></label>
+       <details className="border-t border-[var(--border)] pt-2"><summary className="cursor-pointer font-medium">Параметры веб-поиска</summary><label className="mt-2 block">Максимум результатов веб-поиска (1–5)<input inputMode="numeric" className="mt-1 w-24 rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiWebMax} onChange={e=>setAiWebMax(e.target.value)}/></label></details>
        <label className="block">Режим
         <select className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMode} onChange={e=>setAiMode(e.target.value)}>
          <option value="economy">Экономичный (бесплатная модель)</option>
@@ -493,30 +526,32 @@ export default function SettingsModal({
          <option value="analytic">Аналитический (нужно разрешение платной модели)</option>
         </select>
        </label>
-       <label className="block">Бесплатная модель<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiModelFree} onChange={e=>setAiModelFree(e.target.value)}/></label>
+       <details className="space-y-2 border-t border-[var(--border)] pt-2"><summary className="cursor-pointer font-medium">Модели и технические ограничения</summary><label className="block">Бесплатная модель<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiModelFree} onChange={e=>setAiModelFree(e.target.value)}/></label>
        <label className="block">Аналитическая модель<input className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiModelAnalytic} onChange={e=>setAiModelAnalytic(e.target.value)}/></label>
        <div className="grid grid-cols-2 gap-2">
         <label>Лимит контекста (симв.)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxContext} onChange={e=>setAiMaxContext(e.target.value)}/></label>
         <label>Лимит ответа (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
        </div>
-       <div className="grid grid-cols-2 gap-2"><label>Сетевых запросов в месяц<input type="number" min={0} max={100000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthly} onChange={e=>setAiMonthly(e.target.value)}/></label><label>Потенциально платных запросов в месяц<input type="number" min={0} max={10000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthlyPaid} onChange={e=>setAiMonthlyPaid(e.target.value)}/></label></div><p className="text-[var(--muted)]">0 запрещает соответствующие сетевые запросы. Ошибки сети учитываются как попытки; кеш не расходует лимит. Это лимит запросов, не денежная сумма.</p>
-       <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
-       <button type="button" disabled={aiSaving} className="rounded border border-[var(--border)] px-3 py-1.5 disabled:opacity-50" onClick={async()=>{setAiSaving(true);setCrmNotice("");try{const entries:[string,string][]=[["ai-provider",aiProvider],["ai-data-consent",String(aiDataConsent)],["ai-paid-allowed",String(aiPaidAllowed&&aiDataConsent&&aiProvider==="zveno")],["ai-mode",aiMode],["ai-model-free",aiModelFree.trim()],["ai-model-analytic",aiModelAnalytic.trim()],["ai-max-context-chars",aiMaxContext.trim()],["ai-max-response-tokens",aiMaxResponse.trim()],["ai-monthly-requests",aiMonthly.trim()],["ai-monthly-paid-requests",aiMonthlyPaid.trim()],["ai-style",aiStyle],["ai-web-search-consent",String(aiWebConsent&&aiDataConsent&&aiProvider==="zveno")],["ai-web-search-max-results",aiWebMax.trim()]];for(const [key,payload] of entries)await invoke("save_setting",{key,payload});setCrmNotice("Настройки AI сохранены");}catch(error){setCrmNotice("Не удалось сохранить настройки AI: "+String(error));}finally{setAiSaving(false);}}}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>
-       {aiUsageText&&<p className="text-[11px] text-[var(--muted)]">Usage: {aiUsageText}</p>}
+       </details><h4 className="border-t border-[var(--border)] pt-2 font-medium">Месячный лимит запросов</h4><div className="grid grid-cols-2 gap-2"><label>Сетевых запросов в месяц<input type="number" min={0} max={100000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthly} onChange={e=>setAiMonthly(e.target.value)}/></label><label>Потенциально платных запросов в месяц<input type="number" min={0} max={10000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthlyPaid} onChange={e=>setAiMonthlyPaid(e.target.value)}/></label></div><p className="text-[var(--muted)]">0 запрещает соответствующие сетевые запросы. Ошибки сети учитываются как попытки; кеш не расходует лимит. Это лимит запросов, не денежная сумма.</p>
+       <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" maxLength={1000} value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
+       </fieldset>
+       <div className="flex flex-wrap items-center gap-2"><button type="button" disabled={aiSaving||!aiDirty||!aiSaved} className={primary} onClick={()=>void saveAi()}>{aiSaving?"Сохранение…":"Сохранить настройки AI"}</button>{aiDirty&&<button type="button" disabled={aiSaving} className={action} onClick={()=>{if(aiSaved)applyAi(aiSaved);}}>Отменить изменения</button>}</div>
+       {aiUsageText&&<details className="text-[11px] text-[var(--muted)]"><summary className="cursor-pointer">Статистика использования</summary><p className="mt-2">{aiUsageText}</p><button type="button" className="mt-1 underline" onClick={()=>void refreshAiUsage()}>Обновить</button></details>}
       </div>
       {crmNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{crmNotice}</p>}
      </div>}
 
      {section==="storage"&&<div>
-      <h3 className="text-base font-semibold">Хранилище</h3>
+      <h3 className="text-base font-semibold">Место на диске</h3>
       <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Локальная база SQLite. Статистика не изменяет письма на сервере.</p>
       {usage&&<div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
-        <div className="grid grid-cols-2 gap-3"><div><p className="text-xs text-[var(--muted)]">Занято базой и копиями</p><p className="text-xl font-semibold">{formatBytes(usage.database_bytes+usage.wal_bytes+usage.backups_bytes)}</p></div><div><p className="text-xs text-[var(--muted)]">Можно освободить</p><p className="text-xl font-semibold text-[var(--success)]">{formatBytes(usage.reusable_bytes+usage.backups_bytes)}</p></div></div>
+        <div className="grid grid-cols-2 gap-3"><div><p className="text-xs text-[var(--muted)]">Занято базой и копиями</p><p className="text-xl font-semibold">{formatBytes(usage.database_bytes+usage.wal_bytes+usage.backups_bytes)}</p></div><div><p className="text-xs text-[var(--muted)]">Свободные страницы базы</p><p className="text-xl font-semibold">{formatBytes(usage.reusable_bytes)}</p></div></div>
         <div className="my-3 flex h-3 overflow-hidden rounded-full bg-[var(--hover)]" aria-hidden="true">
           {[[Math.max(0,usage.database_bytes-usage.reusable_bytes)+usage.wal_bytes,"var(--accent)"],[usage.reusable_bytes,"#eab308"],[usage.backups_bytes,"#94a3b8"]].map(([bytes,color],i)=><div key={i} style={{width:100*Number(bytes)/Math.max(1,usage.database_bytes+usage.wal_bytes+usage.backups_bytes)+"%",background:String(color)}}/>)}
         </div>
         <div className="space-y-1 text-xs">{[["Рабочие данные",Math.max(0,usage.database_bytes-usage.reusable_bytes)+usage.wal_bytes],["Свободные страницы",usage.reusable_bytes],["Резервные копии",usage.backups_bytes]].map(([label,bytes])=><div key={label} className="flex justify-between"><span>{label}</span><span>{formatBytes(Number(bytes))}</span></div>)}</div>
-        <button type="button" disabled={usageLoading||compacting||usage.reusable_bytes===0} onClick={()=>setCompactConfirm(true)} className={primary+" mt-3"}>{compacting?"Уплотнение…":"Уплотнить базу · до "+formatBytes(usage.reusable_bytes)}</button>
+        <p className="mt-2 text-xs text-[var(--muted)]">Уплотнение может освободить часть свободных страниц и уменьшить журнал. Резервные копии не удаляются. Фактический результат зависит от состояния базы.</p>
+        <button type="button" disabled={usageLoading||compacting||(usage.reusable_bytes===0&&usage.wal_bytes===0)} onClick={()=>setCompactConfirm(true)} className={primary+" mt-3"}>{compacting?"Уплотнение…":"Уплотнить базу"}</button>
       </div>}
       <StorageBackupPanel formatBytes={formatBytes} onChanged={()=>void refreshUsage()} />
       {usage&&<details className="mb-3"><summary className="cursor-pointer py-2 text-sm font-medium">Подробная статистика SQLite</summary>
@@ -562,14 +597,14 @@ export default function SettingsModal({
        <p className="mt-2 text-xs text-[var(--muted)]">Аккаунтов: {accounts.length} · подключено: {active.length} · папок в синхронизации: {syncProgress.filter(p=>p.status==="syncing").length}</p>
        {onOpenJournal&&<button type="button" onClick={()=>{onClose();onOpenJournal();}} className={primary+" mt-3"}>Открыть журнал отправки</button>}
       </div>
-      <PerformanceDiagnostics/>
+      <details className="mb-4 rounded border border-[var(--border)] p-3"><summary className="cursor-pointer text-sm font-medium">Производительность и технические показатели</summary><PerformanceDiagnostics/></details>
       {syncProgress.filter(p=>p.status==="error").length>0&&<div className="mb-4 rounded-[var(--radius-md)] border border-[var(--error)]/40 bg-[var(--error-bg)] p-3 text-xs">Ошибки синхронизации: {syncProgress.filter(p=>p.status==="error").map(p=>`${p.account} / ${folderDisplayName(p.folder)}`).join("; ")}</div>}
       <div className="mb-4 rounded-[var(--radius-md)] border border-[var(--border)] p-4">
        <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-medium">Проверка базы данных</h4><button type="button" disabled={diagnosticsLoading} onClick={()=>void refreshDiagnostics()} className={primary}>{diagnosticsLoading?"Проверка…":"Проверить базу"}</button></div>
        <p className="mt-2 text-xs text-[var(--muted)]">Выполняется только чтение: quick_check, foreign_key_check, подсчёт записей и проверка составных ключей. Проверка запускается по запросу.</p>
        {diagnosticsError&&<p role="alert" className="mt-2 text-xs text-[var(--error)]">{diagnosticsError}</p>}
        {diagnostics&&<div className="mt-3 space-y-3 text-xs">
-        <div><p className={`font-medium ${diagnostics.quick_check_ok?"text-[var(--success)]":"text-[var(--error)]"}`}>quick_check: {diagnostics.quick_check_ok?"OK":"обнаружены проблемы"}</p>{!diagnostics.quick_check_ok&&<ul className="mt-1 list-disc pl-5 text-[var(--muted)]">{diagnostics.quick_check.slice(0,10).map((line,i)=><li key={i} className="break-all">{line}</li>)}</ul>}</div>
+        <div><p className={`font-medium ${diagnostics.quick_check_ok?"text-[var(--success)]":"text-[var(--error)]"}`}>Целостность базы: {diagnostics.quick_check_ok?"нарушений не найдено":"обнаружены проблемы"}</p>{!diagnostics.quick_check_ok&&<ul className="mt-1 list-disc pl-5 text-[var(--muted)]">{diagnostics.quick_check.slice(0,10).map((line,i)=><li key={i} className="break-all">{line}</li>)}</ul>}</div>
         <p>Нарушения внешних ключей: {diagnostics.foreign_key_violations}{diagnostics.foreign_key_samples.length>0&&<> · примеры: {diagnostics.foreign_key_samples.slice(0,5).map(v=>`${v.table}→${v.parent}`).join(", ")}</>}</p>
         <div><p className="font-medium">Несопоставленные записи по составным ключам</p>{diagnostics.composite_key_issues.filter(i=>i.count>0).length===0?<p className="mt-1 text-[var(--muted)]">Не найдено.</p>:<ul className="mt-1 space-y-1">{diagnostics.composite_key_issues.filter(i=>i.count>0).map(i=><li key={i.id} className="flex justify-between gap-3"><span>{i.label}</span><span className="shrink-0">{i.count}</span></li>)}</ul>}</div>
         <p>Дубли оригиналов (raw_messages, совпадающие с mail_messages): {diagnostics.duplicate_originals}</p>

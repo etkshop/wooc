@@ -51,6 +51,85 @@ fn setting_usize(db: &Connection, key: &str, default: usize, min: usize, max: us
     setting(db, key).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
 }
 
+const AI_PREFERENCES:&[(&str,&str)]=&[("ai-provider","mock"),("ai-mode","economy"),("ai-model-free","nvidia/nemotron-3-ultra-550b-a55b:free"),("ai-model-analytic","deepseek/deepseek-v4.1-flash-1214"),("ai-max-context-chars","12000"),("ai-max-response-tokens","700"),("ai-monthly-requests","300"),("ai-monthly-paid-requests","0"),("ai-style",""),("ai-web-search-max-results","3"),("ai-data-consent","false"),("ai-paid-allowed","false"),("ai-web-search-consent","false")];
+type AiPreferences=std::collections::BTreeMap<String,String>;
+fn read_preferences(db:&Connection)->Result<AiPreferences,String>{
+    let mut stmt=db.prepare("SELECT payload FROM settings WHERE key=?1").map_err(|e|e.to_string())?;
+    AI_PREFERENCES.iter().map(|(key,default)|{
+        let value:Option<String>=stmt.query_row([*key],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
+        Ok((key.to_string(),value.unwrap_or_else(||default.to_string())))
+    }).collect()
+}
+fn write_preferences(db:&mut Connection,mut values:AiPreferences)->Result<AiPreferences,String>{
+    if values.len()!=AI_PREFERENCES.len()||AI_PREFERENCES.iter().any(|(key,_)|!values.contains_key(*key)){
+        return Err("Неполный или неизвестный набор настроек AI".into());
+    }
+    if !matches!(values["ai-provider"].as_str(),"mock"|"zveno")||!matches!(values["ai-mode"].as_str(),"economy"|"auto"|"analytic"){return Err("Проверьте провайдера и режим AI".into());}
+    for key in ["ai-data-consent","ai-paid-allowed","ai-web-search-consent"]{
+        if !matches!(values[key].as_str(),"true"|"false"){return Err("Некорректное разрешение AI".into());}
+    }
+    for key in ["ai-model-free","ai-model-analytic"]{
+        let model=valid_model_id(&values[key]).filter(|v|!v.contains(":online")).ok_or("Некорректный идентификатор модели")?;
+        values.insert(key.into(),model);
+    }
+    for (key,min,max,label) in [
+        ("ai-max-context-chars",1000,MAX_CONTEXT_CHARS,"Размер контекста"),
+        ("ai-max-response-tokens",64,MAX_RESPONSE_TOKENS as usize,"Размер ответа"),
+        ("ai-monthly-requests",0,100000,"Месячный лимит"),
+        ("ai-monthly-paid-requests",0,10000,"Лимит платных запросов"),
+        ("ai-web-search-max-results",1,5,"Количество веб-результатов"),
+    ]{
+        let value=values[key].trim().parse::<usize>().ok().filter(|n|(*n>=min)&&(*n<=max)).ok_or_else(||format!("{label}: допустимо от {min} до {max}"))?;
+        values.insert(key.into(),value.to_string());
+    }
+    if values["ai-style"].chars().count()>1000{return Err("Стиль ответа: не более 1000 символов".into());}
+    if values["ai-provider"]!="zveno"||values["ai-data-consent"]!="true"{
+        values.insert("ai-paid-allowed".into(),"false".into());
+        values.insert("ai-web-search-consent".into(),"false".into());
+    }
+    let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    for (key,value) in &values{
+        tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",params![key,value]).map_err(|e|e.to_string())?;
+    }
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(values)
+}
+#[tauri::command(async)]
+pub(super) fn ai_preferences(app_handle:tauri::AppHandle)->Result<AiPreferences,String>{
+    let db=super::open_mail_read_cache(&super::cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let result=read_preferences(&tx)?;
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(result)
+}
+#[tauri::command(async)]
+pub(super) fn ai_save_preferences(values:AiPreferences,app_handle:tauri::AppHandle)->Result<AiPreferences,String>{
+    let mut db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    write_preferences(&mut db,values)
+}
+#[test]
+fn ai_preferences_validate_before_writing_and_normalize_consent(){
+    let mut db=Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,payload TEXT NOT NULL);").unwrap();
+    let initial=read_preferences(&db).unwrap();
+    let mut invalid=initial.clone();
+    invalid.insert("ai-monthly-requests".into(),"-1".into());
+    invalid.insert("ai-provider".into(),"zveno".into());
+    assert!(write_preferences(&mut db,invalid).is_err());
+    assert_eq!(read_preferences(&db).unwrap(),initial);
+    let mut valid=initial.clone();
+    valid.insert("ai-paid-allowed".into(),"true".into());
+    valid.insert("ai-web-search-consent".into(),"true".into());
+    let saved=write_preferences(&mut db,valid).unwrap();
+    assert_eq!(saved["ai-paid-allowed"],"false");
+    assert_eq!(saved["ai-web-search-consent"],"false");
+    assert_eq!(read_preferences(&db).unwrap(),saved);
+    let mut forbidden=saved.clone();
+    forbidden.insert("ai-token".into(),"secret".into());
+    assert!(write_preferences(&mut db,forbidden).is_err());
+    assert_eq!(read_preferences(&db).unwrap(),saved);
+}
+
 fn load_ai_settings(db: &Connection) -> AiSettings {
     let provider = setting(db, "ai-provider").unwrap_or_else(|| PROVIDER.into());
     let provider = if provider == ZVENO_PROVIDER { provider } else { PROVIDER.into() };
