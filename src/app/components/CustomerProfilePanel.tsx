@@ -40,7 +40,7 @@ type Profile = {
 };
 type AiReportResponse = {
   report: {
-    provider: string; providerName?: string; model: string; fallbackFromModel?: string | null; cached: boolean; paidModelUsed: boolean; requiresReview?: boolean; canAutoSend?: boolean; canAutoChange?: boolean; webSearchUsed?: boolean;
+    provider: string; providerName?: string; model: string; cached: boolean; paidModelUsed: boolean; requiresReview?: boolean; canAutoSend?: boolean; canAutoChange?: boolean; webSearchUsed?: boolean;
     usage?: { totalTokens?: number };
     report: { summary?: string; historySummary?: string; paymentInsights?: string[]; communicationPreferences?: string[]; currentSituation?: string[]; interests: string[]; activityDynamics: string[]; opportunities: string[]; facts: string[]; hypotheses: string[]; recommendations: string[]; limitations?: string[] };
   };
@@ -208,10 +208,9 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </details>}
     {ai&&<Section title="AI-анализ клиента" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
       {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
-      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button> <button type="button" className="ui-button" disabled={memoryBusy} onClick={()=>void runAiSummary(true)}>Бесплатной моделью</button><p className="text-[11px] text-[var(--muted)]">При исчерпании бюджета на рассуждения возможен один автоматический переход на бесплатную модель. Автоматических платных повторов нет.</p></div>}
+      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button> <button type="button" className="ui-button" disabled={memoryBusy} onClick={()=>void runAiSummary(true)}>Бесплатной моделью</button><p className="text-[11px] text-[var(--muted)]">Модель не переключается автоматически. Повторный запрос выполняется только вручную.</p></div>}
       {aiData&&aiInner&&<div className="space-y-3">
         <p className="text-[11px] text-[var(--muted)] break-words">{providerLabel(aiData.provider,aiData.providerName)} · {aiData.model} · Требуется проверка</p>
-        {aiData.fallbackFromModel&&<p role="status" className="text-[11px] text-[var(--muted)] break-words">Использована бесплатная модель: {aiData.fallbackFromModel} исчерпала бюджет на рассуждения. Повторных платных запросов не было.</p>}
         {aiInner.summary?.trim()&&<p className="break-words text-sm font-medium leading-relaxed">{aiInner.summary}</p>}
         <SummaryList title="Что происходит сейчас" items={aiInner.currentSituation}/>
         <SummaryList title="Что сделать дальше" items={aiInner.recommendations}/>

@@ -3,7 +3,7 @@
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 
-pub(super) const SCHEMA_VERSION: i64 = 38;
+pub(super) const SCHEMA_VERSION: i64 = 39;
 const MAX_ENTRY: usize = 128 * 1024;
 const MAX_PAYLOAD_BYTES: i64 = 32 * 1024 * 1024;
 const MAX_LIVE_KEYS: usize = 16;
@@ -140,6 +140,10 @@ pub(super) fn migrate(mut db:Connection)->Result<Connection,String>{
     if version<38 {
         super::customer_memory::install(&tx)?;
         tx.execute_batch("INSERT OR IGNORE INTO storage_migrations(version) VALUES(38); PRAGMA user_version=38;").map_err(err)?;
+    }
+    if version<39 {
+        // Raise the previous default once; preserve all other explicitly selected limits.
+        tx.execute_batch("UPDATE settings SET payload='16384' WHERE key='ai-customer-summary-tokens' AND payload='4096'; INSERT OR IGNORE INTO storage_migrations(version) VALUES(39); PRAGMA user_version=39;").map_err(err)?;
     }
     tx.commit().map_err(err)?;
     Ok(db)
