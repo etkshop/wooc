@@ -1352,6 +1352,12 @@ pub fn run() {
             ai::ai_usage_summary,
             ai::ai_preferences,
             ai::ai_save_preferences,
+            ai::ai_connections,
+            ai::ai_add_connection,
+            ai::ai_connection_key_status,
+            ai::ai_connection_save_key,
+            ai::ai_connection_clear_key,
+            ai::ai_connection_catalog,
             ai::zveno_key_status,
             ai::save_zveno_key,
             ai::clear_zveno_key,
@@ -4357,6 +4363,7 @@ async fn storage_usage(app_handle: tauri::AppHandle) -> Result<StorageUsage, Str
 
 #[tauri::command]
 fn save_setting(key: String, payload: String, app_handle: tauri::AppHandle) -> Result<(), String> {
+    if ["ai-connection:","ai-catalog:","ai-model-choices:"].iter().any(|prefix|key.starts_with(*prefix)){return Err("Используйте настройки подключений AI".into());}
     if key == secrets::DADATA_SETTING_KEY || key == secrets::ZVENO_SETTING_KEY {
         return Err("API-ключ хранится в системном хранилище секретов и не сохраняется в SQLite".into());
     }
