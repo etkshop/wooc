@@ -142,7 +142,7 @@ function DialogView({
     }
     const timer = window.requestAnimationFrame(() => {
       if (request.kind === "prompt") inputRef.current?.focus();
-      else if (request.kind === "unsaved") cancelRef.current?.focus();
+      else if (request.kind === "unsaved" || (request.kind === "confirm" && request.options.danger)) cancelRef.current?.focus();
       else confirmRef.current?.focus();
     });
     return () => {
@@ -227,7 +227,7 @@ function DialogView({
         if (event.target === event.currentTarget) cancel();
       }}
       onKeyDown={onKeyDown}
-      className="dialog-enter m-auto w-[min(448px,calc(100vw-32px))] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation)] backdrop:bg-black/55 backdrop:backdrop-blur-sm"
+      className="ui-dialog m-auto max-h-[85dvh] w-[min(448px,calc(100vw-32px))] overflow-y-auto p-0"
     >
       <form
         onSubmit={(event) => {
@@ -236,7 +236,7 @@ function DialogView({
         }}
       >
         <header className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
-          <h2 id={titleId} className="min-w-0 flex-1 truncate text-sm font-semibold">
+          <h2 id={titleId} className="min-w-0 flex-1 break-words text-sm font-semibold">
             {title}
           </h2>
           <button
@@ -296,13 +296,13 @@ function DialogView({
             </div>
           )}
         </div>
-        <footer className="flex items-center justify-end gap-2 border-t border-[var(--border)] px-4 py-3">
+        <footer className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3">
           {cancelLabel && (
             <button
-              ref={request.kind === "unsaved" ? cancelRef : undefined}
+              ref={request.kind === "unsaved" || danger ? cancelRef : undefined}
               type="button"
               onClick={cancel}
-              className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text)] hover:bg-[var(--hover)]"
+              className="ui-button"
             >
               {cancelLabel}
             </button>
@@ -319,9 +319,7 @@ function DialogView({
           <button
             ref={request.kind === "unsaved" ? undefined : confirmRef}
             type="submit"
-            className={`rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium text-[var(--on-accent)] ${
-              danger ? "bg-[var(--error)]" : "bg-[var(--accent)] hover:bg-[var(--accent-hover)]"
-            }`}
+            className={danger ? "ui-danger" : "ui-primary"}
           >
             {confirmLabel}
           </button>

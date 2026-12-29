@@ -384,7 +384,7 @@ export default function ComposeModal({
       </fieldset>
       {notice&&<p role="status" aria-live="polite" className="shrink-0 border-t border-[var(--border)] bg-[var(--surface-raised)] px-4 py-2 text-xs text-[var(--text)]">{notice}</p>}
       <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2">
-        <button type="button" disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-2 text-sm text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50"><Send size={15}/>{busy&&!operation?"Отправка…":"Отправить"}</button>
+        <button type="button" disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="ui-primary gap-2 px-3"><Send size={15}/>{busy&&!operation?"Отправка…":"Отправить"}</button>
         <button type="button" disabled={busy||!!operation} onClick={()=>fileInput.current?.click()} title="Прикрепить файлы (до 16 МБ)" aria-label="Прикрепить файлы" className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-2 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Paperclip size={15}/>{(draft.attachments??[]).length||"Файлы"}</button>
         {operation&&<button type="button" disabled={busy} onClick={()=>void check()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Проверить статус</button>}
         <button type="button" disabled={busy||!!operation}

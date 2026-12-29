@@ -16,8 +16,8 @@ const types: Record<string,string> = {payment_invoice:"Счета",request:"За
 const money=(value:number|null,code:string)=>value==null?"—":(value/100).toLocaleString("ru-RU",{minimumFractionDigits:2,maximumFractionDigits:2})+" "+code;
 const quantity=(v:number|null)=>v==null?"—":(v/1_000_000).toLocaleString("ru-RU",{maximumFractionDigits:6});
 const date=(v:number|null)=>v && v>0?new Date(v*1000).toLocaleDateString("ru-RU",{timeZone:"UTC"}):"—";
-const input="rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1 text-xs";
-const button="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-50";
+const input="ui-field";
+const button="ui-button";
 
 export default function EquipmentPanel({organizations,onOpenSource}:{organizations:Organization[];onOpenSource:(reference:string)=>void}) {
   const [draft,setDraft]=useState<Filters>(EMPTY);

@@ -308,9 +308,9 @@ export default function SettingsModal({
 
  useEffect(()=>{if(open&&section==="storage")void refreshUsage();},[open,section]);
  useEffect(()=>{const d=ref.current;if(open&&!d?.open)d?.showModal();else if(!open&&d?.open)d.close();},[open]);
- const action="flex items-center gap-2 rounded-md px-3 py-2 text-xs text-[var(--text)] hover:bg-[var(--hover)]";
- const input="w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-sm text-[var(--text)]";
- const primary="rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-1.5 text-xs text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50";
+ const action="ui-tab gap-2";
+ const input="ui-field w-full";
+ const primary="ui-primary";
 
  return <dialog ref={ref} aria-label="Настройки Barabachka" onCancel={e=>{e.preventDefault();void requestClose();}} className="m-auto h-[min(780px,calc(100dvh-32px))] w-[min(1040px,calc(100vw-32px))] overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation-lg)] backdrop:bg-black/65">
   <div className="flex h-full min-h-0 flex-col">

@@ -41,8 +41,8 @@ type ContactInput = { emails?: string[]; phones?: string[]; firstName?: string |
 
 const fld = "h-8 rounded border border-[var(--border)] bg-[var(--input)] px-2 text-xs text-[var(--text)]";
 const area = "w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs text-[var(--text)]";
-const btn = "inline-flex items-center justify-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--hover)] disabled:opacity-40";
-const primary = "inline-flex items-center justify-center gap-1 rounded bg-[var(--accent)] px-2.5 py-1.5 text-xs text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40";
+const btn = "ui-button";
+const primary = "ui-primary";
 const fmtTime = (v?: number | null) => v ? new Date(v * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
 const cleanLines = (s: string) => s.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
 

@@ -19,7 +19,7 @@ interface HtmlEditorProps {
   toolbarOpen?: boolean;
 }
 
-const tool = "flex h-7 min-w-7 items-center justify-center gap-1 rounded px-1.5 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40";
+const tool = "ui-icon h-7 min-w-7 px-1.5";
 const toolActive = "bg-[var(--selected)] text-[var(--text)]";
 
 export default function HtmlEditor({
@@ -229,7 +229,7 @@ export default function HtmlEditor({
   );
 
   return (
-    <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--input)] focus-within:border-[var(--border-strong)]">
+    <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--input)] focus-within:border-[var(--focus-ring)]">
       {showToolbar && <div className="flex flex-wrap items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface)] px-1.5 py-1">
         {mode === "rich" ? (
           <>
@@ -329,6 +329,7 @@ export default function HtmlEditor({
         <textarea
           ref={plainRef}
           aria-label={ariaLabel}
+          disabled={disabled}
           value={plain}
           rows={compact ? 3 : undefined}
           onChange={e => { setPlain(e.target.value); emitPlain(e.target.value); }}

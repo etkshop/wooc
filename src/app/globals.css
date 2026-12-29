@@ -14,19 +14,22 @@
   /* Text */
   --text: #e8e9ef;
   --text-secondary: #b6b9c7;
-  --muted: #858895;
+  --muted: #a0a5b3;
 
   /* Borders & interaction */
   --border: #2b2d36;
   --border-strong: #3a3d4a;
   --hover: #ffffff0d;
-  --selected: #333333;
+  --selected: #29364e;
 
   /* Accent & semantic colors */
-  --accent: #5271ff;
-  --accent-hover: #6480ff;
-  --accent-soft: #5271ff33;
-  --on-accent: #ffffff;
+  --accent: #91aaff;
+  --accent-hover: #a6baff;
+  --accent-soft: #91aaff26;
+  --on-accent: #101a35;
+  --danger-fill: #b91c1c;
+  --on-danger: #ffffff;
+  --backdrop: #00000066;
   --focus-ring: #aab8ff;
   --success: #4ade80;
   --success-bg: #143324;
@@ -42,13 +45,13 @@
   --nav-muted: #9296a6;
   --nav-border: #2b2d36;
   --nav-hover: #ffffff0d;
-  --nav-selected: #333333;
+  --nav-selected: #29364e;
   --nav-surface: #222222;
 
   /* Dialog / mail palette */
   --dialog-incoming: #222222;
-  --dialog-outgoing: #1c1c1c;
-  --dialog-selected: #a0a0a0;
+  --dialog-outgoing: #202b3e;
+  --dialog-selected: #91aaff;
 
   /* Elevation, radius, spacing */
   --elevation-sm: 0 2px 8px #00000040;
@@ -58,6 +61,10 @@
   --radius-md: 8px;
   --radius-lg: 12px;
   --radius-dialog: 12px;
+  --control-height: 28px;
+  --control-padding-x: 10px;
+  --control-font: 12px;
+  --control-leading: 16px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -94,11 +101,14 @@
   --border: #dce0e8;
   --border-strong: #c4cad8;
   --hover: #252b4010;
-  --selected: #eeeeee;
-  --accent: #485bc9;
-  --accent-hover: #3b4db5;
+  --selected: #e6edfb;
+  --accent: #3e53b4;
+  --accent-hover: #33469e;
   --accent-soft: #485bc926;
   --on-accent: #ffffff;
+  --danger-fill: #b91c1c;
+  --on-danger: #ffffff;
+  --backdrop: #17203355;
   --focus-ring: #3b4db5;
   --success: #15803d;
   --success-bg: #dcfce7;
@@ -112,11 +122,11 @@
   --nav-muted: #5c6578;
   --nav-border: #d8dce6;
   --nav-hover: #252b4010;
-  --nav-selected: #ededed;
+  --nav-selected: #e6edfb;
   --nav-surface: #ffffff;
   --dialog-incoming: #ffffff;
-  --dialog-outgoing: #f8f8f8;
-  --dialog-selected: #8a8a8a;
+  --dialog-outgoing: #edf2fc;
+  --dialog-selected: #3e53b4;
   --elevation-sm: 0 2px 8px #26314b14;
   --elevation: 0 12px 36px #26314b22;
   --elevation-lg: 0 18px 48px #26314b30;
@@ -142,11 +152,73 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-button,
-input,
-textarea,
-select {
-  font: inherit;
+@layer base {
+  button, input, textarea, select {
+    font: inherit;
+  }
+}
+
+/* Shared primitives. Keep them below utilities in the cascade so compact
+   layout-specific sizing, selected state and primary overrides still work. */
+@layer components {
+  :where(.ui-button, .ui-primary, .ui-danger, .ui-icon, .ui-tab) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-1);
+    min-height: var(--control-height);
+    padding: 4px var(--control-padding-x);
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    font-size: var(--control-font);
+    line-height: var(--control-leading);
+    color: var(--text);
+  }
+  :where(.ui-button) { border-color: var(--border); }
+  :where(.ui-button, .ui-icon, .ui-tab):not(:disabled):hover {
+    background: var(--hover);
+  }
+  :where(.ui-button)[aria-pressed="true"], :where(.ui-tab)[aria-pressed="true"],
+  :where(.ui-icon)[aria-pressed="true"] {
+    background: var(--selected);
+  }
+  :where(.ui-primary) {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 500;
+  }
+  :where(.ui-primary):not(:disabled):hover { background: var(--accent-hover); }
+  :where(.ui-danger) {
+    background: var(--danger-fill);
+    color: var(--on-danger);
+    font-weight: 500;
+  }
+  :where(.ui-danger):not(:disabled):hover { filter: brightness(0.94); }
+  :where(.ui-icon) {
+    min-width: var(--control-height);
+    padding: 4px;
+    color: var(--muted);
+  }
+  :where(.ui-field) {
+    min-width: 0;
+    min-height: var(--control-height);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    background: var(--input);
+    color: var(--text);
+    font-size: var(--control-font);
+    line-height: var(--control-leading);
+  }
+  :where(.ui-field)::placeholder { color: var(--muted); }
+  :where(.ui-field)[aria-invalid="true"] { border-color: var(--error); }
+  :where(.ui-dialog) {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-dialog);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--elevation);
+  }
 }
 
 button {
@@ -176,6 +248,7 @@ textarea:focus-visible,
 select:focus-visible,
 a:focus-visible,
 summary:focus-visible,
+[contenteditable="true"]:focus-visible,
 [role="button"]:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -265,8 +338,7 @@ button:not(:disabled):active {
 }
 
 .modal-overlay {
-  background: rgba(0, 0, 0, 0.62);
-  backdrop-filter: blur(4px);
+  background: var(--backdrop);
 }
 
 dialog {
@@ -283,7 +355,8 @@ dialog[open] {
 }
 
 dialog::backdrop {
-  backdrop-filter: blur(3px);
+  background: var(--backdrop);
+  backdrop-filter: none;
 }
 
 @keyframes workspace-enter {
@@ -360,6 +433,8 @@ body.barabachka-dragging * {
     scroll-behavior: auto !important;
   }
   .email-row-new {
-    background-color: var(--accent-soft);
+    /* The row clears its transient highlight on animationend. Keep that
+       lifecycle even with reduced motion, without a visible animation. */
+    animation: mail-new-highlight 1ms linear !important;
   }
 }
