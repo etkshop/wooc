@@ -438,3 +438,12 @@ body.barabachka-dragging * {
     animation: mail-new-highlight 1ms linear !important;
   }
 }
+
+/* Organization overview responds to the actual detail pane, not window width. */
+.crm-org-overview { container-type: inline-size; }
+.crm-org-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:1.5rem; align-items:start; }
+.crm-org-side { border-top:1px solid var(--border); padding-top:1rem; }
+@container (min-width: 720px) {
+  .crm-org-grid { grid-template-columns:minmax(0,1fr) minmax(210px,260px); }
+  .crm-org-side { border-top:0; border-left:1px solid var(--border); padding-top:0; padding-left:1rem; }
+}

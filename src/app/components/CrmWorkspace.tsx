@@ -91,16 +91,16 @@ function OrgList({items,total,loading,selected,onSelect,onMore,hasMore,sort,onSo
   const compact=selected!==null;
   const columns=[["name","Организация"],["inn","ИНН"],["region","Регион / город"],["manager","Ответственный"],["contacts","Контакты"],["messages","Письма"],["activity","Последнее письмо"]] as const;
   const open=(o:Org)=>onSelect(o.id);
-  return <div className={`${compact?"flex w-[min(360px,42%)] min-w-[180px] max-w-[65%] resize-x shrink-0 flex-col border-r border-[var(--border)]":"flex min-w-0 flex-1 flex-col"} min-h-0 text-xs`}>
+  return <div className={`${compact?"flex w-[min(300px,38%)] min-w-[180px] max-w-[55%] resize-x shrink-0 flex-col border-r border-[var(--border)]":"flex min-w-0 flex-1 flex-col"} min-h-0 text-xs`}>
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2 text-[11px] text-[var(--muted)]">
       <span>Организаций: <strong className="font-medium tabular-nums text-[var(--text)]">{total.toLocaleString("ru-RU")}</strong> · показано {items.length.toLocaleString("ru-RU")}</span>
       {loading&&<span role="status">Загрузка…</span>}
     </div>
     <div className="min-h-0 flex-1 overflow-auto">
       {compact?<div className="divide-y divide-[var(--border)]">
-        {items.map(o=><button type="button" key={o.id} onClick={()=>open(o)} className={`block w-full min-w-0 border-l-2 px-2.5 py-2 text-left hover:bg-[var(--hover)] ${selected===o.id?"border-l-[var(--accent)] bg-[var(--selected)]":"border-l-transparent"}`}>
+        {items.map(o=><button type="button" key={o.id} aria-pressed={selected===o.id} onClick={()=>open(o)} className={`block w-full min-w-0 border-l-2 px-2.5 py-2 text-left hover:bg-[var(--hover)] ${selected===o.id?"border-l-[var(--accent)] bg-[var(--selected)]":"border-l-transparent"}`}>
           <span className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium" title={o.name||o.shortName||o.inn}>{shortOrgName(o)}</span><OrgIndicators org={o}/></span>
-          <span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]"><span className="truncate tabular-nums">{o.inn||"ИНН не указан"}</span><span className="shrink-0 tabular-nums" title="Контакты / письма">{o.contactsCount??"—"} / {o.messagesCount??"—"}</span></span>
+          <span className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]"><span className="truncate tabular-nums">{o.inn||"ИНН не указан"}</span><span className="shrink-0 tabular-nums" title="Контакты / письма">{o.contactsCount??"—"} конт. · {o.messagesCount??"—"} пис.</span></span>
           <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]"><OrgManager name={o.managerName} colors={colors}/><span className="truncate text-[var(--muted)]">{regionLabel(o.city,o.region)||"Регион не указан"}</span></span>
         </button>)}
       </div>:<table aria-label="Список организаций" className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-left">
@@ -294,8 +294,9 @@ function OrganizationTasks({id,onCreateTask,onOpenControl}:{id:number;onCreateTa
     load();window.addEventListener("barabachka-tasks-changed",load);
     return()=>{active=false;window.removeEventListener("barabachka-tasks-changed",load);};
   },[id]);
-  return <section className="space-y-2 rounded border border-[var(--border)] p-2" aria-label="Задачи организации">
-    <div className="flex items-center justify-between gap-2"><strong>Активные задачи {data? "("+data.total+")":""}</strong>{onCreateTask&&<button type="button" className={btn} onClick={onCreateTask}>+ Задача</button>}</div>
+  if(data?.total===0&&!error)return null;
+  return <section className="space-y-2 border-b border-[var(--border)] pb-3" aria-label="Задачи организации">
+    <div className="flex items-center justify-between gap-2"><h2 className="text-sm font-semibold">Активные задачи {data? "("+data.total+")":""}</h2>{onCreateTask&&<button type="button" className={btn} onClick={onCreateTask}>+ Задача</button>}</div>
     {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
     {!data&&!error&&<p className="text-[var(--muted)]">Загрузка…</p>}
     {data?.rows.map(t=><div key={t.id} className="flex items-start gap-2 border-t border-[var(--border)] pt-1.5"><div className="min-w-0 flex-1"><div className="break-words font-medium">{t.title}</div><div className={t.overdue?"text-[var(--error)]":"text-[var(--muted)]"}>{t.dueAt?new Date(t.dueAt*1000).toLocaleString("ru-RU"):"Без срока"} · {t.managerName??"Не назначен"}</div></div>{t.sourceCaseKey&&onOpenControl&&<button type="button" className={btn} onClick={()=>onOpenControl(t.sourceCaseKey!)}>Вопрос</button>}</div>)}
@@ -346,21 +347,21 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     catch (e) { onError(String(e)); }
   }
   const display = shortOrgName(detail);
-  const tabs: [typeof sub, string][] = [["card", "Карточка"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"], ["check", "Проверка контрагента"]];
+  const tabs: [typeof sub, string][] = [["card", "Обзор"], ["contacts", `Контакты (${detail.contacts.length})`], ["history", "История"], ["docs", "Документы"], ["notes", "Заметки"], ["check", "Проверка контрагента"]];
   const editFields: [string, "inn" | "name" | "shortName" | "kpp" | "legalAddress" | "actualAddress" | "region" | "city" | "website"][] = [["ИНН", "inn"], ["Краткое название", "shortName"], ["Полное наименование", "name"], ["КПП", "kpp"], ["Юридический адрес", "legalAddress"], ["Фактический адрес", "actualAddress"], ["Регион", "region"], ["Город", "city"], ["Сайт", "website"]];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
       <button type="button" title="Закрыть карточку" aria-label="Закрыть карточку" className={btn} onClick={onBack}><X size={13}/></button>
-      <div className="min-w-0 flex-1"><div className="break-words text-sm font-semibold">{display}</div><div className="text-[11px] text-[var(--muted)]">{[detail.region, detail.archivedAt ? "В архиве" : null].filter(Boolean).join(" · ")}</div></div>
+      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--hover)] text-[var(--accent)]"><Building2 size={20}/></div><div className="min-w-0 flex-1"><h1 className="break-words text-base font-semibold">{display}</h1><div className="text-[11px] text-[var(--muted)]">{[regionLabel(detail.city,detail.region),detail.inn?"ИНН "+detail.inn:null,detail.archivedAt?"В архиве":null].filter(Boolean).join(" · ")}</div></div>
       {onCreateTask && !detail.archivedAt && <button type="button" className={btn} onClick={()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null})}>+ Задача</button>}
-      <button type="button" title="Проверить контрагента" aria-label="Проверить контрагента" className={btn} onClick={() => { setEditing(false); setSub("check"); }}><ShieldCheck size={13} />Проверить контрагента</button>
+      <button type="button" title="Проверить контрагента" aria-label="Проверить контрагента" className={btn} onClick={() => { setEditing(false); setSub("check"); }}><ShieldCheck size={15} /></button>
       <button type="button" title="Редактировать" aria-label="Редактировать организацию" className={btn} onClick={() => { setEditing(v => !v); setSub("card"); }}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
     </div>
     <div role="tablist" aria-label="Разделы организации" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
       {tabs.map(([id2, label]) => <button key={id2} type="button" role="tab" aria-selected={sub === id2} onClick={() => { setSub(id2); if (id2 !== "card") setEditing(false); }} className={`shrink-0 border-b-2 px-3 py-2 ${sub === id2 ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}>{label}</button>)}
     </div>
-    <div className="min-h-0 flex-1 overflow-y-auto p-3 text-xs">
+    <div key={sub} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-xs">
       {sub === "history" && <HistoryBox kind="organization" id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
       {sub === "docs" && <OrgDocumentsBox id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
       {sub === "notes" && <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />}
@@ -379,21 +380,11 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
         </div>
         <button type="button" className={primary} disabled={saving} onClick={() => void save()}>{saving ? "Сохранение…" : "Сохранить изменения"}</button>
         <DaDataBox org={detail} onApplied={d => { setDetail(d); onChanged(); }} onError={onError} />
-      </div> : <div className="space-y-3">
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div><div className="text-[11px] text-[var(--muted)]">Ответственный менеджер</div><select aria-label="Ответственный менеджер" className={`${fld} mt-1 max-w-full`} value={detail.manager?.id ?? ""} onChange={e => void setManager(e.target.value ? Number(e.target.value) : null)}><option value="">Не назначен</option>{managers.filter(m => m.active || m.id === detail.manager?.id).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select></div>
-          <div><div className="text-[11px] text-[var(--muted)]">ИНН</div><div className="mt-1 flex items-center gap-1 font-mono">{detail.inn}<CopyBtn value={detail.inn} label="ИНН" /></div></div>
-          {detail.kpp && <div><div className="text-[11px] text-[var(--muted)]">КПП</div><div className="mt-1 font-mono">{detail.kpp}</div></div>}
-          {detail.ogrn && <div><div className="text-[11px] text-[var(--muted)]">ОГРН</div><div className="mt-1 font-mono">{detail.ogrn}</div></div>}
-          {detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="mt-1 break-words">{detail.legalAddress}</div></div>}
-          {detail.actualAddress && detail.actualAddress !== detail.legalAddress && <div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="mt-1 break-words">{detail.actualAddress}</div></div>}
-        </div>
-        <section className="rounded border border-[var(--border)] bg-[var(--surface)] p-2" aria-label="Индивидуальные условия и заметки">
-          <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">Индивидуальные условия и заметки</h3>
-          <NotesBox key={detail.id} entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />
-        </section>
-        <OrganizationTasks key={detail.id} id={detail.id} onCreateTask={onCreateTask&&!detail.archivedAt?()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null}):undefined} onOpenControl={onOpenControl}/>
-        <CustomerProfilePanel
+      </div> : <div className="crm-org-overview mx-auto max-w-[1120px]">
+        <div className="crm-org-grid">
+          <div className="min-w-0">
+                    <OrganizationTasks key={detail.id} id={detail.id} onCreateTask={onCreateTask&&!detail.archivedAt?()=>onCreateTask({title:"",organizationId:detail.id,managerId:detail.manager?.id??null}):undefined} onOpenControl={onOpenControl}/>
+            <div className="mt-4">        <CustomerProfilePanel
           orgId={detail.id}
           onOpenMail={(login, header) => onOpenMail ? onOpenMail(login, header) : onSelectEmail?.(convert(header, login))}
           onOpenDocument={(login, header, attachmentId) => onOpenDocument ? onOpenDocument(login, header, attachmentId) : (onOpenMail ? onOpenMail(login, header) : onSelectEmail?.(convert(header, login)))}
@@ -402,7 +393,28 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
           onOpenHistory={() => setSub("history")}
           onOpenDocs={() => setSub("docs")}
           onError={onError}
-        />
+        /></div>
+          </div>
+          <aside className="crm-org-side min-w-0 space-y-4" aria-label="Данные клиента">
+            <section className="space-y-2"><h2 className="text-sm font-semibold">Ответственный</h2><select aria-label="Ответственный менеджер" className={`${fld} w-full`} value={detail.manager?.id??""} onChange={e=>void setManager(e.target.value?Number(e.target.value):null)}><option value="">Не назначен</option>{managers.filter(m=>m.active||m.id===detail.manager?.id).map(m=><option key={m.id} value={m.id}>{m.name}</option>)}</select></section>
+            <section className="space-y-2 border-t border-[var(--border)] pt-3"><div className="flex items-center gap-2"><h2 className="mr-auto text-sm font-semibold">Заметки</h2><button type="button" className="text-[var(--accent)] hover:underline" onClick={()=>setSub("notes")}>{detail.noteItems.length?"Все":"Добавить"} →</button></div>
+              {detail.notes&&<p className="whitespace-pre-wrap break-words leading-relaxed">{detail.notes}</p>}
+              {detail.noteItems.slice(0,3).map(n=><p key={n.id} className="whitespace-pre-wrap break-words leading-relaxed">{n.body}</p>)}
+              {!detail.noteItems.length&&!detail.notes&&<p className="text-[var(--muted)]">Нет заметок</p>}{detail.noteItems.length>3&&<button type="button" className="text-[var(--accent)] hover:underline" onClick={()=>setSub("notes")}>Ещё {detail.noteItems.length-3}</button>}
+            </section>
+            <section className="space-y-2 border-t border-[var(--border)] pt-3"><div className="flex items-center gap-2"><h2 className="mr-auto text-sm font-semibold">Контакты ({detail.contacts.length})</h2><button type="button" className="text-[var(--accent)] hover:underline" onClick={()=>setSub("contacts")}>Все →</button></div>
+              {detail.contacts.slice(0,3).map(person=><button type="button" key={person.id} onClick={()=>onOpenContact(person.id)} className="block w-full min-w-0 rounded-md py-1.5 text-left hover:bg-[var(--hover)]"><span className="block truncate font-medium">{person.name||person.email}</span>{person.position&&<span className="block truncate text-[11px] text-[var(--muted)]">{person.position}</span>}<span className="block break-all text-[11px] text-[var(--muted)]">{person.email}</span></button>)}
+              {!detail.contacts.length&&<p className="text-[var(--muted)]">Нет связанных контактов</p>}
+              {detail.phones.slice(0,2).map(phone=><div key={phone.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 break-words">{phone.phone}</span><CopyBtn value={phone.phone} label="телефон"/></div>)}
+              {detail.emails.slice(0,2).map(email=><div key={email} className="flex items-center gap-1"><span className="min-w-0 flex-1 break-all">{email}</span><CopyBtn value={email} label="email"/></div>)}
+            </section>
+            <section className="space-y-2 border-t border-[var(--border)] pt-3"><h2 className="text-sm font-semibold">Реквизиты</h2><div className="flex items-center gap-2"><span className="text-[var(--muted)]">ИНН</span><span className="min-w-0 flex-1 tabular-nums">{detail.inn||"—"}</span><CopyBtn value={detail.inn} label="ИНН"/></div>
+              <details><summary className="cursor-pointer text-[var(--accent)]">Все реквизиты и адреса</summary><div className="mt-2 space-y-2">{([["Название",detail.name],["КПП",detail.kpp],["ОГРН",detail.ogrn],["Юридический адрес",detail.legalAddress],["Фактический адрес",detail.actualAddress!==detail.legalAddress?detail.actualAddress:null],["Сайт",detail.website],["Территория",detail.serviceRegion]] as const).filter(([,value])=>!!value).map(([label,value])=><div key={label}><div className="text-[11px] text-[var(--muted)]">{label}</div><div className="flex items-start gap-1"><span className="min-w-0 flex-1 break-words">{value}</span><CopyBtn value={value??""} label={label}/></div></div>)}
+                {detail.phones.slice(2).map(phone=><div key={phone.id} className="break-words">{phone.phone}</div>)}{detail.emails.slice(2).map(email=><div key={email} className="break-all">{email}</div>)}{detail.branches.map(branch=><div key={branch.id} className="border-t border-[var(--border)] pt-2">{[branch.name,branch.kpp,branch.address].filter(Boolean).join(" · ")}</div>)}
+              </div></details>
+            </section>
+          </aside>
+        </div>
       </div>)}
     </div>
   </div>;
@@ -899,7 +911,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
           <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={setSelectedOrgId} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OrgDetailPanel id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
+            <OrgDetailPanel key={selectedOrgId} id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "contacts" && <div className="flex min-h-0 flex-1">
@@ -921,7 +933,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
             {contactNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
           </div>
           {selectedContactId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <ContactDetailPanel id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); setSelectedOrgId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
+            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); setSelectedOrgId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}
