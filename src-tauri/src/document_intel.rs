@@ -1060,7 +1060,7 @@ pub(super) fn reanalyze_document(db: &mut Connection, attachment_id: i64) -> Res
 pub(super) const MAIL_REQUEST_PROMPT: &str = "mail-request-v1";
 const MAIL_REQUEST_JOB: &str = "mail-request";
 pub(super) const MAIL_FOLLOWUP_PROMPT: &str = "mail-followup-v1";
-const MAIL_REQUEST_JOB_VERSION: i64 = 2;
+const MAIL_REQUEST_JOB_VERSION: i64 = 3;
 const MAX_MAIL_REQUEST_RAW: i64 = 2 * 1024 * 1024;
 const MAX_MAIL_REQUEST_TEXT: usize = 32_000;
 
@@ -1095,7 +1095,7 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     // product mention, a forwarded quotation, or a request for accounting papers.
     let markers = [
         ("invoice", &["прошу счет", "просим счет", "пришлите счет", "выставьте счет", "прошу выставить счет", "просим выставить счет", "направьте счет", "прошу выслать счет", "просим выслать счет", "можно счет", "нужен счет"][..]),
-        ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "прошу коммерческое предложение", "просим коммерческое предложение"][..]),
+        ("price", &["прошу сообщить цену", "просим сообщить цену", "прошу цену", "просим цену", "сообщите цену", "подскажите цену", "уточните цену", "уточнить цену", "сообщить стоимость", "уточнить стоимость", "уточните стоимость", "сообщите стоимость", "прошу стоимость", "просим стоимость", "подскажите стоимость", "интересует цена", "интересует стоимость", "прошу кп", "просим кп", "пришлите кп", "предоставить кп", "прошу коммерческое предложение", "просим коммерческое предложение"][..]),
         ("availability", &["прошу сообщить наличие", "просим сообщить наличие", "уточнить наличие", "подскажите наличие", "есть ли в наличии", "интересует наличие", "прошу наличие"][..]),
         ("supply", &["просим поставить", "прошу поставить", "просим подобрать", "прошу подобрать", "просим рассмотреть возможность поставки"][..]),
     ];
@@ -1112,7 +1112,7 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     }
     if requirements.is_empty() { return None; }
     for (kind, needles) in [
-        ("delivery_time", &["срок поставки", "срок изготовления", "срок отгрузки", "сроки поставки"][..]),
+        ("delivery_time", &["срок поставки", "срок изготовления", "срок отгрузки", "сроки поставки", "стоимость и срок", "цену и срок", "стоимость, срок", "цену, срок"][..]),
         ("photo", &["фотограф", "фото"][..]),
         ("passport", &["паспорт"][..]),
         ("certificate", &["сертификат"][..]),
@@ -1125,7 +1125,7 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
     // Only conservative item lines: an explicit terminal count and piece/set
     // unit, a nonempty name, no price/date/requisites. Reuse the document
     // item parser for these lines and keep mail provenance (no fake block ID).
-    let mut candidate_lines = Vec::new();
+    let mut items = Vec::new();
     for line in current.lines().take(250) {
         let line = line.trim();
         if line.len() > 500 { continue; }
@@ -1155,19 +1155,30 @@ fn analyze_mail_request(text: &str) -> Option<MailRequestDraft> {
         }
         let words: Vec<&str> = item_line.split_whitespace().collect();
         if words.len() < 3 { continue; }
-        let unit = words[words.len()-1].trim_matches(|c: char| matches!(c,'.'|','|';'|')')).to_lowercase();
-        let qty = words[words.len()-2].trim_matches(|c: char| matches!(c,'('|')'|';'));
-        if !matches!(unit.as_str(), "шт"|"компл"|"комплект"|"ед") ||
-            qty.is_empty() || qty.len() > 12 || !qty.chars().all(|c| c.is_ascii_digit() || c==',' || c=='.') ||
-            qty.replace(',', ".").parse::<f64>().ok().is_none_or(|n| !n.is_finite() || n <= 0.0) {
-            continue;
+        // Accept both "10 шт." and the common table column order "шт. 10".
+        let clean_unit = |word: &str| word.trim_matches(|c: char| matches!(c,'.'|','|';'|')')).to_lowercase();
+        let is_piece = |word:&str| matches!(clean_unit(word).as_str(),"шт"|"компл"|"комплект"|"ед");
+        let last=words[words.len()-1];
+        let penultimate=words[words.len()-2];
+        let (qty_token,unit_token,reverse)=if is_piece(last){(penultimate,last,false)}
+            else if is_piece(penultimate){(last,penultimate,true)}
+            else{continue;};
+        let qty=qty_token.trim_matches(|c:char|matches!(c,'('|')'|';'));
+        if qty.is_empty() || qty.len()>12 || !qty.chars().all(|c|c.is_ascii_digit()||c==','||c=='.')
+            || qty.replace(',',".").parse::<f64>().ok().is_none_or(|n|!n.is_finite()||n<=0.0){continue;}
+        let parser_line=if reverse{
+            format!("{} {} {}",words[..words.len()-2].join(" "),qty,unit_token)
+        }else{item_line.to_string()};
+        let mut parsed=parse_items_from_blocks(&[BlockRef{id:0,text:parser_line,locator:"mail".into()}]);
+        for mut item in parsed.drain(..){
+            // Do not mistake an earlier dimension/model number for quantity.
+            if item.quantity.as_deref()!=Some(qty)||item.unit.as_deref().is_none_or(|u|clean_unit(u)!=clean_unit(unit_token)){continue;}
+            item.raw_description=clip(item_line,500);
+            for evidence in &mut item.evidence{evidence.excerpt=clip(item_line,240);}
+            items.push(item);
         }
-        candidate_lines.push(item_line.to_string());
+        if items.len()>=MAX_ITEMS{break;}
     }
-    let mut items = parse_items_from_blocks(&[BlockRef { id: 0, text: candidate_lines.join("\n"), locator: "mail".into() }]);
-    // The existing parser may stop at a dimension ("50 мм") before the
-    // explicit final quantity. Keep only the verified piece/set rows.
-    items.retain(|i| i.unit.as_deref().is_some_and(|u| matches!(u.trim_end_matches('.').to_lowercase().as_str(), "шт"|"компл"|"комплект"|"ед")));
     for (index, item) in items.iter_mut().enumerate() {
         item.ordinal = (index+1) as i64;
         if let Some(name) = item.name.as_mut() {
@@ -1539,6 +1550,23 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_price_requests_recognize_both_quantity_orders() {
+        let first = analyze_mail_request("Добрый день!\nПрошу сообщить стоимость и срок поставки:\nКонтактор 160А AC380 КТ-6023 10 шт.").unwrap();
+        let html = "<p>Добрый день!</p><p>Прошу уточнить стоимость и срок:</p><table><tr><td>Блок сил. резистор. БСР-30У5; марка: БСР-30У5</td><td>шт.</td><td>1</td></tr></table><p>Спасибо!</p>";
+        let second = analyze_mail_request(&mail_html_text(html).unwrap()).unwrap();
+        for draft in [&first,&second] {
+            assert!(draft.requirements.iter().any(|r|r["kind"]=="price"));
+            assert!(draft.requirements.iter().any(|r|r["kind"]=="delivery_time"));
+            assert_eq!(draft.items.len(),1);
+        }
+        assert_eq!(first.items[0].quantity.as_deref(),Some("10"));
+        assert_eq!(second.items[0].quantity.as_deref(),Some("1"));
+        assert!(second.items[0].name.as_deref().unwrap().contains("БСР-30У5"));
+        assert!(second.items[0].raw_description.ends_with("шт.  1") || second.items[0].raw_description.split_whitespace().collect::<Vec<_>>().ends_with(&["шт.","1"]));
+        assert!(analyze_mail_request("Спасибо!\n> Прошу уточнить стоимость и срок").is_none());
+    }
+
+    #[test]
     fn followups_are_explicit_and_do_not_create_new_requests() {
         let result=analyze_mail_followup("Спасибо! Ещё фото, пожалуйста.\n> Прошу счёт на ТЭ-50 4 шт.");
         assert_eq!(result.len(),1);
@@ -1550,19 +1578,19 @@ mod tests {
     }
 
     #[test]
-    fn version_two_backfills_negative_jobs_without_duplicating_existing_demands() {
+    fn newer_rules_backfill_negative_jobs_without_duplicating_existing_demands() {
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
         let account=serde_json::json!(["imap.example.test",993,"sales@example.test"]).to_string();
         db.execute("INSERT INTO settings(key,payload) VALUES('processing-folders',?1)",[serde_json::json!([{"account":account,"folder":"INBOX","mode":"process"}]).to_string()]).unwrap();
         for (uid,id,extra,mime,body) in [
             (1,"old-positive","","text/plain","Прошу счет на ТЭ-50 — 4 шт."),
-            (2,"old-html","","text/html","<p>Прошу счёт на:</p><p>ККТ-61А — 1&nbsp;шт.</p>"),
+            (2,"old-html","","text/html","<p>Прошу уточнить стоимость и срок:</p><table><tr><td>Блок резисторов БСР-30У5</td><td>шт.</td><td>1</td></tr></table>"),
             (3,"old-followup","In-Reply-To: <answer@example.test>\r\n","text/html","<div>Ещё фото, пожалуйста.</div><blockquote>Старое письмо</blockquote>"),
         ] {
             let raw=format!("From: client@example.test\r\nTo: sales@example.test\r\nSubject: request\r\n{extra}Content-Type: {mime}; charset=utf-8\r\n\r\n{body}").into_bytes();
             db.execute("INSERT INTO mail_messages(id,account,raw) VALUES(?1,?2,?3)",params![id,account,raw]).unwrap();
             db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',1,?2,?3)",params![account,uid,id]).unwrap();
-            db.execute("INSERT INTO processing_jobs(message_id,kind,version,status) VALUES(?1,'mime',1,'completed'),(?1,'mail-request',1,'completed')",[id]).unwrap();
+            db.execute("INSERT INTO processing_jobs(message_id,kind,version,status) VALUES(?1,'mime',1,'completed'),(?1,'mail-request',2,'completed')",[id]).unwrap();
         }
         db.execute("INSERT INTO analysis_runs(message_id,provider,model,prompt_version,status,result_json) VALUES('old-positive','local-rules','deterministic-rules',?1,'completed','{\"kind\":\"request\",\"requirements\":[{\"kind\":\"invoice\"}]}')",[MAIL_REQUEST_PROMPT]).unwrap();
         let run=db.last_insert_rowid();
@@ -1577,7 +1605,7 @@ mod tests {
         let event:serde_json::Value=serde_json::from_str(&event).unwrap();
         assert_eq!(event["parentHeader"],"answer@example.test");
         assert_eq!(event["requirements"][0]["kind"],"photo");
-        let jobs:i64=db.query_row("SELECT count(*) FROM processing_jobs WHERE kind='mail-request' AND version=2",[],|r|r.get(0)).unwrap();
+        let jobs:i64=db.query_row("SELECT count(*) FROM processing_jobs WHERE kind='mail-request' AND version=3",[],|r|r.get(0)).unwrap();
         assert_eq!(jobs,2);
     }
 
