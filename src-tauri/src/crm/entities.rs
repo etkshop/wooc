@@ -1646,6 +1646,13 @@ pub(crate) fn contact_card(db: &Connection, address: &str) -> Result<ContactPane
     })
 }
 
+// Shared exact-address participant predicate for both conversation scopes.
+// This includes incoming, To, Cc and Reply-To without matching whole domains.
+const HISTORY_PARTICIPANT_MATCH: &str = "(lower(trim(json_extract(h.payload,'$.address'))) IN (SELECT email FROM related WHERE email<>'')
+                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>''))
+                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>''))
+                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.reply_to') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>'')))";
+
 pub(crate) fn organization_history_page(
     db: &Connection,
     accounts: &[MailPageAccount],
@@ -1665,8 +1672,26 @@ pub(crate) fn organization_history_page(
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(err)?;
     let mut stmt = db
-        .prepare(
-            "WITH linked_messages AS (
+        .prepare(&format!(
+            "WITH eligible_contacts AS (
+                SELECT oc.contact_id FROM crm_verified_contact_links oc
+                JOIN contacts c ON c.id=oc.contact_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL
+                JOIN organizations o ON o.id=oc.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
+                WHERE oc.organization_id=?2
+                  AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)
+                  AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations x WHERE x.id=o.id)
+                  AND NOT EXISTS(SELECT 1 FROM organization_contacts other JOIN organizations oo ON oo.id=other.organization_id
+                     WHERE other.contact_id=c.id AND other.organization_id<>?2 AND oo.archived_at IS NULL AND oo.merged_into_id IS NULL)
+             ), candidate_addresses AS (
+                SELECT lower(trim(c.email)) AS email, c.id AS contact_id FROM eligible_contacts ec JOIN contacts c ON c.id=ec.contact_id
+                UNION
+                SELECT e.normalized,e.contact_id FROM eligible_contacts ec JOIN crm_contact_emails e ON e.contact_id=ec.contact_id
+             ), related AS (
+                SELECT DISTINCT a.email FROM candidate_addresses a WHERE a.email<>''
+                  AND NOT EXISTS(SELECT 1 FROM contacts other WHERE other.id<>a.contact_id AND other.archived_at IS NULL AND other.merged_into_id IS NULL
+                    AND (lower(trim(other.email))=a.email OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=other.id AND e.normalized=a.email)))
+                  AND NOT EXISTS(SELECT 1 FROM json_each(?1) k WHERE lower(trim(json_extract(k.value,'$[2]')))=a.email)
+             ), linked_messages AS (
                 SELECT message_id FROM crm_verified_message_links WHERE organization_id=?2
                 UNION
                 SELECT ml.message_id FROM crm_verified_mail_links lo
@@ -1679,6 +1704,23 @@ pub(crate) fn organization_history_page(
                 SELECT l.id FROM linked_messages lm
                   JOIN mail_locations ml ON ml.message_id=lm.message_id
                   JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
+                UNION
+                SELECT l.id FROM local_mail l JOIN headers h USING(account,folder,validity,uid)
+                WHERE l.account IN (SELECT value FROM json_each(?1))
+                  AND (?3 IS NULL OR (l.date_utc,l.account,l.folder,l.validity,l.uid)<(?3,?4,?5,?6,?7))
+                  AND {HISTORY_PARTICIPANT_MATCH}
+                  AND NOT EXISTS(SELECT 1 FROM crm_mail_org_quarantine q WHERE q.local_id=l.id AND q.organization_id=?2)
+                  AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo WHERE lo.local_id=l.id AND lo.organization_id<>?2)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                      JOIN crm_message_org_quarantine q ON q.message_id=ml.message_id AND q.organization_id=?2
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                      JOIN crm_verified_message_links om ON om.message_id=ml.message_id AND om.organization_id<>?2
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN mail_locations other ON other.message_id=ml.message_id
+                      JOIN local_mail ll ON ll.account=other.account AND ll.folder=other.folder AND ll.validity=other.validity AND ll.uid=other.uid
+                      JOIN crm_verified_mail_links lo ON lo.local_id=ll.id AND lo.organization_id<>?2
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
              )
              SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc
              FROM local_headers h JOIN local_ids li ON li.id=h.id
@@ -1686,7 +1728,7 @@ pub(crate) fn organization_history_page(
                AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7))
              ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC
              LIMIT ?8",
-        )
+        ))
         .map_err(err)?;
     let rows = stmt
         .query_map(
@@ -1770,7 +1812,7 @@ pub(crate) fn contact_history_page(
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(err)?;
     let mut stmt = db
-        .prepare(
+        .prepare(&format!(
             "WITH related AS (
                 SELECT lower(trim(email)) AS email FROM contacts WHERE id=?2
                 UNION
@@ -1779,14 +1821,11 @@ pub(crate) fn contact_history_page(
              SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc
              FROM local_headers h
              WHERE h.account IN (SELECT value FROM json_each(?1))
-               AND (lower(trim(json_extract(h.payload,'$.address'))) IN (SELECT email FROM related WHERE email<>'')
-                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.to') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>''))
-                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>''))
-                 OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.reply_to') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>'')))
+               AND {HISTORY_PARTICIPANT_MATCH}
                AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7))
              ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC
              LIMIT ?8",
-        )
+        ))
         .map_err(err)?;
     let rows = stmt
         .query_map(
@@ -2356,6 +2395,65 @@ mod tests {
         let summary=org_list(&db,&OrgListFilter{sort:Some("contacts".into()),..Default::default()}).unwrap();
         assert_eq!(summary.items[0].messages_count,2);
         assert_eq!(summary.items[0].contacts_count,2);
+    }
+
+    #[test]
+    fn organization_history_includes_unprocessed_verified_contact_headers() {
+        let mut db=memory();
+        let account=r#"["imap.example.test",993,"alex"]"#;
+        let accounts=vec![MailPageAccount{host:"imap.example.test".into(),port:993,login:"alex".into()}];
+        let org_id=org(&mut db,"7707083893","ООО Клиент").id;
+        let other_org=org(&mut db,&inn("770708391"),"ООО Другая").id;
+        let contact=save_contact(&mut db,None,ContactInput{emails:Some(vec!["client@example.test".into(),"alias@example.test".into()]),organization_ids:Some(vec![org_id]),..Default::default()}).unwrap();
+        save_contact(&mut db,None,ContactInput{emails:Some(vec!["colleague@example.test".into()]),organization_ids:Some(vec![org_id]),..Default::default()}).unwrap();
+        let shared=save_contact(&mut db,None,ContactInput{emails:Some(vec!["shared@example.test".into()]),organization_ids:Some(vec![org_id]),..Default::default()}).unwrap();
+        link_contact_organization(&db,shared.id,other_org).unwrap();
+        let seed = |uid: u32, date: i64, address: &str, to: Vec<&str>, cc: Vec<&str>, reply: Vec<&str>| -> i64 {
+            let payload = serde_json::json!({
+                "account": account, "folder": "INBOX", "validity": 5, "uid": uid, "key": format!("5:{uid}"),
+                "sender": "Отправитель", "address": address, "subject": format!("Письмо {uid}"),
+                "date": "", "message_id": format!("<{uid}@example.test>"), "unread": false, "starred": false,
+                "preview": "preview must be cleared", "to": to, "cc": cc, "reply_to": reply
+            });
+            db.execute(
+                "INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',5,?2,?3,?4)",
+                params![account, uid, payload.to_string(), date],
+            )
+            .unwrap();
+            db.query_row("SELECT id FROM local_mail WHERE account=?1 AND folder='INBOX' AND validity=5 AND uid=?2", params![account, uid], |r| r.get(0)).unwrap()
+        };
+
+        let m1=seed(1,100,"client@example.test",vec![],vec![],vec![]);
+        seed(2,200,"other@example.test",vec!["Client <client@example.test>"],vec![],vec![]);
+        seed(3,300,"other@example.test",vec![],vec!["colleague@example.test"],vec![]);
+        seed(4,400,"unrelated@example.test",vec![],vec![],vec![]);
+        seed(5,500,"alias@example.test",vec![],vec![],vec![]);
+        seed(6,600,"other@example.test",vec![],vec![],vec!["Client <client@example.test>"]);
+        let m7=seed(7,700,"client@example.test",vec![],vec![],vec![]);
+        let m8=seed(8,800,"client@example.test",vec![],vec![],vec![]);
+        seed(9,900,"shared@example.test",vec![],vec![],vec![]);
+        let m10=seed(10,1000,"unrelated@example.test",vec![],vec![],vec![]);
+        seed(11,1100,"client@example.test",vec![],vec![],vec![]);
+        db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'manual')",params![m1,org_id]).unwrap();
+        db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'manual')",params![m7,other_org]).unwrap();
+        db.execute("INSERT INTO crm_mail_org_quarantine(local_id,organization_id) VALUES(?1,?2)",params![m8,org_id]).unwrap();
+        db.execute("INSERT INTO crm_local_organizations(local_id,organization_id,source) VALUES(?1,?2,'manual')",params![m10,org_id]).unwrap();
+        db.execute("INSERT INTO mail_messages(id,account,raw) VALUES('conflict',?1,x'01')",[account]).unwrap();
+        db.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES(?1,'INBOX',5,11,'conflict')",[account]).unwrap();
+        db.execute("INSERT INTO organization_messages(organization_id,message_id) VALUES(?1,'conflict')",[other_org]).unwrap();
+        let mut uids=Vec::new();
+        let mut cursor=None;
+        loop {
+            let page=organization_history_page(&db,&accounts,org_id,cursor.as_ref(),2).unwrap();
+            uids.extend(page.items.iter().map(|i|i.header.uid));
+            cursor=page.next_cursor;
+            if cursor.is_none(){break;}
+        }
+        assert_eq!(uids,vec![10,6,5,3,2,1],"inherit verified employee mail, deduplicate direct links, respect quarantine and other organizations");
+        assert!(organization_history_page(&db,&[],org_id,None,100).unwrap().items.is_empty());
+        unlink_contact_organization(&db,contact.id,org_id).unwrap();
+        let remaining=organization_history_page(&db,&accounts,org_id,None,100).unwrap();
+        assert_eq!(remaining.items.iter().map(|i|i.header.uid).collect::<Vec<_>>(),vec![10,3,1]);
     }
 
     #[test]
