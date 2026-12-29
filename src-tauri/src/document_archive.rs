@@ -10,7 +10,9 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FETCH_BATCH: usize = 8;
 const MAX_FETCH_BYTES: i64 = 24 * 1024 * 1024;
 const RUNNING_LEASE_SECONDS: i64 = 1800;
-const MAX_FILE_LINKS: usize = 200_000;
+const LOCAL_SCAN_BATCH: usize = 8;
+const REMOTE_SCAN_BATCH: usize = 128;
+const VERIFY_BATCH: usize = 128;
 
 pub(super) fn migrate(db: Connection) -> Result<Connection, String> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -75,17 +77,12 @@ pub(super) struct ArchiveStats {
     pub configured_folders: i64,
 }
 
-fn is_commercial_attachment(filename: &str, mime: &str) -> bool {
-    let name = filename.to_ascii_lowercase();
-    let mime = mime.to_ascii_lowercase();
-    let extensions = [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".odt", ".ods", ".rtf", ".txt", ".csv", ".png", ".jpg", ".jpeg", ".tif", ".tiff"];
-    extensions.iter().any(|ext| name.ends_with(ext))
-        || mime.starts_with("application/pdf")
-        || mime.starts_with("application/msword")
-        || mime.starts_with("application/vnd.ms-excel")
-        || mime.starts_with("application/vnd.openxmlformats-officedocument")
-        || mime.starts_with("text/csv")
-        || mime.starts_with("image/")
+fn commercial_attachment_sql(filename:&str,mime:&str)->String{
+    let extensions=[".pdf",".doc",".docx",".xls",".xlsx",".odt",".ods",".rtf",".txt",".csv",".png",".jpg",".jpeg",".tif",".tiff"];
+    let prefixes=["application/pdf","application/msword","application/vnd.ms-excel","application/vnd.openxmlformats-officedocument","text/csv","image/"];
+    let mut clauses:Vec<String>=extensions.iter().map(|ext|format!("lower({filename}) LIKE '%{ext}'")).collect();
+    clauses.extend(prefixes.iter().map(|prefix|format!("lower({mime}) LIKE '{prefix}%'")));
+    format!("({})",clauses.join(" OR "))
 }
 
 fn configured_folders(db: &Connection) -> Result<Vec<(String, String)>, String> {
@@ -139,107 +136,84 @@ struct ArchiveLink {
 }
 
 /// Archive already-local commercial attachments and queue remote ones in opted-in folders.
-pub(super) fn scan_and_archive_local(db: &Connection) -> Result<usize, String> {
+pub(super) fn scan_and_archive_local(db: &Connection, should_yield:impl Fn()->bool) -> Result<usize, String> {
     let folders = configured_folders(db)?;
     if folders.is_empty() { return Ok(0); }
-    let now: i64 = db.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap_or(0);
     let mut archived = 0usize;
     for (account, folder) in &folders {
-        // Local attachments of this folder (independent of later MOVE).
-        let local: Vec<(i64, i64, String, String, Vec<u8>, String, u32, u32)> = {
-            let mut stmt = db
-                .prepare(
-                    "SELECT a.id,d.id,a.filename,a.mime_type,coalesce(bc.content,a.content),l.message_id,l.validity,l.uid
-                     FROM attachments a JOIN documents d ON d.attachment_id=a.id
-                     LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256
-                     JOIN mail_locations l ON l.message_id=a.message_id
-                     JOIN settings s ON s.key='processing-folders'
-                     JOIN json_each(s.payload) f ON json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2
-                     WHERE l.account=?1 AND l.folder=?2 AND coalesce(length(bc.content),length(a.content))<=?3
-                     ORDER BY a.id LIMIT ?4",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![account, folder, MAX_BYTES as i64, MAX_FILE_LINKS as i64], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, String>(5)?, r.get::<_, u32>(6)?, r.get::<_, u32>(7)?))
-                })
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (attachment_id, document_id, filename, mime, content, message_id, validity, uid) =
-                    row.map_err(|e| e.to_string())?;
-                if is_commercial_attachment(&filename, &mime) {
-                    out.push((attachment_id, document_id, filename, mime, content, message_id, validity, uid));
-                }
-            }
-            out
+        if should_yield(){return Ok(archived);}
+        // Filter metadata before LIMIT. No binary content enters this batch.
+        // Preserve the existing processing-folder eligibility and stable links.
+        let local:Vec<(i64,i64,String,String,String,u32,u32)>={
+            let sql=format!(
+                "SELECT a.id,d.id,a.filename,a.mime_type,l.message_id,l.validity,l.uid
+                 FROM attachments a JOIN documents d ON d.attachment_id=a.id
+                 LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256
+                 JOIN mail_locations l ON l.message_id=a.message_id
+                 WHERE l.account=?1 AND l.folder=?2
+                   AND EXISTS(SELECT 1 FROM settings s JOIN json_each(s.payload) f WHERE s.key='processing-folders' AND json_extract(f.value,'$.account')=?1 AND json_extract(f.value,'$.folder')=?2)
+                   AND coalesce(length(bc.content),length(a.content))<=?3
+                   AND {}
+                   AND a.id NOT IN (SELECT al.attachment_id FROM document_archive_links al JOIN document_archive ar ON ar.id=al.archive_id WHERE al.attachment_id IS NOT NULL AND ar.status='available')
+                 ORDER BY a.id,l.validity,l.uid LIMIT ?4",commercial_attachment_sql("a.filename","a.mime_type"));
+            let mut stmt=db.prepare(&sql).map_err(|e|e.to_string())?;
+            let rows=stmt.query_map(params![account,folder,MAX_BYTES as i64,LOCAL_SCAN_BATCH as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
         };
-        for (attachment_id, document_id, filename, mime, content, message_id, validity, uid) in local {
-            let already: Option<i64> = db
-                .query_row(
-                    "SELECT l.archive_id FROM document_archive_links l JOIN document_archive a ON a.id=l.archive_id WHERE l.attachment_id=?1 AND a.status='available' LIMIT 1",
-                    params![attachment_id], |r| r.get(0),
-                ).optional().map_err(|e| e.to_string())?;
-            if already.is_some() { continue; }
-            store_archive(db, &filename, &mime, &content, &ArchiveLink {
-                message_id: message_id.clone(), attachment_id: Some(attachment_id), document_id: Some(document_id),
-                account: account.clone(), folder: folder.clone(), validity: Some(validity), uid: Some(uid), section: String::new(),
+        let mut seen=std::collections::HashSet::new();
+        for (attachment_id,document_id,filename,mime,message_id,validity,uid) in local{
+            if should_yield(){return Ok(archived);}
+            if !seen.insert(attachment_id){continue;}
+            if !folder_opt_in(db,account,folder)?{break;}
+            // Read only one original and recheck its exact location and archive status.
+            let content:Option<Vec<u8>>=db.query_row(
+                "SELECT coalesce(bc.content,a.content) FROM attachments a LEFT JOIN blob_content bc ON bc.sha256=a.blob_sha256
+                 JOIN documents d ON d.attachment_id=a.id JOIN mail_locations l ON l.message_id=a.message_id
+                 WHERE a.id=?1 AND d.id=?2 AND l.account=?3 AND l.folder=?4 AND l.validity=?5 AND l.uid=?6
+                 AND a.filename=?7 AND a.mime_type=?8 AND l.message_id=?9
+                 AND coalesce(length(bc.content),length(a.content))<=?10
+                 AND NOT EXISTS(SELECT 1 FROM document_archive_links al JOIN document_archive ar ON ar.id=al.archive_id WHERE al.attachment_id=a.id AND ar.status='available')",
+                params![attachment_id,document_id,account,folder,validity,uid,filename,mime,message_id,MAX_BYTES as i64],|r|r.get(0)
+            ).optional().map_err(|e|e.to_string())?;
+            let Some(content)=content else{continue;};
+            store_archive(db,&filename,&mime,&content,&ArchiveLink{
+                message_id,attachment_id:Some(attachment_id),document_id:Some(document_id),
+                account:account.clone(),folder:folder.clone(),validity:Some(validity),uid:Some(uid),section:String::new(),
             })?;
-            archived += 1;
+            archived+=1;
         }
-        // Queue remote attachments for this explicitly opted-in folder, deduplicated.
-        let remote: Vec<(u32, u32, String, String, String, String, String)> = {
-            let mut stmt = db
-                .prepare(
-                    "SELECT rp.validity,rp.uid,rp.section,coalesce(rp.filename,'attachment-'||rp.section),rp.mime_type,coalesce(rp.transfer_encoding,'base64'),coalesce(l.message_id,json_extract(h.payload,'$.message_id'),'')
-                     FROM remote_mime_parts rp
-                     LEFT JOIN mail_locations l ON l.account=rp.account AND l.folder=rp.folder AND l.validity=rp.validity AND l.uid=rp.uid
-                     LEFT JOIN headers h ON h.account=rp.account AND h.folder=rp.folder AND h.validity=rp.validity AND h.uid=rp.uid
-                     WHERE rp.account=?1 AND rp.folder=?2 AND rp.is_attachment=1 AND NOT (lower(coalesce(rp.disposition,''))='inline' AND lower(rp.mime_type) LIKE 'image/%')
-                       AND coalesce(rp.encoded_size,0)<=?3
-                       AND NOT EXISTS(SELECT 1 FROM document_archive_links al WHERE al.source_account=rp.account AND al.source_folder=rp.folder AND al.source_validity=rp.validity AND al.source_uid=rp.uid AND al.source_section=rp.section)
-                       AND NOT EXISTS(SELECT 1 FROM document_archive_jobs aj WHERE aj.account=rp.account AND aj.folder=rp.folder AND aj.validity=rp.validity AND aj.uid=rp.uid AND aj.section=rp.section AND aj.status IN ('pending','running','completed'))
-                     ORDER BY rp.uid,rp.section LIMIT 5000",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![account, folder, MAX_BYTES as i64], |r| {
-                    Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?))
-                })
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (validity, uid, section, filename, mime, encoding, message_id) = row.map_err(|e| e.to_string())?;
-                if is_commercial_attachment(&filename, &mime) {
-                    out.push((validity, uid, section, filename, mime, encoding, message_id));
-                }
-            }
-            out
+        if should_yield(){return Ok(archived);}
+        if !folder_opt_in(db,account,folder)?{continue;}
+        // Skip non-documents, existing local parts and all existing jobs
+        // before LIMIT; terminal failures are not silently retried.
+        let remote:Vec<(u32,u32,String,String,String,String,String)>={
+            let sql=format!(
+                "SELECT rp.validity,rp.uid,rp.section,coalesce(rp.filename,'attachment-'||rp.section),rp.mime_type,coalesce(rp.transfer_encoding,'base64'),coalesce(l.message_id,json_extract(h.payload,'$.message_id'),'')
+                 FROM remote_mime_parts rp
+                 LEFT JOIN mail_locations l ON l.account=rp.account AND l.folder=rp.folder AND l.validity=rp.validity AND l.uid=rp.uid
+                 LEFT JOIN headers h ON h.account=rp.account AND h.folder=rp.folder AND h.validity=rp.validity AND h.uid=rp.uid
+                 WHERE rp.account=?1 AND rp.folder=?2 AND rp.is_attachment=1
+                   AND NOT (lower(coalesce(rp.disposition,''))='inline' AND lower(rp.mime_type) LIKE 'image/%')
+                   AND coalesce(rp.encoded_size,0)<=?3 AND {}
+                   AND NOT EXISTS(SELECT 1 FROM document_archive_links al WHERE al.source_account=rp.account AND al.source_folder=rp.folder AND al.source_validity=rp.validity AND al.source_uid=rp.uid AND al.source_section=rp.section)
+                   AND NOT EXISTS(SELECT 1 FROM document_archive_jobs aj WHERE aj.account=rp.account AND aj.folder=rp.folder AND aj.validity=rp.validity AND aj.uid=rp.uid AND aj.section=rp.section)
+                   AND NOT EXISTS(SELECT 1 FROM attachments a JOIN mail_locations ml ON ml.message_id=a.message_id WHERE ml.account=rp.account AND ml.folder=rp.folder AND ml.validity=rp.validity AND ml.uid=rp.uid AND a.filename=coalesce(rp.filename,'attachment-'||rp.section))
+                 ORDER BY rp.uid,rp.section LIMIT ?4",commercial_attachment_sql("coalesce(rp.filename,'attachment-'||rp.section)","rp.mime_type"));
+            let mut stmt=db.prepare(&sql).map_err(|e|e.to_string())?;
+            let rows=stmt.query_map(params![account,folder,MAX_BYTES as i64,REMOTE_SCAN_BATCH as i64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(|e|e.to_string())?;
+            rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
         };
-        for (validity, uid, section, filename, mime, encoding, message_id) in remote {
-            let local_exists: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM attachments a JOIN mail_locations l ON l.message_id=a.message_id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND a.filename=?5)",
-                    params![account, folder, validity, uid, &filename], |r| r.get(0),
-                ).map_err(|e| e.to_string())?;
-            if local_exists { continue; }
-            let archived_exists: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM document_archive_links WHERE source_account=?1 AND source_folder=?2 AND source_validity=?3 AND source_uid=?4 AND source_section=?5)",
-                    params![account, folder, validity, uid, &section], |r| r.get(0),
-                ).map_err(|e| e.to_string())?;
-            if archived_exists { continue; }
-            db.execute(
-                "INSERT OR IGNORE INTO document_archive_jobs(account,folder,validity,uid,section,filename,mime_type,encoding,message_id,status,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',unixepoch())",
-                params![account, folder, validity, uid, section, filename, mime, encoding, message_id],
-            ).map_err(|e| e.to_string())?;
+        for (validity,uid,section,filename,mime,encoding,message_id) in remote{
+            if should_yield(){return Ok(archived);}
+            if !folder_opt_in(db,account,folder)?{break;}
+            db.execute("INSERT OR IGNORE INTO document_archive_jobs(account,folder,validity,uid,section,filename,mime_type,encoding,message_id,status,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'pending',unixepoch())",
+                params![account,folder,validity,uid,section,filename,mime,encoding,message_id]).map_err(|e|e.to_string())?;
         }
     }
-    // Periodic verification marks missing content; never deletes archive entries.
-    if db.query_row("SELECT EXISTS(SELECT 1 FROM document_archive WHERE last_verified_at<unixepoch()-86400)", [], |r| r.get::<_, bool>(0)).unwrap_or(false) {
-        db.execute("UPDATE document_archive SET status=CASE WHEN (SELECT length(bc.content) FROM blob_content bc WHERE bc.sha256=document_archive.sha256)=size AND size>0 THEN 'available' ELSE 'missing' END,last_verified_at=unixepoch()", []).map_err(|e| e.to_string())?;
+    // A small periodic verification batch, not a rewrite of the entire archive.
+    if !should_yield(){
+        db.execute("UPDATE document_archive SET status=CASE WHEN (SELECT length(bc.content) FROM blob_content bc WHERE bc.sha256=document_archive.sha256)=size AND size>0 THEN 'available' ELSE 'missing' END,last_verified_at=unixepoch() WHERE id IN (SELECT id FROM document_archive WHERE last_verified_at<unixepoch()-86400 ORDER BY last_verified_at,id LIMIT ?1)",[VERIFY_BATCH as i64]).map_err(|e|e.to_string())?;
     }
-    let _ = now;
     Ok(archived)
 }
 
@@ -376,7 +350,7 @@ where
     F: FnMut(&ArchiveJob) -> Result<Vec<u8>, String>,
 {
     let _ = recover_stale_running_jobs(db)?;
-    let archived = scan_and_archive_local(db)?;
+    let archived = scan_and_archive_local(db,||false)?;
     let jobs = pending_remote_jobs(db, MAX_FETCH_BATCH)?;
     let mut fetched = 0usize;
     let mut fetched_bytes = 0i64;
@@ -515,6 +489,22 @@ mod tests {
     }
 
     #[test]
+    fn archive_batches_skip_existing_and_unsupported_attachments_before_limit(){
+        let db=db_with_folder("commercial");
+        for i in 0..(LOCAL_SCAN_BATCH+3){
+            db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m1',?1,?2,'application/pdf',?3)",params![format!("pdf-{i}"),format!("invoice-{i}.pdf"),format!("pdf-content-{i}").into_bytes()]).unwrap();
+        }
+        for i in 0..(LOCAL_SCAN_BATCH+3){
+            db.execute("INSERT INTO attachments(message_id,part_path,filename,mime_type,content) VALUES('m1',?1,?2,'application/octet-stream',x'01')",params![format!("zip-{i}"),format!("file-{i}.zip")]).unwrap();
+        }
+        assert_eq!(scan_and_archive_local(&db,||false).unwrap(),LOCAL_SCAN_BATCH);
+        assert_eq!(scan_and_archive_local(&db,||false).unwrap(),3);
+        assert_eq!(scan_and_archive_local(&db,||false).unwrap(),0);
+        assert_eq!(status(&db).unwrap().links,(LOCAL_SCAN_BATCH+3) as i64);
+        assert_eq!(scan_and_archive_local(&db,||true).unwrap(),0);
+    }
+
+    #[test]
     fn local_commercial_documents_are_archived_deduped_and_survive_move() {
         let mut db = db_with_folder("commercial");
         for (path, filename, content) in [
@@ -575,7 +565,7 @@ mod tests {
     fn stale_running_jobs_recover_and_respect_opt_in_and_byte_budget() {
         let mut db = db_with_folder("commercial");
         db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,transfer_encoding,encoded_size,is_attachment) VALUES('a','INBOX',1,1,'2','application/pdf','a.pdf','base64',10485760,1),('a','INBOX',1,1,'3','application/pdf','b.pdf','base64',10485760,1),('a','INBOX',1,1,'4','application/pdf','c.pdf','base64',10485760,1)", []).unwrap();
-        scan_and_archive_local(&db).unwrap();
+        scan_and_archive_local(&db,||false).unwrap();
         assert_eq!(status(&db).unwrap().pending_jobs, 3);
         // Three 10 MiB jobs: only the bounded byte batch (24 MiB) is returned.
         let jobs = pending_remote_jobs(&db, 5).unwrap();
@@ -607,7 +597,7 @@ mod tests {
         let mut db = db_with_folder("commercial");
         db.execute("INSERT INTO remote_mime_parts(account,folder,validity,uid,section,mime_type,filename,transfer_encoding,encoded_size,is_attachment) VALUES('a','INBOX',1,1,'2','application/pdf','same.pdf','base64',7,1),('a','INBOX',1,1,'3','application/pdf','same.pdf','base64',8,1)", []).unwrap();
         db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES('a','INBOX',1,1,'{}',0)", []).unwrap();
-        scan_and_archive_local(&db).unwrap();
+        scan_and_archive_local(&db,||false).unwrap();
         let jobs = pending_remote_jobs(&db, 5).unwrap();
         assert_eq!(jobs.len(), 2, "two MIME sections with the same filename are distinct jobs");
         assert_eq!(jobs.iter().map(|j| j.section.as_str()).collect::<Vec<_>>(), vec!["2", "3"]);

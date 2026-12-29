@@ -494,7 +494,7 @@ pub(super) fn search_cache_extended(
     let q_phrase = normalized_phrase(q);
     if !q.is_empty() {
         if let Some(fts) = fts_query(q, None) {
-            sql.push_str(" AND (EXISTS(SELECT 1 FROM mail_search WHERE mail_search MATCH ? AND account=h.account AND folder=h.folder AND validity=h.validity AND uid=h.uid)");
+            sql.push_str(" AND ((h.account,h.folder,h.validity,h.uid) IN (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?)");
             values.push(Value::Text(fts));
             let attachment_match = |col: &str| query_token_match(col, q_numeric);
             sql.push_str(&format!(" OR EXISTS(SELECT 1 FROM mail_locations ml JOIN attachments a ON a.message_id=ml.message_id WHERE ml.account=h.account AND ml.folder=h.folder AND ml.validity=h.validity AND ml.uid=h.uid AND {})", attachment_match("a.filename")));
@@ -517,7 +517,7 @@ pub(super) fn search_cache_extended(
     if !f.body.trim().is_empty() {
         match fts_query(f.body.trim(), Some("body")) {
             Some(fts) => {
-                sql.push_str(" AND EXISTS(SELECT 1 FROM mail_search WHERE mail_search MATCH ? AND account=h.account AND folder=h.folder AND validity=h.validity AND uid=h.uid)");
+                sql.push_str(" AND (h.account,h.folder,h.validity,h.uid) IN (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?)");
                 values.push(Value::Text(fts));
             }
             None => sql.push_str(" AND 0"),
@@ -617,7 +617,7 @@ pub(super) fn search_cache_extended(
         rank_values.push(Value::Text(phrase.clone()));
         if let Some(body_phrase) = fts_phrase_query(q) {
             parts.push(format!(
-                "CASE WHEN EXISTS(SELECT 1 FROM mail_search WHERE mail_search MATCH ? AND mail_search.account=inner_src.account AND mail_search.folder=inner_src.folder AND mail_search.validity=inner_src.validity AND mail_search.uid=inner_src.uid) THEN 800 ELSE 0 END"
+                "CASE WHEN (inner_src.account,inner_src.folder,inner_src.validity,inner_src.uid) IN (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?) THEN 800 ELSE 0 END"
             ));
             rank_values.push(Value::Text(body_phrase));
         }
@@ -916,6 +916,22 @@ mod tests {
         limit: u32,
     ) -> SearchPage {
         search_cache_extended(db, &[account()], q, filters, cursor, limit).unwrap()
+    }
+
+    #[test]
+    fn fts_match_list_preserves_folder_epoch_and_uid_identity(){
+        let db=memory();
+        let wanted=seed(&db,1,"INBOX","INBOX","Заявка","Иван","ivan@example.test",200,false,false,serde_json::json!({}));
+        seed(&db,1,"Orders","Orders","Другое","Иван","ivan@example.test",300,false,false,serde_json::json!({}));
+        seed(&db,2,"INBOX","INBOX","Другое","Иван","ivan@example.test",100,false,false,serde_json::json!({}));
+        add_body(&db,"INBOX",1,"контроллер ТЭ-80");
+        add_body(&db,"Orders",1,"прочее");
+        assert_eq!(run(&db,"контроллер",None,None,50).items.iter().map(|i|i.header.local_id).collect::<Vec<_>>(),vec![wanted]);
+        let filters=SearchFilters{body:"контроллер".into(),..Default::default()};
+        assert_eq!(run(&db,"",Some(&filters),None,50).items[0].header.local_id,wanted);
+        // FTS's unindexed columns store exact numeric epoch/UID values.
+        let plan=db.prepare("EXPLAIN QUERY PLAN SELECT h.uid FROM headers h WHERE (h.account,h.folder,h.validity,h.uid) IN (SELECT account,folder,validity,uid FROM mail_search WHERE mail_search MATCH ?1)").unwrap().query_map(["контроллер"],|r|r.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert!(!plan.iter().any(|line|line.contains("CORRELATED")),"{plan:?}");
     }
 
     #[test]

@@ -1138,11 +1138,6 @@ pub fn run() {
                                     log::warn!("Commercial memory: {}", e);
                                 }
                             }
-                            if !mail_sync::background_yield() {
-                                if let Err(e) = document_archive::scan_and_archive_local(&db) {
-                                    log::warn!("Document archive: {}", e);
-                                }
-                            }
                             if mail_sync::background_yield() { return true; }
                             match identification::resolve_clients(&db) {
                                 Ok(addresses) if !addresses.is_empty() => { let _ = worker_app.emit("crm-client-resolved", addresses); }
@@ -1180,16 +1175,19 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(15)).await;
                     if mail_sync::background_yield() { continue; }
                     let Ok(path) = cache_path(&archive_app) else { continue; };
-                    let jobs = match open_cache(&path) {
-                        Ok(db) => {
-                            let _ = document_archive::recover_stale_running_jobs(&db);
-                            let _ = document_archive::scan_and_archive_local(&db);
-                            match document_archive::pending_remote_jobs(&db, 1) {
-                                Ok(jobs) => jobs,
-                                Err(_) => Vec::new(),
-                            }
-                        }
-                        Err(_) => continue,
+                    let scan_path=path.clone();
+                    let jobs=tokio::task::spawn_blocking(move||->Result<Vec<document_archive::ArchiveJob>,String>{
+                        let Some(_batch)=mail_sync::try_background_analysis() else{return Ok(Vec::new());};
+                        let db=open_cache(&scan_path)?;
+                        document_archive::recover_stale_running_jobs(&db)?;
+                        document_archive::scan_and_archive_local(&db,mail_sync::background_yield)?;
+                        if mail_sync::background_yield(){return Ok(Vec::new());}
+                        document_archive::pending_remote_jobs(&db,1)
+                    }).await;
+                    let jobs=match jobs{
+                        Ok(Ok(jobs))=>jobs,
+                        Ok(Err(error))=>{log::warn!("Archive scan: {}",error);continue;},
+                        Err(error)=>{log::warn!("Archive worker: {}",error);continue;},
                     };
                     for job in jobs {
                         let Ok(account) = serde_json::from_str::<serde_json::Value>(&job.account) else { continue; };
