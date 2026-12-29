@@ -40,7 +40,7 @@ type AiReportResponse = {
   report: {
     provider: string; providerName?: string; model: string; cached: boolean; paidModelUsed: boolean; requiresReview?: boolean; canAutoSend?: boolean; canAutoChange?: boolean; webSearchUsed?: boolean;
     usage?: { totalTokens?: number };
-    report: { summary?: string; historySummary?: string; interests: string[]; activityDynamics: string[]; opportunities: string[]; facts: string[]; hypotheses: string[]; recommendations: string[]; limitations?: string[] };
+    report: { summary?: string; historySummary?: string; paymentInsights?: string[]; communicationPreferences?: string[]; currentSituation?: string[]; interests: string[]; activityDynamics: string[]; opportunities: string[]; facts: string[]; hypotheses: string[]; recommendations: string[]; limitations?: string[] };
   };
 };
 
@@ -167,7 +167,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   return <div className="min-w-0 space-y-5">
     <div className="flex flex-wrap items-center gap-2">
       <h2 className="mr-auto text-base font-semibold">Работа с клиентом</h2>
-      <button type="button" disabled={ai?.loading} onClick={()=>void runAiSummary()} className="ui-button"><Sparkles size={14}/>{ai?.loading?"Анализ…":"AI-резюме"}</button>
+      <button type="button" disabled={ai?.loading} onClick={()=>void runAiSummary()} className="ui-button"><Sparkles size={14}/>{ai?.loading?"Анализ…":"AI-анализ клиента"}</button>
       <button type="button" aria-label="Обновить обзор" title="Обновить обзор" onClick={()=>void load(orgId,false)} className="ui-icon"><RefreshCw size={15}/></button>
     </div>
     {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
@@ -175,13 +175,17 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       {[[profile.mail.totalMessages,"Письма",onOpenHistory],[profile.commercial.requests,"Заявки",onOpenDocs],[profile.commercial.commercialOffers,"КП",onOpenDocs],[profile.commercial.issuedInvoices.count,"Счета",onOpenDocs]].map(([value,label,action])=>
         <div key={String(label)} className="min-w-0"><button type="button" disabled={!action} onClick={typeof action==="function"?action:undefined} className="block text-left disabled:opacity-100"><span className="block text-xl font-semibold tabular-nums">{String(value)}</span><span className="text-[11px] text-[var(--muted)]">{String(label)}</span></button></div>)}
     </div>
-    {ai&&<Section title="AI-резюме" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
+    {ai&&<Section title="AI-анализ клиента" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
       {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
       {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор может отправить новый платный запрос. Автоматических повторов нет.</p></div>}
       {aiData&&aiInner&&<div className="space-y-3">
         <p className="text-[11px] text-[var(--muted)]">{providerLabel(aiData.provider,aiData.providerName)} · Требуется проверка</p>
         {aiInner.summary?.trim()&&<p className="break-words text-sm font-medium leading-relaxed">{aiInner.summary}</p>}
-        <SummaryList title="Следующие действия" items={aiInner.recommendations}/>
+        <SummaryList title="Что происходит сейчас" items={aiInner.currentSituation}/>
+        <SummaryList title="Что сделать дальше" items={aiInner.recommendations}/>
+        <SummaryList title="Что интересует клиента" items={aiInner.interests}/>
+        <SummaryList title="Счета и подтверждённые оплаты" items={aiInner.paymentInsights}/>
+        <SummaryList title="Возможности сотрудничества (гипотезы)" items={aiInner.opportunities}/>
         <div className="flex flex-wrap gap-2">{onOpenDocs&&<button type="button" className="ui-button" onClick={onOpenDocs}>Документы клиента <ChevronRight size={13}/></button>}{onOpenHistory&&<button type="button" className="ui-button" onClick={onOpenHistory}>Переписка <ChevronRight size={13}/></button>}</div>
         <SummaryList title="Факты" items={aiInner.facts}/>
         <details className="border-t border-[var(--border)] pt-2">
@@ -189,11 +193,10 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
           <div className="mt-3 space-y-3 text-xs">
             {aiInner.historySummary?.trim()&&<div><h4 className="font-semibold">История сотрудничества</h4><p className="break-words">{aiInner.historySummary}</p></div>}
             <SummaryList title="Предположения" items={aiInner.hypotheses}/>
-            <SummaryList title="Возможные интересы" items={aiInner.interests}/>
-            <SummaryList title="Динамика" items={aiInner.activityDynamics}/>
-            <SummaryList title="Возможности" items={aiInner.opportunities}/>
+            <SummaryList title="Динамика сотрудничества" items={aiInner.activityDynamics}/>
+            <SummaryList title="Требования и предпочтения" items={aiInner.communicationPreferences}/>
             <SummaryList title="Ограничения" items={aiInner.limitations}/>
-            <p className="text-[var(--muted)]">Источник: локальные агрегаты, подтверждённые товарные позиции и краткие фрагменты писем. Полные PDF и оригиналы вложений в этом режиме не передаются. AI не меняет CRM и не запускает веб-поиск.</p>
+            <p className="text-[var(--muted)]">Источник: локальные агрегаты, подтверждённые товарные позиции, привязанные оплаты и краткие фрагменты писем. Полные PDF и оригиналы вложений в этом режиме не передаются. AI не меняет CRM и не запускает веб-поиск.</p>
             <p className="break-all text-[11px] text-[var(--muted)]">{providerLabel(aiData.provider,aiData.providerName)} · {aiData.model}{aiData.paidModelUsed?" · потенциально платный запрос":""}{aiData.cached?" · из кеша":""}{!aiData.cached&&aiData.usage?.totalTokens?" · токенов: "+aiData.usage.totalTokens:""}</p>
           </div>
         </details>

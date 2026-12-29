@@ -509,7 +509,7 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
 pub(super) fn ai_input(profile: &Value) -> Value {
     let mail = &profile["mail"];
     let commercial = &profile["commercial"];
-    let recent_messages: Vec<Value> = mail.get("recentMessages").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(4).map(|m| json!({
+    let recent_messages: Vec<Value> = mail.get("recentMessages").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(6).map(|m| json!({
         "direction": m.get("direction").cloned().unwrap_or(Value::Null),
         "date": m.get("date").cloned().unwrap_or(Value::Null),
         "subject": m.get("subject").and_then(|v| v.as_str()).unwrap_or("").chars().take(140).collect::<String>(),
@@ -523,6 +523,7 @@ pub(super) fn ai_input(profile: &Value) -> Value {
         "lastQuantity": i.get("lastQuantity").cloned().unwrap_or(Value::Null),
         "occurrences": i.get("occurrences").cloned().unwrap_or(Value::Null),
         "kinds": i.get("kinds").cloned().unwrap_or(Value::Null),
+        "lastSeen": i.get("lastSeen").cloned().unwrap_or(Value::Null),
     })).collect();
     let categories: Vec<Value> = profile.get("interestCategories").and_then(|v| v.as_array()).cloned().unwrap_or_default().into_iter().take(6).map(|c| json!({
         "key": c.get("key").cloned().unwrap_or(Value::Null), "label": c.get("label").cloned().unwrap_or(Value::Null),
@@ -549,6 +550,15 @@ pub(super) fn ai_input(profile: &Value) -> Value {
         "totalMinor": d.get("totalMinor").cloned().unwrap_or(Value::Null),
         "isRevenue": false,
     })).collect();
+    // Only matched payment aggregates and invoice status; never send bank identifiers or payment evidence.
+    let payments = &commercial["paymentSummary"];
+    let recent_payments: Vec<Value> = payments["recentInvoices"].as_array().into_iter().flatten().take(4).map(|p| json!({
+        "number":p["number"], "date":p["date"], "currency":p["currency"], "totalMinor":p["totalMinor"],
+        "state":p["payment"]["state"], "receivedMinor":p["payment"]["receivedMinor"],
+    })).collect();
+    let payment_input = if payments.is_object() && payments.get("error").is_none() {
+        json!({"totalsByCurrency":payments["totalsByCurrency"],"invoiceCount":payments["invoiceCount"],"recentInvoices":recent_payments})
+    } else { Value::Null };
     let org = &profile["organization"];
     json!({
         "organization": {
@@ -577,6 +587,7 @@ pub(super) fn ai_input(profile: &Value) -> Value {
             "activityPeriod": commercial.get("activityPeriod").cloned().unwrap_or(Value::Null),
             "dynamicsLast": dynamics,
             "recentDocuments": recent_documents,
+            "paymentSummary": payment_input,
             "isRevenue": false,
         },
         "interests": interests,
@@ -607,7 +618,9 @@ pub(super) fn ai_summary_with_transport(
     token_override: Option<&str>,
 ) -> Result<Value, String> {
     let profile = build_profile(db, organization_id, now)?;
-    let input = ai_input(&profile);
+    let mut input = ai_input(&profile);
+    let kind = customer_kind(db, organization_id, now)?;
+    input["customerKind"] = json!({"kind":kind["kind"],"source":kind["source"],"codes":kind["codes"]});
     let result = crate::ai::customer_summary_with_transport(db, transport, token_override, &input, force)?;
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
@@ -915,6 +928,17 @@ mod tests {
     }
 
     #[test]
+    fn ai_input_projects_payments_without_bank_evidence() {
+        let profile = json!({"commercial":{"paymentSummary":{"invoiceCount":2,"totalsByCurrency":{"RUB":{"issuedMinor":30000,"receivedMinor":10000,"matchedInvoiceCount":1}},"recentInvoices":[{"number":"42","date":"2026-02-01","currency":"RUB","totalMinor":10000,"payment":{"state":"paid","receivedMinor":10000,"payments":[{"bankNumber":"PRIVATE_BANK_NUMBER"}]}}]}},"interests":[{"name":"Таль","lastSeen":"2026-02-01"}]});
+        let input = ai_input(&profile);
+        assert_eq!(input["commercial"]["paymentSummary"]["totalsByCurrency"]["RUB"]["receivedMinor"], 10000);
+        assert_eq!(input["commercial"]["paymentSummary"]["recentInvoices"][0]["state"], "paid");
+        assert_eq!(input["interests"][0]["lastSeen"], "2026-02-01");
+        assert!(!input.to_string().contains("PRIVATE_BANK_NUMBER"));
+        assert!(ai_input(&json!({"commercial":{"paymentSummary":{"error":"unavailable"}}}))["commercial"]["paymentSummary"].is_null());
+    }
+
+    #[test]
     fn ai_summary_is_explicit_limited_and_never_changes_manager_notes_or_control() {
         let db = memory();
         let org = seed_all(&db);
@@ -935,9 +959,10 @@ mod tests {
         assert!(!inner["hypotheses"].as_array().unwrap().is_empty());
         assert!(!inner["recommendations"].as_array().unwrap().is_empty());
         let input = &result["input"];
-        assert!(input["recentMessages"].as_array().unwrap().len() <= 4);
+        assert!(input["recentMessages"].as_array().unwrap().len() <= 6);
         assert!(input["interests"].as_array().unwrap().len() <= 8);
         assert!(input["openQuestions"].as_array().unwrap().len() <= 8);
+        assert!(input["customerKind"]["source"].is_string());
         let serialized = input.to_string();
         assert!(!serialized.contains("Секретная заметка"), "notes must not be sent to AI");
         assert!(!serialized.contains("secret@example.test"));
