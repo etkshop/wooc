@@ -171,6 +171,7 @@ export default function SettingsModal({
  const [aiModelAnalytic,setAiModelAnalytic]=useState("deepseek/deepseek-v4.1-flash-1214");
  const [aiMaxContext,setAiMaxContext]=useState("12000");
  const [aiMaxResponse,setAiMaxResponse]=useState("700");
+ const [aiSummaryTokens,setAiSummaryTokens]=useState("4096");
  const [aiMonthly,setAiMonthly]=useState("300");
  const [aiMonthlyPaid,setAiMonthlyPaid]=useState("0");
  const [aiStyle,setAiStyle]=useState("");
@@ -178,9 +179,9 @@ export default function SettingsModal({
  const [aiSaved,setAiSaved]=useState<Record<string,string>|null>(null);
  const [aiLoadError,setAiLoadError]=useState("");
  const [aiRevision,setAiRevision]=useState(0);
- const aiConfig={"ai-provider":aiProvider,"ai-mode":aiMode,"ai-model-free":aiModelFree,"ai-model-analytic":aiModelAnalytic,"ai-max-context-chars":aiMaxContext,"ai-max-response-tokens":aiMaxResponse,"ai-monthly-requests":aiMonthly,"ai-monthly-paid-requests":aiMonthlyPaid,"ai-style":aiStyle,"ai-web-search-max-results":aiWebMax,"ai-data-consent":String(aiDataConsent),"ai-paid-allowed":String(aiPaidAllowed),"ai-web-search-consent":String(aiWebConsent)};
+ const aiConfig={"ai-provider":aiProvider,"ai-mode":aiMode,"ai-model-free":aiModelFree,"ai-model-analytic":aiModelAnalytic,"ai-max-context-chars":aiMaxContext,"ai-max-response-tokens":aiMaxResponse,"ai-customer-summary-tokens":aiSummaryTokens,"ai-monthly-requests":aiMonthly,"ai-monthly-paid-requests":aiMonthlyPaid,"ai-style":aiStyle,"ai-web-search-max-results":aiWebMax,"ai-data-consent":String(aiDataConsent),"ai-paid-allowed":String(aiPaidAllowed),"ai-web-search-consent":String(aiWebConsent)};
  const aiDirty=!!aiSaved&&Object.entries(aiConfig).some(([key,value])=>aiSaved[key]!==value);
- const applyAi=useCallback((v:Record<string,string>)=>{setAiProvider(v["ai-provider"]);setAiMode(v["ai-mode"]);setAiModelFree(v["ai-model-free"]);setAiModelAnalytic(v["ai-model-analytic"]);setAiMaxContext(v["ai-max-context-chars"]);setAiMaxResponse(v["ai-max-response-tokens"]);setAiMonthly(v["ai-monthly-requests"]);setAiMonthlyPaid(v["ai-monthly-paid-requests"]);setAiStyle(v["ai-style"]);setAiWebMax(v["ai-web-search-max-results"]);setAiDataConsent(v["ai-data-consent"]==="true");setAiPaidAllowed(v["ai-paid-allowed"]==="true");setAiWebConsent(v["ai-web-search-consent"]==="true");},[]);
+ const applyAi=useCallback((v:Record<string,string>)=>{setAiProvider(v["ai-provider"]);setAiMode(v["ai-mode"]);setAiModelFree(v["ai-model-free"]);setAiModelAnalytic(v["ai-model-analytic"]);setAiMaxContext(v["ai-max-context-chars"]);setAiMaxResponse(v["ai-max-response-tokens"]);setAiSummaryTokens(v["ai-customer-summary-tokens"]??"4096");setAiMonthly(v["ai-monthly-requests"]);setAiMonthlyPaid(v["ai-monthly-paid-requests"]);setAiStyle(v["ai-style"]);setAiWebMax(v["ai-web-search-max-results"]);setAiDataConsent(v["ai-data-consent"]==="true");setAiPaidAllowed(v["ai-paid-allowed"]==="true");setAiWebConsent(v["ai-web-search-consent"]==="true");},[]);
  const [crmNotice,setCrmNotice]=useState("");
  const navRef=useRef<HTMLElement>(null);
  const [signatureAccount,setSignatureAccount]=useState("");
@@ -556,8 +557,9 @@ export default function SettingsModal({
        <details className="space-y-2 border-t border-[var(--border)] pt-2"><summary className="cursor-pointer font-medium">Технические ограничения</summary>
        <div className="grid grid-cols-2 gap-2">
         <label>Лимит контекста (симв.)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxContext} onChange={e=>setAiMaxContext(e.target.value)}/></label>
-        <label>Лимит ответа (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
+        <label>Обычный ответ (токенов)<input inputMode="numeric" className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMaxResponse} onChange={e=>setAiMaxResponse(e.target.value)}/></label>
        </div>
+       <label className="block">Лимит резюме клиента (256–8192 токенов)<input type="number" min={256} max={8192} className="ui-field mt-1 w-full" value={aiSummaryTokens} onChange={e=>setAiSummaryTokens(e.target.value)}/></label><p className="text-[11px] text-[var(--muted)]">По умолчанию 4096: отдельный верхний предел для резюме, включая возможные рассуждения модели. Не изменяет лимит остальных операций. Более высокий предел может увеличить стоимость платного запроса.</p>
        </details><h4 className="border-t border-[var(--border)] pt-2 font-medium">Месячный лимит запросов</h4><div className="grid grid-cols-2 gap-2"><label>Сетевых запросов в месяц<input type="number" min={0} max={100000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthly} onChange={e=>setAiMonthly(e.target.value)}/></label><label>Потенциально платных запросов в месяц<input type="number" min={0} max={10000} className="mt-1 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" value={aiMonthlyPaid} onChange={e=>setAiMonthlyPaid(e.target.value)}/></label></div><p className="text-[var(--muted)]">0 запрещает соответствующие сетевые запросы. Ошибки сети учитываются как попытки; кеш не расходует лимит. Это лимит запросов, не денежная сумма.</p>
        <label className="block">Стиль пользователя<textarea className="mt-1 min-h-16 w-full rounded border border-[var(--border)] bg-[var(--input)] p-2" maxLength={1000} value={aiStyle} onChange={e=>setAiStyle(e.target.value)} placeholder="Например: кратко, деловой тон, без канцелярита"/></label>
        </fieldset>

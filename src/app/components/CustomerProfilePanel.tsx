@@ -236,7 +236,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
 
     {ai && <Section title="AI-резюме клиента">
       {ai.loading && <p role="status" className="text-[11px] text-[var(--muted)]">Формируется по локальным агрегатам и ограниченным подтверждённым источникам…</p>}
-      {ai.error && <p role="alert" className="text-[var(--error)]">{ai.error}</p>}
+      {ai.error && <div className="space-y-2"><p role="alert" className="text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор отправит новый запрос при отсутствии готового результата в кеше. Автоматических повторов нет.</p></div>}
       {aiData && aiInner && <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2 text-[10px] text-[var(--muted)]">
           <span className="font-medium text-[var(--text)]">AI-резюме, требуется проверка человеком</span>
