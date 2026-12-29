@@ -124,7 +124,7 @@ function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organizat
   </div>;
 }
 
-function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments,onOpenMail}:{onOpenConversation?:(address:string)=>void;onOpenMail?:(login:string,header:unknown)=>void;onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
+function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,email,emails,ownAddresses,accounts,convert,onClose,onSelect,onRequestCard,onOpenCrm,onPrepareDocuments,onOpenMail}:{onExportRemote?:(email:Email,section:string,preview?:boolean)=>Promise<boolean>;onOpenConversation?:(address:string)=>void;onOpenMail?:(login:string,header:unknown)=>void;onPrepareDocuments:(emailId:number)=>Promise<string>;pinned?:boolean;onTogglePin?:()=>void;email:Email|null;emails:Email[];ownAddresses:string[];accounts:MailAccount[];convert:(header:unknown,login:string)=>Email;onClose:()=>void;onSelect:(email:Email)=>void;onRequestCard:(address:string)=>void;onOpenCrm?:(target:{tab:"orgs"|"contacts";id?:number})=>void}){
   const dialogs=useDialogs();
   const [tab,setTab]=useState<"overview"|"contact"|"org"|"files"|"notes">("overview");
   const expanded=tab==="files";
@@ -191,25 +191,30 @@ function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ow
     if(!card?.contact){setEditing(false);return;}
     setEditForm({name:card.contact.name??"",position:card.contact.position??"",notes:card.contact.notes??"",emails:card.contact.emails.map(e=>e.email).join("\n"),phones:card.contact.phones.map(p=>p.phone).join("\n")});
   },[card?.contact]);
+  const [documentScope,setDocumentScope]=useState<"contact"|"organization">("contact");
+  const [documentRevision,setDocumentRevision]=useState(0);
+  const documentOrg=card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length?card.organizations[0]:null;
+  const effectiveDocumentScope=documentScope==="organization"&&documentOrg?"organization":"contact";
   type Entry={login:string;header:{folder:string;validity:number;uid:number}};
-  const pages=useMailPages<Entry,InboxCursor>(JSON.stringify([expanded,address,contactId,accounts]),cursor=>{
+  const pages=useMailPages<Entry,InboxCursor>(JSON.stringify([expanded,address,contactId,effectiveDocumentScope,documentOrg?.id,accounts,documentRevision]),cursor=>{
     if(!expanded||!address)return Promise.resolve({items:[],next_cursor:null});
-    if(contactId)return invoke<Page<Entry,InboxCursor>>("crm_contact_history_page",{accounts,contactId,cursor,limit:100});
-    return invoke<Page<Entry,InboxCursor>>("contact_history_page",{accounts,address,cursor,limit:100});
+    if(effectiveDocumentScope==="organization"&&documentOrg)return invoke<Page<Entry,InboxCursor>>("crm_organization_history_page",{accounts,organizationId:documentOrg.id,cursor,limit:60});
+    if(contactId)return invoke<Page<Entry,InboxCursor>>("crm_contact_history_page",{accounts,contactId,cursor,limit:60});
+    return invoke<Page<Entry,InboxCursor>>("contact_history_page",{accounts,address,cursor,limit:60});
   },e=>JSON.stringify([e.login,e.header.folder,e.header.validity,e.header.uid]));
   const history=address&&expanded?pages.items.map(({login,header})=>emails.find(e=>e.account===login&&e.remote?.folder===header.folder&&e.remote.validity===header.validity&&e.remote.uid===header.uid)??convert(header,login)):[];
 
   const localName=email&&address===email.address.trim().toLowerCase()?email.sender:address;
   const displayName=card?.contact?.name||localName;
-  type FileEntry={login:string;folder:string;validity:number;uid:number;files:AttachmentInfo[]};
-  const [indexedFiles,setIndexedFiles]=useState<Record<string,AttachmentInfo[]>>({});
-  const fileCache=useRef<Record<string,AttachmentInfo[]>>({});
+  type FileEntry={login:string;folder:string;validity:number;uid:number;files:AttachmentInfo[];classifications?:DocumentKind[]};
+  const [indexedFiles,setIndexedFiles]=useState<Record<string,FileEntry>>({});
+  const fileCache=useRef<Record<string,FileEntry>>({});
   const [filesLoading,setFilesLoading]=useState(false);
   const [filesError,setFilesError]=useState("");
   const locationKey=JSON.stringify(pages.items.map(({login,header})=>({login,folder:header.folder,validity:header.validity,uid:header.uid})));
   const accountKey=JSON.stringify(accounts);
-  const scope=JSON.stringify([address,accountKey]);
-  useEffect(()=>{
+  const scope=JSON.stringify([address,accountKey,effectiveDocumentScope,documentOrg?.id,documentRevision,contactId]);
+  useLayoutEffect(()=>{
     fileCache.current={};
     setIndexedFiles({});
     setFilesLoading(false);
@@ -218,7 +223,7 @@ function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ow
   useEffect(()=>{
     if(!expanded||tab!=="files"||!address){setFilesLoading(false);return;}
     let active=true;
-    const locations=(JSON.parse(locationKey) as Omit<FileEntry,"files">[]).filter(e=>!Object.prototype.hasOwnProperty.call(fileCache.current,JSON.stringify([e.login,e.folder,e.validity,e.uid])));
+    const locations=(JSON.parse(locationKey) as Omit<FileEntry,"files"|"classifications">[]).filter(e=>!Object.prototype.hasOwnProperty.call(fileCache.current,JSON.stringify([e.login,e.folder,e.validity,e.uid])));
     const load=async()=>{
       setFilesError("");
       if(!locations.length){setFilesLoading(false);return;}
@@ -227,7 +232,7 @@ function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ow
         for(let i=0;i<locations.length;i+=100){
           const entries=await invoke<FileEntry[]>("contact_history_attachments",{accounts:JSON.parse(accountKey),locations:locations.slice(i,i+100)});
           if(!active)return;
-          for(const e of entries)fileCache.current[JSON.stringify([e.login,e.folder,e.validity,e.uid])]=e.files;
+          for(const e of entries)fileCache.current[JSON.stringify([e.login,e.folder,e.validity,e.uid])]=e;
           setIndexedFiles({...fileCache.current});
         }
       }catch(error){if(active)setFilesError(String(error));}
@@ -235,10 +240,13 @@ function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ow
     };
     void load();
     return()=>{active=false;};
-  },[expanded,tab,address,locationKey,accountKey]);
+  },[expanded,tab,address,locationKey,accountKey,scope]);
   const files=history.flatMap(e=>{
     const indexed=e.remote?indexedFiles[JSON.stringify([e.account,e.remote.folder,e.remote.validity,e.remote.uid])]:undefined;
-    return (e.attachments??indexed??[]).map(file=>({email:e,file}));
+    // Hydrated messages can include images or verified local-Sent parts.
+    // Classifications are joined only on the exact local attachment ID.
+    const available=e.attachments?.length?e.attachments:indexed?.files??[];
+    return available.map(file=>({email:e,file,classification:file.id==null?undefined:indexed?.classifications?.find(k=>k.attachment_id===file.id)}));
   });
 
   async function ensureContact():Promise<number|null>{
@@ -433,14 +441,7 @@ function ContactPanelImpl({onOpenConversation,pinned,onTogglePin,email,emails,ow
           </div>}
         </div>}
 
-        {tab==="files"&&<div className="min-w-0">
-          <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки</p>
-          {files.length>0?files.map(({email:e,file},i)=><button type="button" key={i} onClick={()=>onSelect(e)} className="flex w-full items-center gap-2 border-b border-[var(--border)] p-3 text-left hover:bg-[var(--hover)]"><Paperclip size={15} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0"><span className="block truncate text-xs">{file.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{e.subject}</span></span></button>):!filesLoading&&<p className="p-3 text-xs text-[var(--muted)]">В загруженной части истории нет сведений о вложениях.</p>}
-          {filesLoading&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка вложений…</p>}
-          {filesError&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Ошибка загрузки вложений: {filesError}</p>}
-          {pages.error&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
-          {pages.hasMore&&!pages.loading&&<button type="button" className="w-full p-3 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>void pages.loadMore()}>Загрузить ещё</button>}
-        </div>}
+        {tab==="files"&&<ClientDocuments key={scope} files={files} scope={effectiveDocumentScope} organization={documentOrg?.shortName||documentOrg?.name||undefined} canChooseOrganization={!!documentOrg} onScope={setDocumentScope} onSelect={onSelect} onExportRemote={onExportRemote} loading={filesLoading||pages.loading} error={filesError||pages.error||""} hasMore={pages.hasMore} onMore={()=>void pages.loadMore()} onRefresh={()=>setDocumentRevision(v=>v+1)}/>}
 
         {tab==="notes"&&<div className="space-y-4 p-3 text-xs">
           {card?.organizations.map(o=><section key={o.id} className="space-y-2"><h4 className="font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</h4><PanelNotes key={o.id} entityType="organization" entityId={o.id} notes={o.noteItems} onChanged={reloadCard}/></section>)}
@@ -468,6 +469,56 @@ function MailContextHints({orgId,emailId,onOpenMail}:{orgId:number;emailId:numbe
   if(data.currentUnavailable)return <p className="text-[var(--muted)]">Не удалось загрузить сведения по открытому письму.</p>;
   if(!data.current?.requests.length&&!data.current?.proposals.length)return null;
   return <CurrentCommercialContext current={data.current!} orgId={orgId} emailId={emailId} onOpenMail={onOpenMail}/>;
+}
+
+type DocumentKind={attachment_id:number;kind:string;status:string};
+type ClientDocument={email:Email;file:AttachmentInfo;classification?:DocumentKind};
+const documentKindLabels:Record<string,string>={request:"Заявка",invoice:"Счёт",commercial_offer:"КП",contract:"Договор",specification:"Спецификация"};
+function documentGroup(row:ClientDocument){
+  const k=row.classification;
+  return k&&k.status!=="rejected"&&Object.prototype.hasOwnProperty.call(documentKindLabels,k.kind)?k.kind:"other";
+}
+function ClientDocuments({files,scope,organization,canChooseOrganization,onScope,onSelect,onExportRemote,loading,error,hasMore,onMore,onRefresh}:{files:ClientDocument[];scope:"contact"|"organization";organization?:string;canChooseOrganization:boolean;onScope:(value:"contact"|"organization")=>void;onSelect:(e:Email)=>void;onExportRemote?:(e:Email,section:string,preview?:boolean)=>Promise<boolean>;loading:boolean;error:string;hasMore:boolean;onMore:()=>void;onRefresh:()=>void}){
+  const [query,setQuery]=useState("");
+  const [category,setCategory]=useState("all");
+  const [busy,setBusy]=useState("");
+  const [previewError,setPreviewError]=useState("");
+  const previewLock=useRef(false);
+  const keyOf=(row:ClientDocument)=>JSON.stringify([row.email.account,row.email.remote,row.file.id,row.file.section,row.file.filename]);
+  const normalized=query.trim().toLocaleLowerCase("ru");
+  const filtered=files.filter(row=>(category==="all"||documentGroup(row)===category)&&(!normalized||[row.file.filename,row.email.subject,documentKindLabels[documentGroup(row)]??""].some(s=>s.toLocaleLowerCase("ru").includes(normalized))));
+  const preview=async(row:ClientDocument)=>{
+    if(previewLock.current)return;
+    previewLock.current=true;setBusy(keyOf(row));setPreviewError("");
+    try{
+      const ok=row.file.id!=null?await invoke<boolean>("export_attachment",{id:row.file.id,preview:true}):row.file.section&&onExportRemote?await onExportRemote(row.email,row.file.section,true):false;
+      if(!ok)throw new Error("Не удалось открыть оригинал. Откройте письмо и попробуйте снова.");
+    }catch(error){setPreviewError(String(error));}finally{previewLock.current=false;setBusy("");}
+  };
+  return <section className="min-w-0 text-xs">
+    <div className="sticky top-0 z-10 space-y-2 border-b border-[var(--border)] bg-[var(--list)] p-2.5">
+      <div className="flex items-center justify-between gap-2"><h3 className="font-semibold">Документы клиента</h3><button type="button" disabled={loading} onClick={onRefresh} className="text-[var(--accent)] hover:underline disabled:opacity-50">Обновить</button></div>
+      {canChooseOrganization&&<div className="flex gap-1">{(["contact","organization"] as const).map(value=><button type="button" key={value} aria-pressed={scope===value} onClick={()=>onScope(value)} className={`rounded px-2 py-1 ${scope===value?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{value==="contact"?"Контакт":"Организация"}</button>)}</div>}
+      {scope==="organization"&&organization&&<p className="truncate text-[var(--muted)]" title={organization}>{organization}</p>}
+      <input aria-label="Поиск документа" value={query} onChange={e=>setQuery(e.target.value)} placeholder="Название файла или тема письма" className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5"/>
+      <div className="flex flex-wrap gap-1">{[["all","Все"],["request","Заявки"],["invoice","Счета"],["commercial_offer","КП"],["contract","Договоры"],["specification","Спецификации"],["other","Прочие / не определены"]].map(([value,label])=><button type="button" key={value} aria-pressed={category===value} onClick={()=>setCategory(value)} className={`rounded px-2 py-1 ${category===value?"bg-[var(--selected)] font-medium":"text-[var(--muted)] hover:bg-[var(--hover)]"}`}>{label}</button>)}</div>
+      <p className="text-[10px] text-[var(--muted)]">Найдено: {filtered.length} · по загруженной истории{hasMore?" (можно загрузить ещё)":""}</p>
+    </div>
+    {previewError&&<p role="alert" className="p-2 text-[var(--error)]">{previewError}</p>}
+    {filtered.map(row=>{
+      const kind=documentGroup(row);
+      const openable=row.file.id!=null||!!(row.file.section&&onExportRemote);
+      const date=row.email.timestamp?new Date(row.email.timestamp).toLocaleDateString("ru-RU"):row.email.date;
+      return <article key={keyOf(row)} className="flex min-w-0 gap-2 border-b border-[var(--border)] px-2.5 py-2 hover:bg-[var(--hover)]">
+        <Paperclip size={15} className="mt-1 shrink-0 text-[var(--muted)]"/>
+        <div className="min-w-0 flex-1"><button type="button" onClick={()=>void preview(row)} disabled={!openable||!!busy} title={row.file.filename} className="block max-w-full truncate text-left font-medium hover:underline disabled:opacity-60">{row.file.filename}</button><p className="mt-0.5 truncate text-[10px] text-[var(--muted)]">{kind==="other"?"Тип не определён":documentKindLabels[kind]+(row.classification?.status==="verified"?" · проверено":" · распознано")} · {date}</p><p className="truncate text-[10px] text-[var(--muted)]" title={row.email.subject}>{row.email.subject}</p><div className="mt-1 flex flex-wrap gap-2"><button type="button" disabled={!openable||!!busy} onClick={()=>void preview(row)} className="text-[var(--accent)] hover:underline disabled:opacity-50">{busy===keyOf(row)?"Открывается…":"Просмотр"}</button><button type="button" onClick={()=>onSelect(row.email)} className="text-[var(--accent)] hover:underline">Письмо →</button></div></div>
+      </article>;
+    })}
+    {error&&<p role="alert" className="p-3 text-[var(--error)]">{error}</p>}
+    {loading&&<p role="status" className="p-3 text-[var(--muted)]">Загрузка документов…</p>}
+    {!loading&&!error&&!filtered.length&&<p className="p-3 text-[var(--muted)]">{files.length?"Нет документов по выбранным условиям.":"В загруженной переписке нет проиндексированных вложений."}</p>}
+    {hasMore&&!loading&&<button type="button" className="w-full p-2 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={onMore}>Загрузить ещё письма и вложения</button>}
+  </section>;
 }
 
 function CurrentCommercialContext({current,orgId,emailId,onOpenMail}:{current:NonNullable<MailContext["current"]>;orgId:number;emailId:number;onOpenMail?:(login:string,header:unknown)=>void}){

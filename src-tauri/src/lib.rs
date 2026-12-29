@@ -4846,6 +4846,14 @@ struct HistoryAttachmentEntry {
     validity: u32,
     uid: u32,
     files: Vec<AttachmentInfo>,
+    classifications: Vec<HistoryDocumentKind>,
+}
+
+#[derive(Serialize)]
+struct HistoryDocumentKind {
+    attachment_id: i64,
+    kind: String,
+    status: String,
 }
 
 // Metadata only: do not parse MIME, fetch remote data or read attachment content.
@@ -4855,11 +4863,11 @@ fn contact_history_attachments(
     locations: Vec<HistoryAttachmentLocation>,
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<HistoryAttachmentEntry>, String> {
-    let db = open_cache(&cache_path(&app_handle)?)?;
+    let db = open_mail_read_cache(&cache_path(&app_handle)?)?;
     let mut stmt=db.prepare("SELECT section,coalesce(filename,'attachment-'||section),mime_type,coalesce(encoded_size,0) FROM remote_mime_parts WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND is_attachment=1 AND NOT (lower(coalesce(disposition,''))='inline' AND lower(mime_type) LIKE 'image/%') ORDER BY section").map_err(|e|e.to_string())?;
-    // Prefer indexed MIME metadata; local fallback is used only without a remote structure.
-    // Without MIME disposition/CID metadata, exclude images conservatively.
-    let mut local_stmt=db.prepare("SELECT a.id,a.filename,a.mime_type,coalesce(length(b.content),length(a.content)) FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND lower(a.mime_type) NOT LIKE 'image/%' AND NOT EXISTS(SELECT 1 FROM remote_message_structure r WHERE r.account=l.account AND r.folder=l.folder AND r.validity=l.validity AND r.uid=l.uid AND r.structure='indexed-v1') ORDER BY a.part_path").map_err(|e|e.to_string())?;
+    // Resolve classification only by the actual local attachment ID. Never
+    // assign a classification to a remote MIME part by filename or size.
+    let mut local_stmt=db.prepare("SELECT a.id,a.filename,a.mime_type,coalesce(length(b.content),length(a.content)),c.kind,c.status FROM mail_locations l JOIN attachments a ON a.message_id=l.message_id LEFT JOIN blob_content b ON b.sha256=a.blob_sha256 LEFT JOIN documents d ON d.attachment_id=a.id LEFT JOIN document_classifications c ON c.document_id=d.id WHERE l.account=?1 AND l.folder=?2 AND l.validity=?3 AND l.uid=?4 AND lower(a.mime_type) NOT LIKE 'image/%' ORDER BY a.part_path").map_err(|e|e.to_string())?;
     let mut result = Vec::new();
     for location in locations.into_iter().take(100) {
         let Some(account) = accounts.iter().find(|a| a.login == location.login) else {
@@ -4884,25 +4892,31 @@ fn contact_history_attachments(
         let mut files = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        if files.is_empty() {
-            let local = local_stmt
-                .query_map(
-                    params![key, location.folder, location.validity, location.uid],
-                    |r| {
-                        Ok(AttachmentInfo {
-                            id: Some(r.get(0)?),
-                            filename: r.get(1)?,
-                            mime_type: r.get(2)?,
-                            size: r.get(3)?,
-                            section: None,
-                            stored: true,
-                        })
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            files = local
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
+        let local = local_stmt.query_map(
+            params![key, location.folder, location.validity, location.uid],
+            |r| {
+                let id:i64=r.get(0)?;
+                Ok((AttachmentInfo {
+                    id:Some(id), filename:r.get(1)?, mime_type:r.get(2)?,
+                    size:r.get(3)?, section:None, stored:true,
+                }, r.get::<_,Option<String>>(4)?, r.get::<_,Option<String>>(5)?))
+            },
+        ).map_err(|e|e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+        let mut classifications=Vec::new();
+        // Keep remote parts when the message has not been materialized.
+        // For materialized messages, the existing attachment index supplies
+        // exact local identities and avoids duplicate remote/local rows.
+        if !local.is_empty(){
+            files.clear();
+            let mut seen=HashSet::new();
+            for (file,kind,status) in local{
+                let Some(id)=file.id else{continue};
+                if !seen.insert(id){continue;}
+                if let (Some(kind),Some(status))=(kind,status){
+                    classifications.push(HistoryDocumentKind{attachment_id:id,kind,status});
+                }
+                files.push(file);
+            }
         }
         result.push(HistoryAttachmentEntry {
             login: location.login,
@@ -4910,6 +4924,7 @@ fn contact_history_attachments(
             validity: location.validity,
             uid: location.uid,
             files,
+            classifications,
         });
     }
     Ok(result)
