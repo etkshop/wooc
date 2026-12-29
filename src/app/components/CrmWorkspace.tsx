@@ -7,12 +7,13 @@ import CustomerProfilePanel from "./CustomerProfilePanel";
 import { useDialogs } from "./Dialogs";
 import { useMailPages } from "../useMailPages";
 import type { Page, InboxCursor } from "../mailPages";
-import type { Email } from "./EmailList";
+import type { Email, AttachmentInfo } from "./EmailList";
 import { managerAvatarColor, managerColorKey } from "./EmailList";
 import type { HydratedMail } from "../mailHydration";
 
 type Tab = "orgs" | "contacts" | "review" | "dupes" | "rules";
-export type CrmState = { tab: Tab; query: string; orgId: number | null; contactId: number | null };
+type OrgSub = "card" | "contacts" | "history" | "docs" | "notes" | "check";
+export type CrmState = { tab: Tab; query: string; orgId: number | null; contactId: number | null; orgSub?: OrgSub; sort?: string; archived?: boolean; groupFilter?: string; incompleteOnly?: boolean };
 type Acc = { host: string; port: number; login: string };
 
 type Org = { id: number; inn: string; kpp?: string | null; ogrn?: string | null; name: string | null; shortName?: string | null; city?: string | null; region?: string | null; managerName?: string | null; contactsCount?: number; messagesCount?: number; lastMailAt?: number | null; notesCount?: number; updatedAt?: number; archivedAt?: number | null };
@@ -175,7 +176,7 @@ function HistoryBox({ kind, id, accounts, convert, onSelectEmail }: { kind: "org
     {pages.items.map((entry, i) => {
       const e = convert(entry.header, entry.login);
       return <button type="button" key={i} onClick={() => onSelectEmail?.(e)} className="block w-full border-b border-[var(--border)] px-3 py-2 text-left hover:bg-[var(--hover)]">
-        <span className="flex items-center gap-2 text-[11px] text-[var(--muted)]"><span>{e.date}</span><span className="truncate">{e.sender}</span></span>
+        <span className="flex items-center gap-2 text-[11px] text-[var(--muted)]"><span className="shrink-0">{e.address?accounts.some(a=>a.login.toLowerCase()===e.address.toLowerCase())?"↗ Исходящее":"↘ Входящее":"Направление неизвестно"}</span><span>{e.date}</span><span className="truncate">{e.sender}</span></span>
         <span className="mt-0.5 block truncate text-xs font-medium">{e.subject || "(без темы)"}</span>
         {e.preview && <span className="mt-0.5 line-clamp-1 block text-[11px] text-[var(--muted)]">{e.preview}</span>}
       </button>;
@@ -251,37 +252,57 @@ function DaDataBox({ org, onApplied, onError }: { org: OrgDetail; onApplied: (d:
   </div>;
 }
 
-function OrgDocumentsBox({ id, accounts, convert, onSelectEmail }: { id: number; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onSelectEmail?: (email: Email) => void }) {
-  type Entry = { login: string; header: unknown };
-  type FileEntry = { login: string; folder: string; validity: number; uid: number; files: { filename: string }[] };
-  const pages = useMailPages<Entry, InboxCursor>(JSON.stringify(["org-docs", id, accounts]), cursor => invoke<Page<Entry, InboxCursor>>("crm_organization_history_page", { accounts, organizationId: id, cursor, limit: 50 }), e => JSON.stringify([e.login, (e.header as { folder?: string; validity?: number; uid?: number }).folder, (e.header as { validity?: number }).validity, (e.header as { uid?: number }).uid]));
-  const [files, setFiles] = useState<{ email: Email; filename: string }[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [err, setErr] = useState("");
-  const key = JSON.stringify(pages.items.map(({ login, header }) => { const h = header as { folder?: string; validity?: number; uid?: number }; return [login, h.folder, h.validity, h.uid]; }));
-  useEffect(() => {
-    if (!pages.items.length) { setFiles([]); return; }
-    let active = true;
-    const locations = pages.items.slice(0, 100).map(({ login, header }) => { const h = header as { folder: string; validity: number; uid: number }; return { login, folder: h.folder, validity: h.validity, uid: h.uid }; });
-    setLoading(true); setErr("");
-    void invoke<FileEntry[]>("contact_history_attachments", { accounts, locations }).then(entries => {
-      if (!active) return;
-      const map = new Map(entries.map(e => [JSON.stringify([e.login, e.folder, e.validity, e.uid]), e.files || []]));
-      const out: { email: Email; filename: string }[] = [];
-      pages.items.forEach(({ login, header }) => { const h = header as { folder: string; validity: number; uid: number }; const list = map.get(JSON.stringify([login, h.folder, h.validity, h.uid])) || []; for (const f of list) out.push({ email: convert(header, login), filename: f.filename }); });
-      setFiles(out);
-    }).catch(e => { if (active) setErr(String(e)); }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+function OrgDocumentsBox({id,accounts,convert,onSelectEmail,onOpenMail,onOpenDocument}:{id:number;accounts:Acc[];convert:(header:unknown,login:string)=>Email;onSelectEmail?:(email:Email)=>void;onOpenMail?:(login:string,header:unknown)=>void;onOpenDocument?:(login:string,header:unknown,attachmentId:number)=>void}){
+  type Entry={login:string;header:unknown};
+  type Location={login:string;folder:string;validity:number;uid:number};
+  type FileEntry=Location&{files:AttachmentInfo[]};
+  const pages=useMailPages<Entry,InboxCursor>(JSON.stringify(["org-docs",id,accounts]),cursor=>invoke<Page<Entry,InboxCursor>>("crm_organization_history_page",{accounts,organizationId:id,cursor,limit:50}),e=>JSON.stringify([e.login,(e.header as {folder?:string}).folder,(e.header as {validity?:number}).validity,(e.header as {uid?:number}).uid]));
+  const location=(e:Entry):Location=>{const h=e.header as {folder:string;validity:number;uid:number};return {login:e.login,folder:h.folder,validity:h.validity,uid:h.uid};};
+  const keyOf=(e:Location)=>JSON.stringify([e.login,e.folder,e.validity,e.uid]);
+  const scope=JSON.stringify([id,accounts]);
+  const locationKey=JSON.stringify(pages.items.map(location));
+  const cache=useRef<{scope:string;entries:Record<string,FileEntry>}>({scope:"",entries:{}});
+  const [indexed,setIndexed]=useState<{scope:string;entries:Record<string,FileEntry>}>({scope:"",entries:{}});
+  const [loading,setLoading]=useState(false);
+  const [err,setErr]=useState("");
+  const [revision,setRevision]=useState(0);
+  const [query,setQuery]=useState("");
+  useEffect(()=>{
+    if(cache.current.scope!==scope)cache.current={scope,entries:{}};
+    const [,accountList]=JSON.parse(scope) as [number,Acc[]];
+    let active=true;
+    const missing=(JSON.parse(locationKey) as Location[]).filter(e=>!Object.prototype.hasOwnProperty.call(cache.current.entries,keyOf(e)));
+    setErr("");setLoading(missing.length>0);
+    const load=async()=>{
+      try{
+        for(let i=0;i<missing.length;i+=100){
+          const entries=await invoke<FileEntry[]>("contact_history_attachments",{accounts:accountList,locations:missing.slice(i,i+100)});
+          if(!active)return;
+          for(const e of entries)cache.current.entries[keyOf(e)]=e;
+          setIndexed({scope,entries:{...cache.current.entries}});
+        }
+      }catch(e){if(active)setErr(String(e));}
+      finally{if(active)setLoading(false);}
+    };
+    void load();return()=>{active=false;};
+  },[locationKey,scope,revision]);
+  const files=pages.items.flatMap(entry=>{
+    const loc=location(entry);
+    const indexedEntry=indexed.scope===scope?indexed.entries[keyOf(loc)]:undefined;
+    return (indexedEntry?.files??[]).map(file=>({entry,file,key:keyOf(loc)+":"+String(file.id??file.section??file.filename)}));
+  });
+  const normalized=query.trim().toLocaleLowerCase("ru");
+  const filtered=files.filter(({entry,file})=>!normalized||[file.filename,convert(entry.header,entry.login).subject].some(v=>v.toLocaleLowerCase("ru").includes(normalized)));
+  const openMail=(entry:Entry)=>onOpenMail?onOpenMail(entry.login,entry.header):onSelectEmail?.(convert(entry.header,entry.login));
   return <div className="min-w-0">
-    <p className="px-3 py-2 text-[11px] text-[var(--muted)]">Вложения из локального индекса переписки организации</p>
-    {files.map((f, i) => <button type="button" key={i} onClick={() => onSelectEmail?.(f.email)} className="flex w-full items-center gap-2 border-b border-[var(--border)] px-3 py-2 text-left hover:bg-[var(--hover)]"><Paperclip size={14} className="shrink-0 text-[var(--muted)]" /><span className="min-w-0"><span className="block truncate text-xs">{f.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{f.email.subject || "(без темы)"}</span></span></button>)}
-    {loading && <p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка вложений…</p>}
-    {err && <p role="alert" className="p-3 text-xs text-[var(--error)]">Ошибка загрузки вложений: {err}</p>}
-    {pages.error && <p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
-    {!loading && !err && !pages.loading && !pages.error && !files.length && <p className="p-3 text-xs text-[var(--muted)]">Вложений в загруженной части истории нет.</p>}
-    {pages.hasMore && !pages.loading && <button type="button" className="w-full p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={() => void pages.loadMore()}>Загрузить ещё</button>}
+    <div className="mb-2 flex items-center gap-2"><input aria-label="Поиск документа" className={fld+" min-w-0 flex-1"} placeholder="Название файла или тема письма" value={query} onChange={e=>setQuery(e.target.value)}/><button type="button" className={btn} title="Обновить индекс вложений" aria-label="Обновить индекс вложений" disabled={loading} onClick={()=>{cache.current={scope,entries:{}};setRevision(v=>v+1);}}><RefreshCw size={14}/></button></div>
+    <p className="mb-2 text-[11px] text-[var(--muted)]">Документы: {filtered.length} · по загруженной истории</p>
+    {filtered.map(({entry,file,key})=><div key={key} className="flex items-center gap-2 border-b border-[var(--border)] py-2"><Paperclip size={14} className="shrink-0 text-[var(--muted)]"/><button type="button" title={file.filename} className="min-w-0 flex-1 text-left hover:underline" onClick={()=>file.id!=null&&onOpenDocument?onOpenDocument(entry.login,entry.header,file.id):openMail(entry)}><span className="block truncate font-medium">{file.filename}</span><span className="block truncate text-[11px] text-[var(--muted)]">{convert(entry.header,entry.login).subject||"Без темы"}</span></button><button type="button" className={btn} onClick={()=>openMail(entry)}>Письмо</button></div>)}
+    {loading&&<p role="status" className="p-3 text-xs text-[var(--muted)]">Загрузка вложений…</p>}
+    {err&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Ошибка загрузки вложений: {err}</p>}
+    {pages.error&&<p role="alert" className="p-3 text-xs text-[var(--error)]">Не удалось загрузить историю: {pages.error}</p>}
+    {!loading&&!err&&!pages.loading&&!pages.error&&!filtered.length&&<p className="p-3 text-xs text-[var(--muted)]">{files.length?"Нет документов по запросу.":"В загруженной части истории нет вложений."}</p>}
+    {pages.hasMore&&!pages.loading&&<button type="button" disabled={loading} className="w-full p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>void pages.loadMore()}>Загрузить ещё</button>}
   </div>;
 }
 
@@ -305,11 +326,10 @@ function OrganizationTasks({id,onCreateTask,onOpenControl}:{id:number;onCreateTa
   </section>;
 }
 
-function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onChanged, onError }: { id: number; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onChanged: () => void; onError: (s: string) => void }) {
+function OrgDetailPanel({ id, sub, setSub, managers, accounts, convert, onBack, onOpenContact, onSelectEmail, onOpenMail, onOpenDocument, onOpenControl, onCreateTask, onChanged, onError }: { id: number; sub:OrgSub; setSub:(sub:OrgSub)=>void; managers: Manager[]; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenContact: (id: number) => void; onSelectEmail?: (e: Email) => void; onOpenMail?: (login: string, header: unknown) => void; onOpenDocument?: (login: string, header: unknown, attachmentId: number) => void; onOpenControl?: (caseKey?: string) => void; onCreateTask?: (seed: import("./TasksPanel").TaskSeed) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<OrgDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [sub, setSub] = useState<"card" | "contacts" | "history" | "docs" | "notes" | "check">("card");
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<OrgInput>({ inn: "" });
   const [phonesText, setPhonesText] = useState("");
@@ -325,7 +345,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
       setPhonesText(d.phones.map(p => p.phone).join("\n")); setEmailsText(d.emails.join("\n")); setDomainsText(d.domains.join("\n"));
     } catch (e) { onError(String(e)); } finally { setLoading(false); }
   }, [id, onError]);
-  useEffect(() => { void load(); setEditing(false); setSub("card"); }, [load]);
+  useEffect(() => { void load(); setEditing(false); }, [load]);
   if (loading && !detail) return <div className="p-4 text-xs text-[var(--muted)]">Загрузка карточки организации…</div>;
   if (!detail) return <div className="p-4 text-xs text-[var(--muted)]"><button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />Назад</button></div>;
   async function save() {
@@ -363,7 +383,7 @@ function OrgDetailPanel({ id, managers, accounts, convert, onBack, onOpenContact
     </div>
     <div key={sub} className="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-xs">
       {sub === "history" && <HistoryBox kind="organization" id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
-      {sub === "docs" && <OrgDocumentsBox id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} />}
+      {sub === "docs" && <OrgDocumentsBox id={detail.id} accounts={accounts} convert={convert} onSelectEmail={onSelectEmail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument}/>}
       {sub === "notes" && <NotesBox entityType="organization" entityId={detail.id} notes={detail.noteItems} onChange={() => void load()} error={onError} />}
       {sub === "check" && <CounterpartyCheckPanel orgId={detail.id} onError={onError} />}
       {sub === "contacts" && <div>
@@ -822,10 +842,10 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
   const [previewMail, setPreviewMail] = useState<Email | null>(null);
   const [query, setQuery] = useState(state?.query ?? "");
   const [debouncedQuery, setDebouncedQuery] = useState(query);
-  const [sort, setSort] = useState("name");
-  const [archived, setArchived] = useState(false);
-  const [groupFilter, setGroupFilter] = useState("");
-  const [incompleteOnly,setIncompleteOnly]=useState(false);
+  const [sort, setSort] = useState(state?.sort??"name");
+  const [archived, setArchived] = useState(state?.archived??false);
+  const [groupFilter, setGroupFilter] = useState(state?.groupFilter??"");
+  const [incompleteOnly,setIncompleteOnly]=useState(state?.incompleteOnly??false);
   const [orgs, setOrgs] = useState<Org[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [orgTotal, setOrgTotal] = useState(0);
@@ -834,6 +854,8 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
   const [contactNext, setContactNext] = useState<number | null>(null);
   const [selectedOrgId, setSelectedOrgId] = useState<number | null>(state ? state.orgId : startTab === "orgs" ? initialSelectionId : null);
   const [selectedContactId, setSelectedContactId] = useState<number | null>(state ? state.contactId : startTab === "contacts" ? initialSelectionId : null);
+  const [orgSub,setOrgSub]=useState<OrgSub>(state?.orgSub??"card");
+  const selectOrg=(id:number|null)=>{if(id!==selectedOrgId)setOrgSub("card");setSelectedOrgId(id);};
   const [managers, setManagers] = useState<Manager[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -844,7 +866,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
 
   useEffect(() => { const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 220); return () => window.clearTimeout(t); }, [query]);
   const stateChanged = useRef(onStateChange); stateChanged.current = onStateChange;
-  useEffect(() => { stateChanged.current?.({ tab, query, orgId: selectedOrgId, contactId: selectedContactId }); }, [tab, query, selectedOrgId, selectedContactId]);
+  useEffect(() => { stateChanged.current?.({tab,query,orgId:selectedOrgId,contactId:selectedContactId,orgSub,sort,archived,groupFilter,incompleteOnly}); }, [tab,query,selectedOrgId,selectedContactId,orgSub,sort,archived,groupFilter,incompleteOnly]);
 
   const loadList = useCallback(async (append = false) => {
     if (tab !== "orgs" && tab !== "contacts") return;
@@ -871,7 +893,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
     if (!newInn.trim()) return;
     try {
       const created = await invoke<{ id: number }>("crm_create_organization", { input: { inn: newInn.trim(), name: newOrgName.trim() || null } });
-      setNewInn(""); setNewOrgName(""); setCreating(false); await loadList(false); setSelectedOrgId(created.id);
+      setNewInn(""); setNewOrgName(""); setCreating(false); await loadList(false); selectOrg(created.id);
     } catch (e) { await dialogs.alert({ title: "Не удалось создать организацию", message: String(e), tone: "error" }); }
   }
   async function createContact() {
@@ -887,15 +909,15 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
   return <section aria-label="CRM" className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--surface)] text-[var(--text)]">
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-[var(--border)] px-3">
         <Building2 size={16} className="text-[var(--accent)]" />
-        <h2 className="text-sm font-semibold">CRM</h2>
+        <h2 className="text-sm font-semibold">Клиенты</h2>
         <button title="Настройки CRM" aria-label="Настройки CRM" aria-expanded={settingsOpen} onClick={() => setSettingsOpen(v => !v)} className={`ml-auto flex items-center gap-1 rounded px-2 py-1 text-xs ${settingsOpen ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Settings2 size={14} />Настройки CRM</button>
         <button title="Обновить" aria-label="Обновить" onClick={() => { if (tab === "orgs" || tab === "contacts") void loadList(false); else if (tab === "review") setTab("review"); }} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /></button>
       </header>
       {settingsOpen && <div role="tablist" aria-label="Настройки CRM" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border)] px-2 py-1 text-xs">
-        {settingsTabs.map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 rounded px-2 py-1 ${tab === id ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {settingsTabs.map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); selectOrg(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 rounded px-2 py-1 ${tab === id ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </div>}
       <nav role="tablist" aria-label="Разделы CRM" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
-        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setSort("name"); setCreating(false); setSelectedOrgId(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setSort("name"); setCreating(false); selectOrg(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </nav>
       {(tab === "orgs" || tab === "contacts") && <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] p-2">
         <input aria-label="Поиск" placeholder="Название, ИНН, email, телефон, город…" value={query} onChange={e => setQuery(e.target.value)} className={`${fld} min-w-44 flex-1`} />
@@ -909,9 +931,9 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
       {error && <ErrorLine error={error} />}
       <div className="flex min-h-0 flex-1 flex-col">
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
-          <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={setSelectedOrgId} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
+          <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={selectOrg} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OrgDetailPanel key={selectedOrgId} id={selectedOrgId} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { setSelectedOrgId(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
+            <OrgDetailPanel key={selectedOrgId} id={selectedOrgId} sub={orgSub} setSub={setOrgSub} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { selectOrg(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "contacts" && <div className="flex min-h-0 flex-1">
@@ -933,7 +955,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
             {contactNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
           </div>
           {selectedContactId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); setSelectedOrgId(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
+            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); selectOrg(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}
