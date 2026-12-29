@@ -8,6 +8,8 @@ mod counterparty;
 mod crm;
 mod customer;
 mod customer_memory;
+#[cfg(any(target_os = "windows", test))]
+mod windows_preview;
 mod equipment;
 mod tasks;
 mod document_intel;
@@ -5478,39 +5480,17 @@ fn preview_file(filename: &str, content: &[u8]) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
         use std::io::Write;
-        let name: String = filename
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("attachment")
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        let name = if name.is_empty() || name == "." || name == ".." {
-            "attachment"
-        } else {
-            &name
-        };
-        // Opening an attachment must never execute scripts or binaries.
-        let extension = std::path::Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        const PREVIEWABLE: &[&str] = &[
-            "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "txt", "csv", "rtf",
-            "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
-        ];
-        if !PREVIEWABLE.contains(&extension.as_str()) {
-            return Err("Предпросмотр этого типа файла недоступен. Сохраните вложение.".into());
-        }
+        let name=windows_preview::safe_name(filename)?;
+        let root=std::env::temp_dir();
+        windows_preview::cleanup(&root,std::time::SystemTime::now());
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("barabachka-preview-{}-{stamp}", std::process::id()));
+            root.join(windows_preview::dir_name(std::process::id(),stamp));
         std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(name);
+        let path = dir.join(&name);
         let result = (|| -> Result<bool, String> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -5540,6 +5520,7 @@ fn preview_file(filename: &str, content: &[u8]) -> Result<bool, String> {
             }
             Ok(true)
         })();
+        if result.is_err(){let _=std::fs::remove_file(&path);let _=std::fs::remove_dir(&dir);}
         result
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

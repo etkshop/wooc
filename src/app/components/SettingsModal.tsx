@@ -347,31 +347,27 @@ export default function SettingsModal({
     <section role="tabpanel" id={`settings-panel-${section}`} aria-labelledby={`settings-tab-${section}`} className="min-h-0 min-w-0 overflow-y-auto p-5">
 
      {section==="general"&&<div>
-      <h3 className="text-base font-semibold">Основные</h3>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">Основные</h3><HelpHint label="Основные">Режим просмотра применяется при запуске. J/K — письма; R — ответ; A — ответить всем; F — переслать; S — важное; C — написать; / — поиск; Cmd/Ctrl+K — поиск папки. Опасные клавиши удаления и архивации отключены.</HelpHint></div>
       <label className="mt-5 block max-w-sm text-sm">Режим просмотра по умолчанию
        <select disabled={viewSaving} value={defaultView} className={input+" mt-2"} onChange={async e=>{const mode=e.target.value as "mail"|"dialog";setViewSaving(true);setViewError("");try{await invoke("save_setting",{key:"default-mail-view",payload:mode});onDefaultViewSaved(mode);}catch{setViewError("Не удалось сохранить настройку");}finally{setViewSaving(false);}}}>
         <option value="mail">Письмо</option><option value="dialog">Переписка</option>
        </select>
       </label>
-      <p className="mt-2 text-xs text-[var(--muted)]">Применяется при запуске приложения.</p>
       {viewError&&<p role="alert" className="mt-2 text-xs text-[var(--error)]">{viewError}</p>}
-      <p className="mt-5 text-xs text-[var(--muted)]">Горячие клавиши: J/K — навигация по письмам, R — ответ, A — ответить всем, F — переслать, S — важное, C — написать, / — поиск, Cmd/Ctrl+K — поиск папки. Опасные клавиши удаления и архивации отключены.</p>
      </div>}
 
      {section==="appearance"&&<div>
-      <h3 className="text-base font-semibold">Оформление</h3>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">Оформление</h3><HelpHint label="Оформление">Тема применяется сразу. Анимации отключаются системной настройкой «Уменьшить движение».</HelpHint></div>
       <label className="mt-5 block max-w-sm text-sm">Цветовая тема
        <select disabled={viewSaving} value={theme} className={input+" mt-2"} onChange={async e=>{const value=e.target.value as "light"|"dark"|"system";setViewSaving(true);setViewError("");try{await invoke("save_setting",{key:"interface-theme",payload:value});onThemeSaved(value);}catch{setViewError("Не удалось сохранить тему");}finally{setViewSaving(false);}}}>
         <option value="light">Светлая</option><option value="dark">Тёмная</option><option value="system">Системная</option>
        </select>
       </label>
-      <p className="mt-2 text-xs text-[var(--muted)]">Тема применяется сразу. Анимации отключаются системной настройкой «Уменьшить движение».</p>
       {viewError&&<p role="alert" className="mt-2 text-xs text-[var(--error)]">{viewError}</p>}
      </div>}
 
      {section==="workspace"&&<div className="max-w-md">
-      <h3 className="text-base font-semibold">Рабочее пространство</h3>
-      <p className="mt-1 text-xs text-[var(--muted)]">Размеры панелей сохраняются автоматически. Карточка клиента может быть закреплена или временно открыта поверх рабочей области.</p>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">Рабочее пространство</h3><HelpHint label="Рабочее пространство">Размеры панелей и закрепление карточки сохраняются автоматически. Карточка клиента может быть закреплена или временно открыта поверх рабочей области.</HelpHint></div>
       <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={workspacePinned} onChange={e=>void updateWorkspace({width:workspaceWidth,pinned:e.target.checked})}/>Закреплять карточку клиента при открытии</label>
       <label className="mt-4 block text-sm">Ширина карточки клиента: {workspaceWidth} px
        <input type="range" min={220} max={440} step={10} value={workspaceWidth} onChange={e=>void updateWorkspace({width:Number(e.target.value),pinned:workspacePinned})} className="mt-2 w-full accent-[var(--accent)]"/>
@@ -380,7 +376,6 @@ export default function SettingsModal({
        <button type="button" disabled={workspaceBusy} onClick={()=>void resetPanelLayout()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-1.5 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Сбросить размеры панелей</button>
        {workspaceBusy&&<span className="self-center text-xs text-[var(--muted)]">Сохранение…</span>}
       </div>
-      <p className="mt-2 text-xs text-[var(--muted)]">Изменения ширины и закрепления применяются сразу и сохраняются в SQLite.</p>
       {workspaceNotice&&<p role="status" className="mt-2 text-xs text-[var(--muted)]">{workspaceNotice}</p>}
      </div>}
 
@@ -399,8 +394,7 @@ export default function SettingsModal({
      </div>}
 
      {section==="signatures"&&<div>
-      <h3 className="text-base font-semibold">Подписи</h3>
-      <p className="mb-3 mt-1 text-xs text-[var(--muted)]">HTML и обычный текст, отдельные варианты для нового письма, ответа и пересылки.</p>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">Подписи</h3><HelpHint label="Подписи">HTML и обычный текст, отдельные варианты для нового письма, ответа и пересылки.</HelpHint></div>
       {accounts.length===0?<p className="text-sm text-[var(--muted)]">Сначала добавьте почтовый аккаунт.</p>:<>
        <label className="mb-2 block max-w-sm text-xs text-[var(--muted)]">Аккаунт
         <select value={signatureAccount} onChange={async e=>{const next=e.target.value;if(next===signatureAccount)return;if(!await guardUnsaved("Сменить аккаунт подписей?","Есть несохранённые изменения подписи. Сохранить их перед сменой аккаунта?"))return;setSignatureAccount(next);}} className={input+" mt-1"}>{accounts.map(a=><option key={a.login} value={a.login}>{a.login}</option>)}</select>
@@ -413,8 +407,7 @@ export default function SettingsModal({
      {section==="rules"&&<RulesPanel key={`rules-${panelResetKey}`} labels={labels} folders={Array.from(new Set(folders.filter(f=>!f.attributes.some(a=>/noselect|trash|archive/i.test(a))&&!/(^|[/.])(trash|deleted|deleted items|archive|archives|корзина|удаленные|удалённые|архив)$/i.test(folderDisplayName(f.name,f.attributes,f.delimiter))).map(f=>f.name)))} selectedIds={selectedIds} onChanged={onRulesChanged} onDirtyChange={setRulesDirty} onRegisterSave={handler=>registerHandler("rules",handler)}/>}
 
      {section==="labels"&&<div className="max-w-xl">
-      <h3 className="text-base font-semibold">Метки</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">Метки хранятся локально и не изменяют письма на сервере. Красная системная метка «Срочно» не переименовывается и не удаляется; она не заменяет IMAP-звёздочку «Важное».</p>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">Метки</h3><HelpHint label="Метки">Локальные метки не меняют письма на сервере. Системная метка «Срочно» не удаляется и не заменяет IMAP-звёздочку «Важное».</HelpHint></div>
       <form className="mb-4 space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3" onSubmit={async e=>{e.preventDefault();const name=newLabelName.trim();if(!name||!onCreateLabel)return;try{await onCreateLabel(name,newLabelColor);setNewLabelName("");setLabelNotice("Метка создана");}catch(err){setLabelNotice("Не удалось создать метку: "+String(err));}}}>
        <div className="flex flex-wrap items-center gap-2">
         <input aria-label="Название новой метки" value={newLabelName} onChange={e=>setNewLabelName(e.target.value)} placeholder="Название метки" className={input+" min-w-0 flex-1"}/>
@@ -468,23 +461,20 @@ export default function SettingsModal({
      {section==="processing"&&<div>
       <h3 className="text-base font-semibold">Обработка данных</h3>
       <p className="mb-3 mt-1 text-xs text-[var(--muted)]">Выберите режим хранения для каждой папки. Папка вне списка работает в режиме «Только индекс».</p>
-      <div className="mb-5 space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-3 text-xs text-[var(--muted)]">
-       <p><strong className="text-[var(--text)]">Только индекс</strong> — локально хранятся заголовки и индекс; оригинал письма и вложения загружаются с сервера при открытии или скачивании.</p>
-       <p><strong className="text-[var(--text)]">Хранение файлов</strong> — оригинал письма (EML) и вложения сохраняются локально; автоматическая обработка MIME, документов и CRM не запускается.</p>
-       <p><strong className="text-[var(--text)]">Хранение и обработка</strong> — оригинал сохраняется локально, дополнительно выполняются фоновая обработка MIME, извлечение документов и анализ для CRM.</p>
-       <p>Хранение оригиналов занимает место на диске. Смена режима применяется после сохранения и не удаляет уже сохранённые файлы автоматически.</p>
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+       <HelpHint label="Режимы обработки"><span className="block space-y-2"><span className="block"><strong>Только индекс:</strong> локальные заголовки и индекс; оригиналы по запросу.</span><span className="block"><strong>Хранение файлов:</strong> локальные EML и вложения без автообработки MIME и CRM.</span><span className="block"><strong>Хранение и обработка:</strong> локальные оригиналы и фоновый анализ документов.</span></span></HelpHint><span>Режимы хранения</span>
+       <HelpHint label="Офлайн-архив">Включается отдельно для папки. Загружаются коммерческие документы PDF, Office и сканы, с дедупликацией и возобновлением; не все вложения.</HelpHint><span>Офлайн-архив</span>
       </div>
+      <p className="mb-3 text-xs text-[var(--muted)]">Хранение оригиналов занимает место. Смена режима не удаляет ранее сохранённые файлы.</p>
       {accounts.map(a=>{const account=JSON.stringify([a.host,a.port,a.login]);const names=Array.from(new Set(["INBOX",...folders.filter(f=>f.account===a.login&&!f.attributes.some(x=>x.toLowerCase().includes("noselect"))).map(f=>f.name)]));return <article key={account} className="mb-3 rounded-[var(--radius-md)] border border-[var(--border)] p-4"><h4 className="mb-3 text-sm font-medium">{a.login}</h4>{names.map(folder=><div key={folder} className="flex flex-wrap items-center gap-2 py-1 text-sm text-[var(--text)]"><span className="min-w-0 flex-1 break-all">{folderDisplayName(folder)}</span><select aria-label={`Режим обработки ${folder}`} className="max-w-[210px] rounded-md border border-[var(--border)] bg-[var(--input)] p-2 text-xs" disabled={!ready||saving} value={selected.find(f=>f.account===account&&f.folder===folder)?.mode??(selected.some(f=>f.account===account&&f.folder===folder)?"process":"index")} onChange={e=>{const mode=e.target.value;setSelected(old=>{const rest=old.filter(f=>f.account!==account||f.folder!==folder);return mode==="store"||mode==="process"?[...rest,{account,folder,mode}]:rest;});}}><option value="index">Только индекс</option><option value="store">Хранение файлов</option><option value="process">Хранение и обработка</option></select><label className="flex items-center gap-1 text-[11px] text-[var(--muted)]"><input type="checkbox" disabled={!archiveReady||archiveSaving} checked={archiveFolders.some(f=>f.account===account&&f.folder===folder&&f.mode==="commercial")} onChange={async e=>{const enabled=e.target.checked;setArchiveSaving(true);setArchiveNotice("");try{const next=[...archiveFolders.filter(f=>f.account!==account||f.folder!==folder),...(enabled?[{account,folder,mode:"commercial"}]:[])];await invoke("save_setting",{key:"document-archive-folders",payload:JSON.stringify(next)});setArchiveFolders(next);setArchiveNotice(enabled?"Офлайн-архив включён для папки":"Офлайн-архив выключен для папки");}catch(err){setError("Не удалось сохранить офлайн-архив: "+String(err));}finally{setArchiveSaving(false);}}}/>офлайн-архив</label></div>)}</article>})}
-      <p className="mb-3 text-xs text-[var(--muted)]">Офлайн-архив коммерческих документов (PDF, Office, сканы) включается отдельно для папки. По умолчанию выключен; при включении фоново скачиваются только документы выбранной папки, с дедупликацией и возобновлением. Массовое скачивание всех вложений не выполняется.</p>
       {archiveNotice&&<p role="status" className="mb-2 text-xs text-[var(--muted)]">{archiveNotice}</p>}
       {error&&<p role="alert" className="mb-3 text-xs text-[var(--error)]">{error}</p>}
       <button type="button" disabled={!ready||saving||!processingDirty} onClick={()=>void saveProcessing()} className={primary}>{saving?"Сохранение…":"Сохранить"}</button>
      </div>}
 
      {section==="integrations"&&<div className="max-w-md">
-      <h3 className="text-base font-semibold">Реквизиты организаций · DaData</h3>
-      <p className="mb-4 mt-1 text-xs text-[var(--muted)]">DaData используется для определения организаций по ИНН. Ключ хранится в системном хранилище секретов (macOS Keychain / Windows Credential Manager) и не записывается в SQLite.</p>
-      <p className="mb-2 text-xs" role="status">{keyConfigured===null?"Состояние ключа недоступно":keyConfigured?"Ключ DaData сохранён в Keychain":"Ключ DaData не задан"}</p>
+      <div className="flex items-center gap-2"><h3 className="text-base font-semibold">DaData</h3><HelpHint label="DaData">Определение организаций по ИНН. Ключ хранится в системном хранилище секретов (macOS Keychain / Windows Credential Manager), не в SQLite.</HelpHint></div>
+      <p className="mb-2 text-xs" role="status">{keyConfigured===null?"Состояние ключа недоступно":keyConfigured?"Ключ DaData сохранён":"Ключ DaData не задан"}</p>
       <label className="block text-sm">{keyConfigured?"Заменить API-ключ DaData":"API-ключ DaData"}
        <input type="password" autoComplete="off" placeholder={keyConfigured?"Введите новый ключ":"Введите ключ"} className={input+" mt-2"} value={token} onChange={e=>setToken(e.target.value)} disabled={keySaving}/>
       </label>
