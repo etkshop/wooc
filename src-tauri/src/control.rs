@@ -611,7 +611,7 @@ fn priority_for(kind: &str, days: i64, due_date: Option<&str>, now: i64) -> (Val
     };
     let mut score = if days >= 30 { 4 } else if days >= 14 { 3 } else if days >= 7 { 2 } else if days >= 3 { 1 } else { 0 };
     let mut reasons = Vec::new();
-    if days > 0 { reasons.push(format!("Ожидание {days} дн.")); } else { reasons.push("Ожидание менее суток".into()); }
+    if days > 0 { reasons.push(format!("Событие {days} дн. назад")); } else { reasons.push("Событие менее суток назад или дата неизвестна".into()); }
     match due_state {
         "overdue" => { score += 3; reasons.push("Срок поставки прошёл".into()); }
         "soon" => { score += 1; reasons.push("Срок поставки в ближайшие 3 дня".into()); }

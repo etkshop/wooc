@@ -670,7 +670,7 @@ mod tests {
         dispatch(&db, &j, 77, 5, b"fingerprint").unwrap();
         drop(db);
         let db = open_cache(&path).unwrap();
-        let j = next(&db).unwrap().unwrap();
+        let j = next_at(&db,Some(due)).unwrap().unwrap();
         assert_eq!(j.phase, "dispatch");
         assert!(dispatch(&db, &j, 77, 5, b"fingerprint").is_err());
         retry(&db, &j, false).unwrap();
