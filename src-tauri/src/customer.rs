@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 fn err(e: impl ToString) -> String { e.to_string() }
 
-fn account_login(account_key: &str) -> Option<String> {
+pub(super) fn account_login(account_key: &str) -> Option<String> {
     serde_json::from_str::<Value>(account_key).ok().and_then(|v| v.get(2).and_then(|x| x.as_str()).map(str::to_string))
 }
 
-fn linked_direction(payload: &Value, account_key: &str) -> &'static str {
+pub(super) fn linked_direction(payload: &Value, account_key: &str) -> &'static str {
     let login = account_login(account_key).unwrap_or_default();
     if login.is_empty() { return "unknown"; }
     let address = payload.get("address").and_then(|v| v.as_str()).unwrap_or("");
@@ -461,6 +461,7 @@ pub(super) fn build_profile(db: &Connection, organization_id: i64, now: i64) -> 
     limitations.retain(|item| seen_limits.insert(item.clone()));
     let profile = json!({
         "organizationId": organization_id,
+        "memory": super::customer_memory::snapshot(db, organization_id)?,
         "generatedAt": now,
         "organization": organization,
         "mail": mail.value,
@@ -621,6 +622,14 @@ pub(super) fn ai_summary_with_transport(
     let mut input = ai_input(&profile);
     let kind = customer_kind(db, organization_id, now)?;
     input["customerKind"] = json!({"kind":kind["kind"],"source":kind["source"],"codes":kind["codes"]});
+    let budget = crate::ai::customer_summary_context_budget(db);
+    let mut evidence = super::customer_memory::summary_evidence(&profile["memory"]);
+    while !evidence.is_empty() {
+        input["historyEvidence"] = json!(evidence);
+        if input.to_string().chars().count() <= budget { break; }
+        evidence.pop();
+    }
+    if evidence.is_empty() { input.as_object_mut().unwrap().remove("historyEvidence"); }
     let result = crate::ai::customer_summary_with_transport(db, transport, token_override, &input, force)?;
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
@@ -736,6 +745,12 @@ pub(super) fn customer_profile(organization_id: i64, app_handle: tauri::AppHandl
 pub(super) fn customer_ai_summary(organization_id: i64, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
     ai_summary_with_transport(&db, organization_id, force.unwrap_or(false), unix_now(), &crate::ai::CurlTransport, None)
+}
+
+#[tauri::command(async)]
+pub(super) fn customer_memory_refresh(organization_id:i64,app_handle:tauri::AppHandle)->Result<Value,String>{
+    let db=super::open_cache(&super::cache_path(&app_handle)?)?;
+    super::customer_memory::refresh(&db,organization_id,&crate::ai::CurlTransport,None)
 }
 
 fn unix_now() -> i64 {

@@ -13,9 +13,11 @@ type RecentDoc = { reference: string; documentType: string; number: string | nul
 type Interest = { name: string; article: string | null; manufacturer: string | null; unit: string | null; lastQuantity: string | null; lastSeen: string | null; occurrences: number; sourceRefs: string[]; kinds: string[] };
 type Category = { key: string; label: string; itemCount: number; examples?: string[]; basis?: string };
 type Question = { caseKey: string; tab: string; type: string; title: string; reason: string; daysWaiting: number; dueDate: string | null; priority: { level?: string; reasons?: string[] }; status: string; reopened?: boolean; factReference?: string | null; primaryMessage?: MessageRef | null; latestMessage?: MessageRef | null };
+type MemoryState = { processed: number; total: number; batchProcessed?: number; sources: { messageId: string; date: string; direction: string; subject: string; login?: string | null; header?: Record<string, unknown> | null; facts: {kind: string; quote: string}[] }[] };
 type Profile = {
   organizationId: number;
   generatedAt: number;
+  memory?: MemoryState;
   organization: { id: number; inn: string; kpp: string | null; ogrn: string | null; name: string | null; shortName: string | null; manager: { id: number; name: string } | null; notesCount: number };
   mail: { totalMessages: number; incomingCount: number; outgoingCount: number; unknownDirectionCount: number; period: { from: string | null; to: string | null }; lastContact: (MessageRef & { date: string | null; subject: string | null }) | null; recentMessages: MessageRef[]; limitations?: string };
   commercial: {
@@ -99,11 +101,14 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   const requestRef = useRef(createLatestRequestGuard());
   const aiRef = useRef(createLatestRequestGuard());
   const aiInFlight = useRef(false);
+  const [memoryBusy,setMemoryBusy]=useState(false);
+  const [memoryNotice,setMemoryNotice]=useState("");
+  const [memoryError,setMemoryError]=useState("");
   const [ai, setAi] = useState<{ loading: boolean; error: string; data: AiReportResponse | null } | null>(null);
 
   const load = useCallback(async (org: number, reset: boolean) => {
     const request = requestRef.current.begin();
-    if (reset) { aiRef.current.cancel(); aiInFlight.current = false; setAi(null); setProfile(null); setLoading(true); }
+    if (reset) { aiRef.current.cancel(); aiInFlight.current = false; setMemoryBusy(false); setMemoryNotice(""); setMemoryError(""); setAi(null); setProfile(null); setLoading(true); }
     setError("");
     try {
       const next = await invoke<Profile>("customer_profile", { organizationId: org });
@@ -150,6 +155,20 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     }
   };
 
+  const refreshMemory = async () => {
+    if (aiInFlight.current) return;
+    const request=aiRef.current.begin();
+    aiInFlight.current=true;setMemoryBusy(true);setMemoryNotice("");setMemoryError("");
+    try {
+      const memory=await invoke<MemoryState>("customer_memory_refresh",{organizationId:orgId});
+      if (!aiRef.current.isCurrent(request)) return;
+      setProfile(prev=>prev?.organizationId===orgId?{...prev,memory}:prev);
+      setMemoryNotice(memory.batchProcessed?`Обработано писем: ${memory.batchProcessed}. Запустите AI-анализ для обновления выводов.`:"Нет доступных новых писем с читаемым локальным текстом.");
+      if(memory.batchProcessed) setAi(null);
+    } catch(cause) { if(aiRef.current.isCurrent(request)) setMemoryError(String(cause)); }
+    finally { if(aiRef.current.isCurrent(request)){aiInFlight.current=false;setMemoryBusy(false);} }
+  };
+
   if (loading && !profile) return <div className="space-y-2"><div className="h-16 animate-pulse rounded border border-[var(--border)] bg-[var(--surface)]" /><p className="text-[var(--muted)]">Загрузка обзора клиента…</p></div>;
   if (error && !profile) return <div className="rounded border border-[var(--error)] p-2"><p role="alert" className="text-[var(--error)]">{error}</p><button type="button" onClick={() => void load(orgId, true)} className="mt-1 rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]">Повторить</button></div>;
   if (!profile || profile.organizationId !== orgId) return null;
@@ -167,7 +186,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
   return <div className="min-w-0 space-y-5">
     <div className="flex flex-wrap items-center gap-2">
       <h2 className="mr-auto text-base font-semibold">Работа с клиентом</h2>
-      <button type="button" disabled={ai?.loading} onClick={()=>void runAiSummary()} className="ui-button"><Sparkles size={14}/>{ai?.loading?"Анализ…":"AI-анализ клиента"}</button>
+      <button type="button" disabled={ai?.loading||memoryBusy} onClick={()=>void runAiSummary()} className="ui-button"><Sparkles size={14}/>{ai?.loading?"Анализ…":"AI-анализ клиента"}</button>
       <button type="button" aria-label="Обновить обзор" title="Обновить обзор" onClick={()=>void load(orgId,false)} className="ui-icon"><RefreshCw size={15}/></button>
     </div>
     {error&&<p role="alert" className="text-[var(--error)]">{error}</p>}
@@ -175,6 +194,18 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       {[[profile.mail.totalMessages,"Письма",onOpenHistory],[profile.commercial.requests,"Заявки",onOpenDocs],[profile.commercial.commercialOffers,"КП",onOpenDocs],[profile.commercial.issuedInvoices.count,"Счета",onOpenDocs]].map(([value,label,action])=>
         <div key={String(label)} className="min-w-0"><button type="button" disabled={!action} onClick={typeof action==="function"?action:undefined} className="block text-left disabled:opacity-100"><span className="block text-xl font-semibold tabular-nums">{String(value)}</span><span className="text-[11px] text-[var(--muted)]">{String(label)}</span></button></div>)}
     </div>
+    {profile.memory&&<details className="rounded border border-[var(--border)] p-2 text-xs">
+      <summary className="cursor-pointer font-medium">Память клиента · {profile.memory.processed} из {profile.memory.total} писем</summary>
+      <div className="mt-2 space-y-2">
+        <p className="text-[var(--muted)]">До 3 локальных писем за один запрос к бесплатной модели. Передаются ограниченные фрагменты текста. Повторно неизменённые письма не обрабатываются.</p>
+        <button type="button" className="ui-button" disabled={memoryBusy||ai?.loading||profile.memory.processed>=profile.memory.total} onClick={()=>void refreshMemory()}>{memoryBusy?"Анализ истории…":"Обработать следующую порцию"}</button>
+        {memoryNotice&&<p role="status">{memoryNotice}</p>}{memoryError&&<p role="alert" className="break-words text-[var(--error)]">{memoryError}</p>}
+        {profile.memory.sources.slice(0,6).map(source=><div key={source.messageId} className="space-y-1 border-t border-[var(--border)] pt-2">
+          <div className="flex items-center gap-2"><span className="text-[var(--muted)]">{source.date} · {directionLabel(source.direction)}</span>{source.login&&source.header&&<button type="button" className="ui-button" onClick={()=>onOpenMail(source.login!,source.header!)}>Письмо</button>}</div>
+          <p className="break-words font-medium">{source.subject}</p>{source.facts.map((fact,i)=><p key={i} className="break-words">«{fact.quote}»</p>)}
+        </div>)}
+      </div>
+    </details>}
     {ai&&<Section title="AI-анализ клиента" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
       {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
       {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор может отправить новый платный запрос. Автоматических повторов нет.</p></div>}
