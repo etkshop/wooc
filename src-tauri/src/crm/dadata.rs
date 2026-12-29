@@ -176,7 +176,7 @@ fn curl_program() -> &'static str {
 
 fn curl_dadata(token: &str, url: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
     let token = secrets::validate_dadata_token(token)?;
-    let mut child = std::process::Command::new(curl_program())
+    let mut child = crate::background_process::command(curl_program())
         .args([
             "--silent",
             "--show-error",

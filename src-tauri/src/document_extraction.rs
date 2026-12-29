@@ -88,11 +88,11 @@ enum Extracted {
 // Optional local Poppler executable: preserves invoice columns, no network or shell.
 fn layout_pdf(bytes: &[u8]) -> Option<Vec<(u32,String)>> {
     use std::io::{Read,Write};
-    use std::process::{Command,Stdio};
+    use std::process::Stdio;
     use std::time::{Duration,Instant};
     let executable = ["/opt/homebrew/bin/pdftotext","/usr/local/bin/pdftotext","/usr/bin/pdftotext"]
         .into_iter().find(|p|std::path::Path::new(p).is_file())?;
-    let mut child=Command::new(executable).args(["-layout","-enc","UTF-8","-","-"])
+    let mut child=crate::background_process::command(executable).args(["-layout","-enc","UTF-8","-","-"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut input=child.stdin.take()?;
     let output=child.stdout.take()?;

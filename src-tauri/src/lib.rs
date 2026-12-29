@@ -24,6 +24,7 @@ mod local;
 mod mail_identity;
 mod mail_sync;
 mod ocr;
+mod background_process;
 mod outbox;
 mod performance;
 mod search;

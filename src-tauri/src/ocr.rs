@@ -236,8 +236,8 @@ fn read_limited<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
 }
 
 fn run_bounded(program: &Path, args: &[String], timeout: Duration) -> Result<std::process::Output, String> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(program)
+    use std::process::Stdio;
+    let mut child = crate::background_process::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

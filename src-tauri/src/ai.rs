@@ -192,7 +192,7 @@ fn fetch_model_catalog(base:&str,token:&str)->Result<ModelCatalog,String>{
     let token=safe_api_token(token)?;
     let url=format!("{base}/models");
     let program=if cfg!(target_os="windows"){"curl.exe"}else{"/usr/bin/curl"};
-    let mut child=std::process::Command::new(program).args(["-q","--silent","--show-error","--proto","=https","--globoff","--connect-timeout","15","--max-time","45","--max-filesize","8388608","--write-out","\n%{http_code}","--config","-","--",&url])
+    let mut child=crate::background_process::command(program).args(["-q","--silent","--show-error","--proto","=https","--globoff","--connect-timeout","15","--max-time","45","--max-filesize","8388608","--write-out","\n%{http_code}","--config","-","--",&url])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_|"Не удалось подключиться к API моделей")?;
     let written=child.stdin.take().ok_or("Не удалось передать ключ").and_then(|mut input|write!(input,"header = \"Authorization: Bearer {token}\"\n").map_err(|_|"Не удалось передать ключ"));
     if written.is_err(){let _=child.kill();let _=child.wait();return Err("Не удалось выполнить запрос каталога".into());}
@@ -435,7 +435,7 @@ impl AiTransport for CurlTransport {
             let mut file = options.open(&payload_path).map_err(|_| "Не удалось подготовить запрос AI API".to_string())?;
             file.write_all(body.to_string().as_bytes()).map_err(|_| "Не удалось подготовить запрос AI API".to_string())?;
         }
-        let mut child = match std::process::Command::new(program)
+        let mut child = match crate::background_process::command(program)
             .args(curl_request_args(&payload_path, url))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
