@@ -616,6 +616,7 @@ fn zveno_chat(
     max_tokens: u32,
     force: bool,
 ) -> Result<RemoteChat, String> {
+    let valid_content=|content:&str| valid_chat_content(kind,content) && (kind!="customer_memory" || super::customer_memory::valid_response(user_content,content));
     let options=summary_reasoning_options(settings,kind,model);
     let input_hash = if let Some(extra)=&options{
         crate::ocr::sha256_hex(format!("chat-v3\n{max_tokens}\n{extra}\n{system_prompt}\n{user_content}").as_bytes())
@@ -625,7 +626,7 @@ fn zveno_chat(
     let cache_key = response_cache_key(settings.provider.as_str(), model, kind, &input_hash);
     if !force {
         if let Some(cached) = cache_lookup(db, &cache_key) {
-            if let Some(content) = cached.get("content").and_then(|v| v.as_str()).filter(|v| valid_chat_content(kind,v)) {
+            if let Some(content) = cached.get("content").and_then(|v| v.as_str()).filter(|v| valid_content(v)) {
                 record_ai_usage(db, kind, &settings.provider, model, 0, 0, 0, true, true, None)?;
                 return Ok(RemoteChat { content: content.to_string(), prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached: true });
             }
@@ -695,7 +696,7 @@ fn zveno_chat(
                     let _ = record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, false, Some("empty response"));
                     "Пустой ответ AI API".to_string()
                 })?.to_string();
-            if !valid_chat_content(kind, &content) {
+            if !valid_content(&content) {
                 let message = "AI вернул неполный или некорректный результат. Повторите запрос вручную. При повторении увеличьте лимит ответа.";
                 let _ = record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, false, Some(message));
                 return Err(message.into());

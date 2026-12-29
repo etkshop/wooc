@@ -94,6 +94,14 @@ fn validate(rows:&Value,sources:&[Source])->Result<Vec<Value>,String>{
  }
  output.into_iter().map(|v|v.ok_or_else(||"AI пропустил письмо".to_string())).collect()
 }
+// Used by the transport before caching, as well as by the persistence path.
+pub(super) fn valid_response(input:&str,output:&str)->bool{
+ let Ok(input)=serde_json::from_str::<Value>(input)else{return false;};
+ let Some(messages)=input["messages"].as_array()else{return false;};
+ let Ok(output)=serde_json::from_str::<Value>(output)else{return false;};
+ let sources:Vec<_>=messages.iter().map(|m|Source{message:String::new(),hash:String::new(),date:0,direction:String::new(),subject:String::new(),text:m["text"].as_str().unwrap_or("").into()}).collect();
+ !sources.is_empty()&&validate(&output,&sources).is_ok()
+}
 pub(super) fn refresh(db:&Connection,org:i64,transport:&dyn super::ai::AiTransport,token:Option<&str>)->Result<Value,String>{
  let identity=inn(db,org)?;
  let mut sources=pending(db,org,&identity)?;

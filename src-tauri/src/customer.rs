@@ -943,6 +943,24 @@ mod tests {
     }
 
     #[test]
+    fn memory_ignores_ambiguous_and_reassigned_sources() {
+        let db=memory();seed_orgs(&db);
+        let account=acct("manager@example.test");
+        seed_msg(&db,&account,42,"memory-msg","secret@example.test",at("2026-02-01",10),"Таль","<memory-msg>","INBOX",Some(2));
+        let hash:String=db.query_row("SELECT content_hash FROM mail_messages WHERE id='memory-msg'",[],|r|r.get(0)).unwrap();
+        db.execute("INSERT INTO customer_memory(organization_id,message_id,inn,content_hash,version,date_utc,direction,subject,facts_json) VALUES(2,'memory-msg','7707083893',?1,1,1,'incoming','Таль',?2)",rusqlite::params![hash,json!([{"kind":"equipment","quote":"Нужна таль"}]).to_string()]).unwrap();
+        let state=super::super::customer_memory::snapshot(&db,2).unwrap();
+        assert_eq!(state["processed"],1);
+        assert_eq!(state["sources"][0]["facts"][0]["quote"],"Нужна таль");
+        db.execute("INSERT INTO organization_messages(organization_id,message_id) VALUES(1,'memory-msg')",[]).unwrap();
+        let state=super::super::customer_memory::snapshot(&db,2).unwrap();
+        assert_eq!(state["processed"],0);
+        assert!(state["sources"].as_array().unwrap().is_empty());
+        db.execute("DELETE FROM organization_messages WHERE organization_id=2 AND message_id='memory-msg'",[]).unwrap();
+        assert_eq!(super::super::customer_memory::snapshot(&db,2).unwrap()["processed"],0);
+    }
+
+    #[test]
     fn ai_input_projects_payments_without_bank_evidence() {
         let profile = json!({"commercial":{"paymentSummary":{"invoiceCount":2,"totalsByCurrency":{"RUB":{"issuedMinor":30000,"receivedMinor":10000,"matchedInvoiceCount":1}},"recentInvoices":[{"number":"42","date":"2026-02-01","currency":"RUB","totalMinor":10000,"payment":{"state":"paid","receivedMinor":10000,"payments":[{"bankNumber":"PRIVATE_BANK_NUMBER"}]}}]}},"interests":[{"name":"Таль","lastSeen":"2026-02-01"}]});
         let input = ai_input(&profile);

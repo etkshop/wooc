@@ -3715,7 +3715,7 @@ fn storage_category_id(table: &str) -> &'static str {
         "blob_content" => "blobs",
         "customer_payments" | "payment_import_batches" | "payment_manual_links"
         | "payment_link_history" | "payment_correction_history" => "payments",
-        "ai_usage" | "ai_response_cache" | "ai_search_history" => "ai",
+        "ai_usage" | "ai_response_cache" | "ai_search_history" | "customer_memory" => "ai",
         _ => "service",
     }
 }
