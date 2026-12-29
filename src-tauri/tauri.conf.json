@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Barabachka",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.etkshop.barabachka",
   "build": {
     "frontendDist": "../out",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Barabachka",
+        "title": "Barabachka 0.1.1",
         "width": 1120,
         "height": 720,
         "resizable": true,

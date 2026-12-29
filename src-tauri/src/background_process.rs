@@ -37,4 +37,19 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "barabachka-background-test");
     }
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn powershell_background_process_has_no_console() {
+        let root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let powershell = std::path::PathBuf::from(root)
+            .join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        // Test the launch flag itself, not PowerShell's own window-hiding option.
+        let script = r#"$ErrorActionPreference='Stop'; Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class BarabachkaConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; if ([BarabachkaConsoleProbe]::GetConsoleWindow() -ne [IntPtr]::Zero) { exit 1 }; Write-Output 'no-console'"#;
+        let output = super::command(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output().expect("launch PowerShell");
+        assert!(output.status.success(), "console probe: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "no-console");
+    }
+
 }

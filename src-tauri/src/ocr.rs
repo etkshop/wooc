@@ -385,7 +385,11 @@ fn rotation_args(tool: &Path, input: &Path, degrees: i32, output: &Path) -> Vec<
             "Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{}'); try {{ $img.RotateFlip([System.Drawing.RotateFlipType]::{}); $img.Save('{}'); }} finally {{ $img.Dispose(); }}",
             escape(input), flip, escape(output)
         );
-        return vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script];
+        let mut args=vec!["-NoProfile".into(), "-NonInteractive".into()];
+        #[cfg(target_os = "windows")]
+        args.extend(["-WindowStyle".into(), "Hidden".into()]);
+        args.extend(["-Command".into(), script]);
+        return args;
     }
     vec![input.to_string_lossy().to_string(), "-rotate".into(), degrees.to_string(), output.to_string_lossy().to_string()]
 }
@@ -1013,6 +1017,8 @@ mod tests {
         let powershell = rotation_args(Path::new("powershell.exe"), input, 180, output);
         assert!(powershell.iter().any(|arg| arg.contains("Rotate180FlipNone")));
         assert!(powershell.iter().any(|arg| arg.contains("System.Drawing")));
+        #[cfg(target_os = "windows")]
+        assert!(powershell.windows(2).any(|args| args[0]=="-WindowStyle" && args[1]=="Hidden"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
