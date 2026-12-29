@@ -163,7 +163,10 @@ struct Job {
     fingerprint: Option<Vec<u8>>,
 }
 fn next(db: &Connection) -> Result<Option<Job>, String> {
-    db.query_row("SELECT j.id,l.id,l.account,l.folder,l.validity,l.uid,j.target,j.phase,j.dest_validity,j.first_uid,j.fingerprint FROM move_jobs j JOIN local_mail l ON l.id=j.mail_id WHERE phase!='review' AND due<=unixepoch() ORDER BY due,j.id LIMIT 1",[],|r|Ok(Job{id:r.get(0)?,mail:r.get(1)?,account:r.get(2)?,folder:r.get(3)?,v:r.get(4)?,uid:r.get(5)?,target:r.get(6)?,phase:r.get(7)?,dest:r.get(8)?,first:r.get(9)?,fingerprint:r.get(10)?})).optional().map_err(err)
+    next_at(db,None)
+}
+fn next_at(db:&Connection,now:Option<i64>)->Result<Option<Job>,String>{
+    db.query_row("SELECT j.id,l.id,l.account,l.folder,l.validity,l.uid,j.target,j.phase,j.dest_validity,j.first_uid,j.fingerprint FROM move_jobs j JOIN local_mail l ON l.id=j.mail_id WHERE phase!='review' AND due<=coalesce(?1,unixepoch()) ORDER BY due,j.id LIMIT 1",[now],|r|Ok(Job{id:r.get(0)?,mail:r.get(1)?,account:r.get(2)?,folder:r.get(3)?,v:r.get(4)?,uid:r.get(5)?,target:r.get(6)?,phase:r.get(7)?,dest:r.get(8)?,first:r.get(9)?,fingerprint:r.get(10)?})).optional().map_err(err)
 }
 fn bind(db: &mut Connection, j: &Job, v: u32, u: u32) -> Result<Option<i64>, String> {
     if v == 0 || u == 0 {
@@ -654,12 +657,15 @@ mod tests {
         enqueue(&mut db, id, "A").unwrap();
         println!("fixture_enqueue_us={}", start.elapsed().as_micros());
         let j = next(&db).unwrap().unwrap();
+        let before:i64=db.query_row("SELECT unixepoch()",[],|r|r.get(0)).unwrap();
         retry(&db, &j, false).unwrap();
+        let due:i64=db.query_row("SELECT due FROM move_jobs WHERE id=?1",[j.id],|r|r.get(0)).unwrap();
+        assert!(due>=before+2);
         drop(db);
         let db = open_cache(&path).unwrap();
-        assert!(next(&db).unwrap().is_none());
-        db.execute("UPDATE move_jobs SET due=0", []).unwrap();
-        let j = next(&db).unwrap().unwrap();
+        // Reopening a real database may take longer than the retry delay.
+        assert!(next_at(&db,Some(due-1)).unwrap().is_none());
+        let j=next_at(&db,Some(due)).unwrap().unwrap();
         assert_eq!(j.phase, "queued");
         dispatch(&db, &j, 77, 5, b"fingerprint").unwrap();
         drop(db);

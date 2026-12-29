@@ -42,6 +42,14 @@ function useCopy(){
   return {copy,copied};
 }
 
+function CardField({label,value,copy=true}:{label:string;value:string;copy?:boolean}){
+  if(!value.trim())return null;
+  return <div className="flex min-w-0 items-start gap-2 py-1"><span className="w-16 shrink-0 pt-0.5 text-[11px] text-[var(--muted)]">{label}</span><span className="min-w-0 flex-1 break-words leading-5">{value}</span>{copy&&<CopyButton value={value} label={label}/>}</div>;
+}
+function CardDisclosure({title,children}:{title:string;children:React.ReactNode}){
+  return <details className="border-t border-[var(--border)]"><summary className="cursor-pointer rounded py-2 font-medium hover:text-[var(--accent)]">{title}</summary><div className="pb-2">{children}</div></details>;
+}
+const reviewLabels:Record<string,string>={ambiguous_domain:"Домен связан с несколькими организациями",ambiguous_organization:"Неоднозначная организация",contact_organization:"Проверить связь контакта с организацией",branch_candidate:"Проверить филиал",new_organization:"Новая организация",existing_organization:"Уточнить реквизиты организации"};
 function CopyButton({value,label,disabled}:{value:string;label?:string;disabled?:boolean}){
   const {copy,copied}=useCopy();
   const active=copied===label;
@@ -192,6 +200,7 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
     setEditForm({name:card.contact.name??"",position:card.contact.position??"",notes:card.contact.notes??"",emails:card.contact.emails.map(e=>e.email).join("\n"),phones:card.contact.phones.map(p=>p.phone).join("\n")});
   },[card?.contact]);
   const [documentScope,setDocumentScope]=useState<"contact"|"organization">("contact");
+  useEffect(()=>setDocumentScope("contact"),[address]);
   const [documentRevision,setDocumentRevision]=useState(0);
   const documentOrg=card?.organizations.length===1&&!card.suspectOrganizations?.length&&!card.quarantinedOrganizations?.length?card.organizations[0]:null;
   const effectiveDocumentScope=documentScope==="organization"&&documentOrg?"organization":"contact";
@@ -348,7 +357,7 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-white" style={{backgroundColor:email.color}}><UserRound size={15}/></div>
             <div className="min-w-0 flex-1">
               <div className="break-words text-sm font-medium">{displayName||address||"Нет внешнего участника"}</div>
-              {address&&<div className="flex items-center gap-1 text-xs text-[var(--muted)]">{displayName!==address&&<span className="min-w-0 break-all">{address}</span>}<CopyButton value={address} label="Email"/></div>}
+              {address&&<div className="flex items-center gap-1 text-xs text-[var(--muted)]"><span className="min-w-0 break-all">{address}</span><CopyButton value={address} label="Email"/></div>}
               {card?.contact?.position&&<div className="break-words text-[11px] text-[var(--muted)]">{card.contact.position}</div>}
             </div>
             {card?.contact&&<button type="button" title={editing?"Отмена":"Редактировать контакт"} aria-label={editing?"Отмена":"Редактировать контакт"} className="shrink-0 rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setEditing(v=>!v)}>{editing?<X size={14}/>:<Pencil size={14}/>}</button>}
@@ -362,12 +371,15 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
             <label className="block space-y-1"><span className="text-[var(--muted)]">Заметка</span><textarea rows={2} className="w-full rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5" value={editForm.notes} onChange={e=>setEditForm(f=>({...f,notes:e.target.value}))}/></label>
             <button type="button" className="rounded bg-[var(--accent)] px-3 py-1.5 text-[var(--on-accent)]" onClick={()=>void saveContact()}>Сохранить</button>
           </div>}
-          {address&&card?.contact&&!editing&&<div className="space-y-2 border-b border-[var(--border)] p-3 text-xs">
-            {card.contact.phones.length>0&&<div><div className="text-[11px] text-[var(--muted)]">Телефоны</div>{card.contact.phones.map(p=><div key={p.id} className="flex items-center gap-1">{p.phone}<CopyButton value={p.phone} label="телефон"/></div>)}</div>}
-            {card.contact.emails.filter(e=>e.email.toLowerCase()!==address?.toLowerCase()).map(e=><div key={e.email} className="flex items-center gap-1"><span className="min-w-0 break-all">{e.email}</span><CopyButton value={e.email} label="Email"/></div>)}
-            {card.contact.organizations.length>0&&<div><div className="text-[11px] text-[var(--muted)]">Организация</div>{card.contact.organizations.map(o=><button type="button" key={o.id} onClick={()=>setTab("org")} className="block w-full break-words py-1 text-left text-[var(--accent)] hover:underline">{o.name||`ИНН ${o.inn}`}</button>)}</div>}
+          {address&&card?.contact&&!editing&&<div className="space-y-2 px-3 py-2 text-xs">
+            {card.contact.phones.length>0&&<section><h4 className="font-medium">Связь с клиентом</h4>{card.contact.phones.slice(0,1).map(phone=><CardField key={phone.id} label="Телефон" value={phone.phone}/>)}
+              {card.contact.phones.length>1&&<CardDisclosure title={`Другие телефоны (${card.contact.phones.length-1})`}>{card.contact.phones.slice(1).map(phone=><CardField key={phone.id} label="Телефон" value={phone.phone}/>)}</CardDisclosure>}</section>}
+            {card.contact.organizations.length>0&&<section className="border-t border-[var(--border)] pt-2"><h4 className="font-medium">Организация</h4>{card.contact.organizations.map(o=><button type="button" key={o.id} onClick={()=>setTab("org")} className="block w-full break-words py-1 text-left text-[var(--accent)] hover:underline">{o.name||`ИНН ${o.inn}`}</button>)}</section>}
+            {card.contact.emails.some(e=>e.email.toLowerCase()!==address.toLowerCase())&&<CardDisclosure title="Другие адреса email">{card.contact.emails.filter(e=>e.email.toLowerCase()!==address.toLowerCase()).map(e=><CardField key={e.email} label="Email" value={e.email}/>)}</CardDisclosure>}
+            {(card.contact.department||card.contact.firstName||card.contact.lastName||card.contact.middleName)&&<CardDisclosure title="Дополнительные сведения"><CardField label="ФИО" value={[card.contact.lastName,card.contact.firstName,card.contact.middleName].filter(Boolean).join(" ")} copy={false}/><CardField label="Отдел" value={card.contact.department??""} copy={false}/></CardDisclosure>}
+            <NotePreview key={address} title="Заметки" notes={[card.contact.notes??"",...card.contact.noteItems.map(n=>n.body)]} legacyKey={`contact-details:${address}`} onOpen={()=>setTab("notes")}/>
           </div>}
-          {address&&<div className="flex flex-wrap gap-3 px-3 py-2 text-[11px] text-[var(--muted)]"><button type="button" className="hover:text-[var(--text)]" onClick={()=>setTab("notes")}>Заметки и пометки</button>{onOpenCrm&&<button type="button" className="hover:text-[var(--text)]" onClick={()=>onOpenCrm(card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"contacts"})}>Полная карточка</button>}</div>}
+          {address&&<div className="flex flex-wrap gap-1.5 border-t border-[var(--border)] px-3 py-2 text-xs">{onOpenConversation&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenConversation(address)}>Переписка</button>}<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>setTab("files")}>Документы</button><button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>setTab("notes")}>Заметки</button>{onOpenCrm&&<button type="button" className="rounded px-2 py-1 text-[var(--accent)] hover:bg-[var(--hover)]" onClick={()=>onOpenCrm(card?.contact?{tab:"contacts",id:card.contact.id}:{tab:"contacts"})}>Полная карточка →</button>}</div>}
         </>}
 
         {tab==="org"&&<div className="space-y-3 p-3 text-xs">
@@ -385,27 +397,27 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
             <p className="text-[var(--muted)]">Ранее контакт был привязан к организации с большим количеством неподтверждённых адресов. Связь временно исключена из CRM и назначения менеджера.</p>
             <div className="flex flex-wrap gap-2">{onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}>Проверить организацию</button>}<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={async()=>{if(await dialogs.confirm({title:"Подтвердить связь?",message:"Подтвердите, что контакт действительно относится к этой организации.",confirmLabel:"Подтвердить"}))await linkOrganization(o.id);}}>Подтвердить связь</button>{card.contact&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>void unlinkEmployee(card.contact!.id,o.id,card.contact!.name||card.contact!.email)}>Отвязать контакт</button>}</div>
           </div>)}
-          {address&&card?.organizations.map(o=><div key={o.id} className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border)] p-3">
+          {address&&card?.organizations.map(o=><div key={o.id} className="space-y-2 border-b border-[var(--border)] pb-3">
             <div className="flex items-start gap-1">
               <div className="min-w-0 flex-1"><div className="text-sm font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</div>{o.manager&&<div className="text-[11px] text-[var(--muted)]">Ответственный: {o.manager.name}</div>}{!o.manager&&<div className="text-[11px] text-[var(--muted)]">Ответственный не назначен</div>}<div className="text-[11px] text-[var(--muted)]">{[...new Set([o.region,o.city].filter(Boolean))].join(" · ")}</div></div>
               {onOpenCrm&&<button type="button" title="Открыть карточку организации" aria-label="Открыть карточку организации" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}><ExternalLink size={13}/></button>}
             </div>
-            <div className="flex items-center gap-1 text-[11px]">ИНН <span className="font-mono">{o.inn}</span><CopyButton value={o.inn} label="ИНН"/></div>
+            <CardField label="ИНН" value={o.inn}/>{o.phones[0]&&<CardField label="Телефон" value={o.phones[0].phone}/>}
             <NotePreview key={o.inn} title="Индивидуальные условия и заметки" notes={[o.notes??"",...o.noteItems.map(n=>n.body)]} legacyKey={`organization-notes:${o.inn}`} onOpen={()=>setTab("notes")}/>
             <div className="flex flex-wrap gap-1.5 border-t border-[var(--border)] pt-2">
               <button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>setTab("notes")}>Заметки</button>
               {onOpenCrm&&<button type="button" className="rounded border border-[var(--border)] px-2 py-1 hover:bg-[var(--hover)]" onClick={()=>onOpenCrm({tab:"orgs",id:o.id})}>Карточка и документы</button>}
             </div>
-            <details className="border-t border-[var(--border)] pt-2"><summary className="cursor-pointer text-[var(--muted)]">Реквизиты и адреса</summary><div className="mt-2 space-y-1">
-              {o.ogrn&&<div>ОГРН: <span className="font-mono">{o.ogrn}</span></div>}
-              {o.kpp&&<div>КПП: <span className="font-mono">{o.kpp}</span></div>}
-              {o.legalAddress&&<div><div className="text-[11px] text-[var(--muted)]">Юридический адрес</div><div className="break-words">{o.legalAddress}</div></div>}
-              {o.actualAddress&&o.actualAddress!==o.legalAddress&&<div><div className="text-[11px] text-[var(--muted)]">Фактический адрес</div><div className="break-words">{o.actualAddress}</div></div>}
-            </div></details>
-            {o.phones.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Телефоны</h4>{o.phones.map(p=><div key={p.id} className="flex items-center gap-1"><span>{p.phone}</span><CopyButton value={p.phone} label="телефон"/></div>)}</div>}
-            {o.emails.length>0&&<div><h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Email</h4>{o.emails.map(e=><div key={e} className="flex items-center gap-1"><span className="min-w-0 flex-1 break-all">{e}</span><CopyButton value={e} label="email"/></div>)}</div>}
-            {o.contacts.length>0&&<details className="border-t border-[var(--border)] pt-2"><summary className="cursor-pointer text-[var(--muted)]">Сотрудники ({o.contacts.length})</summary><div className="mt-1">{o.contacts.map(c=><div key={c.id} className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate">{c.name||c.email}{c.position?` · ${c.position}`:""}</span><CopyButton value={c.email} label="email"/><button type="button" className="shrink-0 rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--error)]" title="Отвязать контакт от организации" aria-label={`Отвязать ${c.name||c.email}`} onClick={()=>void unlinkEmployee(c.id,o.id,c.name||c.email)}><X size={12}/></button></div>)}</div></details>}
-            {o.branches.length>0&&<details className="border-t border-[var(--border)] pt-2"><summary className="cursor-pointer text-[var(--muted)]">Филиалы ({o.branches.length})</summary><div className="mt-1">{o.branches.map(b=><div key={b.id} className="text-[var(--muted)]">{[b.kpp&&`КПП ${b.kpp}`,b.name,b.address,b.city].filter(Boolean).join(" · ")}</div>)}</div></details>}
+            <CardDisclosure title="Реквизиты и адреса">
+              <CardField label="Название" value={o.name??""}/><CardField label="ИНН" value={o.inn}/><CardField label="КПП" value={o.kpp??""}/><CardField label="ОГРН" value={o.ogrn??""}/>
+              <CardField label="Юр. адрес" value={o.legalAddress??""}/>{o.actualAddress!==o.legalAddress&&<CardField label="Факт. адрес" value={o.actualAddress??""}/>}
+              <CardField label="Сайт" value={o.website??""}/><CardField label="Территория" value={o.serviceRegion??""} copy={false}/>
+              {o.domains.length>0&&<CardField label="Домены" value={o.domains.join(", ")}/>}
+            </CardDisclosure>
+            {(o.phones.length>1||o.emails.length>0)&&<CardDisclosure title="Общие контакты организации">{o.phones.map(phone=><CardField key={phone.id} label="Телефон" value={phone.phone}/>)}{o.emails.map(value=><CardField key={value} label="Email" value={value}/>)}</CardDisclosure>}
+            {o.contacts.length>0&&<CardDisclosure title={`Сотрудники (${o.contacts.length})`}><div className="divide-y divide-[var(--border)]">{o.contacts.map(person=><div key={person.id} className="flex items-start gap-1 py-1.5"><div className="min-w-0 flex-1">{onOpenCrm?<button type="button" onClick={()=>onOpenCrm({tab:"contacts",id:person.id})} className="block max-w-full truncate text-left font-medium hover:underline">{person.name||person.email}</button>:<p className="break-words font-medium">{person.name||person.email}</p>}{person.position&&<p className="text-[11px] text-[var(--muted)]">{person.position}</p>}<p className="break-all text-[11px] text-[var(--muted)]">{person.email}</p></div><CopyButton value={person.email} label="Email"/></div>)}</div></CardDisclosure>}
+            {o.branches.length>0&&<CardDisclosure title={`Филиалы (${o.branches.length})`}>{o.branches.map(branch=><div key={branch.id} className="border-b border-[var(--border)] py-1.5 last:border-0">{[branch.name,branch.city].filter(Boolean).join(" · ")}<CardField label="КПП" value={branch.kpp??""}/><CardField label="Адрес" value={branch.address??""}/></div>)}</CardDisclosure>}
+            {o.contacts.length>0&&<CardDisclosure title="Управление связями">{o.contacts.map(person=><div key={person.id} className="flex items-center gap-2 py-1"><span className="min-w-0 flex-1 truncate">{person.name||person.email}</span><button type="button" className="shrink-0 rounded px-2 py-1 text-[var(--error)] hover:bg-[var(--hover)]" onClick={()=>void unlinkEmployee(person.id,o.id,person.name||person.email)}>Отвязать</button></div>)}</CardDisclosure>}
           </div>)}
           {address&&<section className="space-y-2 border-t border-[var(--border)] pt-2">
             <button type="button" onClick={()=>setTab("contact")} className="flex w-full items-center gap-2 text-left hover:text-[var(--accent)]">
@@ -433,10 +445,10 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
           {address&&card&&card.reviewItems.length>0&&<div className="space-y-2 rounded border border-[var(--border)] p-3">
             <h4 className="text-[11px] font-medium text-[var(--text-secondary)]">Требует проверки</h4>
             {card.reviewItems.map(item=><div key={item.id} className="space-y-1 rounded bg-[var(--selected)] p-2">
-              <div className="font-medium">{item.kind}</div>
+              <div className="font-medium">{reviewLabels[item.kind]??"Уточнить данные CRM"}</div>
               <div className="text-[11px] text-[var(--muted)]">{[item.email,item.inn&&`ИНН ${item.inn}`,item.kpp&&`КПП ${item.kpp}`].filter(Boolean).join(" · ")}</div>
               {!item.organizationId&&card.candidates.length>0&&<select aria-label="Организация для проверки" className="w-full rounded border border-[var(--border)] bg-[var(--input)] p-1" value={reviewChoice[item.id]??""} onChange={e=>setReviewChoice(v=>({...v,[item.id]:e.target.value}))}><option value="">Выберите организацию…</option>{card.candidates.map(c=><option key={c.id} value={c.id}>{c.name||`ИНН ${c.inn}`}</option>)}</select>}
-              <div className="flex gap-1"><button type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void resolveReview(item,"confirm")}>Подтвердить</button><button type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void resolveReview(item,"reject")}><Ban size={11}/></button></div>
+              <div className="flex gap-1"><button type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void resolveReview(item,"confirm")}>Подтвердить</button><button type="button" className="rounded border border-[var(--border)] px-2 py-1" onClick={()=>void resolveReview(item,"reject")}><span className="inline-flex items-center gap-1"><Ban size={11}/>Отклонить</span></button></div>
             </div>)}
           </div>}
         </div>}
