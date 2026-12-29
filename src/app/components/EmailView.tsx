@@ -90,6 +90,7 @@ interface EmailViewProps {
   onHistoryMore?:()=>void;
   ownAddresses?:string[];
   onContact?:()=>void;
+  workspaceActions?:React.ReactNode;
   aiEnabled?: boolean;
   compact?:boolean;
   mode?:"mail"|"dialog";
@@ -369,7 +370,7 @@ const ThreadMessageCard = memo(function ThreadMessageCard({
 });
 
 function EmailViewImpl({
-  email,onContact,
+  email,onContact,workspaceActions,
   aiEnabled=false,
   compact=false,mode="mail",onMode,allEmails=[],resolvedThread,onLoad,
   conversationScope="dialog",onConversationScope,historyEmails=[],historyTitle="",historyLoading=false,historyError="",historyHasMore=false,onHistoryMore,ownAddresses=[],
@@ -695,7 +696,7 @@ function EmailViewImpl({
     const menuEmail = menu ? thread.find(e => e.id === menu.emailId) ?? (email.id === menu.emailId ? email : null) : null;
     const menuLabelsFor = menuEmail ? (menuEmail.id === email.id ? mailLabels : allMailLabels[menuEmail.id] ?? EMPTY_LABELS) : EMPTY_LABELS;
     return <section className="relative flex h-full min-w-0 flex-col bg-[var(--background)]">
-      <header className="flex flex-wrap items-center gap-1 border-b border-[var(--border)] px-3 py-2 text-xs">
+      <header className="flex min-h-11 shrink-0 flex-wrap items-center gap-0.5 border-b border-[var(--border)] px-2 py-1 text-xs">
         {onMode&&<div role="group" aria-label="Режим просмотра" className="mr-1 flex shrink-0 items-center rounded-md border border-[var(--border)] p-0.5 text-xs">
           <button type="button" aria-pressed={false} className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>onMode("mail")}>Письмо</button>
           <button type="button" aria-pressed={true} className="rounded bg-[var(--selected)] px-2 py-1 text-[var(--text)]" onClick={()=>onMode("dialog")}>Переписка</button>
@@ -710,7 +711,7 @@ function EmailViewImpl({
             <button type="button" role="menuitem" className={menuItemClass} onClick={()=>{setThreadMenu(null);setExpanded(new Set());}}>Свернуть все</button>
           </div>}
         </div>
-        {onContact&&<button type="button" title="Карточка клиента" aria-label="Карточка клиента" onClick={onContact} className={iconButton}><UserRound size={17}/></button>}
+        {workspaceActions??(onContact&&<button type="button" title="Карточка клиента" aria-label="Карточка клиента" onClick={onContact} className={iconButton}><UserRound size={17}/></button>)}
         <button type="button" aria-label="Закрыть письмо" title="Закрыть письмо" className={iconButton+" ml-auto"} onClick={onClose}><X size={18}/></button>
       </header>
       <div className="shrink-0 border-b border-[var(--border)] px-3 py-2 space-y-2">
@@ -856,7 +857,7 @@ function EmailViewImpl({
         {onUrgent && <button title="Срочно" aria-label="Срочно" aria-pressed={mailLabels.some(isUrgentLabel)} className={`${iconButton} ${mailLabels.some(isUrgentLabel) ? "!text-[var(--error)]" : ""}`} onClick={() => onUrgent(email)}><AlertCircle size={17}/></button>}
         <div className="relative" data-mail-menu>
           <button title="Ещё действия" aria-label="Ещё действия" aria-expanded={moreOpen} className={iconButton} onClick={()=>{setMoreOpen(v=>!v);setMoveOpen(false);setLabelsOpen(false);}}><MoreHorizontal size={18}/></button>
-          {moreOpen&&<div role="menu" className="absolute left-0 top-full z-30 mt-1 w-56 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]">
+          {moreOpen&&<div role="menu" className="absolute right-0 top-full z-30 mt-1 w-56 max-w-[calc(100vw-24px)] rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--list)] p-1 text-xs shadow-[var(--elevation)]">
             <button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onUnread(email.id);}}>Отметить непрочитанным</button>
             <button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);onMove(email.id,isSpam?"inbox":"spam");}}>{isSpam?"Не спам — вернуть во входящие":"Отметить как спам"}</button>
             {!!email.attachments?.length&&<><div className="my-1 border-t border-[var(--border)]"/><button role="menuitem" className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--hover)]" onClick={()=>{setMoreOpen(false);setDocumentsOnly(true);}}>Документы ({email.attachments.length})</button></>}
@@ -864,7 +865,7 @@ function EmailViewImpl({
           </div>}
         </div>
         <div className="flex-1" />
-        {onContact&&<button title="Карточка клиента" aria-label="Карточка клиента" className={iconButton} onClick={onContact}><UserRound size={17}/></button>}
+        {workspaceActions??(onContact&&<button title="Карточка клиента" aria-label="Карточка клиента" className={iconButton} onClick={onContact}><UserRound size={17}/></button>)}
         <button title="Закрыть письмо" aria-label="Закрыть письмо" onClick={onClose} className={iconButton}><X size={17}/></button>
       </header>
 

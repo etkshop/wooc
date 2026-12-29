@@ -168,7 +168,6 @@ export default function MailPage() {
   const [collapsed,setCollapsed] = useState(false);
   const nextId = useRef(0);
   const [panelLayout,setPanelLayout]=useState<number[]|undefined>();
-  const [historyDays, setHistoryDays] = useState(7);
   const [folder, setFolder] = useState<Folder>("inbox");
   const [processingFolders,setProcessingFolders]=useState<{account:string;folder:string}[]>([]);
   useEffect(()=>{let active=true;void invoke<string|null>("load_setting",{key:"processing-folders"}).then(raw=>{if(active)setProcessingFolders(raw?JSON.parse(raw):[]);}).catch(console.error);return()=>{active=false;};},[]);
@@ -618,8 +617,8 @@ export default function MailPage() {
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
   const [readingFocus,setReadingFocus]=useState(false);
-  const contactFocus=contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
-  const workspaceFocus=contactFocus||readingFocus;
+  const contactFocus=!!selectedEmail && contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
+  const workspaceFocus=contactFocus||(!!selectedEmail&&readingFocus);
   const contactTargetWidth=Math.min(contactWidth,Math.floor((containerWidth-64)*0.55));
   const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout,crmOpen||analyticsOpen||controlOpen);
   const applyWorkspaceSettings=useCallback(async(next:{width:number;pinned:boolean})=>{
@@ -1370,7 +1369,6 @@ export default function MailPage() {
     setFolderRefresh(v=>v+1);
   }
   function handleFolderChange(nextFolder: Folder) {
-    setHistoryDays(7);
     if(nextFolder.startsWith("account:") || nextFolder.startsWith("mailbox:")) {
       const login=nextFolder.startsWith("account:")?nextFolder.slice(8):(JSON.parse(nextFolder.slice(8)) as [string,string])[0];
       const owner=savedAccounts.find(a=>a.login===login);if(owner)setSession(owner);
@@ -1856,7 +1854,7 @@ export default function MailPage() {
   const convertContactHeader=useCallback((header:unknown,login:string)=>fromHeader(header as IncomingHeader,login,0),[]);
   const closeContact=useCallback(()=>toggleContact(false),[toggleContact]);
   const openContact=useCallback(()=>toggleContact(true),[toggleContact]);
-  const closeMailPane=useCallback(()=>setSelectedId(null),[]);
+  const closeMailPane=useCallback(()=>{setSelectedId(null);setReadingFocus(false);},[]);
   const handleExportRemote=useCallback(async(email:Email,section:string,preview?:boolean)=>{
     const owner=savedAccounts.find(a=>a.login===email.account);
     if(!owner||!email.remote)throw new Error("Account unavailable");
@@ -2050,7 +2048,6 @@ export default function MailPage() {
                   onToggleLabel={handleToggleLabel}
                   accounts={savedAccounts.map(a=>({login:a.login,key:JSON.stringify([a.host,a.port,a.login])}))}
                   searchNotice={searchNotice}
-                  aiEnabled={aiEnabled}
                   onOpenAiSearch={()=>setAiSearchOpen(true)}
                   crmHits={filtersActive?crmHits:undefined}
                   documentSources={filtersActive?searchSources:undefined}
@@ -2070,7 +2067,7 @@ export default function MailPage() {
                   freshIds={freshIds}
                   onHighlightEnd={clearFreshOne}
                 />
-                </div><button className="p-2 text-xs text-[var(--muted)] hover:text-[var(--text)]" onClick={() => setHistoryDays(d => d + 7)}>Загрузить ещё</button></div>
+                </div></div>
               </Panel>
 
               <PanelResizeHandle
@@ -2085,12 +2082,13 @@ export default function MailPage() {
                 defaultSize={100-sidebarDefaultSize-(workspaceFocus?0:Math.min(50,Math.max(listMinSize,panelLayout?.[1] ?? 30)))}
                 minSize={workspaceFocus?viewMinSize:contactOpen?Math.min(100-sidebarMinSize-listMinSize,(300+contactWidth+6)/containerWidth*100):viewMinSize}
               >
-                <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col"><div className="flex shrink-0 justify-end border-b border-[var(--border)] bg-[var(--background)] px-2 py-1"><button className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button><button title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="mr-2 rounded px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Вернуть панели":"Фокус"}</button><button title={contactOpen?"Скрыть контакт":"Показать контакт"} aria-label={contactOpen?"Скрыть контакт":"Показать контакт"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)]"><PanelRight size={17}/></button></div><div className="min-h-0 flex-1">
+                <div className="flex h-full min-w-0"><div className="flex min-w-0 flex-1 flex-col">{!selectedEmail&&<div className="flex h-11 shrink-0 items-center justify-end gap-2 border-b border-[var(--border)] px-2"><button type="button" className="rounded px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал отправки</button>{contactOpen&&<button type="button" className="rounded px-2 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>toggleContact(false)}>Скрыть клиента</button>}</div>}<div className="min-h-0 flex-1">
                 <EmailView
                   aiEnabled={aiEnabled}
                   focusAttachmentId={controlFocusAttachment}
                   onFocusAttachmentHandled={()=>setControlFocusAttachment(null)}
                   onContact={openContact}
+                  workspaceActions={<><button type="button" title="Журнал отправки" aria-label="Журнал отправки" className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал</button><button type="button" title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Панели":"Фокус"}</button><button type="button" title={contactOpen?"Скрыть клиента":"Показать клиента"} aria-label={contactOpen?"Скрыть клиента":"Показать клиента"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className={`rounded p-1.5 hover:bg-[var(--hover)] ${contactOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)]"}`}><PanelRight size={17}/></button></>}
                   mode={mailView} onMode={mode=>{setConversationChoice(null);setMailView(mode);}} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   conversationScope={conversationScope} onConversationScope={changeConversationScope} historyEmails={historyEmails} historyTitle={conversationScope==="organization"?(conversationOrg?.shortName||conversationOrg?.name||"Организация"):(conversationCard?.contact?.name||conversationAddress)} historyLoading={conversationScope!=="dialog"&&(!conversationError&&(!lookup||historyPages.loading))} historyError={conversationError||historyPages.error||""} historyHasMore={historyReady&&historyPages.hasMore} onHistoryMore={()=>void historyPages.loadMore()} ownAddresses={ownAddresses}
                   email={selectedEmail}
@@ -2140,7 +2138,7 @@ export default function MailPage() {
                     onRemoveAttachment={index=>removeInlineAttachment(selectedEmail.id,index)}
                   />}
                 </div>}
-                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onExportRemote={handleExportRemote} onOpenConversation={address=>openConversation("contact",address)} onOpenMail={openAiSearchEmail} onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={email=>{setConversationChoice(null);setMailView("mail");handleContactSelect(email);}} onOpenCrm={openCrm}/></div></>}</div>
+                </div>{contactOpen&&<><div role="separator" aria-label="Ширина карточки клиента" aria-orientation="vertical" aria-valuemin={220} aria-valuemax={440} aria-valuenow={contactWidth} tabIndex={0} className="w-1 shrink-0 cursor-col-resize touch-none bg-[var(--border)] hover:bg-[var(--accent)]" onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();saveContactWidth(Math.max(220,Math.min(440,contactWidth+(e.key==="ArrowLeft"?10:-10))));}}} onPointerDown={e=>{if(e.button!==0)return;e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);e.currentTarget.dataset.startX=String(e.clientX);e.currentTarget.dataset.startWidth=String(contactWidth);}} onPointerMove={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))setContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}} onPointerCancel={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}} onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId)){e.currentTarget.releasePointerCapture(e.pointerId);saveContactWidth(Math.max(220,Math.min(440,Number(e.currentTarget.dataset.startWidth)+Number(e.currentTarget.dataset.startX)-e.clientX)));}}}/><div className="h-full shrink-0" style={{width:contactFocus?contactTargetWidth:contactWidth,maxWidth:contactFocus?"55%":"45%"}}><ContactPanel onExportRemote={handleExportRemote} onOpenConversation={address=>openConversation("contact",address)} onOpenMail={openAiSearchEmail} onPrepareDocuments={prepareClientDocuments} pinned={contactPinned} onTogglePin={toggleContactPin} onRequestCard={requestContactCard} email={selectedEmail} emails={emails} ownAddresses={ownAddresses} accounts={panelAccounts} convert={convertContactHeader} onClose={closeContact} onSelect={email=>{setConversationChoice(null);setMailView("mail");handleContactSelect(email);}} onOpenCrm={openCrm}/></div></>}</div>
               </Panel>
             </PanelGroup>
           ) : (

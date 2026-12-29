@@ -258,7 +258,7 @@ export default function ComposeModal({
   return (
     <dialog
       ref={dialogRef}
-      aria-label="Новое письмо"
+      aria-label={draft.signatureContext==="forward"?"Пересылка письма":draft.signatureContext==="reply"?"Ответ на письмо":"Новое письмо"}
       onCancel={(event) => {
         event.preventDefault();
         void closeEditor();
@@ -266,7 +266,7 @@ export default function ComposeModal({
       className={`fixed m-0 flex max-h-[calc(100dvh-24px)] flex-col overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] p-0 text-[var(--text)] shadow-[var(--elevation-lg)] backdrop:bg-black/40 ${expanded?"inset-3 h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none":"bottom-3 left-auto right-3 top-auto w-[760px] max-w-[calc(100vw-24px)]"}`}
     >
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-4">
-        <span className="mr-auto text-sm font-semibold">Новое письмо</span>
+        <span className="mr-auto min-w-0 truncate text-sm font-semibold">{draft.signatureContext==="forward"?"Пересылка":draft.signatureContext==="reply"?"Ответ на письмо":"Новое письмо"}</span>
         <button type="button" aria-label={expanded?"Свернуть редактор":"Развернуть редактор"} title={expanded?"Свернуть редактор":"Развернуть редактор"} onClick={()=>setExpanded(v=>!v)} className="rounded p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">{expanded?<Minimize2 size={17}/>:<Maximize2 size={17}/>}</button>
 
         <button
@@ -295,22 +295,22 @@ export default function ComposeModal({
 
           <button
             type="button"
-            onClick={() => setShowCc(!showCc)}
-            className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
+            aria-expanded={showCc||!!draft.cc.trim()} title="Копия" onClick={() => setShowCc(!showCc)}
+            className="rounded px-1 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
           >
             Cc
           </button>
 
           <button
             type="button"
-            onClick={() => setShowBcc(!showBcc)}
-            className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
+            aria-expanded={showBcc||!!draft.bcc.trim()} title="Скрытая копия" onClick={() => setShowBcc(!showBcc)}
+            className="rounded px-1 py-1 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
           >
             Bcc
           </button>
         </div>
 
-        {showCc && (
+        {(showCc||!!draft.cc.trim()) && (
           <div className="flex items-center gap-3 border-b border-[var(--border)]">
             <label htmlFor="compose-cc" className="w-12 text-xs text-[var(--muted)]">
               Копия
@@ -325,7 +325,7 @@ export default function ComposeModal({
           </div>
         )}
 
-        {showBcc && (
+        {(showBcc||!!draft.bcc.trim()) && (
           <div className="flex items-center gap-3 border-b border-[var(--border)]">
             <label htmlFor="compose-bcc" className="w-12 text-xs text-[var(--muted)]">
               Bcc
@@ -372,23 +372,20 @@ export default function ComposeModal({
           disabled={busy||!!operation}
         />
         {selectedSignature && (
-          <div className="mt-1 rounded border border-dashed border-[var(--border)] bg-[var(--surface)] px-3 py-2">
-            <div className="mb-1 text-[10px] uppercase tracking-wide text-[var(--muted)]">Подпись · {selectedSignature.name} (добавляется при отправке)</div>
-            <div className="text-sm" dangerouslySetInnerHTML={{__html:sanitizeHtml(selectedSignature.bodyHtml) || selectedSignature.bodyText.replace(/\n/g,"<br>") || "<span class='text-[var(--muted)]'>Пустая подпись</span>"}}/>
-          </div>
+          <details className="mt-1 rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+            <summary className="cursor-pointer text-[11px] text-[var(--muted)]">Подпись · {selectedSignature.name} (добавляется при отправке)</summary>
+            <div className="text-sm" dangerouslySetInnerHTML={{__html:sanitizeHtml(selectedSignature.bodyHtml) || textToHtml(selectedSignature.bodyText) || "<span class='text-[var(--muted)]'>Пустая подпись</span>"}}/>
+          </details>
         )}
         <input ref={fileInput} type="file" multiple hidden onChange={e=>{void addFiles(e.target.files);e.target.value="";}}/>
-        <div className="flex flex-wrap items-center gap-2 py-2">
-          <button type="button" onClick={()=>fileInput.current?.click()} className="flex h-7 items-center gap-1.5 rounded border border-[var(--border)] px-2 text-xs text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><Paperclip size={14}/>Прикрепить файлы</button>
-          <span className="text-[11px] text-[var(--muted)]">До 16 МБ</span>
-        </div>
         {(draft.attachments??[]).length>0&&<div className="mb-2 max-h-24 overflow-auto rounded border border-[var(--border)]">
           {(draft.attachments??[]).map((f,i)=><div key={i} className="flex items-center gap-2 border-b border-[var(--border)] px-2 py-1 text-xs last:border-b-0"><Paperclip size={13} className="shrink-0 text-[var(--muted)]"/><span className="min-w-0 flex-1 truncate" title={f.name}>{f.name}</span><span className="shrink-0 text-[var(--muted)]">{Math.ceil(f.bytes.length/1024)} КБ</span><button type="button" aria-label={"Удалить "+f.name} onClick={()=>{revision.current++;setDirty(true);setDraft(old=>({...old,attachments:old.attachments?.filter((_,j)=>j!==i)}));}} className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--error)]"><X size={13}/></button></div>)}
         </div>}
       </fieldset>
       {notice&&<p role="status" aria-live="polite" className="shrink-0 border-t border-[var(--border)] bg-[var(--surface-raised)] px-4 py-2 text-xs text-[var(--text)]">{notice}</p>}
-      <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+      <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2">
         <button type="button" disabled={busy||!!operation||!account||!draft.to.trim()} onClick={()=>void send()} className="flex items-center gap-2 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 py-2 text-sm text-[var(--on-accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50"><Send size={15}/>{busy&&!operation?"Отправка…":"Отправить"}</button>
+        <button type="button" disabled={busy||!!operation} onClick={()=>fileInput.current?.click()} title="Прикрепить файлы (до 16 МБ)" aria-label="Прикрепить файлы" className="flex items-center gap-1 rounded border border-[var(--border)] px-2 py-2 text-xs hover:bg-[var(--hover)] disabled:opacity-50"><Paperclip size={15}/>{(draft.attachments??[]).length||"Файлы"}</button>
         {operation&&<button type="button" disabled={busy} onClick={()=>void check()} className="rounded-[var(--radius-sm)] border border-[var(--border)] px-3 py-2 text-xs hover:bg-[var(--hover)] disabled:opacity-50">Проверить статус</button>}
         <button type="button" disabled={busy||!!operation}
           onClick={()=>void saveEditor()}
