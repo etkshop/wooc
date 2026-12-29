@@ -13,7 +13,7 @@ import type { HydratedMail } from "../mailHydration";
 
 type Tab = "orgs" | "contacts" | "review" | "dupes" | "rules";
 type OrgSub = "card" | "contacts" | "history" | "docs" | "notes" | "check";
-export type CrmState = { tab: Tab; query: string; orgId: number | null; contactId: number | null; orgSub?: OrgSub; sort?: string; archived?: boolean; groupFilter?: string; incompleteOnly?: boolean };
+export type CrmState = { tab: Tab; query: string; orgId: number | null; contactId: number | null; orgSub?: OrgSub; contactFromOrg?:number|null; sort?: string; archived?: boolean; groupFilter?: string; incompleteOnly?: boolean };
 type Acc = { host: string; port: number; login: string };
 
 type Org = { id: number; inn: string; kpp?: string | null; ogrn?: string | null; name: string | null; shortName?: string | null; city?: string | null; region?: string | null; managerName?: string | null; contactsCount?: number; messagesCount?: number; lastMailAt?: number | null; notesCount?: number; updatedAt?: number; archivedAt?: number | null };
@@ -440,7 +440,7 @@ function OrgDetailPanel({ id, sub, setSub, managers, accounts, convert, onBack, 
   </div>;
 }
 
-function ContactDetailPanel({ id, accounts, convert, onBack, onOpenOrg, onSelectEmail, onChanged, onError }: { id: number; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenOrg: (id: number) => void; onSelectEmail?: (e: Email) => void; onChanged: () => void; onError: (s: string) => void }) {
+function ContactDetailPanel({ id, accounts, convert, onBack, onOpenOrg, onSelectEmail, onChanged, onError,backToOrg }: { id: number;backToOrg?:boolean; accounts: Acc[]; convert: (header: unknown, login: string) => Email; onBack: () => void; onOpenOrg: (id: number) => void; onSelectEmail?: (e: Email) => void; onChanged: () => void; onError: (s: string) => void }) {
   const dialogs = useDialogs();
   const [detail, setDetail] = useState<ContactDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -490,7 +490,7 @@ function ContactDetailPanel({ id, accounts, convert, onBack, onOpenOrg, onSelect
   const emailList = detail.emails.length ? detail.emails : detail.email ? [{ email: detail.email, isPrimary: true }] : [];
   return <div className="flex h-full min-h-0 flex-col">
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] px-3 py-2">
-      <button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />К списку</button>
+      <button type="button" className={btn} onClick={onBack}><ChevronLeft size={13} />{backToOrg?"К организации":"К списку"}</button>
       <div className="min-w-0 flex-1"><div className="truncate text-sm font-semibold">{display}</div>{[detail.position, detail.archivedAt ? "в архиве" : ""].filter(Boolean).length > 0 && <div className="truncate text-[11px] text-[var(--muted)]">{[detail.position, detail.archivedAt ? "в архиве" : ""].filter(Boolean).join(" · ")}</div>}</div>
       <button type="button" className={btn} onClick={() => setEditing(v => !v)}><Pencil size={13} />{editing ? "Закрыть" : "Изменить"}</button>
       <button type="button" title={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} aria-label={detail.archivedAt ? "Вернуть из архива" : "Архивировать"} className={btn} onClick={() => void archive(!detail.archivedAt)}><Archive size={13} /></button>
@@ -855,6 +855,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
   const [selectedOrgId, setSelectedOrgId] = useState<number | null>(state ? state.orgId : startTab === "orgs" ? initialSelectionId : null);
   const [selectedContactId, setSelectedContactId] = useState<number | null>(state ? state.contactId : startTab === "contacts" ? initialSelectionId : null);
   const [orgSub,setOrgSub]=useState<OrgSub>(state?.orgSub??"card");
+  const [contactFromOrg,setContactFromOrg]=useState<number|null>(state?.contactFromOrg??null);
   const selectOrg=(id:number|null)=>{if(id!==selectedOrgId)setOrgSub("card");setSelectedOrgId(id);};
   const [managers, setManagers] = useState<Manager[]>([]);
   const [loading, setLoading] = useState(false);
@@ -866,7 +867,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
 
   useEffect(() => { const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 220); return () => window.clearTimeout(t); }, [query]);
   const stateChanged = useRef(onStateChange); stateChanged.current = onStateChange;
-  useEffect(() => { stateChanged.current?.({tab,query,orgId:selectedOrgId,contactId:selectedContactId,orgSub,sort,archived,groupFilter,incompleteOnly}); }, [tab,query,selectedOrgId,selectedContactId,orgSub,sort,archived,groupFilter,incompleteOnly]);
+  useEffect(() => { stateChanged.current?.({tab,query,orgId:selectedOrgId,contactId:selectedContactId,orgSub,contactFromOrg,sort,archived,groupFilter,incompleteOnly}); }, [tab,query,selectedOrgId,selectedContactId,orgSub,contactFromOrg,sort,archived,groupFilter,incompleteOnly]);
 
   const loadList = useCallback(async (append = false) => {
     if (tab !== "orgs" && tab !== "contacts") return;
@@ -900,7 +901,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
     if (!newEmail.trim()) return;
     try {
       const created = await invoke<{ id: number }>("crm_create_contact", { input: { emails: [newEmail.trim()], name: newContactName.trim() || null } });
-      setNewEmail(""); setNewContactName(""); setCreating(false); await loadList(false); setSelectedContactId(created.id);
+      setNewEmail(""); setNewContactName(""); setCreating(false); await loadList(false); setContactFromOrg(null); setSelectedContactId(created.id);
     } catch (e) { await dialogs.alert({ title: "Не удалось создать контакт", message: String(e), tone: "error" }); }
   }
   const onSelectMail = useCallback((e: Email) => setPreviewMail(e), []);
@@ -914,10 +915,10 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         <button title="Обновить" aria-label="Обновить" onClick={() => { if (tab === "orgs" || tab === "contacts") void loadList(false); else if (tab === "review") setTab("review"); }} className="rounded p-1.5 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /></button>
       </header>
       {settingsOpen && <div role="tablist" aria-label="Настройки CRM" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border)] px-2 py-1 text-xs">
-        {settingsTabs.map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); selectOrg(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 rounded px-2 py-1 ${tab === id ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {settingsTabs.map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setCreating(false); selectOrg(null); setSelectedContactId(null); setContactFromOrg(null); }} className={`flex items-center gap-1.5 rounded px-2 py-1 ${tab === id ? "bg-[var(--selected)] text-[var(--text)]" : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </div>}
       <nav role="tablist" aria-label="Разделы CRM" className="flex shrink-0 overflow-x-auto border-b border-[var(--border)] px-2 text-xs">
-        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setSort("name"); setCreating(false); selectOrg(null); setSelectedContactId(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
+        {([["orgs", "Организации", Building2], ["contacts", "Контакты", Contact]] as const).map(([id, label, Icon]) => <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => { setTab(id); setSort("name"); setCreating(false); selectOrg(null); setSelectedContactId(null); setContactFromOrg(null); }} className={`flex items-center gap-1.5 border-b-2 px-3 py-2 ${tab === id ? "border-[var(--accent)] text-[var(--text)]" : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"}`}><Icon size={13} />{label}</button>)}
       </nav>
       {(tab === "orgs" || tab === "contacts") && <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] p-2">
         <input aria-label="Поиск" placeholder="Название, ИНН, email, телефон, город…" value={query} onChange={e => setQuery(e.target.value)} className={`${fld} min-w-44 flex-1`} />
@@ -933,7 +934,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
         {tab === "orgs" && <div className="flex min-h-0 flex-1">
           <OrgList items={orgs} total={orgTotal} loading={loading} selected={selectedOrgId} onSelect={selectOrg} onMore={()=>void loadList(true)} hasMore={orgNext!=null} sort={sort} onSort={setSort} colors={managerColors}/>
           {selectedOrgId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <OrgDetailPanel key={selectedOrgId} id={selectedOrgId} sub={orgSub} setSub={setOrgSub} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { selectOrg(null); void loadList(false); }} onOpenContact={id => { setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
+            <OrgDetailPanel key={selectedOrgId} id={selectedOrgId} sub={orgSub} setSub={setOrgSub} managers={managers} accounts={accounts} convert={convertFn} onBack={() => { selectOrg(null); void loadList(false); }} onOpenContact={id => { setContactFromOrg(selectedOrgId); setTab("contacts"); setSelectedContactId(id); }} onSelectEmail={onSelectMail} onOpenMail={onOpenMail} onOpenDocument={onOpenDocument} onOpenControl={onOpenControl} onCreateTask={onCreateTask} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "contacts" && <div className="flex min-h-0 flex-1">
@@ -943,7 +944,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
               {contacts.map(c => {
                 const personName = c.name || [c.lastName, c.firstName, c.middleName].filter(Boolean).join(" ");
                 const title = personName || c.email;
-                return <tr key={c.id} onClick={() => setSelectedContactId(c.id)} className={`cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)] ${selectedContactId === c.id ? "bg-[var(--selected)]" : ""}`}>
+                return <tr key={c.id} onClick={() => {setContactFromOrg(null);setSelectedContactId(c.id);}} className={`cursor-pointer border-t border-[var(--border)] hover:bg-[var(--hover)] ${selectedContactId === c.id ? "bg-[var(--selected)]" : ""}`}>
                   <td className="max-w-0 px-3 py-1.5"><div className="truncate font-medium" title={title}>{title}{c.archivedAt ? " · архив" : ""}</div>{c.position && <div className="truncate text-[10px] text-[var(--muted)]">{c.position}</div>}</td>
                   <td className="max-w-0 truncate px-2 py-1.5">{c.organizationName || ""}</td>
                   <td className="max-w-0 truncate px-2 py-1.5">{c.email}</td>
@@ -955,7 +956,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
             {contactNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
           </div>
           {selectedContactId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); if(selectedOrgId!==null)setTab("orgs");else void loadList(false); }} onOpenOrg={id => { setTab("orgs"); selectOrg(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
+            <ContactDetailPanel key={selectedContactId} id={selectedContactId} backToOrg={contactFromOrg!==null} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); if(contactFromOrg!==null){selectOrg(contactFromOrg);setContactFromOrg(null);setTab("orgs");}else void loadList(false); }} onOpenOrg={id => { setContactFromOrg(null);setTab("orgs"); selectOrg(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}

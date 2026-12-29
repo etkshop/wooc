@@ -375,7 +375,7 @@ export default function MailPage() {
   const analyticsNavigation=useRef<AnalyticsNavigationState|null>(null);
   const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
   const openCrm=useCallback((target?:{tab:"orgs"|"contacts";id?:number})=>{
-    if(target)setCrmState(old=>({...old,tab:target.tab,orgId:target.tab==="orgs"&&target.id!==undefined?target.id:old.orgId,contactId:target.tab==="contacts"&&target.id!==undefined?target.id:old.contactId,orgSub:target.tab==="orgs"&&target.id!==undefined&&target.id!==old.orgId?"card":old.orgSub}));
+    if(target)setCrmState(old=>({...old,tab:target.tab,orgId:target.tab==="orgs"&&target.id!==undefined?target.id:old.orgId,contactId:target.tab==="contacts"&&target.id!==undefined?target.id:old.contactId,contactFromOrg:null,orgSub:target.tab==="orgs"&&target.id!==undefined&&target.id!==old.orgId?"card":old.orgSub}));
     setAnalyticsOpen(false);
     setControlOpen(false);
     setCrmOpen(true);
