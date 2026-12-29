@@ -104,31 +104,40 @@ function NotePreview({title,notes,legacyKey,onOpen}:{title:string;notes:string[]
   if(!items.length)return null;
   return <section className="space-y-1.5 rounded border border-[var(--border)] bg-[var(--selected)] px-2.5 py-2 text-xs">
     <button type="button" onClick={onOpen} className="flex w-full items-center justify-between gap-2 text-left font-medium"><span>{title}</span><Pencil size={12} className="shrink-0 text-[var(--muted)]"/></button>
-    {items.map(body=><p key={body} className="whitespace-pre-wrap break-words leading-relaxed">{body}</p>)}
+    {items.slice(0,2).map(body=><p key={body} className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed">{body}</p>)}{(items.length>2||items.some(body=>body.length>180||body.split("\n").length>3))&&<button type="button" onClick={onOpen} className="text-[var(--accent)] hover:underline">Все заметки ({items.length}) →</button>}
   </section>;
 }
 
 function PanelNotes({entityType,entityId,notes,onChanged}:{entityType:"organization"|"contact";entityId:number;notes:NoteDto[];onChanged:()=>void}){
   const dialogs=useDialogs();
   const [body,setBody]=useState("");
+  const [editing,setEditing]=useState<number|null>(null);
   const [busy,setBusy]=useState(false);
-  async function add(){
-    if(busy||!body.trim())return;
-    setBusy(true);
-    try{await invoke("crm_add_note",{entityType,entityId,body:body.trim()});setBody("");onChanged();}
+  const lock=useRef(false);
+  async function save(){
+    if(lock.current||!body.trim())return;
+    lock.current=true;setBusy(true);
+    try{if(editing==null)await invoke("crm_add_note",{entityType,entityId,body:body.trim()});else await invoke("crm_update_note",{id:editing,body:body.trim()});setBody("");setEditing(null);onChanged();}
     catch(e){dialogs.notify(String(e),"error");}
-    finally{setBusy(false);}
+    finally{lock.current=false;setBusy(false);}
   }
   async function remove(id:number){
-    if(!await dialogs.confirm({title:"Удалить заметку?",message:"Заметка будет удалена из CRM.",confirmLabel:"Удалить",danger:true}))return;
-    try{await invoke("crm_delete_note",{id});onChanged();}catch(e){dialogs.notify(String(e),"error");}
+    if(lock.current)return;
+    lock.current=true;setBusy(true);
+    try{if(!await dialogs.confirm({title:"Удалить заметку?",message:"Заметка будет удалена из CRM.",confirmLabel:"Удалить",danger:true}))return;await invoke("crm_delete_note",{id});if(editing===id){setEditing(null);setBody("");}onChanged();}
+    catch(e){dialogs.notify(String(e),"error");}
+    finally{lock.current=false;setBusy(false);}
   }
-  return <div className="space-y-1.5">
-    {notes.map(n=><div key={n.id} className="flex items-start gap-1 rounded border border-[var(--border)] p-1.5 text-[11px]">
-      <div className="min-w-0 flex-1"><p className="whitespace-pre-wrap break-words">{n.body}</p><span className="text-[10px] text-[var(--muted)]">{fmtTime(n.createdAt)}{n.updatedAt>n.createdAt?` · изм. ${fmtTime(n.updatedAt)}`:""}</span></div>
-      <button type="button" title="Удалить заметку" aria-label="Удалить заметку" className="rounded p-1 text-[var(--error)] hover:bg-[var(--hover)]" onClick={()=>void remove(n.id)}><Trash2 size={11}/></button>
-    </div>)}
-    <div className="flex gap-1"><input aria-label="Новая заметка" placeholder="Быстрая заметка…" className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs" value={body} onChange={e=>setBody(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();void add();}}}/><button type="button" title="Добавить заметку" aria-label="Добавить заметку" disabled={busy||!body.trim()} className="rounded border border-[var(--border)] px-2 disabled:opacity-40" onClick={()=>void add()}><Plus size={12}/></button></div>
+  return <div className="space-y-2">
+    <form className="space-y-1.5" onSubmit={e=>{e.preventDefault();void save();}}>
+      <textarea aria-label={editing==null?"Новая заметка":"Редактировать заметку"} rows={2} placeholder="Важная информация или условия…" className="w-full resize-y rounded border border-[var(--border)] bg-[var(--input)] px-2 py-1.5 text-xs" value={body} disabled={busy} onChange={e=>setBody(e.target.value)} onKeyDown={e=>{if((e.metaKey||e.ctrlKey)&&e.key==="Enter"){e.preventDefault();void save();}}}/>
+      <div className="flex items-center justify-end gap-2">{editing!=null&&<button type="button" disabled={busy} onClick={()=>{setBody("");setEditing(null);}} className="text-[var(--muted)] hover:underline">Отмена</button>}<button type="submit" disabled={busy||!body.trim()} className="rounded bg-[var(--accent)] px-2 py-1 text-[var(--on-accent)] disabled:opacity-40">{editing==null?"Добавить заметку":"Сохранить изменения"}</button></div>
+    </form>
+    {!notes.length&&<p className="text-[var(--muted)]">Заметок пока нет.</p>}
+    <div className="divide-y divide-[var(--border)]">{notes.map(n=><article key={n.id} className="space-y-1 py-2 text-xs">
+      <p className="whitespace-pre-wrap break-words leading-relaxed">{n.body}</p>
+      <div className="flex items-center gap-2"><span className="mr-auto text-[10px] text-[var(--muted)]">{fmtTime(n.createdAt)}{n.updatedAt>n.createdAt?` · изм. ${fmtTime(n.updatedAt)}`:""}</span><button type="button" disabled={busy} title="Изменить заметку" aria-label="Изменить заметку" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>{setEditing(n.id);setBody(n.body);}}><Pencil size={12}/></button><button type="button" disabled={busy} title="Удалить заметку" aria-label="Удалить заметку" className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--error)]" onClick={()=>void remove(n.id)}><Trash2 size={12}/></button></div>
+    </article>)}</div>
   </div>;
 }
 
@@ -455,9 +464,9 @@ function ContactPanelImpl({onExportRemote,onOpenConversation,pinned,onTogglePin,
 
         {tab==="files"&&<ClientDocuments key={scope} files={files} scope={effectiveDocumentScope} organization={documentOrg?.shortName||documentOrg?.name||undefined} canChooseOrganization={!!documentOrg} onScope={setDocumentScope} onSelect={onSelect} onExportRemote={onExportRemote} loading={filesLoading||pages.loading} error={filesError||pages.error||""} hasMore={pages.hasMore} onMore={()=>void pages.loadMore()} onRefresh={()=>setDocumentRevision(v=>v+1)}/>}
 
-        {tab==="notes"&&<div className="space-y-4 p-3 text-xs">
-          {card?.organizations.map(o=><section key={o.id} className="space-y-2"><h4 className="font-medium">{o.shortName||o.name||`ИНН ${o.inn}`}</h4><PanelNotes key={o.id} entityType="organization" entityId={o.id} notes={o.noteItems} onChanged={reloadCard}/></section>)}
-          {card?.contact&&<section className="space-y-2"><h4 className="font-medium">Заметки о контакте</h4><PanelNotes key={card.contact.id} entityType="contact" entityId={card.contact.id} notes={card.contact.noteItems} onChanged={reloadCard}/></section>}
+        {tab==="notes"&&<div className="space-y-3 p-3 text-xs"><h3 className="text-sm font-semibold">Заметки клиента</h3><p className="text-[var(--muted)]">Условия работы — в организации, личные особенности — в контакте.</p>{!card?.organizations.length&&!card?.contact&&<p className="text-[var(--muted)]">Сначала создайте контакт или привяжите организацию.</p>}
+          {card?.organizations.map(o=><section key={o.id} className="space-y-2"><h4 className="border-t border-[var(--border)] pt-2 font-medium">Организация · {o.shortName||o.name||`ИНН ${o.inn}`}</h4><PanelNotes key={o.id} entityType="organization" entityId={o.id} notes={o.noteItems} onChanged={reloadCard}/></section>)}
+          {card?.contact&&<section className="space-y-2"><h4 className="border-t border-[var(--border)] pt-2 font-medium">Контакт · {card.contact.name||card.contact.email}</h4><PanelNotes key={card.contact.id} entityType="contact" entityId={card.contact.id} notes={card.contact.noteItems} onChanged={reloadCard}/></section>}
           {address&&<details className="rounded border border-[var(--border)]"><summary className="cursor-pointer px-3 py-2 text-[var(--muted)]">Особые пометки и дополнительные данные</summary><ContactDetailsEditor key={`details:${address}`} address={address}/></details>}
           {card?.organizations.map(o=><details key={o.id} className="rounded border border-[var(--border)] p-2"><summary className="cursor-pointer text-[var(--muted)]">Ранее сохранённые заметки: {o.shortName||o.name||o.inn}</summary><OrganizationNotes key={o.inn} inn={o.inn}/></details>)}
         </div>}
