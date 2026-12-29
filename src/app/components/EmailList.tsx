@@ -5,6 +5,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallbac
 import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
 import { folderDisplayName, folderName } from "./folderNames";
 import {compactMailDate,managerLabelIsRedundant} from "../mailPresentation";
+import {hasMailDragStarted,type MailPointerDrag} from "../mailDrag";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import AdvancedSearch from "./AdvancedSearch";
 import type { Label, SearchFilters } from "./workspaceTypes";
@@ -242,7 +243,7 @@ export function managerAvatarColor(manager?:string,colors:Record<string,string>=
   return palette[hash%palette.length];
 }
 
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,managerFolder,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;managerFolder?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,setMenu,labels,manager,managerFolder,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<MailPointerDrag|null>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;managerFolder?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onUrgent}=actions;
   const urgent=labels.some(isUrgentLabel);
@@ -252,12 +253,17 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     
                     style={{position:"absolute",top:top,height:height,left:0,right:0,overflow:"hidden"}}
                     draggable={false}
-                    onPointerDown={e=>{if(e.button!==0||!email.remote||(e.target as HTMLElement).closest("button,input,select,textarea,a,label"))return;e.preventDefault();document.body.style.setProperty("user-select","none");document.body.style.setProperty("-webkit-user-select","none");window.getSelection()?.removeAllRanges();pointerDrag.current={id:email.id,account:email.account,x:e.clientX,y:e.clientY,active:false,subject:email.subject};}}
+                    onPointerDown={e=>{
+                      if(e.button!==0||!e.isPrimary||e.pointerType==="touch"||!email.remote||(e.target instanceof Element&&e.target.closest("button,input,select,textarea,a,label")))return;
+                      // Do not cancel a normal pointerdown: focus and click must work naturally.
+                      pointerDrag.current={id:email.id,account:email.account,pointerId:e.pointerId,x:e.clientX,y:e.clientY,active:false,subject:email.subject};
+                    }}
+                    onDragStart={e=>e.preventDefault()}
                     onContextMenu={e=>{if(!email.remote)return;e.preventDefault();setMenu({email,x:Math.max(0,Math.min(e.clientX,window.innerWidth-260)),y:Math.max(0,Math.min(e.clientY,window.innerHeight-340))});}}
                     role="button"
                     aria-current={selected?"true":undefined}
                     tabIndex={0}
-                    onClick={() => {if(!suppressClick.current)onSelect(email);}}
+                    onClick={() => onSelect(email)}
                     onKeyDown={(e) => {
                       if (
                         e.target === e.currentTarget &&
@@ -268,7 +274,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       }
                     }}
                     onAnimationEnd={()=>{if(fresh)onHighlightEnd(email.id);}}
-                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2 border-b border-[var(--border)] px-3 py-1 ${
+                    className={`email-row group relative flex select-none cursor-pointer gap-2 border-b border-[var(--border)] px-3 py-1 ${
                       fresh ? "email-row-new" : ""
                     } ${
                       selected
@@ -451,7 +457,7 @@ export default function EmailList({
   const [searchFocused,setSearchFocused]=useState(false);
   const clearFresh=useCallback((id:number)=>onHighlightEnd?.(id),[onHighlightEnd]);
   useEffect(()=>{const close=()=>setMenu(null);const key=(e:KeyboardEvent)=>{if(e.key==="Escape")close();};window.addEventListener("click",close);window.addEventListener("keydown",key);return()=>{window.removeEventListener("click",close);window.removeEventListener("keydown",key);};},[]);
-  const pointerDrag=useRef<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>(null);
+  const pointerDrag=useRef<MailPointerDrag|null>(null);
   const suppressClick=useRef(false);
   const [ghost,setGhost]=useState<{x:number;y:number;subject:string;valid:boolean}|null>(null);
   useEffect(()=>{
@@ -462,12 +468,71 @@ export default function EmailList({
       if(!target)return null;
       try{const [account]=JSON.parse(target.slice(8));return account===d.account?el:null;}catch{return null;}
     };
-    const clear=()=>{document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");highlighted?.classList.remove("drop-target-active");highlighted=null;pointerDrag.current=null;setGhost(null);};
-    const move=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;if(!d.active&&Math.hypot(e.clientX,d.y-e.clientY)<7)return;d.active=true;e.preventDefault();document.body.classList.add("barabachka-dragging");window.getSelection()?.removeAllRanges();const el=targetAt(e.clientX,e.clientY,d);if(highlighted!==el){highlighted?.classList.remove("drop-target-active");el?.classList.add("drop-target-active");highlighted=el;}setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});};
-    const up=(e:PointerEvent)=>{const d=pointerDrag.current;if(!d)return;const target=d.active?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;if(d.active){suppressClick.current=true;window.setTimeout(()=>{suppressClick.current=false;},0);}clear();if(target)stableActions.onMove(d.id,target as Folder);};
-    const key=(e:KeyboardEvent)=>{if(e.key==="Escape")clear();};
-    const blockSelection=(e:Event)=>{if(pointerDrag.current)e.preventDefault();};document.addEventListener("selectstart",blockSelection);window.addEventListener("pointermove",move,{passive:false});window.addEventListener("pointerup",up);window.addEventListener("pointercancel",clear);window.addEventListener("blur",clear);window.addEventListener("keydown",key);
-    return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("drop-target-active");};
+    const clear=(updateGhost=true)=>{
+      if(pointerDrag.current?.active)document.body.classList.remove("barabachka-dragging");
+      highlighted?.classList.remove("drop-target-active");highlighted=null;pointerDrag.current=null;
+      if(updateGhost)setGhost(null);
+    };
+    const cancel=()=>{
+      if(pointerDrag.current?.active)suppressClick.current=true;
+      clear();
+    };
+    // A real new press always belongs to a new gesture. A drag-generated click
+    // is suppressed once, never with a timer that might eat the next click.
+    const beginGesture=(e:PointerEvent)=>{
+      if(!e.isPrimary||e.button!==0)return;
+      if(pointerDrag.current)clear();
+      suppressClick.current=false;
+    };
+    const move=(e:PointerEvent)=>{
+      const d=pointerDrag.current;if(!d||d.pointerId!==e.pointerId)return;
+      if(!(e.buttons&1)){cancel();return;}
+      if(!d.active){
+        if(!hasMailDragStarted(d,{x:e.clientX,y:e.clientY}))return;
+        d.active=true;
+        document.body.classList.add("barabachka-dragging");
+        window.getSelection()?.removeAllRanges();
+      }
+      e.preventDefault();
+      const el=targetAt(e.clientX,e.clientY,d);
+      if(highlighted!==el){highlighted?.classList.remove("drop-target-active");el?.classList.add("drop-target-active");highlighted=el;}
+      setGhost({x:e.clientX,y:e.clientY,subject:d.subject,valid:!!el});
+    };
+    const up=(e:PointerEvent)=>{
+      const d=pointerDrag.current;if(!d||d.pointerId!==e.pointerId)return;
+      const target=d.active&&e.button===0?targetAt(e.clientX,e.clientY,d)?.dataset.mailDropTarget:undefined;
+      if(d.active)suppressClick.current=true;
+      clear();
+      if(target)stableActions.onMove(d.id,target as Folder);
+    };
+    const cancelPointer=(e:PointerEvent)=>{if(pointerDrag.current?.pointerId===e.pointerId)cancel();};
+    const click=(e:MouseEvent)=>{
+      if(!suppressClick.current||e.detail===0)return;
+      suppressClick.current=false;e.preventDefault();e.stopImmediatePropagation();
+    };
+    const key=(e:KeyboardEvent)=>{
+      if(e.key==="Escape"&&pointerDrag.current){if(pointerDrag.current.active){e.preventDefault();e.stopImmediatePropagation();}cancel();}
+    };
+    const blockSelection=(e:Event)=>{if(pointerDrag.current?.active)e.preventDefault();};
+    document.addEventListener("selectstart",blockSelection);
+    window.addEventListener("pointerdown",beginGesture,true);
+    window.addEventListener("pointermove",move,{passive:false});
+    window.addEventListener("pointerup",up);
+    window.addEventListener("pointercancel",cancelPointer);
+    window.addEventListener("blur",cancel);
+    window.addEventListener("click",click,true);
+    window.addEventListener("keydown",key,true);
+    return()=>{
+      clear(false);suppressClick.current=false;
+      document.removeEventListener("selectstart",blockSelection);
+      window.removeEventListener("pointerdown",beginGesture,true);
+      window.removeEventListener("pointermove",move);
+      window.removeEventListener("pointerup",up);
+      window.removeEventListener("pointercancel",cancelPointer);
+      window.removeEventListener("blur",cancel);
+      window.removeEventListener("click",click,true);
+      window.removeEventListener("keydown",key,true);
+    };
   },[stableActions]);
   const searching = filtering || folder === "urgent";
   const managerFolder=useMemo(()=>{
@@ -712,7 +777,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} managerFolder={managerFolder} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} managerFolder={managerFolder} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>
