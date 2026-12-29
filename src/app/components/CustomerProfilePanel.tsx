@@ -38,11 +38,20 @@ type Profile = {
 };
 type AiReportResponse = {
   report: {
-    provider: string; model: string; cached: boolean; paidModelUsed: boolean; requiresReview?: boolean; canAutoSend?: boolean; canAutoChange?: boolean; webSearchUsed?: boolean;
+    provider: string; providerName?: string; model: string; cached: boolean; paidModelUsed: boolean; requiresReview?: boolean; canAutoSend?: boolean; canAutoChange?: boolean; webSearchUsed?: boolean;
     usage?: { totalTokens?: number };
     report: { summary?: string; historySummary?: string; interests: string[]; activityDynamics: string[]; opportunities: string[]; facts: string[]; hypotheses: string[]; recommendations: string[]; limitations?: string[] };
   };
 };
+
+// Never expose internal connection identifiers as a provider's name.
+const providerLabel=(provider:string,name?:string)=>name?.trim()||(provider==="zveno"?"Zveno.ai":provider==="mock"?"Локальная демонстрация":"Внешний AI");
+const LEGAL_STATUS:Record<string,string>={ACTIVE:"Действующая",LIQUIDATING:"В процессе ликвидации",LIQUIDATED:"Ликвидирована",REORGANIZING:"В процессе реорганизации",BANKRUPT:"Банкротство"};
+function SummaryList({title,items}:{title:string;items?:string[]}){
+  const lines=Array.from(new Set((items??[]).map(line=>line.trim()).filter(line=>line&&line!=="—")));
+  if(!lines.length)return null;
+  return <div className="space-y-1"><h4 className="text-xs font-semibold">{title}</h4><ul className="list-disc space-y-1 pl-4 leading-relaxed">{lines.map(line=><li key={line} className="break-words">{line}</li>)}</ul></div>;
+}
 
 const TYPE_LABEL: Record<string, string> = { payment_invoice: "Счёт", invoice_factura_upd: "Счёт-фактура/УПД", commercial_offer: "КП", request: "Заявка", contract: "Договор", specification: "Спецификация" };
 const PRIORITY_LABEL: Record<string, string> = { high: "Высокий", medium: "Средний", low: "Низкий" };
@@ -166,6 +175,30 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
       {[[profile.mail.totalMessages,"Письма",onOpenHistory],[profile.commercial.requests,"Заявки",onOpenDocs],[profile.commercial.commercialOffers,"КП",onOpenDocs],[profile.commercial.issuedInvoices.count,"Счета",onOpenDocs]].map(([value,label,action])=>
         <div key={String(label)} className="min-w-0"><button type="button" disabled={!action} onClick={typeof action==="function"?action:undefined} className="block text-left disabled:opacity-100"><span className="block text-xl font-semibold tabular-nums">{String(value)}</span><span className="text-[11px] text-[var(--muted)]">{String(label)}</span></button></div>)}
     </div>
+    {ai&&<Section title="AI-резюме" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
+      {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
+      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор может отправить новый платный запрос. Автоматических повторов нет.</p></div>}
+      {aiData&&aiInner&&<div className="space-y-3">
+        <p className="text-[11px] text-[var(--muted)]">{providerLabel(aiData.provider,aiData.providerName)} · Требуется проверка</p>
+        {aiInner.summary?.trim()&&<p className="break-words text-sm font-medium leading-relaxed">{aiInner.summary}</p>}
+        <SummaryList title="Следующие действия" items={aiInner.recommendations}/>
+        <div className="flex flex-wrap gap-2">{onOpenDocs&&<button type="button" className="ui-button" onClick={onOpenDocs}>Документы клиента <ChevronRight size={13}/></button>}{onOpenHistory&&<button type="button" className="ui-button" onClick={onOpenHistory}>Переписка <ChevronRight size={13}/></button>}</div>
+        <SummaryList title="Факты" items={aiInner.facts}/>
+        <details className="border-t border-[var(--border)] pt-2">
+          <summary className="cursor-pointer text-[var(--muted)]">Подробности и источники анализа</summary>
+          <div className="mt-3 space-y-3 text-xs">
+            {aiInner.historySummary?.trim()&&<div><h4 className="font-semibold">История сотрудничества</h4><p className="break-words">{aiInner.historySummary}</p></div>}
+            <SummaryList title="Предположения" items={aiInner.hypotheses}/>
+            <SummaryList title="Возможные интересы" items={aiInner.interests}/>
+            <SummaryList title="Динамика" items={aiInner.activityDynamics}/>
+            <SummaryList title="Возможности" items={aiInner.opportunities}/>
+            <SummaryList title="Ограничения" items={aiInner.limitations}/>
+            <p className="text-[var(--muted)]">Источник: локальные агрегаты, подтверждённые товарные позиции и краткие фрагменты писем. Полные PDF и оригиналы вложений в этом режиме не передаются. AI не меняет CRM и не запускает веб-поиск.</p>
+            <p className="break-all text-[11px] text-[var(--muted)]">{providerLabel(aiData.provider,aiData.providerName)} · {aiData.model}{aiData.paidModelUsed?" · потенциально платный запрос":""}{aiData.cached?" · из кеша":""}{!aiData.cached&&aiData.usage?.totalTokens?" · токенов: "+aiData.usage.totalTokens:""}</p>
+          </div>
+        </details>
+      </div>}
+    </Section>}
     {profile.openQuestionsCount>0||profile.openQuestions.length>0?<><Section title={`Вопросы к проверке (${profile.openQuestionsCount})`} action={profile.snoozedQuestionsCount > 0 ? <span className="text-[10px] text-[var(--muted)]">отложено: {profile.snoozedQuestionsCount}</span> : undefined}>
         {profile.openQuestions.length > 0 ? <div className="space-y-1">{profile.openQuestions.slice(0, 6).map(question => <div key={question.caseKey} className="border-b border-[var(--border)] py-2 last:border-b-0">
           <div className="flex flex-wrap items-start gap-1.5">
@@ -230,36 +263,9 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </Section></>}
     {!hasCommercial&&!profile.commercial.recentDocuments.length&&!profile.interests.length&&!hasPayments&&<p className="border-t border-[var(--border)] pt-3 text-[var(--muted)]">Коммерческие документы и товарные позиции пока не найдены в подтверждённых данных.{onOpenDocs&&<button type="button" onClick={onOpenDocs} className="ml-1 text-[var(--accent)] hover:underline">Открыть документы →</button>}</p>}
     <div className="flex min-w-0 items-center gap-2 border-t border-[var(--border)] pt-3">
-      <ShieldCheck size={17} className="shrink-0 text-[var(--muted)]"/><div className="min-w-0 flex-1"><div className="font-medium">Проверка контрагента</div><div className="text-[11px] text-[var(--muted)]">{profile.counterparty.hasReport?`${profile.counterparty.cacheStatus==="fresh"?"Актуальная проверка":"Проверка устарела"} · ${profile.counterparty.legalStatus??"статус неизвестен"} · риски: ${profile.counterparty.risksCount??"не определены"}${profile.counterparty.highRisksCount?" (высоких: "+profile.counterparty.highRisksCount+")":""}`:"Ещё не выполнялась"}</div></div><button type="button" onClick={onOpenCheck} className="ui-button shrink-0">{profile.counterparty.hasReport?"Отчёт":"Проверить"}</button>
+      <ShieldCheck size={17} className="shrink-0 text-[var(--muted)]"/><div className="min-w-0 flex-1"><div className="font-medium">Проверка контрагента</div><div className="text-[11px] text-[var(--muted)]">{profile.counterparty.hasReport?`${profile.counterparty.cacheStatus==="fresh"?"Актуальная проверка":"Проверка устарела"} · ${LEGAL_STATUS[profile.counterparty.legalStatus??""]??"статус не определён"} · риски: ${profile.counterparty.risksCount??"не определены"}${profile.counterparty.highRisksCount?" (высоких: "+profile.counterparty.highRisksCount+")":""}`:"Ещё не выполнялась"}</div></div><button type="button" onClick={onOpenCheck} className="ui-button shrink-0">{profile.counterparty.hasReport?"Отчёт":"Проверить"}</button>
     </div>
     <details className="border-t border-[var(--border)] pt-3"><summary className="cursor-pointer font-medium">Профиль клиента</summary><div className="mt-2"><CustomerKind key={orgId} orgId={orgId} onOpenCheck={onOpenCheck}/></div></details>
-
-    {ai && <Section title="AI-резюме клиента">
-      {ai.loading && <p role="status" className="text-[11px] text-[var(--muted)]">Формируется по локальным агрегатам и ограниченным подтверждённым источникам…</p>}
-      {ai.error && <div className="space-y-2"><p role="alert" className="text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор отправит новый запрос при отсутствии готового результата в кеше. Автоматических повторов нет.</p></div>}
-      {aiData && aiInner && <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2 text-[10px] text-[var(--muted)]">
-          <span className="font-medium text-[var(--text)]">AI-резюме, требуется проверка человеком</span>
-          <span>{aiData.provider} · {aiData.model}{aiData.cached ? " · из кеша" : ""}{aiData.paidModelUsed ? " · платная/аналитическая модель" : ""}</span>
-          <span>Веб-поиск не запускался; менеджер, заметки и статусы не изменены.</span>
-        </div>
-        {aiInner.summary && <p>{aiInner.summary}</p>}
-        {aiInner.historySummary && <p><span className="text-[var(--muted)]">История сотрудничества: </span>{aiInner.historySummary}</p>}
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-          {([["facts", "Факты"], ["hypotheses", "Гипотезы"], ["recommendations", "Рекомендации"]] as const).map(([key, label]) => <div key={key} className="rounded border border-[var(--border)] p-1.5">
-            <div className="mb-1 font-medium">{label}</div>
-            {(aiInner[key] ?? []).length ? <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">{(aiInner[key] ?? []).map((line, index) => <li key={index}>{line}</li>)}</ul> : <span className="text-[var(--muted)]">—</span>}
-          </div>)}
-        </div>
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-          {([["interests", "Коммерческие интересы"], ["activityDynamics", "Динамика активности"], ["opportunities", "Потенциальные возможности"]] as const).map(([key, label]) => <div key={key} className="rounded border border-[var(--border)] p-1.5">
-            <div className="mb-1 font-medium">{label}</div>
-            {(aiInner[key] ?? []).length ? <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-[var(--text-secondary)]">{(aiInner[key] ?? []).map((line, index) => <li key={index}>{line}</li>)}</ul> : <span className="text-[var(--muted)]">—</span>}
-          </div>)}
-        </div>
-        {(aiInner.limitations?.length ?? 0) > 0 && <ul className="list-disc space-y-0.5 pl-4 text-[10px] text-[var(--muted)]">{aiInner.limitations!.map((line, index) => <li key={index}>{line}</li>)}</ul>}
-      </div>}
-    </Section>}
 
     {profile.limitations.length > 0 && <details className="border-t border-[var(--border)] pt-3 text-[11px] text-[var(--muted)]">
       <summary className="cursor-pointer text-[11px]">Полнота данных и ограничения ({profile.limitations.length})</summary>
