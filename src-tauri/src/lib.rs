@@ -3297,6 +3297,38 @@ fn mail_preview(text: &str) -> String {
         .collect()
 }
 
+const SEGMENT_CACHE_VERSION:i64=4;
+
+#[derive(Serialize,Deserialize)]
+struct SegmentRange {
+    kind:String,
+    lines:usize,
+}
+fn encode_segment_ranges(text:&str)->Result<String,String>{
+    let ranges:Vec<SegmentRange>=split_mail_text(text).into_iter().map(|s|SegmentRange{
+        kind:s.kind,lines:s.text.bytes().filter(|b|*b==b'\n').count()+1,
+    }).collect();
+    serde_json::to_string(&ranges).map_err(|e|e.to_string())
+}
+fn decode_segment_ranges(text:&str,payload:&str)->Option<Vec<MailSegment>>{
+    let ranges:Vec<SegmentRange>=serde_json::from_str(payload).ok()?;
+    if text.is_empty(){return ranges.is_empty().then(Vec::new);}
+    let mut lines=text.split('\n').map(|line|line.strip_suffix('\r').unwrap_or(line));
+    let mut result=Vec::with_capacity(ranges.len());
+    for range in ranges{
+        if range.lines==0||!matches!(range.kind.as_str(),"body"|"quote"|"signature"){return None;}
+        let mut part=String::new();
+        for index in 0..range.lines{
+            let line=lines.next()?;
+            if index>0{part.push('\n');}
+            part.push_str(line);
+        }
+        result.push(MailSegment{kind:range.kind,text:part});
+    }
+    if lines.next().is_some(){return None;}
+    Some(result)
+}
+
 fn save_body(
     path: &std::path::Path,
     account: &str,
@@ -3312,7 +3344,7 @@ fn save_body(
     // CRM extraction again, or take an exclusive writer slot unnecessarily.
     let unchanged:bool=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM bodies b JOIN mail_body_segments s USING(account,folder,validity,uid)
-         WHERE b.account=?1 AND b.folder=?2 AND b.validity=?3 AND b.uid=?4 AND b.payload=?5 AND s.parser_version=3)",
+         WHERE b.account=?1 AND b.folder=?2 AND b.validity=?3 AND b.uid=?4 AND b.payload=?5 AND s.parser_version IN (3,4))",
         params![account,folder,validity,uid,payload],|r|r.get(0)).map_err(|e|e.to_string())?;
     if unchanged {
         mail_sync::finish_recent_text(account,folder,validity,uid);
@@ -3320,7 +3352,7 @@ fn save_body(
     }
     // Parse outside the write transaction so foreground reads and sync writes
     // do not have to wait for segmentation of a large message.
-    let segments = serde_json::to_string(&split_mail_text(&body.text)).map_err(|e| e.to_string())?;
+    let segments = encode_segment_ranges(&body.text)?;
     let wait=performance::time("body_write_wait");
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -3334,10 +3366,10 @@ fn save_body(
         params![account,folder,validity,uid,payload],
     ).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO mail_body_segments(account,folder,validity,uid,parser_version,payload) VALUES(?1,?2,?3,?4,3,?5)
+        "INSERT INTO mail_body_segments(account,folder,validity,uid,parser_version,payload) VALUES(?1,?2,?3,?4,?6,?5)
          ON CONFLICT(account,folder,validity,uid) DO UPDATE SET parser_version=excluded.parser_version,payload=excluded.payload
          WHERE mail_body_segments.parser_version IS NOT excluded.parser_version OR mail_body_segments.payload IS NOT excluded.payload",
-        params![account, folder, validity, uid, segments],
+        params![account, folder, validity, uid, segments,SEGMENT_CACHE_VERSION],
     ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     mail_sync::finish_recent_text(account,folder,validity,uid);
@@ -3350,40 +3382,23 @@ fn cached_segments(
     folder: &str,
     validity: u32,
     uid: u32,
+    text:&str,
 ) -> Result<Option<Vec<MailSegment>>, String> {
     use rusqlite::OptionalExtension;
-    let cached: Option<String> = db
+    let cached: Option<(i64,String)> = db
         .query_row(
-            "SELECT payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version=3",
+            "SELECT parser_version,payload FROM mail_body_segments WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4 AND parser_version IN (3,4)",
             params![account, folder, validity, uid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?,r.get(1)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    cached
-        .map(|payload| serde_json::from_str(&payload).map_err(|e| e.to_string()))
-        .transpose()
-}
-
-fn segments_for_body(
-    db: &Connection,
-    account: &str,
-    folder: &str,
-    validity: u32,
-    uid: u32,
-    text: &str,
-) -> Result<Vec<MailSegment>, String> {
-    if let Some(segments) = cached_segments(db, account, folder, validity, uid)? {
-        return Ok(segments);
-    }
-    let segments = split_mail_text(text);
-    let payload = serde_json::to_string(&segments).map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT OR REPLACE INTO mail_body_segments VALUES(?1,?2,?3,?4,3,?5)",
-        params![account, folder, validity, uid, payload],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(segments)
+    // Invalid derived data is never a reason to lose the body or refuse display.
+    Ok(match cached{
+        Some((3,payload))=>serde_json::from_str(&payload).ok(),
+        Some((SEGMENT_CACHE_VERSION,payload))=>decode_segment_ranges(text,&payload),
+        _=>None,
+    })
 }
 
 #[derive(Serialize)]
@@ -3408,7 +3423,8 @@ fn hydrate_mail_at(
 ) -> Result<HydratedMail, String> {
     use rusqlite::OptionalExtension;
     let mut db = open_mail_read_cache(path)?;
-    let raw: Option<String> = db
+    let snapshot=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let raw: Option<String> = snapshot
         .query_row(
             "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
             params![account, folder, validity, uid],
@@ -3423,12 +3439,13 @@ fn hydrate_mail_at(
     let (text, html, segments) = match body {
         Some(body) => {
             // Missing or stale segments must not turn a read into a write transaction.
-            let segments = cached_segments(&db, account, folder, validity, uid)
+            let segments = cached_segments(&snapshot, account, folder, validity, uid,&body.text)
                 .ok().flatten().unwrap_or_else(|| split_mail_text(&body.text));
             (body.text, body.html, segments)
         }
         None => (String::new(), None, Vec::new()),
     };
+    snapshot.commit().map_err(|e|e.to_string())?;
     let (attachments, attachment_error) =
         match list_attachments_at(&mut db, path, account, folder, validity, uid, false) {
             Ok(items) => (items, false),
@@ -3475,11 +3492,9 @@ fn cached_mail_segments(
     app_handle: tauri::AppHandle,
 ) -> Result<Vec<MailSegment>, String> {
     let account = serde_json::json!([host, port, login]).to_string();
-    let db = open_cache(&cache_path(&app_handle)?)?;
-    if let Some(segments) = cached_segments(&db, &account, &folder, validity, uid)? {
-        return Ok(segments);
-    }
-    let raw: String = db
+    let db = open_mail_read_cache(&cache_path(&app_handle)?)?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    let raw: String = tx
         .query_row(
             "SELECT payload FROM bodies WHERE account=?1 AND folder=?2 AND validity=?3 AND uid=?4",
             params![account, folder, validity, uid],
@@ -3487,7 +3502,9 @@ fn cached_mail_segments(
         )
         .map_err(|e| e.to_string())?;
     let body: MailBody = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    segments_for_body(&db, &account, &folder, validity, uid, &body.text)
+    let segments=cached_segments(&tx,&account,&folder,validity,uid,&body.text)?.unwrap_or_else(||split_mail_text(&body.text));
+    tx.commit().map_err(|e|e.to_string())?;
+    Ok(segments)
 }
 
 #[tauri::command(async)]
@@ -3720,7 +3737,7 @@ fn read_dbstat_categories(
     free_pages: u64,
 ) -> Result<(Vec<StorageCategory>, StorageBreakdown), String> {
     let mut stmt = db
-        .prepare("SELECT name, pagetype, pgsize FROM dbstat")
+        .prepare("SELECT name, pagetype, sum(pgsize) FROM dbstat GROUP BY name,pagetype")
         .map_err(|e| format!("Модуль dbstat недоступен в этой сборке SQLite: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
@@ -3861,12 +3878,7 @@ fn storage_usage_at(path: &std::path::Path) -> Result<StorageUsage, String> {
             .map(|m| m.len())
             .unwrap_or(0),
         reusable_bytes: page_size.saturating_mul(free),
-        raw_bytes: logical
-            .eml_bytes
-            .max(sum_length(
-                &db,
-                "SELECT coalesce(sum(length(raw)),0) FROM mail_messages",
-            )),
+        raw_bytes: logical.eml_bytes,
         attachment_bytes: logical.attachments_bytes,
         physical_tables_bytes: breakdown.physical_tables_bytes,
         physical_indexes_bytes: breakdown.physical_indexes_bytes,
@@ -5864,7 +5876,7 @@ fn save_raw(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let id = mail_identity::find_or_insert_message(&tx, account, raw)?;
-    tx.execute("INSERT OR REPLACE INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5)",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
+    tx.execute("INSERT INTO mail_locations(account,folder,validity,uid,message_id) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(account,folder,validity,uid) DO UPDATE SET message_id=excluded.message_id WHERE mail_locations.message_id IS NOT excluded.message_id",params![account,folder,validity,uid,id]).map_err(|e|e.to_string())?;
 
     tx.execute(
         "DELETE FROM pending_mail_moves WHERE account=?1 AND target_folder=?2 AND message_id=?3",
@@ -6011,6 +6023,43 @@ fn has_raw(
 #[cfg(test)]
 mod persistent_processing_tests {
     use super::*;
+    #[test]
+    fn compact_segment_ranges_roundtrip_and_reject_invalid_cache(){
+        for text in ["","\n","\r\n","Ответ\r\n\r\n> Вопрос\r\n-- \r\nПодпись\r\n","Ответ\n> Вопрос\nОтвет 2\n> Вопрос 2\n","emoji 😀\n\n-- \nПодпись"]{
+            let payload=encode_segment_ranges(text).unwrap();
+            let decoded=decode_segment_ranges(text,&payload).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(),serde_json::to_value(split_mail_text(text)).unwrap());
+        }
+        let text=format!("Ответ клиенту\n> {}","длинная цитата ".repeat(10000));
+        let compact=encode_segment_ranges(&text).unwrap();
+        let old=serde_json::to_string(&split_mail_text(&text)).unwrap();
+        assert!(compact.len()<old.len()/100);
+        assert!(decode_segment_ranges("текст",r#"[{"kind":"body","lines":0}]"#).is_none());
+        assert!(decode_segment_ranges("текст",r#"[{"kind":"body","lines":2}]"#).is_none());
+        assert!(decode_segment_ranges("текст\nещё",r#"[{"kind":"body","lines":1}]"#).is_none());
+    }
+
+    #[test]
+    fn legacy_and_compact_segment_cache_keep_same_visible_text(){
+        let path=temp_path("segment-cache-version");
+        let account="local-test";
+        let db=open_cache(&path).unwrap();
+        let body=MailBody{text:"Ответ\r\n> Прежняя переписка".into(),html:Some("<p>Ответ</p>".into())};
+        save_body(&path,account,"INBOX",1,1,&body).unwrap();
+        assert_eq!(db.query_row("SELECT parser_version FROM mail_body_segments",[],|r|r.get::<_,i64>(0)).unwrap(),SEGMENT_CACHE_VERSION);
+        let fresh=hydrate_mail_at(&path,account,"INBOX",1,1).unwrap();
+        db.execute("UPDATE mail_body_segments SET parser_version=3,payload=?1",[serde_json::to_string(&split_mail_text(&body.text)).unwrap()]).unwrap();
+        let old=hydrate_mail_at(&path,account,"INBOX",1,1).unwrap();
+        assert_eq!(serde_json::to_value(fresh.segments).unwrap(),serde_json::to_value(old.segments).unwrap());
+        assert_eq!(old.text,body.text);
+        assert_eq!(old.html,body.html);
+        db.execute("UPDATE mail_body_segments SET parser_version=4,payload='broken'",[]).unwrap();
+        let fallback=hydrate_mail_at(&path,account,"INBOX",1,1).unwrap();
+        assert_eq!(serde_json::to_value(fallback.segments).unwrap(),serde_json::to_value(split_mail_text(&body.text)).unwrap());
+        drop(db);
+        let _=std::fs::remove_file(&path);
+    }
+
     #[test]
     fn dialog_segments_preserve_own_signature_and_nested_quotes() {
         let text = "Принято\n14.12.2026 13:09, Клиент пишет:\n> Ответ\n>> Запрос\n-- \nМоя подпись";
@@ -7231,7 +7280,7 @@ mod hydration_tests {
         let db = open_cache(&path).unwrap();
         let stored: i64 = db
             .query_row(
-                "SELECT count(*) FROM mail_body_segments WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=42 AND parser_version=3",
+                "SELECT count(*) FROM mail_body_segments WHERE account=?1 AND folder='INBOX' AND validity=1 AND uid=42 AND parser_version IN (3,4)",
                 params![account],
                 |r| r.get(0),
             )
@@ -7330,7 +7379,7 @@ mod hydration_tests {
         db.execute("DELETE FROM mail_body_segments",[]).unwrap();
         save_body(&path,account,"INBOX",1,7,&body).unwrap();
         assert_eq!(status(),"done");
-        assert!(cached_segments(&db,account,"INBOX",1,7).unwrap().is_some());
+        assert!(cached_segments(&db,account,"INBOX",1,7,&body.text).unwrap().is_some());
         // Genuine content changes must still update search and CRM.
         save_body(&path,account,"INBOX",1,7,&MailBody{text:"uniquenewword".into(),html:None}).unwrap();
         assert_eq!(status(),"pending");
