@@ -6048,9 +6048,11 @@ mod persistent_processing_tests {
 
     #[test]
     fn legacy_and_compact_segment_cache_keep_same_visible_text(){
-        let path=temp_path("segment-cache-version");
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("barabachka-segment-cache-{}-{stamp}.sqlite3",std::process::id()));
         let account="local-test";
         let db=open_cache(&path).unwrap();
+        db.execute("INSERT INTO headers(account,folder,validity,uid,payload,date_utc) VALUES(?1,'INBOX',1,1,'{}',0)",[account]).unwrap();
         let body=MailBody{text:"Ответ\r\n> Прежняя переписка".into(),html:Some("<p>Ответ</p>".into())};
         save_body(&path,account,"INBOX",1,1,&body).unwrap();
         assert_eq!(db.query_row("SELECT parser_version FROM mail_body_segments",[],|r|r.get::<_,i64>(0)).unwrap(),SEGMENT_CACHE_VERSION);

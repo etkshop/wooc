@@ -41,7 +41,7 @@ struct AiConnection { id:String,name:String,base_url:String }
 struct CatalogModel { id:String,name:String,free:bool,pricing_known:bool }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
-struct ModelCatalog { fetched_at:i64,models:Vec<CatalogModel> }
+pub(super) struct ModelCatalog { fetched_at:i64,models:Vec<CatalogModel> }
 fn now_seconds()->i64{
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)
 }
@@ -70,6 +70,13 @@ fn connection(db:&Connection,id:&str)->Option<AiConnection>{
 fn catalog(db:&Connection,id:&str)->Option<ModelCatalog>{
     serde_json::from_str(&setting(db,&format!("{CATALOG_PREFIX}{id}"))?).ok()
 }
+fn invalidate_catalog(db:&Connection,id:&str)->Result<(),String>{
+    // Keep an invalidated marker even for legacy Zveno, so a key change cannot
+    // silently restore the old hardcoded free-model assumption.
+    let mut c=catalog(db,id).unwrap_or(ModelCatalog{fetched_at:0,models:Vec::new()});
+    c.fetched_at=0;
+    store_json(db,&format!("{CATALOG_PREFIX}{id}"),&c)
+}
 fn fresh_catalog(c:&ModelCatalog)->bool{
     let age=now_seconds()-c.fetched_at; age>=0&&age<CATALOG_TTL
 }
@@ -80,13 +87,14 @@ fn parse_catalog(body:&str)->Result<ModelCatalog,String>{
     let value:serde_json::Value=serde_json::from_str(body).map_err(|_|"API вернул не каталог JSON")?;
     let rows=value["data"].as_array().ok_or("API не вернул массив data со списком моделей")?;
     let mut models=std::collections::BTreeMap::new();
-    for row in rows.iter().take(5000){
+    if rows.len()>5000{return Err("Каталог превышает допустимый размер".into());}
+    for row in rows{
         let Some(id)=row["id"].as_str().and_then(valid_model_id).filter(|v|!v.contains(":online")) else{continue};
         if row["output_modalities"].as_array().is_some_and(|items|!items.iter().any(|v|v.as_str()==Some("text"))){continue;}
         if row["model_type"].as_str().is_some_and(|v|matches!(v,"embedding"|"embeddings"|"image"|"audio"|"video"|"rerank")){continue;}
         let pricing=&row["pricing"];
-        let input=number(&pricing["prompt"]).or_else(||number(&row["price_in_per_1k"]));
-        let output=number(&pricing["completion"]).or_else(||number(&row["price_out_per_1k"]));
+        let input=if pricing["prompt"].is_null(){number(&row["price_in_per_1k"])}else{number(&pricing["prompt"])};
+        let output=if pricing["completion"].is_null(){number(&row["price_out_per_1k"])}else{number(&pricing["completion"])};
         let known=input.is_some()&&output.is_some();
         let other_zero=["request","internal_reasoning","input_cache_read","input_cache_write"].iter().all(|key|pricing[*key].is_null()||number(&pricing[*key])==Some(0.0));
         let free=input==Some(0.0)&&output==Some(0.0)&&other_zero;
@@ -117,7 +125,7 @@ fn read_provider_key(id:&str)->Result<Option<String>,String>{
 }
 fn model_choices(db:&Connection,id:&str)->(String,String){
     if setting(db,"ai-provider").as_deref()==Some(id){
-        return (setting(db,"ai-model-free").unwrap_or_default(),setting(db,"ai-model-analytic").unwrap_or_default());
+        return (setting(db,"ai-model-free").unwrap_or_else(||if id==ZVENO_PROVIDER{DEFAULT_FREE_MODEL.into()}else{String::new()}),setting(db,"ai-model-analytic").unwrap_or_else(||if id==ZVENO_PROVIDER{DEFAULT_ANALYTIC_MODEL.into()}else{String::new()}));
     }
     setting(db,&format!("{CHOICES_PREFIX}{id}")).and_then(|v|serde_json::from_str(&v).ok()).unwrap_or_else(||if id==ZVENO_PROVIDER{(DEFAULT_FREE_MODEL.into(),DEFAULT_ANALYTIC_MODEL.into())}else{(String::new(),String::new())})
 }
@@ -158,9 +166,10 @@ pub(super) fn ai_connection_save_key(provider:String,token:String,app_handle:tau
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;
     connection(&db,&provider).ok_or("Неизвестный провайдер")?;
     let (service,account)=secret_location(&provider);
+    let _guard=InFlightGuard::acquire(&format!("catalog:{provider}"))?;
+    invalidate_catalog(&db,&provider)?;
     secrets::KeychainStore.set(service,account,&token)?;
     if read_provider_key(&provider)?.as_deref()!=Some(token.as_str()){return Err("Не удалось проверить сохранение ключа".into());}
-    db.execute("DELETE FROM settings WHERE key=?1",[format!("{CATALOG_PREFIX}{provider}")]).map_err(|e|e.to_string())?;
     Ok(())
 }
 #[tauri::command(async)]
@@ -169,8 +178,9 @@ pub(super) fn ai_connection_clear_key(provider:String,app_handle:tauri::AppHandl
     let db=super::open_cache(&super::cache_path(&app_handle)?)?;
     connection(&db,&provider).ok_or("Неизвестный провайдер")?;
     let (service,account)=secret_location(&provider);
-    secrets::KeychainStore.delete(service,account)?;
-    db.execute("DELETE FROM settings WHERE key=?1",[format!("{CATALOG_PREFIX}{provider}")]).map_err(|e|e.to_string())?;Ok(())
+    let _guard=InFlightGuard::acquire(&format!("catalog:{provider}"))?;
+    invalidate_catalog(&db,&provider)?;
+    secrets::KeychainStore.delete(service,account)?;Ok(())
 }
 // Explicit GET request: only the authorization header is transmitted.
 fn fetch_model_catalog(base:&str,token:&str)->Result<ModelCatalog,String>{
@@ -196,7 +206,7 @@ pub(super) fn ai_connection_catalog(provider:String,refresh:bool,app_handle:taur
     if !refresh{return Ok(catalog(&db,&provider));}
     let _guard=InFlightGuard::acquire(&format!("catalog:{provider}"))?;
     let key=read_provider_key(&provider)?.ok_or("Сначала сохраните API-ключ")?;
-    let data=fetch_model_catalog(&c.base_url,&key)?;
+    let data=match fetch_model_catalog(&c.base_url,&key){Ok(data)=>data,Err(error)=>{invalidate_catalog(&db,&provider)?;return Err(error);}};
     // Reject a response fetched with a key that has meanwhile been replaced.
     if read_provider_key(&provider)?.as_deref()!=Some(key.as_str()){return Err("Ключ изменился, обновите каталог снова".into());}
     store_json(&db,&format!("{CATALOG_PREFIX}{provider}"),&data)?;
@@ -346,6 +356,7 @@ fn select_model(settings: &AiSettings, prefer_analytic: bool) -> Result<(String,
     if settings.model_free.contains(":online") || settings.model_analytic.contains(":online") {
         return Err("Суффикс :online не разрешён в настройках моделей: веб-поиск включается только отдельным согласием.".into());
     }
+    if settings.provider!=PROVIDER && (settings.catalog.as_ref().is_some_and(|c|!fresh_catalog(c))||(settings.provider!=ZVENO_PROVIDER&&settings.catalog.is_none())){return Err("Каталог моделей отсутствует или устарел. Загрузите модели в настройках AI.".into());}
     let analytic = settings.provider != PROVIDER && prefer_analytic && settings.mode == "analytic"
         && settings.paid_allowed && settings.data_consent;
     if analytic {
@@ -567,7 +578,7 @@ fn reserve_remote_request(db:&Connection,paid:bool,provider:&str,model:Option<&s
     if total>=limit{return Err("Месячный лимит сетевых AI-запросов исчерпан".into());}
     if paid&&(setting(&tx,"ai-paid-allowed").as_deref()!=Some("true")||used_paid>=paid_limit){return Err("Платные AI-запросы запрещены или исчерпан месячный лимит. Измените настройки AI.".into());}
     if !enabled(&tx)||setting(&tx,"ai-data-consent").as_deref()!=Some("true")||setting(&tx,"ai-provider").as_deref()!=Some(provider){return Err("Разрешение внешнего AI отозвано".into());}
-    if let Some(model)=model{let latest=load_ai_settings(&tx);if latest.provider!=provider||(!paid&&!confirmed_free_model(&latest,model)){return Err("Настройки провайдера или цена модели изменились. Повторите вручную.".into());}}
+    if let Some(model)=model{let latest=load_ai_settings(&tx);if latest.provider!=provider||latest.catalog.as_ref().is_some_and(|c|!fresh_catalog(c)||!c.models.iter().any(|m|m.id==model))||(!paid&&!confirmed_free_model(&latest,model)){return Err("Настройки провайдера или цена модели изменились. Повторите вручную.".into());}}
     state["total"]=serde_json::json!(total+1);
     state["paid"]=serde_json::json!(used_paid+if paid{1}else{0});
     tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",params![AI_BUDGET_KEY,state.to_string()]).map_err(|e|e.to_string())?;
@@ -661,6 +672,7 @@ fn zveno_chat(
             Ok(RemoteChat { content, prompt_tokens, completion_tokens, total_tokens, cached: false })
         }
         Ok((code, _)) => {
+            if code==404{let _=invalidate_catalog(db,&settings.provider);}
             let error = match code {
                 401 | 403 => "AI API отклонил API-ключ",
                 429 => "Превышен лимит запросов AI API",
@@ -1395,6 +1407,8 @@ pub(super) fn save_zveno_key(token: String, app_handle: tauri::AppHandle) -> Res
     let token = secrets::validate_zveno_token(&token)?;
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
     let store = secrets::KeychainStore;
+    let _guard=InFlightGuard::acquire("catalog:zveno")?;
+    invalidate_catalog(&db,ZVENO_PROVIDER)?;
     store.set(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT, &token)?;
     if store.get(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT)?.as_deref() != Some(token.as_str()) {
         return Err("Не удалось проверить сохранение ключа Zveno.ai".into());
@@ -1408,6 +1422,8 @@ pub(super) fn clear_zveno_key(app_handle: tauri::AppHandle) -> Result<(), String
     use secrets::SecretStore;
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
     let store = secrets::KeychainStore;
+    let _guard=InFlightGuard::acquire("catalog:zveno")?;
+    invalidate_catalog(&db,ZVENO_PROVIDER)?;
     store.delete(secrets::ZVENO_SERVICE, secrets::ZVENO_ACCOUNT)?;
     db.execute("DELETE FROM settings WHERE key=?1", [secrets::ZVENO_SETTING_KEY]).map_err(|e| e.to_string())?;
     Ok(())
@@ -1869,6 +1885,7 @@ pub(super) fn ai_status(app_handle: tauri::AppHandle) -> Result<serde_json::Valu
     Ok(serde_json::json!({
         "enabled": settings.enabled,
         "provider": settings.provider,
+        "providerName": connection(&db,&settings.provider).map(|c|c.name).unwrap_or_else(||"Локальная демонстрация".into()),
         "model": model,
         "paidModelUsed": paid_model,
         "freeModel": settings.model_free,
