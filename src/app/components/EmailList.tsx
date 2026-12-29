@@ -266,7 +266,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       }
                     }}
                     onAnimationEnd={()=>{if(fresh)onHighlightEnd(email.id);}}
-                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2 border-b border-[var(--border)] px-3 py-1.5 ${
+                    className={`email-row group relative flex select-none cursor-grab active:cursor-grabbing gap-2 border-b border-[var(--border)] px-3 py-1 ${
                       fresh ? "email-row-new" : ""
                     } ${
                       selected
@@ -289,7 +289,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex h-[18px] min-w-0 items-center gap-1.5">
                         {email.unread && (
                           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]" />
                         )}
@@ -304,12 +304,13 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           {email.sender}
                         </span>
 
+                        {urgent&&<span title="Срочное письмо" aria-label="Срочное письмо" className="shrink-0 text-[var(--error)]"><AlertCircle size={13}/></span>}
                         <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
                           {email.date}
                         </span>
                       </div>
 
-                      <div className="mt-0.5 flex min-w-0 items-center gap-1.5">{controlMarker&&onOpenControlCase&&<button type="button" className={`shrink-0 rounded p-0.5 hover:bg-[var(--hover)] ${controlMarker.level==="high"?"text-[var(--error)]":"text-[var(--warning)]"}`} title={`Требует внимания: ${controlMarker.title}${controlMarker.count>1?` · вопросов: ${controlMarker.count}`:""}`} aria-label={`Открыть контроль: ${controlMarker.title}`} onClick={e=>{e.stopPropagation();onOpenControlCase(controlMarker.caseKey);}} onKeyDown={e=>e.stopPropagation()}><Clock size={13}/></button>}{email.answered&&<span title="На письме отвечено" aria-label="На письме отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
+                      <div className="mt-0.5 flex h-5 min-w-0 items-center gap-1.5">{controlMarker&&onOpenControlCase&&<button type="button" className={`shrink-0 rounded p-0.5 hover:bg-[var(--hover)] ${controlMarker.level==="high"?"text-[var(--error)]":"text-[var(--warning)]"}`} title={`Требует внимания: ${controlMarker.title}${controlMarker.count>1?` · вопросов: ${controlMarker.count}`:""}`} aria-label={`Открыть контроль: ${controlMarker.title}`} onClick={e=>{e.stopPropagation();onOpenControlCase(controlMarker.caseKey);}} onKeyDown={e=>e.stopPropagation()}><Clock size={13}/></button>}{email.answered&&<span title="На письме отвечено" aria-label="На письме отвечено" className="shrink-0 text-[var(--muted)]"><Reply size={13}/></span>}
                         <span
                           className={`min-w-0 flex-1 truncate text-[13px] ${
                             email.unread
@@ -349,6 +350,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       </div>
                       <div className="relative mt-0.5 flex h-5 min-w-0 items-center gap-1">
                         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden group-hover:pr-[72px] group-focus-within:pr-[72px]">
+                        {!manager&&!labels.some(l=>!isManagerLabel(l))&&email.preview&&<span className="min-w-0 flex-1 truncate text-[11px] text-[var(--muted)]">{email.preview}</span>}
                         {manager&&<span title={`Ответственный: ${manager}`} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]"><span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{backgroundColor:avatarColor}}/><span className="truncate">{manager}</span></span>}
                         {labels.filter(l=>!isManagerLabel(l)).slice(0, manager?1:2).map(l => (
                           <span key={l.id} title={l.name} className="flex h-4 max-w-20 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]">
@@ -388,7 +390,7 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                           </div>
                         </div>
                       </div>
-                      {searching&&<p className="truncate text-[11px] text-[var(--accent)]" title={`${email.account??""} · ${email.remote?folderDisplayName(email.remote.folder):folderTitles[email.folder]??email.folder}`}>{email.account?email.account+" · ":""}{email.remote?folderDisplayName(email.remote.folder):folderTitles[email.folder]??email.folder}</p>}
+                      {searching&&<p className="h-4 truncate text-[11px] leading-4 text-[var(--accent)]" title={`${email.account??""} · ${email.remote?folderDisplayName(email.remote.folder):folderTitles[email.folder]??email.folder}`}>{email.account?email.account+" · ":""}{email.remote?folderDisplayName(email.remote.folder):folderTitles[email.folder]??email.folder}</p>}
 
                       </div>
                     </div>

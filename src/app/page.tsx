@@ -617,8 +617,8 @@ export default function MailPage() {
   const listMinSize = (250 / containerWidth) * 100;
   const viewMinSize = (300 / containerWidth) * 100;
   const [readingFocus,setReadingFocus]=useState(false);
-  const contactFocus=!!selectedEmail && contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
-  const workspaceFocus=contactFocus||(!!selectedEmail&&readingFocus);
+  const contactFocus=selectedId!==null && contactOpen && (!contactPinned && containerWidth < 1500 || containerWidth < 1100);
+  const workspaceFocus=contactFocus||(selectedId!==null&&readingFocus);
   const contactTargetWidth=Math.min(contactWidth,Math.floor((containerWidth-64)*0.55));
   const {groupRef,onLayout:handleWorkspaceLayout,applyLayout}=useWorkspace(containerWidth,workspaceFocus,connected&&!initializing,sizes=>{void saveSettingQueued("panel-layout",JSON.stringify(sizes)).catch(console.error);},panelLayout,crmOpen||analyticsOpen||controlOpen);
   const applyWorkspaceSettings=useCallback(async(next:{width:number;pinned:boolean})=>{
