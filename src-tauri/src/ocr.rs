@@ -127,6 +127,14 @@ fn resource_tool(resource_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
     } else {
         vec![name.to_string()]
     };
+    // Windows packaging isolates each tool and its DLLs in a separate directory.
+    let isolated = if name == "pdftoppm" { "poppler" } else { name };
+    for root in ["bin", "ocr/bin", "resources/ocr/bin", "resources/bin"] {
+        for file in &names {
+            let candidate = dir.join(root).join(isolated).join(file);
+            if candidate.is_file() { return Some(candidate); }
+        }
+    }
     for sub in ["bin", "", "ocr/bin", "ocr", "resources/ocr/bin", "resources/ocr", "resources/bin", "resources"] {
         for file in &names {
             let candidate = if sub.is_empty() { dir.join(file) } else { dir.join(sub).join(file) };
