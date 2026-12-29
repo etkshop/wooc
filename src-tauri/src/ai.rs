@@ -589,6 +589,21 @@ fn reserve_remote_request(db:&Connection,paid:bool,provider:&str,model:Option<&s
     tx.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES(?1,?2)",params![AI_BUDGET_KEY,state.to_string()]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e|e.to_string())
 }
+// Customer summaries extract concise facts from precomputed local aggregates.
+ // DeepSeek V4 Flash/Pro can spend their entire completion budget thinking.
+ // Disable thinking only where the provider's documented API supports it.
+fn summary_reasoning_options(settings:&AiSettings,kind:&str,model:&str)->Option<serde_json::Value>{
+    if kind!="customer_summary"{return None;}
+    if settings.provider==ZVENO_PROVIDER&&model.starts_with("deepseek/deepseek-v4"){
+        return Some(serde_json::json!({"reasoning":{"enabled":false}}));
+    }
+    if matches!(settings.endpoint.as_str(),"https://api.deepseek.com/chat/completions"|"https://api.deepseek.com/v1/chat/completions")
+        &&(model=="deepseek-flash"||model.starts_with("deepseek-v4")){
+        return Some(serde_json::json!({"thinking":{"type":"disabled"}}));
+    }
+    None
+}
+
 fn zveno_chat(
     db: &Connection,
     transport: &dyn AiTransport,
@@ -601,7 +616,12 @@ fn zveno_chat(
     max_tokens: u32,
     force: bool,
 ) -> Result<RemoteChat, String> {
-    let input_hash = crate::ocr::sha256_hex(format!("chat-v2\n{max_tokens}\n{system_prompt}\n{user_content}").as_bytes());
+    let options=summary_reasoning_options(settings,kind,model);
+    let input_hash = if let Some(extra)=&options{
+        crate::ocr::sha256_hex(format!("chat-v3\n{max_tokens}\n{extra}\n{system_prompt}\n{user_content}").as_bytes())
+    }else{
+        crate::ocr::sha256_hex(format!("chat-v2\n{max_tokens}\n{system_prompt}\n{user_content}").as_bytes())
+    };
     let cache_key = response_cache_key(settings.provider.as_str(), model, kind, &input_hash);
     if !force {
         if let Some(cached) = cache_lookup(db, &cache_key) {
@@ -612,7 +632,7 @@ fn zveno_chat(
         }
     }
     let _inflight = InFlightGuard::acquire(&cache_key)?;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -622,6 +642,9 @@ fn zveno_chat(
         "max_tokens": max_tokens,
         "stream": false,
     });
+    if let Some(extra)=options{
+        if let Some(fields)=extra.as_object(){for (key,value) in fields{body[key.as_str()]=value.clone();}}
+    }
     reserve_remote_request(db,!confirmed_free_model(settings,model),&settings.provider,Some(model))?;
     let response = transport.chat(&settings.endpoint, token, &body);
     match response {
@@ -651,14 +674,18 @@ fn zveno_chat(
             if let Some(reason) = parsed.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
                 if reason != "stop" {
                     let message = if reason == "length" && kind=="customer_summary" {
-                        "Модель исчерпала лимит резюме. Выберите другую модель или увеличьте «Лимит резюме клиента» в настройках AI → Технические ограничения. Оборванный ответ не сохранён."
+                        let reported=parsed.pointer("/usage/completion_tokens").and_then(|v|v.as_u64())
+                            .map(|n|format!("; использовано выходных токенов: {n}")).unwrap_or_default();
+                        let reasoning=parsed.pointer("/usage/completion_tokens_details/reasoning_tokens").and_then(|v|v.as_u64())
+                            .map(|n|format!("; из них рассуждения: {n}")).unwrap_or_default();
+                        format!("Модель {model} исчерпала лимит резюме (запрошено: {max_tokens}{reported}{reasoning}). Оборванный ответ не сохранён. Выберите модель без обязательных рассуждений или измените лимит резюме в настройках AI.")
                     } else if reason == "length" {
-                        "Ответ AI оборван: достигнут лимит выходных токенов. Увеличьте лимит в настройках AI и повторите анализ."
+                        "Ответ AI оборван: достигнут лимит выходных токенов. Увеличьте лимит в настройках AI и повторите анализ.".to_string()
                     } else {
-                        "Модель не завершила ответ. Повторите запрос вручную."
+                        "Модель не завершила ответ. Повторите запрос вручную.".to_string()
                     };
-                    let _ = record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, false, Some(message));
-                    return Err(message.into());
+                    let _ = record_ai_usage(db, kind, &settings.provider, model, prompt_tokens, completion_tokens, total_tokens, false, false, Some(&message));
+                    return Err(message);
                 }
             }
             let content = parsed.pointer("/choices/0/message/content").and_then(|v| v.as_str())
@@ -2805,6 +2832,49 @@ mod zveno_tests {
         let usage: i64 = db.query_row("SELECT count(*) FROM ai_usage WHERE request_kind='control_discussion'", [], |r| r.get(0)).unwrap();
         assert_eq!(usage, 1);
         assert_eq!(db.query_row("SELECT count(*) FROM outgoing_operations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn deepseek_summary_disables_thinking_and_reports_budget_without_retries(){
+        let db=memory();
+        enable_zveno(&db);
+        set_setting(&db,"ai-mode","analytic").unwrap();
+        set_setting(&db,"ai-paid-allowed","true").unwrap();
+        set_setting(&db,"ai-monthly-paid-requests","5").unwrap();
+        let model="deepseek/deepseek-v4.1-flash-1214";
+        set_setting(&db,"ai-model-analytic",model).unwrap();
+        let input=serde_json::json!({"mail":{"incomingCount":2}});
+        let truncated=MockTransport::new(vec![Ok((200,serde_json::json!({
+            "choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"not for the UI"}}],
+            "usage":{"prompt_tokens":12,"completion_tokens":4096,"total_tokens":4108,"completion_tokens_details":{"reasoning_tokens":4096}}
+        }).to_string()))]);
+        let error=customer_summary_with_transport(&db,&truncated,Some("test-token"),&input,false).unwrap_err();
+        assert!(error.contains("запрошено: 4096"));
+        assert!(error.contains("рассуждения: 4096"));
+        assert!(!error.contains("not for the UI"));
+        assert_eq!(truncated.calls(),1);
+        assert_eq!(truncated.requests.lock().unwrap()[0].2["reasoning"]["enabled"],false);
+        assert_eq!(truncated.requests.lock().unwrap()[0].2["max_tokens"],4096);
+        assert_eq!(budget_state(&db).unwrap()["paid"],1);
+        assert_eq!(db.query_row("SELECT count(*) FROM ai_response_cache",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        let valid=MockTransport::ok_chat(r#"{"summary":"Два входящих письма.","facts":["2 входящих"],"hypotheses":[],"recommendations":["Проверить переписку"]}"#);
+        let result=customer_summary_with_transport(&db,&valid,Some("test-token"),&input,false).unwrap();
+        assert_eq!(result["model"],model);
+        assert_eq!(result["report"]["facts"][0],"2 входящих");
+        assert_eq!(valid.requests.lock().unwrap()[0].2["reasoning"]["enabled"],false);
+        assert_eq!(budget_state(&db).unwrap()["paid"],2);
+        let again=customer_summary_with_transport(&db,&valid,Some("test-token"),&input,false).unwrap();
+        assert_eq!(again["cached"],true);
+        assert_eq!(valid.calls(),1);
+        let settings=load_ai_settings(&db);
+        assert!(summary_reasoning_options(&settings,"draft",model).is_none());
+        assert!(summary_reasoning_options(&settings,"customer_summary","openai/gpt-5.1").is_none());
+        let mut direct=settings.clone();
+        direct.provider="custom-test".into();
+        direct.endpoint="https://api.deepseek.com/v1/chat/completions".into();
+        assert_eq!(summary_reasoning_options(&direct,"customer_summary","deepseek-flash").unwrap()["thinking"]["type"],"disabled");
+        direct.endpoint="https://api.example.test/v1/chat/completions".into();
+        assert!(summary_reasoning_options(&direct,"customer_summary",model).is_none());
     }
 
     #[test]
