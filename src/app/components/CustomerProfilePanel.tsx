@@ -135,14 +135,14 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     };
   }, [orgId, load]);
 
-  const runAiSummary = async () => {
+  const runAiSummary = async (freeOnly = false) => {
     if (ai?.loading || aiInFlight.current) return;
     const org = orgId;
     const request = aiRef.current.begin();
     aiInFlight.current = true;
     setAi({ loading: true, error: "", data: null });
     try {
-      const result = await invoke<AiReportResponse>("customer_ai_summary", { organizationId: org, force: false });
+      const result = await invoke<AiReportResponse>("customer_ai_summary", { organizationId: org, force: false, freeOnly });
       if (aiRef.current.isCurrent(request) && org === orgId) {
         aiInFlight.current = false;
         setAi({ loading: false, error: "", data: result });
@@ -208,7 +208,7 @@ export default function CustomerProfilePanel({ orgId, onOpenMail, onOpenDocument
     </details>}
     {ai&&<Section title="AI-анализ клиента" action={<span className="text-[11px] text-[var(--muted)]">{aiData?.cached?"Сохранённый результат":""}</span>}>
       {ai.loading&&<p role="status" className="text-[var(--muted)]">Анализ подтверждённых данных клиента…</p>}
-      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button><p className="text-[11px] text-[var(--muted)]">Повтор может отправить новый платный запрос. Автоматических повторов нет.</p></div>}
+      {ai.error&&<div className="space-y-2"><p role="alert" className="break-words text-[var(--error)]">{ai.error}</p><button type="button" className="ui-button" onClick={()=>void runAiSummary()}><RefreshCw size={14}/> Повторить анализ</button> <button type="button" className="ui-button" disabled={memoryBusy} onClick={()=>void runAiSummary(true)}>Бесплатной моделью</button><p className="text-[11px] text-[var(--muted)]">Повтор может отправить новый платный запрос. Автоматических повторов нет.</p></div>}
       {aiData&&aiInner&&<div className="space-y-3">
         <p className="text-[11px] text-[var(--muted)]">{providerLabel(aiData.provider,aiData.providerName)} · Требуется проверка</p>
         {aiInner.summary?.trim()&&<p className="break-words text-sm font-medium leading-relaxed">{aiInner.summary}</p>}

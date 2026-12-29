@@ -610,13 +610,19 @@ pub(super) fn ai_input(profile: &Value) -> Value {
     })
 }
 
-pub(super) fn ai_summary_with_transport(
+#[cfg(test)]
+pub(super) fn ai_summary_with_transport(db:&Connection,organization_id:i64,force:bool,now:i64,transport:&dyn crate::ai::AiTransport,token_override:Option<&str>)->Result<Value,String>{
+    ai_summary_with_model(db,organization_id,force,now,transport,token_override,false)
+}
+
+fn ai_summary_with_model(
     db: &Connection,
     organization_id: i64,
     force: bool,
     now: i64,
     transport: &dyn crate::ai::AiTransport,
     token_override: Option<&str>,
+    free_only: bool,
 ) -> Result<Value, String> {
     let profile = build_profile(db, organization_id, now)?;
     let mut input = ai_input(&profile);
@@ -630,7 +636,7 @@ pub(super) fn ai_summary_with_transport(
         evidence.pop();
     }
     if evidence.is_empty() { input.as_object_mut().unwrap().remove("historyEvidence"); }
-    let result = crate::ai::customer_summary_with_transport(db, transport, token_override, &input, force)?;
+    let result = crate::ai::customer_summary_with_model(db, transport, token_override, &input, force, free_only)?;
     Ok(json!({"organizationId": organization_id, "input": input, "report": result}))
 }
 
@@ -742,9 +748,9 @@ pub(super) fn customer_profile(organization_id: i64, app_handle: tauri::AppHandl
 }
 
 #[tauri::command(async)]
-pub(super) fn customer_ai_summary(organization_id: i64, force: Option<bool>, app_handle: tauri::AppHandle) -> Result<Value, String> {
+pub(super) fn customer_ai_summary(organization_id: i64, force: Option<bool>, free_only: Option<bool>, app_handle: tauri::AppHandle) -> Result<Value, String> {
     let db = super::open_cache(&super::cache_path(&app_handle)?)?;
-    ai_summary_with_transport(&db, organization_id, force.unwrap_or(false), unix_now(), &crate::ai::CurlTransport, None)
+    ai_summary_with_model(&db, organization_id, force.unwrap_or(false), unix_now(), &crate::ai::CurlTransport, None, free_only.unwrap_or(false))
 }
 
 #[tauri::command(async)]

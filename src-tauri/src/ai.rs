@@ -594,8 +594,9 @@ fn reserve_remote_request(db:&Connection,paid:bool,provider:&str,model:Option<&s
  // Disable thinking only where the provider's documented API supports it.
 fn summary_reasoning_options(settings:&AiSettings,kind:&str,model:&str)->Option<serde_json::Value>{
     if !matches!(kind,"customer_summary"|"customer_memory"){return None;}
-    if settings.provider==ZVENO_PROVIDER&&model.starts_with("deepseek/deepseek-v4"){
-        return Some(serde_json::json!({"reasoning":{"enabled":false}}));
+    if settings.endpoint==ZVENO_URL && model.starts_with("deepseek/deepseek-v4") {
+        // Zveno supports top-level reasoning_effort=none. Some routes ignored the previous enabled=false flag.
+        return Some(serde_json::json!({"reasoning_effort":"none"}));
     }
     if matches!(settings.endpoint.as_str(),"https://api.deepseek.com/chat/completions"|"https://api.deepseek.com/v1/chat/completions")
         &&(model=="deepseek-flash"||model.starts_with("deepseek-v4")){
@@ -679,7 +680,9 @@ fn zveno_chat(
                             .map(|n|format!("; использовано выходных токенов: {n}")).unwrap_or_default();
                         let reasoning=parsed.pointer("/usage/completion_tokens_details/reasoning_tokens").and_then(|v|v.as_u64())
                             .map(|n|format!("; из них рассуждения: {n}")).unwrap_or_default();
-                        format!("Модель {model} исчерпала лимит резюме (запрошено: {max_tokens}{reported}{reasoning}). Оборванный ответ не сохранён. Выберите модель без обязательных рассуждений или измените лимит резюме в настройках AI.")
+                        let all_reasoning=completion_tokens>0 && parsed.pointer("/usage/completion_tokens_details/reasoning_tokens").and_then(|v|v.as_i64()).is_some_and(|n|n>=completion_tokens);
+                        let advice=if all_reasoning {"Модель потратила весь бюджет на рассуждения, несмотря на запрос отключения (если поддерживается провайдером). Попробуйте бесплатную модель или выберите другую модель в настройках AI."}else{"Попробуйте бесплатную модель либо измените лимит резюме в настройках AI."};
+                        format!("Модель {model} исчерпала лимит резюме (запрошено: {max_tokens}{reported}{reasoning}). Оборванный ответ не сохранён. {advice}")
                     } else if reason == "length" {
                         "Ответ AI оборван: достигнут лимит выходных токенов. Увеличьте лимит в настройках AI и повторите анализ.".to_string()
                     } else {
@@ -2492,12 +2495,20 @@ pub(super) fn customer_memory_extract(db:&Connection,transport:&dyn AiTransport,
  parse_json_content(&chat.content).ok_or_else(||"Некорректный результат анализа истории".into())
 }
 
+#[cfg(test)]
 pub(super) fn customer_summary_with_transport(
+    db: &Connection, transport: &dyn AiTransport, token_override: Option<&str>, input: &serde_json::Value, force: bool,
+) -> Result<serde_json::Value, String> {
+    customer_summary_with_model(db,transport,token_override,input,force,false)
+}
+
+pub(super) fn customer_summary_with_model(
     db: &Connection,
     transport: &dyn AiTransport,
     token_override: Option<&str>,
     input: &serde_json::Value,
     force: bool,
+    free_only: bool,
 ) -> Result<serde_json::Value, String> {
     let settings = load_ai_settings(db);
     if !settings.enabled { return Err("AI-функции отключены. Включите их явно в настройках интеграций.".into()); }
@@ -2516,7 +2527,7 @@ pub(super) fn customer_summary_with_transport(
         }));
     }
     let token = require_remote_ready(db, &settings, token_override)?;
-    let (model, paid_used) = select_model(&settings, true)?;
+    let (model, paid_used) = select_model(&settings, !free_only)?;
     let system_prompt = format!("{CUSTOMER_SUMMARY_SYSTEM_PROMPT}\nВерсия промпта: {CUSTOMER_SUMMARY_PROMPT_VERSION}.");
     // No :online suffix and no web plugin: customer summary must not trigger web search.
     let summary_tokens=setting_usize(db,"ai-customer-summary-tokens",DEFAULT_SUMMARY_TOKENS,256,MAX_SUMMARY_TOKENS) as u32;
@@ -2877,7 +2888,9 @@ mod zveno_tests {
         assert!(error.contains("рассуждения: 4096"));
         assert!(!error.contains("not for the UI"));
         assert_eq!(truncated.calls(),1);
-        assert_eq!(truncated.requests.lock().unwrap()[0].2["reasoning"]["enabled"],false);
+        assert_eq!(truncated.requests.lock().unwrap()[0].2["reasoning_effort"],"none");
+        assert!(truncated.requests.lock().unwrap()[0].2.get("reasoning").is_none());
+        assert!(error.contains("весь бюджет на рассуждения"));
         assert_eq!(truncated.requests.lock().unwrap()[0].2["max_tokens"],4096);
         assert_eq!(budget_state(&db).unwrap()["paid"],1);
         assert_eq!(db.query_row("SELECT count(*) FROM ai_response_cache",[],|r|r.get::<_,i64>(0)).unwrap(),0);
@@ -2886,7 +2899,7 @@ mod zveno_tests {
         assert_eq!(result["model"],model);
         assert_eq!(result["providerName"],"Zveno.ai");
         assert_eq!(result["report"]["facts"][0],"2 входящих");
-        assert_eq!(valid.requests.lock().unwrap()[0].2["reasoning"]["enabled"],false);
+        assert_eq!(valid.requests.lock().unwrap()[0].2["reasoning_effort"],"none");
         assert_eq!(budget_state(&db).unwrap()["paid"],2);
         let again=customer_summary_with_transport(&db,&valid,Some("test-token"),&input,false).unwrap();
         assert_eq!(again["cached"],true);
@@ -2900,6 +2913,14 @@ mod zveno_tests {
         assert_eq!(summary_reasoning_options(&direct,"customer_summary","deepseek-flash").unwrap()["thinking"]["type"],"disabled");
         direct.endpoint="https://api.example.test/v1/chat/completions".into();
         assert!(summary_reasoning_options(&direct,"customer_summary",model).is_none());
+        direct.endpoint=ZVENO_URL.into();
+        assert_eq!(summary_reasoning_options(&direct,"customer_summary",model).unwrap()["reasoning_effort"],"none");
+        let free=MockTransport::ok_chat(r#"{"summary":"История клиента","facts":[],"hypotheses":[],"recommendations":[]}"#);
+        let result=customer_summary_with_model(&db,&free,Some("test-token"),&input,false,true).unwrap();
+        assert_eq!(result["model"],DEFAULT_FREE_MODEL);
+        assert_eq!(result["paidModelUsed"],false);
+        assert_eq!(budget_state(&db).unwrap()["paid"],2);
+        assert_eq!(load_ai_settings(&db).mode,"analytic");
     }
 
     #[test]
