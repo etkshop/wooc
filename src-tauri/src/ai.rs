@@ -2502,6 +2502,24 @@ pub(super) fn customer_summary_with_transport(
     customer_summary_with_model(db,transport,token_override,input,force,false)
 }
 
+// Reuse existing usage history, including failures recorded by older builds.
+// A cached answer is not proof that the upstream model recovered.
+const SUMMARY_REASONING_FAILURE:&str="Модель потратила весь бюджет на рассуждения";
+fn summary_reasoning_blocked(db:&Connection,settings:&AiSettings,model:&str)->Result<bool,String>{
+    let last:Option<(i64,Option<String>,i64)>=db.query_row(
+        "SELECT success,error,created_at FROM ai_usage WHERE request_kind='customer_summary' AND provider=?1 AND model=?2 AND cached=0 ORDER BY id DESC LIMIT 1",
+        params![settings.provider,model],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    ).optional().map_err(|e|e.to_string())?;
+    Ok(last.is_some_and(|(success,error,at)|success==0 && now_seconds().saturating_sub(at)<86400 && error.as_deref().is_some_and(|e|e.contains(SUMMARY_REASONING_FAILURE))))
+}
+fn summary_free_alternative(db:&Connection,settings:&AiSettings,failed_model:&str)->Result<String,String>{
+    let (free,paid)=select_model(settings,false)?;
+    if paid||free==failed_model||summary_reasoning_blocked(db,settings,&free)?{
+        return Err("Для анализа клиента нет другой подтверждённой бесплатной модели, способной вернуть ответ. Выберите другую бесплатную или производительную модель в настройках AI.".into());
+    }
+    Ok(free)
+}
+
 pub(super) fn customer_summary_with_model(
     db: &Connection,
     transport: &dyn AiTransport,
@@ -2527,11 +2545,28 @@ pub(super) fn customer_summary_with_model(
         }));
     }
     let token = require_remote_ready(db, &settings, token_override)?;
-    let (model, paid_used) = select_model(&settings, !free_only)?;
+    let (mut model, mut paid_used) = select_model(&settings, !free_only)?;
+    let mut fallback_from:Option<String>=None;
+    if summary_reasoning_blocked(db,&settings,&model)? {
+        let alternative=summary_free_alternative(db,&settings,&model)?;
+        fallback_from=Some(std::mem::replace(&mut model,alternative));
+        paid_used=false;
+    }
     let system_prompt = format!("{CUSTOMER_SUMMARY_SYSTEM_PROMPT}\nВерсия промпта: {CUSTOMER_SUMMARY_PROMPT_VERSION}.");
     // No :online suffix and no web plugin: customer summary must not trigger web search.
     let summary_tokens=setting_usize(db,"ai-customer-summary-tokens",DEFAULT_SUMMARY_TOKENS,256,MAX_SUMMARY_TOKENS) as u32;
-    let chat = zveno_chat(db, transport, &settings, &token, "customer_summary", &model, &system_prompt, &payload, summary_tokens, force)?;
+    let chat = match zveno_chat(db, transport, &settings, &token, "customer_summary", &model, &system_prompt, &payload, summary_tokens, force) {
+        Ok(chat)=>chat,
+        Err(error) if fallback_from.is_none() && error.contains(SUMMARY_REASONING_FAILURE) => {
+            let alternative=summary_free_alternative(db,&settings,&model).map_err(|reason|format!("{error} {reason}"))?;
+            fallback_from=Some(std::mem::replace(&mut model,alternative));
+            paid_used=false;
+            // Exactly one fallback, never to a paid model or a different provider.
+            zveno_chat(db,transport,&settings,&token,"customer_summary",&model,&system_prompt,&payload,summary_tokens,false)
+                .map_err(|reason|format!("{error} Бесплатная модель также не завершила анализ: {reason}"))?
+        },
+        Err(error)=>return Err(error),
+    };
     let parsed = parse_json_content(&chat.content).ok_or_else(|| "AI вернул некорректное резюме клиента. Повторите запрос вручную.".to_string())?;
     let list = |key: &str| parsed.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).take(12).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
     let report = serde_json::json!({
@@ -2546,7 +2581,7 @@ pub(super) fn customer_summary_with_model(
         "provider": settings.provider, "providerName": connection(db,&settings.provider).map(|c|c.name).unwrap_or_else(||"Внешний AI".into()), "model": model, "cached": chat.cached, "paidModelUsed": paid_used,
         "requiresReview": true, "canAutoSend": false, "canAutoChange": false, "webSearchUsed": false,
         "usage": {"promptTokens": chat.prompt_tokens, "completionTokens": chat.completion_tokens, "totalTokens": chat.total_tokens},
-        "report": report, "promptVersion": CUSTOMER_SUMMARY_PROMPT_VERSION,
+        "report": report, "promptVersion": CUSTOMER_SUMMARY_PROMPT_VERSION, "fallbackFromModel":fallback_from,
     }))
 }
 
@@ -2870,7 +2905,7 @@ mod zveno_tests {
     }
 
     #[test]
-    fn deepseek_summary_disables_thinking_and_reports_budget_without_retries(){
+    fn deepseek_summary_uses_one_free_fallback_and_skips_recent_failed_model(){
         let db=memory();
         enable_zveno(&db);
         set_setting(&db,"ai-mode","analytic").unwrap();
@@ -2879,32 +2914,43 @@ mod zveno_tests {
         let model="deepseek/deepseek-v4.1-flash-1214";
         set_setting(&db,"ai-model-analytic",model).unwrap();
         let input=serde_json::json!({"mail":{"incomingCount":2}});
-        let truncated=MockTransport::new(vec![Ok((200,serde_json::json!({
+        let truncated=serde_json::json!({
             "choices":[{"finish_reason":"length","message":{"content":"","reasoning_content":"not for the UI"}}],
             "usage":{"prompt_tokens":12,"completion_tokens":4096,"total_tokens":4108,"completion_tokens_details":{"reasoning_tokens":4096}}
-        }).to_string()))]);
-        let error=customer_summary_with_transport(&db,&truncated,Some("test-token"),&input,false).unwrap_err();
-        assert!(error.contains("запрошено: 4096"));
+        }).to_string();
+        let valid=serde_json::json!({"choices":[{"finish_reason":"stop","message":{"content":r#"{"summary":"История клиента","facts":[],"hypotheses":[],"recommendations":[]}"#}}]}).to_string();
+        let transport=MockTransport::new(vec![Ok((200,truncated)),Ok((200,valid))]);
+        let result=customer_summary_with_transport(&db,&transport,Some("test-token"),&input,false).unwrap();
+        assert_eq!(transport.calls(),2);
+        let requests=transport.requests.lock().unwrap();
+        assert_eq!(requests[0].2["model"],model);
+        assert_eq!(requests[0].2["reasoning_effort"],"none");
+        assert_eq!(requests[0].2["max_tokens"],4096);
+        assert_eq!(requests[1].2["model"],DEFAULT_FREE_MODEL);
+        drop(requests);
+        assert_eq!(result["model"],DEFAULT_FREE_MODEL);
+        assert_eq!(result["fallbackFromModel"],model);
+        assert_eq!(result["paidModelUsed"],false);
+        assert_eq!(budget_state(&db).unwrap()["paid"],1);
+        assert_eq!(db.query_row("SELECT count(*) FROM ai_response_cache",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        let error:String=db.query_row("SELECT error FROM ai_usage WHERE model=?1 AND success=0",[model],|r|r.get(0)).unwrap();
         assert!(error.contains("рассуждения: 4096"));
         assert!(!error.contains("not for the UI"));
-        assert_eq!(truncated.calls(),1);
-        assert_eq!(truncated.requests.lock().unwrap()[0].2["reasoning_effort"],"none");
-        assert!(truncated.requests.lock().unwrap()[0].2.get("reasoning").is_none());
-        assert!(error.contains("весь бюджет на рассуждения"));
-        assert_eq!(truncated.requests.lock().unwrap()[0].2["max_tokens"],4096);
-        assert_eq!(budget_state(&db).unwrap()["paid"],1);
-        assert_eq!(db.query_row("SELECT count(*) FROM ai_response_cache",[],|r|r.get::<_,i64>(0)).unwrap(),0);
-        let valid=MockTransport::ok_chat(r#"{"summary":"Два входящих письма.","facts":["2 входящих"],"hypotheses":[],"recommendations":["Проверить переписку"]}"#);
-        let result=customer_summary_with_transport(&db,&valid,Some("test-token"),&input,false).unwrap();
-        assert_eq!(result["model"],model);
-        assert_eq!(result["providerName"],"Zveno.ai");
-        assert_eq!(result["report"]["facts"][0],"2 входящих");
-        assert_eq!(valid.requests.lock().unwrap()[0].2["reasoning_effort"],"none");
-        assert_eq!(budget_state(&db).unwrap()["paid"],2);
-        let again=customer_summary_with_transport(&db,&valid,Some("test-token"),&input,false).unwrap();
-        assert_eq!(again["cached"],true);
-        assert_eq!(valid.calls(),1);
         let settings=load_ai_settings(&db);
+        assert!(summary_reasoning_blocked(&db,&settings,model).unwrap());
+        let again=customer_summary_with_transport(&db,&transport,Some("test-token"),&input,false).unwrap();
+        assert_eq!(again["cached"],true);
+        assert_eq!(again["fallbackFromModel"],model);
+        assert_eq!(transport.calls(),2);
+        assert_eq!(budget_state(&db).unwrap()["paid"],1);
+        assert_eq!(load_ai_settings(&db).mode,"analytic");
+        // New input bypasses the failed paid model too, not just the cached result.
+        let next=MockTransport::ok_chat(r#"{"summary":"Другой клиент","facts":[],"hypotheses":[],"recommendations":[]}"#);
+        let next_input=serde_json::json!({"mail":{"incomingCount":3}});
+        let result=customer_summary_with_transport(&db,&next,Some("test-token"),&next_input,false).unwrap();
+        assert_eq!(result["model"],DEFAULT_FREE_MODEL);
+        assert_eq!(next.calls(),1);
+        assert_eq!(budget_state(&db).unwrap()["paid"],1);
         assert!(summary_reasoning_options(&settings,"draft",model).is_none());
         assert!(summary_reasoning_options(&settings,"customer_summary","openai/gpt-5.1").is_none());
         let mut direct=settings.clone();
@@ -2915,12 +2961,27 @@ mod zveno_tests {
         assert!(summary_reasoning_options(&direct,"customer_summary",model).is_none());
         direct.endpoint=ZVENO_URL.into();
         assert_eq!(summary_reasoning_options(&direct,"customer_summary",model).unwrap()["reasoning_effort"],"none");
+    }
+
+    #[test]
+    fn previous_reasoning_failure_blocks_repeat_and_no_alternative_fails_closed(){
+        let db=memory();enable_zveno(&db);
+        set_setting(&db,"ai-mode","analytic").unwrap();
+        set_setting(&db,"ai-paid-allowed","true").unwrap();
+        set_setting(&db,"ai-monthly-paid-requests","5").unwrap();
+        let model="deepseek/deepseek-v4.1-flash-1214";
+        set_setting(&db,"ai-model-analytic",model).unwrap();
+        record_ai_usage(&db,"customer_summary","zveno",model,12,4096,4108,false,false,Some("Модель потратила весь бюджет на рассуждения, несмотря на запрос отключения")).unwrap();
         let free=MockTransport::ok_chat(r#"{"summary":"История клиента","facts":[],"hypotheses":[],"recommendations":[]}"#);
-        let result=customer_summary_with_model(&db,&free,Some("test-token"),&input,false,true).unwrap();
-        assert_eq!(result["model"],DEFAULT_FREE_MODEL);
-        assert_eq!(result["paidModelUsed"],false);
-        assert_eq!(budget_state(&db).unwrap()["paid"],2);
-        assert_eq!(load_ai_settings(&db).mode,"analytic");
+        let input=serde_json::json!({"mail":{"incomingCount":2}});
+        let result=customer_summary_with_transport(&db,&free,Some("test-token"),&input,false).unwrap();
+        assert_eq!(result["fallbackFromModel"],model);
+        assert_eq!(free.calls(),1);
+        assert_eq!(budget_state(&db).unwrap()["paid"],0);
+        // If both configured models are known to exhaust reasoning, do not call either.
+        record_ai_usage(&db,"customer_summary","zveno",DEFAULT_FREE_MODEL,12,4096,4108,false,false,Some(SUMMARY_REASONING_FAILURE)).unwrap();
+        assert!(customer_summary_with_transport(&db,&free,Some("test-token"),&input,false).unwrap_err().contains("нет другой"));
+        assert_eq!(free.calls(),1);
     }
 
     #[test]
