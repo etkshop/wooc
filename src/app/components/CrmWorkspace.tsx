@@ -955,7 +955,7 @@ export default function CrmWorkspace({ initialTab = "orgs", initialSelectionId =
             {contactNext != null && <button type="button" className="w-full border-t border-[var(--border)] p-2 text-xs text-[var(--accent)] hover:bg-[var(--hover)]" disabled={loading} onClick={() => void loadList(true)}>Загрузить ещё</button>}
           </div>
           {selectedContactId && <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); void loadList(false); }} onOpenOrg={id => { setTab("orgs"); selectOrg(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
+            <ContactDetailPanel key={selectedContactId} id={selectedContactId} accounts={accounts} convert={convertFn} onBack={() => { setSelectedContactId(null); if(selectedOrgId!==null)setTab("orgs");else void loadList(false); }} onOpenOrg={id => { setTab("orgs"); selectOrg(id); }} onSelectEmail={onSelectMail} onChanged={() => void loadList(false)} onError={setError} />
           </div>}
         </div>}
         {tab === "review" && <ReviewTab onError={setError} />}

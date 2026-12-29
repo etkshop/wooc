@@ -4,8 +4,9 @@ import {computeMailStatus} from "./mailStatus";
 import {SEARCH_HISTORY_SETTING_KEY,addSearchHistory,parseSearchHistory,removeSearchHistory} from "./searchHistory";
 import OutgoingJournal from "./components/OutgoingJournal";
 import AiSearchPanel from "./components/AiSearchPanel";
-import AnalyticsWorkspace from "./components/AnalyticsWorkspace";
-import ControlWorkspace from "./components/ControlWorkspace";
+import AnalyticsWorkspace, {type AnalyticsNavigationState} from "./components/AnalyticsWorkspace";
+import ControlWorkspace, {type ControlNavigationState} from "./components/ControlWorkspace";
+import {mailOrigin,originMatches,sourceWorkspace,SOURCE_LABEL,type MailOrigin} from "./sourceNavigation";
 import { WORK_SCOPE_KEY, initialWorkManagerIds, normalizeWorkManagerIds, managerFilter, savedManagerFilter, indexMailMarkers, type WorkManager, type MailControlMarker } from "./workManagerScope";
 import { TaskModal, type TaskSeed } from "./components/TasksPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
@@ -369,7 +370,9 @@ export default function MailPage() {
   useEffect(()=>{if(!mailTaskNotice)return;const timer=window.setTimeout(()=>setMailTaskNotice(""),4500);return()=>window.clearTimeout(timer);},[mailTaskNotice]);
   const [controlFocusCaseKey,setControlFocusCaseKey]=useState<string|null>(null);
   const [controlFocusAttachment,setControlFocusAttachment]=useState<number|null>(null);
-  const [returnCrmMail,setReturnCrmMail]=useState<number|null>(null);
+  const [returnOrigin,setReturnOrigin]=useState<MailOrigin|null>(null);
+  const controlNavigation=useRef<ControlNavigationState|null>(null);
+  const analyticsNavigation=useRef<AnalyticsNavigationState|null>(null);
   const [crmState,setCrmState]=useState<CrmState>({tab:"orgs",query:"",orgId:null,contactId:null});
   const openCrm=useCallback((target?:{tab:"orgs"|"contacts";id?:number})=>{
     if(target)setCrmState(old=>({...old,tab:target.tab,orgId:target.tab==="orgs"&&target.id!==undefined?target.id:old.orgId,contactId:target.tab==="contacts"&&target.id!==undefined?target.id:old.contactId,orgSub:target.tab==="orgs"&&target.id!==undefined&&target.id!==old.orgId?"card":old.orgSub}));
@@ -378,9 +381,9 @@ export default function MailPage() {
     setCrmOpen(true);
   },[]);
   const openAnalytics=useCallback(()=>{setCrmOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);setAnalyticsOpen(true);},[]);
-  const openControl=useCallback((caseKey?:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskStatus(undefined);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
+  const openControl=useCallback((caseKey?:string)=>{controlNavigation.current=null;setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setInitialTaskStatus(undefined);setInitialTaskSeed(null);setTaskNavigationKey(v=>v+1);setControlFocusCaseKey(caseKey??null);setControlOpen(true);},[]);
   const openTaskEditor=useCallback((seed:TaskSeed)=>{setMailTaskSeed(seed);},[]);
-  const openTaskList=useCallback((status:string)=>{setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(null);setInitialTaskSeed(null);setInitialTaskStatus(status);setTaskNavigationKey(v=>v+1);setControlOpen(true);},[]);
+  const openTaskList=useCallback((status:string)=>{controlNavigation.current=null;setCrmOpen(false);setAnalyticsOpen(false);setReadingFocus(false);toggleContact(false);setControlFocusCaseKey(null);setInitialTaskSeed(null);setInitialTaskStatus(status);setTaskNavigationKey(v=>v+1);setControlOpen(true);},[]);
   const createMailTask=async(email:Email)=>{
     if(taskMailPending.current)return;
     taskMailPending.current=true;setMailTaskLoading(true);setMailTaskNotice("");
@@ -1179,7 +1182,7 @@ export default function MailPage() {
     const incoming=fromHeader({...h,local_folder:location} as IncomingHeader,login,localId??existing?.id??--nextId.current);
     const converted=existing?{...existing,...incoming,body:existing.body,html:existing.html,segments:existing.segments,bodyPending:existing.bodyPending,attachments:existing.attachments,attachmentError:existing.attachmentError,attachment:existing.attachment??incoming.attachment}:incoming;
     const target:Folder=location.toUpperCase()==="INBOX"?`account:${login}`:`mailbox:${JSON.stringify([login,location])}`;
-    setReturnCrmMail(crmOpen?converted.id:null);
+    setReturnOrigin(mailOrigin(sourceWorkspace({search:aiSearchOpen,crm:crmOpen,control:controlOpen,analytics:analyticsOpen}),converted));
     setControlFocusAttachment(attachmentId??null);
     setSession(owner);
     setFolder(target);
@@ -1190,7 +1193,7 @@ export default function MailPage() {
     setSelectedId(converted.id);setMailRevealKey(v=>v+1);
     setCrmOpen(false);setAnalyticsOpen(false);setControlOpen(false);
     setAiSearchOpen(false);
-  }, [savedAccounts,dialogs,crmOpen]);
+  }, [savedAccounts,dialogs,crmOpen,controlOpen,analyticsOpen,aiSearchOpen]);
   const handleSelect = useCallback((email: Email) => {
     manualUnread.current=null;
     if(email.localDraft){setInitialDraft(email.localDraft);setComposeOpen(true);}
@@ -1894,11 +1897,12 @@ export default function MailPage() {
   },[selectedEmail]);
   const handleContactSelect=useCallback((email:Email)=>{
     const existing=emailsRef.current.find(e=> (email.id!==0&&e.id===email.id) || (email.remote&&e.account===email.account&&e.remote?.folder===email.remote.folder&&e.remote.validity===email.remote.validity&&e.remote.uid===email.remote.uid));
-    if(existing){handleSelect(existing);return;}
+    if(existing){if(crmOpen)setReturnOrigin(mailOrigin("crm",existing));handleSelect(existing);return;}
     const entry=email.id!==0?email:{...email,id:--nextId.current};
+    if(crmOpen)setReturnOrigin(mailOrigin("crm",entry));
     setEmails(old=>old.some(e=>e.id===entry.id)?old:[...old,entry]);
     handleSelect(entry);
-  },[handleSelect]);
+  },[handleSelect,crmOpen]);
   const openRulesSettings=useCallback(()=>openSettings("rules"),[openSettings]);
   const handleCheck=useCallback((id:number,checked:boolean)=>{
     setSelectedIds(old=>checked?(old.includes(id)?old:[...old,id]):old.filter(v=>v!==id));
@@ -1931,7 +1935,7 @@ export default function MailPage() {
     <Sidebar onOpenGlobalSearch={()=>setAiSearchOpen(true)}
       activeFolder={folder}
       onDropEmail={handleMove}
-      onFolderChange={next=>{setCrmOpen(false);setAnalyticsOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
+      onFolderChange={next=>{setReturnOrigin(null);setCrmOpen(false);setAnalyticsOpen(false);setControlOpen(false);setReadingFocus(false);toggleContact(false);handleFolderChange(next);}}
       onSettings={() => setSettingsOpen(true)}
       onCompose={handleCompose}
       account={session?.login ?? config.login}
@@ -1982,13 +1986,15 @@ export default function MailPage() {
               <div className="h-full min-w-0 flex-1 overflow-hidden">
                 <ControlWorkspace
                   key={taskNavigationKey}
+                  navigationState={controlNavigation.current}
+                  onNavigationState={value=>{controlNavigation.current=value;}}
                   initialTaskSeed={initialTaskSeed}
                   initialTaskStatus={initialTaskStatus}
                   taskSummary={taskSummary}
                   workManagerIds={workManagerIds}
                   accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))}
-                  onOpenMail={(login,header)=>{setControlOpen(false);openAiSearchEmail(login,header);}}
-                  onOpenDocument={(login,header,attachmentId)=>{setControlOpen(false);openAiSearchEmail(login,header,attachmentId);}}
+                  onOpenMail={openAiSearchEmail}
+                  onOpenDocument={openAiSearchEmail}
                   onOpenOrganization={id=>openCrm({tab:"orgs",id})}
                   focusCaseKey={controlFocusCaseKey}
                   onFocusHandled={()=>setControlFocusCaseKey(null)}
@@ -2001,7 +2007,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <AnalyticsWorkspace workManagerIds={workManagerIds} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onOpenMail={(login,header)=>{setAnalyticsOpen(false);openAiSearchEmail(login,header);}} />
+                <AnalyticsWorkspace navigationState={analyticsNavigation.current} onNavigationState={value=>{analyticsNavigation.current=value;}} workManagerIds={workManagerIds} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onOpenMail={openAiSearchEmail} />
               </div>
             </div>
           ) : crmOpen ? (
@@ -2010,7 +2016,7 @@ export default function MailPage() {
                 {navigation}
               </div>
               <div className="h-full min-w-0 flex-1 overflow-hidden">
-                <CrmWorkspace workManagerIds={workManagerIds} onSaveWorkManagerIds={saveWorkManagerIds} managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={(login,header)=>{setCrmOpen(false);openAiSearchEmail(login,header);}} onOpenDocument={(login,header,attachmentId)=>{setCrmOpen(false);openAiSearchEmail(login,header,attachmentId);}} onOpenControl={caseKey=>openControl(caseKey)} onCreateTask={openTaskEditor}/>
+                <CrmWorkspace workManagerIds={workManagerIds} onSaveWorkManagerIds={saveWorkManagerIds} managerColors={managerColors} onSaveManagerColors={saveManagerColors} state={crmState} onStateChange={setCrmState} accounts={panelAccounts} convert={convertContactHeader} onSelectEmail={email=>{setCrmOpen(false);handleContactSelect(email);}} onOpenMail={openAiSearchEmail} onOpenDocument={openAiSearchEmail} onOpenControl={caseKey=>openControl(caseKey)} onCreateTask={openTaskEditor}/>
               </div>
             </div>
           ) : (
@@ -2116,7 +2122,7 @@ export default function MailPage() {
                   focusAttachmentId={controlFocusAttachment}
                   onFocusAttachmentHandled={()=>setControlFocusAttachment(null)}
                   onContact={openContact}
-                  workspaceActions={<>{returnCrmMail!==null&&returnCrmMail===selectedEmail?.id&&<button type="button" title="Вернуться в карточку клиента" className="ui-button" onClick={()=>{setReturnCrmMail(null);setControlFocusAttachment(null);setCrmOpen(true);}}>← Клиент</button>}<button type="button" title="Журнал отправки" aria-label="Журнал отправки" className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал</button><button type="button" title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Панели":"Фокус"}</button><button type="button" title={contactOpen?"Скрыть клиента":"Показать клиента"} aria-label={contactOpen?"Скрыть клиента":"Показать клиента"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className={`rounded p-1.5 hover:bg-[var(--hover)] ${contactOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)]"}`}><PanelRight size={17}/></button></>}
+                  workspaceActions={<>{returnOrigin&&originMatches(returnOrigin,selectedEmail)&&<button type="button" title="Вернуться к источнику" className="ui-button" onClick={()=>{const origin=returnOrigin.workspace;setReturnOrigin(null);setControlFocusAttachment(null);setCrmOpen(origin==="crm");setControlOpen(origin==="control");setAnalyticsOpen(origin==="analytics");setAiSearchOpen(origin==="search");}}>← {SOURCE_LABEL[returnOrigin.workspace]}</button>}<button type="button" title="Журнал отправки" aria-label="Журнал отправки" className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setJournalOpen(true)}>Журнал</button><button type="button" title={readingFocus?"Вернуть панели":"Развернуть письмо"} aria-pressed={readingFocus} onClick={()=>setReadingFocus(v=>!v)} className="rounded p-1.5 text-[11px] text-[var(--muted)] hover:bg-[var(--hover)]">{readingFocus?"Панели":"Фокус"}</button><button type="button" title={contactOpen?"Скрыть клиента":"Показать клиента"} aria-label={contactOpen?"Скрыть клиента":"Показать клиента"} aria-pressed={contactOpen} onClick={()=>toggleContact(!contactOpen)} className={`rounded p-1.5 hover:bg-[var(--hover)] ${contactOpen?"bg-[var(--selected)] text-[var(--text)]":"text-[var(--muted)]"}`}><PanelRight size={17}/></button></>}
                   mode={mailView} onMode={mode=>{setConversationChoice(null);setMailView(mode);}} allEmails={emails} resolvedThread={threadEmails} onLoad={loadMail}
                   conversationScope={conversationScope} onConversationScope={changeConversationScope} historyEmails={historyEmails} historyTitle={conversationScope==="organization"?(conversationOrg?.shortName||conversationOrg?.name||"Организация"):(conversationCard?.contact?.name||conversationAddress)} historyLoading={conversationScope!=="dialog"&&(!conversationError&&(!lookup||historyPages.loading))} historyError={conversationError||historyPages.error||""} historyHasMore={historyReady&&historyPages.hasMore} onHistoryMore={()=>void historyPages.loadMore()} ownAddresses={ownAddresses}
                   email={selectedEmail}

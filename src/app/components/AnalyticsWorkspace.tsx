@@ -70,21 +70,24 @@ function DynamicsChart({ data, onSelect }: { data: Bucket[]; onSelect: (bucket: 
   </div>;
 }
 
-export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerIds }: { workManagerIds:number[]; accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
-  const [tab, setTab] = useState<"opportunities" | "analytics" | "equipment" | "payments">("opportunities");
-  const [filter, setFilter] = useState<AnalyticsFilter>(EMPTY_FILTER);
-  const [ready, setReady] = useState(false);
+export type AnalyticsNavigationState={tab:"opportunities"|"analytics"|"equipment"|"payments";filter:AnalyticsFilter;path:NonNullable<DrillFilter>[];advanced:boolean};
+export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerIds,navigationState,onNavigationState }: { navigationState?:AnalyticsNavigationState|null;onNavigationState?:(state:AnalyticsNavigationState)=>void;workManagerIds:number[]; accounts: Account[]; onOpenMail: (login: string, header: unknown) => void }) {
+  const restored=useRef(navigationState).current;
+  const navCallback=useRef(onNavigationState);navCallback.current=onNavigationState;
+  const [tab, setTab] = useState<"opportunities" | "analytics" | "equipment" | "payments">(restored?.tab??"opportunities");
+  const [filter, setFilter] = useState<AnalyticsFilter>(restored?.filter??EMPTY_FILTER);
+  const [ready, setReady] = useState(!!restored);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<AnalyticsData | null>(null);
-  const [path, setPath] = useState<NonNullable<DrillFilter>[]>([]);
+  const [path, setPath] = useState<NonNullable<DrillFilter>[]>(()=>restored?.path.filter(v=>v.kind!=="report")??[]);
   const drillFilter=path[path.length-1]??null;
   const setDrillFilter=(next:DrillFilter)=>setPath(old=>next?[...old,next]:[]);
   const [detailTab,setDetailTab]=useState<"items"|"sources"|"history">("items");
   const [detailReference,setDetailReference]=useState("");
   const [previewError,setPreviewError]=useState("");
   const [previewBusy,setPreviewBusy]=useState(false);
-  const [advanced,setAdvanced]=useState(false);
+  const [advanced,setAdvanced]=useState(restored?.advanced??false);
   const [drilldown, setDrilldown] = useState<{ loading: boolean; error: string; data: Drilldown | null } | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState("");
@@ -95,7 +98,7 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
   const aiGuard = useRef(createLatestRequestGuard());
   const aiPending = useRef(false);
 
-  useEffect(() => { let active = true; void invoke<string | null>("load_setting", { key: "analytics-filters" }).then(raw => { if (!active) return; if (raw) { try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === "object") { const saved=Object.fromEntries(Object.entries(parsed).filter(([k]) => k in EMPTY_FILTER).map(([k, v]) => [k, typeof v === "string" ? v : ""])); if(parsed.version!==2&&!saved.managerId)saved.managerId=PERSONAL_MANAGERS;setFilter({...EMPTY_FILTER,...saved}); } } catch {} } setReady(true); }).catch(() => { if (active) setReady(true); }); return () => { active = false; }; }, []);
+  useEffect(() => { if(restored)return;let active = true; void invoke<string | null>("load_setting", { key: "analytics-filters" }).then(raw => { if (!active) return; if (raw) { try { const parsed = JSON.parse(raw); if (parsed && typeof parsed === "object") { const saved=Object.fromEntries(Object.entries(parsed).filter(([k]) => k in EMPTY_FILTER).map(([k, v]) => [k, typeof v === "string" ? v : ""])); if(parsed.version!==2&&!saved.managerId)saved.managerId=PERSONAL_MANAGERS;setFilter({...EMPTY_FILTER,...saved}); } } catch {} } setReady(true); }).catch(() => { if (active) setReady(true); }); return () => { active = false; }; }, []);
 
   const payload = useMemo(() => ({ dateFrom: filter.dateFrom || null, dateTo: filter.dateTo || null, accountKey: filter.accountKey || null, ...managerFilter(filter.managerId,workManagerIds), organizationId: filter.organizationId ? Number(filter.organizationId) : null, documentType: filter.documentType || null, currency: filter.currency || null }), [filter,workManagerIds]);
 
@@ -112,12 +115,15 @@ export default function AnalyticsWorkspace({ accounts, onOpenMail, workManagerId
     finally { if (listGuard.current.isCurrent(request)) setLoading(false); }
   }, [payload]);
 
+  const viewScope=JSON.stringify([payload,tab]);
+  const previousScope=useRef(viewScope);
+  useEffect(()=>{if(ready)navCallback.current?.({tab,filter,path,advanced});},[ready,tab,filter,path,advanced]);
   useEffect(() => {
     setAiReport(null); setAiNotice(""); setAiError("");
-    setDrilldown(null); setPath([]);
+    setDrilldown(null);if(previousScope.current!==viewScope){previousScope.current=viewScope;setPath([]);}
     if (ready && (tab==="analytics" || tab==="equipment")) void load();
     return () => { listGuard.current.cancel(); detailGuard.current.cancel(); aiGuard.current.cancel(); };
-  }, [ready, load, tab]);
+  }, [ready, load, tab,viewScope]);
 
   const closeDrilldown = () => { detailGuard.current.cancel(); setDrilldown(null); setPreviewError(""); };
 

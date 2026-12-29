@@ -4,10 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { PERSONAL_MANAGERS, managerFilter } from "../workManagerScope";
 import { Check, Clock, ChevronDown, ChevronRight, Mail, SlidersHorizontal, Plus } from "lucide-react";
-import TasksPanel, { TaskModal, type TaskSeed } from "./TasksPanel";
+import TasksPanel, { TaskModal, type TaskSeed, type TaskNavigationState } from "./TasksPanel";
 import HelpHint from "./HelpHint";
 
 type Account = { host: string; port: number; login: string };
+export type ControlNavigationState={workspace:"control"|"tasks";filter:FilterState;queryInput:string;selectedKey:string|null;page:number;advanced:boolean;tasks?:TaskNavigationState};
 type FilterState = { tab: string; status: string; accountKey: string; managerId: string; organizationId: string; currency: string; dateFrom: string; dateTo: string; query: string; sort: string };
 type PublicMessage = { login: string; header: Record<string, unknown>; direction?: string; dateUtc?: number; messageId?: string };
 type CandidateOrg = { organizationId: number; organizationName: string | null; inn: string | null; decision: string | null };
@@ -107,7 +108,9 @@ const LINK_LABEL: Record<string, string> = { known: "организация из
 const money = (minor: number) => (minor / 100).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const dateText = (unix: number | null | undefined) => (unix && unix > 0 ? new Date(unix * 1000).toLocaleDateString("ru-RU") : "");
 
-export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed, initialTaskStatus, workManagerIds, taskSummary }: {
+export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument, onOpenOrganization, focusCaseKey, onFocusHandled, initialTaskSeed, initialTaskStatus, workManagerIds, taskSummary,navigationState,onNavigationState }: {
+  navigationState?:ControlNavigationState|null;
+  onNavigationState?:(state:ControlNavigationState)=>void;
   accounts: Account[];
   workManagerIds: number[];
   taskSummary?: {open:number;overdue:number;reminders:number}|null;
@@ -119,7 +122,10 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   focusCaseKey?: string | null;
   onFocusHandled?: () => void;
 }) {
-  const [workspace,setWorkspace]=useState<"control"|"tasks">(initialTaskSeed||initialTaskStatus?"tasks":"control");
+  const restored=useRef(navigationState).current;
+  const navCallback=useRef(onNavigationState);navCallback.current=onNavigationState;
+  const taskNavigation=useRef(restored?.tasks);
+  const [workspace,setWorkspace]=useState<"control"|"tasks">(restored?.workspace??(initialTaskSeed||initialTaskStatus?"tasks":"control"));
   const [obligations,setObligations]=useState<{caseKey:string;loading:boolean;error?:string;sourceMessageId?:string;candidates?:{title:string;quote:string}[]}|null>(null);
   const obligationsPending=useRef(false);
   const extractObligations=async(caseKey:string)=>{
@@ -132,15 +138,15 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
     finally{obligationsPending.current=false;}
   };
   const [modalTask,setModalTask]=useState<TaskSeed|null>(null);
-  const [selectedKey,setSelectedKey]=useState<string|null>(null);
-  const [page,setPage]=useState(0);
-  const [queryInput,setQueryInput]=useState("");
+  const [selectedKey,setSelectedKey]=useState<string|null>(restored?.selectedKey??null);
+  const [page,setPage]=useState(restored?.page??0);
+  const [queryInput,setQueryInput]=useState(restored?.queryInput??"");
   const [dataScope,setDataScope]=useState("");
-  const [advanced,setAdvanced]=useState(false);
+  const [advanced,setAdvanced]=useState(restored?.advanced??false);
   const [taskSeed,setTaskSeed]=useState<TaskSeed|null>(initialTaskSeed??null);
   const [taskEditorKey,setTaskEditorKey]=useState(0);
-  const [filter, setFilter] = useState<FilterState>(EMPTY_FILTER);
-  const [ready, setReady] = useState(false);
+  const [filter, setFilter] = useState<FilterState>(restored?.filter??EMPTY_FILTER);
+  const [ready, setReady] = useState(!!restored);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [data, setData] = useState<ControlData | null>(null);
@@ -154,6 +160,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
   const mounted = useRef(false);
 
   useEffect(() => {
+    if(restored)return;
     let active = true;
     void invoke<string | null>("load_setting", { key: "control-filters" }).then(raw => {
       if (!active) return;
@@ -197,7 +204,11 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
 
   const scopeKey=JSON.stringify(payload);
   const currentData=dataScope===scopeKey?data:null;
-  useEffect(()=>{setPage(0);setSelectedKey(null);},[scopeKey]);
+  const previousScope=useRef(scopeKey);
+  useEffect(()=>{if(previousScope.current!==scopeKey){previousScope.current=scopeKey;setPage(0);setSelectedKey(null);}},[scopeKey]);
+  const publishNavigation=()=>navCallback.current?.({workspace,filter,queryInput,selectedKey,page,advanced,tasks:taskNavigation.current});
+  const navSnapshot=useRef(publishNavigation);navSnapshot.current=publishNavigation;
+  useEffect(()=>{if(ready)navSnapshot.current();},[ready,workspace,filter,queryInput,selectedKey,page,advanced]);
   const load = useCallback(async (refresh=false) => {
     const request = ++requestRef.current;
     setLoading(true);
@@ -297,7 +308,7 @@ export default function ControlWorkspace({ accounts, onOpenMail, onOpenDocument,
       <button type="button" aria-pressed={workspace==="control"} onClick={()=>setWorkspace("control")} className={`rounded px-3 py-1.5 text-xs ${workspace==="control"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Требует внимания</button>
       <button type="button" aria-pressed={workspace==="tasks"} onClick={()=>{if(workspace!=="tasks"){setTaskSeed(null);setTaskEditorKey(v=>v+1);setWorkspace("tasks");}}} className={`rounded px-3 py-1.5 text-xs ${workspace==="tasks"?"bg-[var(--selected)] font-medium":"hover:bg-[var(--hover)]"}`}>Задачи{taskSummary?.open?` (${taskSummary.open})`:""}{(taskSummary?.reminders??0)>0?<span className="ml-1 text-[var(--warning)]">· {taskSummary?.reminders} напомин.</span>:(taskSummary?.overdue??0)>0?<span className="ml-1 text-[var(--error)]">· {taskSummary?.overdue} проср.</span>:null}</button>
     </nav>
-    {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
+    {workspace==="tasks"?<TasksPanel key={taskEditorKey} seed={taskSeed} initialStatus={initialTaskStatus} navigationState={taskNavigation.current} onNavigationState={value=>{taskNavigation.current=value;navSnapshot.current();}} onOpenMail={onOpenMail} onOpenOrganization={onOpenOrganization} onOpenCase={openCase}/>:<>
     <header className="shrink-0 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
         <div className="mr-auto flex items-center gap-1"><h1 className="text-sm font-semibold">Коммерческие вопросы {currentData&&<span className="ml-1 font-normal text-[var(--muted)]">{currentData.cases.length}</span>}</h1><HelpHint label="Коммерческие вопросы">Автоматически найденные события, которые стоит проверить. Это не список долгов и не личные задачи.</HelpHint></div>

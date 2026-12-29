@@ -78,16 +78,19 @@ export function TaskModal({seed,onClose,onSaved}:{seed:TaskSeed;onClose:()=>void
   </dialog>;
 }
 
-export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganization,onOpenCase}:{seed?:TaskSeed|null;initialStatus?:string;onOpenMail:(login:string,header:unknown)=>void;onOpenOrganization:(id:number)=>void;onOpenCase:(key:string)=>void}){
+export type TaskNavigationState={status:string;query:string;search:string;org:string;manager:string;offset:number;selectedId:number|null;filtersOpen:boolean};
+export default function TasksPanel({seed,initialStatus,onOpenMail,onOpenOrganization,onOpenCase,navigationState,onNavigationState}:{navigationState?:TaskNavigationState;onNavigationState?:(state:TaskNavigationState)=>void;seed?:TaskSeed|null;initialStatus?:string;onOpenMail:(login:string,header:unknown)=>void;onOpenOrganization:(id:number)=>void;onOpenCase:(key:string)=>void}){
   const [data,setData]=useState<Result|null>(null);
-  const [status,setStatus]=useState(initialStatus??"open");
-  const [query,setQuery]=useState("");
-  const [search,setSearch]=useState("");
-  const [org,setOrg]=useState("");
-  const [manager,setManager]=useState("");
-  const [offset,setOffset]=useState(0);
-  const [selectedId,setSelectedId]=useState<number|null>(null);
-  const [filtersOpen,setFiltersOpen]=useState(false);
+  const [status,setStatus]=useState(navigationState?.status??initialStatus??"open");
+  const [query,setQuery]=useState(navigationState?.query??"");
+  const [search,setSearch]=useState(navigationState?.search??"");
+  const [org,setOrg]=useState(navigationState?.org??"");
+  const [manager,setManager]=useState(navigationState?.manager??"");
+  const [offset,setOffset]=useState(navigationState?.offset??0);
+  const [selectedId,setSelectedId]=useState<number|null>(navigationState?.selectedId??null);
+  const [filtersOpen,setFiltersOpen]=useState(navigationState?.filtersOpen??false);
+  const navCallback=useRef(onNavigationState);navCallback.current=onNavigationState;
+  useEffect(()=>{navCallback.current?.({status,query,search,org,manager,offset,selectedId,filtersOpen});},[status,query,search,org,manager,offset,selectedId,filtersOpen]);
   const [options,setOptions]=useState<Pick<Result,"organizations"|"managers">|null>(null);
   const editorDialog=useRef<HTMLDialogElement>(null);
   const [revision,setRevision]=useState(0);
