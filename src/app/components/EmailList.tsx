@@ -4,6 +4,7 @@ import type { MailControlMarker } from "../workManagerScope";
 import { useState, useEffect, useLayoutEffect, useRef, useMemo, memo, useCallback } from "react";
 import { Search, Reply, Star, Inbox, Paperclip, Mail, FolderInput, X, AlertCircle, Clock, Trash2, Building2, UserRound, FileText } from "lucide-react";
 import { folderDisplayName, folderName } from "./folderNames";
+import {compactMailDate,managerLabelIsRedundant} from "../mailPresentation";
 import type { Folder, RemoteFolder } from "./Sidebar";
 import AdvancedSearch from "./AdvancedSearch";
 import type { Label, SearchFilters } from "./workspaceTypes";
@@ -241,10 +242,11 @@ export function managerAvatarColor(manager?:string,colors:Record<string,string>=
   return palette[hash%palette.length];
 }
 
-const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
+const MailRow=memo(function MailRow({email,selected,searching,top,height,actions,pointerDrag,suppressClick,setMenu,labels,manager,managerFolder,avatarColor,checked,onCheck,fresh,onHighlightEnd,controlMarker,onOpenControlCase}:{email:Email;selected:boolean;searching:boolean;top:number;height:number;actions:RowActions;pointerDrag:React.RefObject<{id:number;account?:string;x:number;y:number;active:boolean;subject:string}|null>;suppressClick:React.RefObject<boolean>;setMenu:React.Dispatch<React.SetStateAction<{email:Email;x:number;y:number}|null>>;labels:Label[];manager?:string;managerFolder?:string;controlMarker?:MailControlMarker;onOpenControlCase?:(caseKey:string)=>void;avatarColor:string;checked:boolean;onCheck:(id:number,checked:boolean)=>void;fresh:boolean;onHighlightEnd:(id:number)=>void}){
   const onSelect=useCallback((email:Email)=>actions.onSelect(email),[actions]);
   const {onStar,onUnread,onUrgent}=actions;
   const urgent=labels.some(isUrgentLabel);
+  const showManager=!!manager&&!managerLabelIsRedundant(manager,managerFolder,searching);
   return (
                   <div
                     
@@ -305,8 +307,8 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                         </span>
 
                         {urgent&&<span title="Срочное письмо" aria-label="Срочное письмо" className="shrink-0 text-[var(--error)]"><AlertCircle size={13}/></span>}
-                        <span className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
-                          {email.date}
+                        <span title={email.date} className="shrink-0 text-[11px] tabular-nums text-[var(--muted)]">
+                          {compactMailDate(email.date,email.group)}
                         </span>
                       </div>
 
@@ -350,15 +352,15 @@ const MailRow=memo(function MailRow({email,selected,searching,top,height,actions
                       </div>
                       <div className="relative mt-0.5 flex h-5 min-w-0 items-center gap-1">
                         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden group-hover:pr-[72px] group-focus-within:pr-[72px]">
-                        {!manager&&!labels.some(l=>!isManagerLabel(l))&&email.preview&&<span className="min-w-0 flex-1 truncate text-[11px] text-[var(--muted)]">{email.preview}</span>}
-                        {manager&&<span title={`Ответственный: ${manager}`} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]"><span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{backgroundColor:avatarColor}}/><span className="truncate">{manager}</span></span>}
-                        {labels.filter(l=>!isManagerLabel(l)).slice(0, manager?1:2).map(l => (
+                        {!showManager&&!labels.some(l=>!isManagerLabel(l))&&email.preview&&<span className="min-w-0 flex-1 truncate text-[11px] text-[var(--muted)]">{email.preview}</span>}
+                        {showManager&&<span title={`Ответственный: ${manager}`} className="flex h-4 max-w-24 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]"><span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{backgroundColor:avatarColor}}/><span className="truncate">{manager}</span></span>}
+                        {labels.filter(l=>!isManagerLabel(l)).slice(0, showManager?1:2).map(l => (
                           <span key={l.id} title={l.name} className="flex h-4 max-w-20 shrink-0 items-center gap-1 rounded-full bg-[var(--selected)] px-1.5 text-[10px] font-medium text-[var(--text)]">
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: l.color }} />
                             <span className="truncate">{l.name}</span>
                           </span>
                         ))}
-                        {labels.filter(l=>!isManagerLabel(l)).length>(manager?1:2)&&<span className="shrink-0 text-[10px] text-[var(--muted)]" title={labels.filter(l=>!isManagerLabel(l)).slice(manager?1:2).map(l=>l.name).join(", ")}>+{labels.filter(l=>!isManagerLabel(l)).length-(manager?1:2)}</span>}
+                        {labels.filter(l=>!isManagerLabel(l)).length>(showManager?1:2)&&<span className="shrink-0 text-[10px] text-[var(--muted)]" title={labels.filter(l=>!isManagerLabel(l)).slice(showManager?1:2).map(l=>l.name).join(", ")}>+{labels.filter(l=>!isManagerLabel(l)).length-(showManager?1:2)}</span>}
 
                         </div>
                         <div className="absolute right-0 flex items-center gap-0.5">
@@ -468,6 +470,10 @@ export default function EmailList({
     return()=>{document.removeEventListener("selectstart",blockSelection);document.body.style.removeProperty("user-select");document.body.style.removeProperty("-webkit-user-select");document.body.classList.remove("barabachka-dragging");window.removeEventListener("pointermove",move);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",clear);window.removeEventListener("blur",clear);window.removeEventListener("keydown",key);highlighted?.classList.remove("drop-target-active");};
   },[stableActions]);
   const searching = filtering || folder === "urgent";
+  const managerFolder=useMemo(()=>{
+    if(!folder.startsWith("mailbox:"))return undefined;
+    try{const [login,name]=JSON.parse(folder.slice(8)) as [string,string];const info=folders.find(f=>f.account===login&&f.name===name);return folderDisplayName(name,info?.attributes??[],info?.delimiter??null);}catch{return undefined;}
+  },[folder,folders]);
   const crmOrgHits = crmHits?.orgs ?? [];
   const crmContactHits = crmHits?.contacts ?? [];
   const hasCrmHits = crmOrgHits.length > 0 || crmContactHits.length > 0;
@@ -706,7 +712,7 @@ export default function EmailList({
             const email=row.email;
                 const selected = selectedId === email.id;
 
-                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
+                return <MailRow key={email.outgoingId??email.id} email={email} selected={selected} searching={searching} top={row.top} height={row.height} actions={stableActions} pointerDrag={pointerDrag} suppressClick={suppressClick} setMenu={setMenu} labels={mailLabels[email.id] ?? EMPTY_LABELS} manager={mailManagers[email.id]} managerFolder={managerFolder} controlMarker={controlMarkers[email.id]} onOpenControlCase={onOpenControlCase} avatarColor={managerAvatarColor(mailManagers[email.id],managerColors)} checked={selectedIds.includes(email.id)} onCheck={onCheck ?? noopCheck} fresh={freshIds.has(email.id)} onHighlightEnd={clearFresh}/>;
           })}
         </div>
       </div>

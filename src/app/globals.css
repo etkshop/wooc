@@ -447,3 +447,8 @@ body.barabachka-dragging * {
   .crm-org-grid { grid-template-columns:minmax(0,1fr) minmax(210px,260px); }
   .crm-org-side { border-top:0; border-left:1px solid var(--border); padding-top:0; padding-left:1rem; }
 }
+
+/* Contextual help: the native popover top layer avoids dialog overflow clipping. */
+.ui-help { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:var(--radius-sm); color:var(--muted); }
+.ui-help:hover { color:var(--text); background:var(--hover); }
+.ui-help-popover { position:fixed; inset:auto; margin:0; max-height:calc(100dvh - 24px); overflow:auto; padding:12px; border:1px solid var(--border); border-radius:var(--radius-md); background:var(--surface); color:var(--text); font-size:12px; line-height:1.55; box-shadow:var(--elevation); white-space:normal; }

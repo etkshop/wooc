@@ -747,7 +747,7 @@ mod tests{
         let mut db=super::super::open_cache(std::path::Path::new(":memory:")).unwrap();
         db.execute_batch("DROP TABLE payment_correction_history; DROP TABLE payment_link_history; DROP TABLE payment_manual_links; DROP TABLE customer_payments; DROP TABLE payment_import_batches; DELETE FROM storage_migrations WHERE version>=35; PRAGMA user_version=34;").unwrap();
         db=super::super::commercial_memory::migrate(db).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),37);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),super::super::commercial_memory::SCHEMA_VERSION);
         db.execute_batch("INSERT INTO organizations(id,inn,name) VALUES(1,'0000000000','Тестовый поставщик ООО'); INSERT INTO own_organizations(organization_id) VALUES(1);").unwrap();
         let mut deposit=receipt("TEST-2","2","999.00");deposit[6]="Возврат средств по депозитному договору";
         let mut unposted=receipt("TEST-3","3","100.00");unposted[2]="";

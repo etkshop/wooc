@@ -13,11 +13,13 @@
     "windows": [
       {
         "title": "Barabachka",
-        "width": 800,
-        "height": 600,
+        "width": 1120,
+        "height": 720,
         "resizable": true,
         "dragDropEnabled": false,
-        "fullscreen": false
+        "fullscreen": false,
+        "minWidth": 800,
+        "minHeight": 600
       }
     ],
     "security": {
