@@ -44,8 +44,9 @@ export function searchSourceLabel(source: SearchDocumentSource): string {
 
 export function searchSourceEmail<T extends SourceEmailShape>(source: SearchDocumentSource, emails: T[], accounts?: AccountShape[]): T | undefined {
   const login = accounts?.find(account => account.key === source.accountKey)?.login;
+  if (!login) return undefined;
   return emails.find(email => {
-    if (login && email.account !== login) return false;
+    if (email.account !== login) return false;
     const remote = email.remote;
     return Boolean(remote && remote.folder === source.folder && remote.validity === source.validity && remote.uid === source.uid);
   });

@@ -678,12 +678,12 @@ export default function MailPage() {
       if(pageKeyRef.current===pageKey)rememberMailManagers(headers.map(h=>({mail_id:h.local_id,manager_name:h.manager_name})));
     };
     if(filtersActive){
-      const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number;crmOrganizations?:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];crmContacts?:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[];sources?:SearchDocumentSource[]}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters:effectiveFilters,cursor,limit:100});
+      const result=await invoke<import("./mailPages").Page<PageEntry,InboxCursor> & {unindexed_bodies?:number;crm_organizations?:{id:number;inn:string;name:string|null;city?:string|null;region?:string|null}[];crm_contacts?:{id:number;email:string;name:string|null;position?:string|null;organization?:string|null}[];sources?:SearchDocumentSource[]}>("search_cache_page",{accounts:savedAccounts.map(({host,port,login})=>({host,port,login})),query:searchQuery,filters:effectiveFilters,cursor,limit:100});
       if(crmSearchKeyRef.current===requestKey){
-        if(!cursor){setCrmHits({orgs:result.crmOrganizations??[],contacts:result.crmContacts??[]});setSearchSources(result.sources??[]);}
+        if(!cursor){setCrmHits({orgs:result.crm_organizations??[],contacts:result.crm_contacts??[]});setSearchSources(result.sources??[]);}
         else {
-          if(result.crmOrganizations?.length||result.crmContacts?.length)setCrmHits(old=>({orgs:[...old.orgs,...(result.crmOrganizations??[])],contacts:[...old.contacts,...(result.crmContacts??[])]}));
-          if(result.sources?.length)setSearchSources(old=>[...old,...(result.sources??[]).filter(source=>!old.some(item=>item.accountKey===source.accountKey&&item.folder===source.folder&&item.validity===source.validity&&item.uid===source.uid&&item.kind===source.kind&&JSON.stringify(item.locator)===JSON.stringify(source.locator)))]);
+          if(result.crm_organizations?.length||result.crm_contacts?.length)setCrmHits(old=>({orgs:[...old.orgs,...(result.crm_organizations??[])],contacts:[...old.contacts,...(result.crm_contacts??[])]}));
+          if(result.sources?.length)setSearchSources(old=>[...old,...(result.sources??[]).filter(source=>!old.some(item=>item.accountKey===source.accountKey&&item.folder===source.folder&&item.validity===source.validity&&item.uid===source.uid&&item.attachmentId===source.attachmentId&&item.extractionId===source.extractionId&&item.kind===source.kind&&JSON.stringify(item.locator)===JSON.stringify(source.locator)))]);
         }
       }
       const missing=result.unindexed_bodies??0;
@@ -1183,6 +1183,7 @@ export default function MailPage() {
     setMailView("mail");setReadingFocus(false);
     setEmails(old => [converted,...old.filter(item=>item.id!==converted.id&&item.id!==existing?.id)]);
     setSelectedId(converted.id);setMailRevealKey(v=>v+1);
+    setCrmOpen(false);setAnalyticsOpen(false);setControlOpen(false);
     setAiSearchOpen(false);
   }, [savedAccounts,dialogs]);
   const handleSelect = useCallback((email: Email) => {
@@ -2156,7 +2157,7 @@ export default function MailPage() {
         <button type="button" aria-label="Скрыть уведомление" className="rounded px-2 py-1 text-[var(--muted)] hover:bg-[var(--hover)]" onClick={()=>setTaskNotice(0)}>×</button>
       </aside>}
       {journalOpen&&<OutgoingJournal onClose={()=>setJournalOpen(false)}/>}
-      <AiSearchPanel open={aiSearchOpen} accounts={savedAccounts.map(({host,port,login})=>({host,port,login}))} onClose={()=>setAiSearchOpen(false)} onOpenEmail={openAiSearchEmail}/>
+      <AiSearchPanel open={aiSearchOpen} accounts={panelAccounts} onClose={()=>setAiSearchOpen(false)} onOpenEmail={openAiSearchEmail} onOpenCrm={target=>{setAiSearchOpen(false);openCrm(target);}} onOpenDocument={(login,header,id)=>{setControlFocusAttachment(id);openAiSearchEmail(login,header);}}/>
       <SettingsModal theme={theme} onThemeSaved={setTheme} syncProgress={syncProgress} defaultView={defaultView} onDefaultViewSaved={setDefaultView} workspaceWidth={contactWidth} workspacePinned={contactPinned} onWorkspaceSettings={applyWorkspaceSettings} onWorkspaceReset={resetPanelLayout} onProcessingSaved={setProcessingFolders} folders={remoteFolders} open={settingsOpen&&!connectOpen} accounts={savedAccounts} active={accounts.map(a=>a.login)} onClose={()=>setSettingsOpen(false)} onAdd={()=>editAccount()} onEdit={editAccount} onRemove={removeAccount} initialTab={settingsTab} labels={labels} onCreateLabel={createLabel} onUpdateLabel={updateLabel} onDeleteLabel={deleteLabel} onTemplatesChanged={()=>void loadTemplates()} onRulesChanged={()=>{void loadLabels();setLabelsVersion(v=>v+1);setFolderRefresh(v=>v+1);}} selectedIds={selectedIds} mailStatus={mailStatus} onOpenJournal={()=>setJournalOpen(true)}/>
       <ConnectModal
         open={connectOpen}

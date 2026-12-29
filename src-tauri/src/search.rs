@@ -197,7 +197,7 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
     let mut org_stmt = db.prepare(
         "SELECT o.id,o.inn,coalesce(o.name,o.short_name),o.city,o.region
          FROM organizations o
-         WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL
+         WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations so WHERE so.id=o.id)
            AND (instr(barabachka_lower(coalesce(o.name,'')),?1)>0
              OR instr(barabachka_lower(coalesce(o.short_name,'')),?1)>0
              OR (?2<>'' AND (instr(o.inn,?2)>0 OR instr(coalesce(o.kpp,''),?2)>0 OR instr(coalesce(o.ogrn,''),?2)>0))
@@ -206,8 +206,8 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
              OR EXISTS(SELECT 1 FROM crm_organization_domains d WHERE d.organization_id=o.id AND instr(d.domain,?1)>0)
              OR EXISTS(SELECT 1 FROM crm_organization_emails e WHERE e.organization_id=o.id AND instr(e.normalized,?1)>0)
              OR EXISTS(SELECT 1 FROM crm_organization_phones p WHERE p.organization_id=o.id AND ?3<>'' AND instr(p.normalized,?3)>0)
-             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,?1)>0)
-             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN crm_contact_phones cp ON cp.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND ?3<>'' AND instr(cp.normalized,?3)>0))
+             OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN crm_contact_emails ce ON ce.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND instr(ce.normalized,?1)>0)
+             OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN crm_contact_phones cp ON cp.contact_id=oc.contact_id WHERE oc.organization_id=o.id AND ?3<>'' AND instr(cp.normalized,?3)>0))
          ORDER BY (o.inn=?2) DESC, (lower(coalesce(o.name,'')) LIKE ?1 || '%') DESC, barabachka_lower(coalesce(o.name,'')) LIMIT ?4"
     ).map_err(|e| e.to_string())?;
     let orgs = org_stmt.query_map(params![q, digits, phone, limit], |r| Ok(CrmSearchOrg {
@@ -215,7 +215,7 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
     })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
     let mut c_stmt = db.prepare(
         "SELECT c.id,c.email,coalesce(c.name,c.last_name,c.first_name),c.position,
-                (SELECT o.name FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id ORDER BY (o.name IS NULL),o.id LIMIT 1)
+                (SELECT o.name FROM crm_verified_contact_links oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations so WHERE so.id=o.id) ORDER BY (o.name IS NULL),o.id LIMIT 1)
          FROM contacts c
          WHERE c.archived_at IS NULL AND c.merged_into_id IS NULL
            AND (instr(barabachka_lower(coalesce(c.last_name,'')),?1)>0
@@ -226,7 +226,7 @@ pub(super) fn crm_search_hits(db: &Connection, query: &str, limit: i64) -> Resul
              OR instr(lower(trim(c.email)),?1)>0
              OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=c.id AND instr(e.normalized,?1)>0)
              OR EXISTS(SELECT 1 FROM crm_contact_phones p WHERE p.contact_id=c.id AND ?3<>'' AND instr(p.normalized,?3)>0)
-             OR EXISTS(SELECT 1 FROM organization_contacts oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND (instr(barabachka_lower(coalesce(o.name,'')),?1)>0 OR (?2<>'' AND instr(o.inn,?2)>0))))
+             OR EXISTS(SELECT 1 FROM crm_verified_contact_links oc JOIN organizations o ON o.id=oc.organization_id WHERE oc.contact_id=c.id AND o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations so WHERE so.id=o.id) AND (instr(barabachka_lower(coalesce(o.name,'')),?1)>0 OR (?2<>'' AND instr(o.inn,?2)>0))))
          ORDER BY (instr(lower(trim(c.email)),?1)>0) DESC, c.last_interaction_at DESC, c.id LIMIT ?4"
     ).map_err(|e| e.to_string())?;
     let contacts = c_stmt.query_map(params![q, digits, phone, limit], |r| Ok(CrmSearchContact {
