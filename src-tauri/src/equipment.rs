@@ -25,6 +25,18 @@ fn normalized(s: &str) -> String {
 pub(super) fn product_identity(name: &str, article: &str, manufacturer: &str) -> (String,String,String) {
     (normalized(name), normalized(article), normalized(manufacturer))
 }
+// Technical variants are distinct even when extraction produces the same
+// short name. Keep unknown attributes rather than guessing their meaning.
+pub(super) type ProductVariant = (String,String,String,String,String);
+pub(super) fn product_variant(name: &str, article: &str, manufacturer: &str, raw: &str, attributes: &Value) -> ProductVariant {
+    let (name,article,manufacturer)=product_identity(name,article,manufacturer);
+    let raw=if raw.trim().is_empty(){name.clone()}else{normalized(raw)};
+    let mut technical=attributes.as_object().cloned().unwrap_or_default();
+    for field in ["price","unitPrice","currency","vatRate","vatBasis","priceConfirmed"] {
+        technical.remove(field);
+    }
+    (name,article,manufacturer,raw,Value::Object(technical).to_string())
+}
 fn unit(s: &str) -> String {
     match normalized(s).as_str() {
         "шт" | "шт." | "штука" | "штук" => "шт".into(),
@@ -411,5 +423,18 @@ mod identity_tests {
         assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023А","Завод"));
         assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023","Другой завод"));
         assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023",""));
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    #[test]
+    fn technical_attributes_and_original_description_distinguish_variants() {
+        let a=product_variant("Контактор","КТ-6023","Завод","Контактор",&json!({"voltage":"380В","price":"100"}));
+        assert_eq!(a,product_variant(" контактор ","кт-6023","завод","контактор",&json!({"voltage":"380В","price":"200"})));
+        assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор",&json!({"voltage":"220В"})));
+        assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор 380В",&json!({"voltage":"380В"})));
+        assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор",&json!({})));
     }
 }

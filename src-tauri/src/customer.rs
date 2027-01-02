@@ -203,15 +203,15 @@ fn interest_categories(items: &[Value]) -> Vec<Value> {
 
 fn collect_interests(db: &Connection, facts: &[Value]) -> Result<(Vec<Value>, Vec<Value>, Vec<String>), String> {
     struct InterestItem { name: String, article: Option<String>, manufacturer: Option<String>, unit: Option<String>, last_quantity: Option<String>, last_seen: i64, occurrences: i64, source_refs: BTreeSet<String>, kinds: BTreeSet<String> }
-    let mut grouped: BTreeMap<(String,String,String), InterestItem> = BTreeMap::new();
+    let mut grouped: BTreeMap<super::equipment::ProductVariant, InterestItem> = BTreeMap::new();
     let mut limitations = Vec::new();
-    let mut add_item = |name: &str, raw: Option<&str>, article: Option<&str>, manufacturer: Option<&str>, quantity: Option<&str>, unit: Option<&str>, kind: &str, reference: &str, date_utc: i64| {
+    let mut add_item = |name: &str, raw: Option<&str>, article: Option<&str>, manufacturer: Option<&str>, quantity: Option<&str>, unit: Option<&str>, attributes: &Value, kind: &str, reference: &str, date_utc: i64| {
         let clean_name = name.trim();
         if clean_name.is_empty() && raw.unwrap_or("").trim().is_empty() { return; }
         let display = if clean_name.is_empty() { raw.unwrap_or("").trim().chars().take(300).collect::<String>() } else { clean_name.chars().take(300).collect::<String>() };
         let article = article.map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(120).collect::<String>());
         let manufacturer = manufacturer.map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(160).collect::<String>());
-        let key = super::equipment::product_identity(if clean_name.is_empty() { raw.unwrap_or("") } else { clean_name }, article.as_deref().unwrap_or(""), manufacturer.as_deref().unwrap_or(""));
+        let key = super::equipment::product_variant(if clean_name.is_empty() { raw.unwrap_or("") } else { clean_name }, article.as_deref().unwrap_or(""), manufacturer.as_deref().unwrap_or(""), raw.unwrap_or(""), attributes);
         let entry = grouped.entry(key).or_insert_with(|| InterestItem { name: display, article, manufacturer, unit: None, last_quantity: None, last_seen: date_utc, occurrences: 0, source_refs: BTreeSet::new(), kinds: BTreeSet::new() });
         entry.occurrences += 1;
         if date_utc >= entry.last_seen {
@@ -236,19 +236,20 @@ fn collect_interests(db: &Connection, facts: &[Value]) -> Result<(Vec<Value>, Ve
                 let rows = stmt.query_map([revision_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).map_err(err)?;
                 for row in rows {
                     let (name, code, quantity, unit) = row.map_err(err)?;
-                    add_item(&name, None, code.as_deref(), None, quantity.as_deref(), unit.as_deref(), "invoice", reference, date_utc);
+                    add_item(&name, None, code.as_deref(), None, quantity.as_deref(), unit.as_deref(), &Value::Null, "invoice", reference, date_utc);
                 }
             }
         } else if matches!(doc_type, "request" | "commercial_offer" | "contract" | "specification") {
             let Some(request_id) = fact.get("requestId").and_then(|v| v.as_i64()) else { continue; };
-            let mut stmt = db.prepare("SELECT raw_description,name,article,manufacturer,quantity,unit FROM sales_request_items WHERE request_id=?1 ORDER BY ordinal LIMIT 100").map_err(err)?;
+            let mut stmt = db.prepare("SELECT raw_description,name,article,manufacturer,quantity,unit,attributes_json FROM sales_request_items WHERE request_id=?1 ORDER BY ordinal LIMIT 100").map_err(err)?;
             let rows = stmt.query_map([request_id], |r| Ok((
                 r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, String>(6)?,
             ))).map_err(err)?;
             for row in rows {
-                let (raw, name, article, manufacturer, quantity, unit) = row.map_err(err)?;
-                add_item(name.as_deref().unwrap_or(""), Some(&raw), article.as_deref(), manufacturer.as_deref(), quantity.as_deref(), unit.as_deref(), doc_type, reference, date_utc);
+                let (raw, name, article, manufacturer, quantity, unit, attributes_json) = row.map_err(err)?;
+                let attributes:Value=serde_json::from_str(&attributes_json).map_err(err)?;
+                add_item(name.as_deref().unwrap_or(""), Some(&raw), article.as_deref(), manufacturer.as_deref(), quantity.as_deref(), unit.as_deref(), &attributes, doc_type, reference, date_utc);
             }
         }
     }

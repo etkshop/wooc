@@ -1109,7 +1109,7 @@ fn demand_insights(facts:&[AnalyticsFact],scope:&[i64],now:i64)->Value{
     let ends=[end,end-28*DAY,end-364*DAY];
     let mut messages:[BTreeSet<(i64,String)>;3]=std::array::from_fn(|_|BTreeSet::new());
     let mut organizations:BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>=BTreeMap::new();
-    let mut products:BTreeMap<(String,String,String),(String,[BTreeMap<(i64,String),(i64,String)>;3])>=BTreeMap::new();
+    let mut products:BTreeMap<super::equipment::ProductVariant,(String,[BTreeMap<(i64,String),(i64,String)>;3])>=BTreeMap::new();
     let mut earliest=end;
     let mut latest=0;
     for fact in facts{
@@ -1130,7 +1130,7 @@ fn demand_insights(facts:&[AnalyticsFact],scope:&[i64],now:i64)->Value{
             let Some(name)=item["name"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.chars().count()<=180)else{continue;};
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let manufacturer=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
-            let entry=products.entry(super::equipment::product_identity(name,&article,&manufacturer)).or_insert_with(||(name.to_string(),std::array::from_fn(|_|BTreeMap::new())));
+            let entry=products.entry(super::equipment::product_variant(name,&article,&manufacturer,item["rawDescription"].as_str().unwrap_or(""),&item["attributes"])).or_insert_with(||(name.to_string(),std::array::from_fn(|_|BTreeMap::new())));
             entry.1[w].entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
         }
     }
@@ -1141,7 +1141,7 @@ fn demand_insights(facts:&[AnalyticsFact],scope:&[i64],now:i64)->Value{
     let mut changes=Vec::new();
     let mut assortment=[0usize;3];
     let mut newly_observed=0usize;let mut no_recent=0usize;
-    for ((_,article,manufacturer),(name,windows)) in products{
+    for ((_,article,manufacturer,_,_),(name,windows)) in products{
         let counts=windows.each_ref().map(|w|w.len());
         for i in 0..3{if counts[i]>0{assortment[i]+=1;}}
         if comparable&&counts[0]>0&&counts[1]==0{newly_observed+=1;}
@@ -1171,7 +1171,7 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
     let previous_start=end-56*DAY;
     let history_start=end-730*DAY;
     let mut by_org:BTreeMap<i64,Vec<&AnalyticsFact>>=BTreeMap::new();
-    let mut products:BTreeMap<(String,String,String),(String,BTreeMap<(i64,String),(i64,String)>)>=BTreeMap::new();
+    let mut products:BTreeMap<super::equipment::ProductVariant,(String,BTreeMap<(i64,String),(i64,String)>)>=BTreeMap::new();
     let mut source_seen=BTreeSet::new();
     let mut earliest=end;
     let mut request_count=0usize;
@@ -1191,7 +1191,7 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
                 // Exact article and name, including letter suffixes; do not
                 // conflate models from different manufacturers.
                 let maker=item["manufacturer"].as_str().unwrap_or("").trim();
-                let key=super::equipment::product_identity(name,article,maker);
+                let key=super::equipment::product_variant(name,article,maker,item["rawDescription"].as_str().unwrap_or(""),&item["attributes"]);
                 let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
                 entry.1.entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
             }
@@ -1217,7 +1217,7 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
     let mut demand=Vec::new();
     // Require observable history spanning both comparison windows.
     if earliest<=previous_start{
-        for ((_,article,maker),(name,events)) in products{
+        for ((_,article,maker,_,_),(name,events)) in products{
             let current=events.values().filter(|(date,_)|*date>=recent_start).count();
             let previous=events.len()-current;
             if current<3||previous<2||current<previous+2||current*2<previous*3{continue;}
@@ -1386,7 +1386,7 @@ pub(super) fn commercial_public_search(kind:String,query:String,region:String,ap
 fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
     let q=super::equipment::product_identity(query,"","").0;
     if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}
-    let mut products:BTreeMap<(String,String,String),(String,BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>)>=BTreeMap::new();
+    let mut products:BTreeMap<super::equipment::ProductVariant,(String,BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>)>=BTreeMap::new();
     for fact in facts{
         if !fact.included||fact.document_type!="request"||fact.value["direction"]!="incoming"||fact.date<now-730*86400||fact.date>now||!fact.manager_id.is_some_and(|id|scope.contains(&id)){continue;}
         let Some(org)=fact.organization_id else{continue;};
@@ -1397,7 +1397,7 @@ fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value
             let Some(name)=item["name"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=180)else{continue;};
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let maker=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
-            let key=super::equipment::product_identity(name,&article,&maker);
+            let key=super::equipment::product_variant(name,&article,&maker,item["rawDescription"].as_str().unwrap_or(""),&item["attributes"]);
             if !key.0.contains(&q)&&!key.1.contains(&q){continue;}
             let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
             let buyer=entry.1.entry(org).or_insert_with(||(fact,BTreeSet::new()));
@@ -1406,7 +1406,7 @@ fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value
         }
     }
     let total=products.len();
-    let mut groups:Vec<Value>=products.into_iter().map(|((_,article,maker),(name,buyers))|{
+    let mut groups:Vec<Value>=products.into_iter().map(|((_,article,maker,_,_),(name,buyers))|{
         let count=buyers.len();
         let mut rows:Vec<_>=buyers.into_iter().map(|(org,(fact,sources))|json!({"organizationId":org,"organizationName":fact.organization_name,"managerName":fact.manager_name,"lastDate":date_from_unix_utc(fact.date),"dateUtc":fact.date,"requests":sources.len(),"reference":fact.reference})).collect();
         rows.sort_by(|a,b|b["requests"].as_u64().cmp(&a["requests"].as_u64()).then_with(||b["dateUtc"].as_i64().cmp(&a["dateUtc"].as_i64())).then_with(||a["organizationId"].as_i64().cmp(&b["organizationId"].as_i64())));
