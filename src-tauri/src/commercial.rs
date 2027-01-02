@@ -1383,7 +1383,7 @@ pub(super) fn commercial_public_search(kind:String,query:String,region:String,ap
     Ok(json!({"candidates":result,"cached":response["cached"],"model":response["model"],"checkedAt":sales_now(),"limitations":["Сведения извлечены AI из открытых источников, не проверены независимо. Регион и ИНН требуют проверки по оригиналу.","Контакты, действительность тендера, условия и пригодность оборудования не подтверждены."]}))
 }
 
-fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
+fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64,aliases:&BTreeMap<String,String>,matched_groups:&BTreeSet<String>)->Value{
     let q=super::equipment::product_identity(query,"","").0;
     if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}
     let mut products:BTreeMap<super::equipment::ProductVariant,(String,BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>)>=BTreeMap::new();
@@ -1398,9 +1398,9 @@ fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let maker=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
             let key=super::equipment::product_variant(name,&article,&maker,item["rawDescription"].as_str().unwrap_or(""),&item["attributes"]);
-            if !key.0.contains(&q)&&!key.1.contains(&q)
-                && !super::equipment::alternate_model_spelling(&q,&key.1)
-                && !super::equipment::alternate_model_spelling(&q,&key.0){continue;}
+            let alias=super::equipment::observation_alias(&fact.value,item,aliases);
+            if !super::equipment::product_query_matches(&q,name,&article,&maker,alias)
+                && !super::equipment::matches_manual_group(alias,matched_groups){continue;}
             let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
             let buyer=entry.1.entry(org).or_insert_with(||(fact,BTreeSet::new()));
             buyer.1.insert(source.to_string());
@@ -1427,7 +1427,16 @@ pub(super) fn commercial_product_buyers(query:String,manager_ids:Vec<i64>,app_ha
     let scope:Vec<_>=manager_ids.into_iter().filter(|id|allowed.contains(id)).collect();
     if scope.is_empty()||query.trim().is_empty(){return Ok(json!({"products":[],"total":0,"periodDays":730}));}
     let facts=sales_facts(&tx)?;
-    let result=product_buyers(&facts,&scope,&query,sales_now());
+    let aliases=super::equipment::load_aliases(&tx)?;
+    let q=super::equipment::product_identity(&query,"","").0;
+    let now=sales_now();
+    // Discover group names only from the same authorized request scope.
+    // No invoice/other-manager facts can expand this personal search.
+    let matched_groups=super::equipment::matched_manual_groups(
+        facts.iter().filter(|f|f.included&&f.document_type=="request"&&f.value["direction"]=="incoming"
+            &&f.date>=now-730*86400&&f.date<=now&&f.manager_id.is_some_and(|id|scope.contains(&id))
+            &&f.organization_id.is_some()).map(|f|&f.value),&q,&aliases);
+    let result=product_buyers(&facts,&scope,&query,now,&aliases,&matched_groups);
     tx.commit().map_err(|e|e.to_string())?;
     Ok(result)
 }

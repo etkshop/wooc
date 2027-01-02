@@ -140,6 +140,56 @@ fn collect(facts: &[Value], filter: &EquipmentFilter) -> Result<Value, String> {
     collect_with_aliases(facts, filter, &BTreeMap::new())
 }
 
+// Keep the legacy observation key stable so saved manual groups survive.
+fn observation_key(fact:&Value,item:&Value)->String {
+    let kind=field(fact,"documentType");
+    let invoice=kind=="payment_invoice";
+    let name=if field(item,"name").trim().is_empty(){field(item,"rawDescription")}else{field(item,"name")};
+    let article=field(item,if invoice {"code"}else{"article"});
+    let maker=field(item,"manufacturer");
+    let u=unit(field(item,"unit"));
+    let offer_price=if kind=="commercial_offer" && !u.is_empty(){verified_offer_price(fact,item)}else{None};
+    let currency=if invoice {field(fact,"currency")}else{offer_price.as_ref().map(|p|p.1.as_str()).unwrap_or("")};
+    let vat=if invoice {field(item,"vatRate")}else{offer_price.as_ref().map(|p|p.2.as_str()).unwrap_or("")};
+    let (identity_name,identity_article,identity_maker)=product_identity(name,article,maker);
+    json!([kind,identity_name,identity_article,identity_maker,u,currency,vat,
+        if kind=="commercial_offer" && offer_price.is_some(){normalized(name)}else{normalized(field(item,"rawDescription"))},
+        if offer_price.is_some(){let mut attrs=item["attributes"].clone();if let Some(obj)=attrs.as_object_mut(){for k in ["price","unitPrice","currency","vatRate","vatBasis"]{obj.remove(k);}}attrs}else{item["attributes"].clone()},
+        if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string()
+}
+
+pub(super) fn observation_alias<'a>(fact:&Value,item:&Value,aliases:&'a BTreeMap<String,String>)->Option<&'a str>{
+    if aliases.is_empty(){return None;}
+    aliases.get(&crate::ocr::sha256_hex(observation_key(fact,item).as_bytes())).map(String::as_str)
+}
+
+pub(super) fn product_query_matches(query:&str,name:&str,article:&str,maker:&str,alias:Option<&str>)->bool{
+    normalized(&format!("{name} {article} {maker} {}",alias.unwrap_or(""))).contains(query)
+        || alternate_model_spelling(query,article) || alternate_model_spelling(query,name)
+}
+
+// Only explicitly saved associations are expanded, without transitive guesses.
+pub(super) fn matched_manual_groups<'a>(facts:impl IntoIterator<Item=&'a Value>,query:&str,aliases:&BTreeMap<String,String>)->BTreeSet<String>{
+    let mut matched=BTreeSet::new();
+    if aliases.is_empty(){return matched;}
+    for fact in facts {
+        if fact["included"].as_bool()!=Some(true){continue;}
+        let kind=field(fact,"documentType");
+        if !matches!((kind,field(fact,"direction")),("request","incoming")|("payment_invoice","outgoing_confirmed")|("commercial_offer","outgoing_confirmed")){continue;}
+        for item in fact["items"].as_array().into_iter().flatten(){
+            let Some(alias)=observation_alias(fact,item,aliases)else{continue;};
+            let name=if field(item,"name").trim().is_empty(){field(item,"rawDescription")}else{field(item,"name")};
+            if product_query_matches(query,name,field(item,if kind=="payment_invoice"{"code"}else{"article"}),field(item,"manufacturer"),Some(alias)){
+                matched.insert(normalized(alias));
+            }
+        }
+    }
+    matched
+}
+pub(super) fn matches_manual_group(alias:Option<&str>,groups:&BTreeSet<String>)->bool{
+    alias.is_some_and(|label|groups.contains(&normalized(label)))
+}
+
 fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTreeMap<String,String>) -> Result<Value, String> {
     let date = |v: &Option<String>| -> Result<Option<i64>, String> {
         v.as_deref().filter(|s| !s.is_empty()).map(|s| crate::commercial::date_to_unix_utc(s).ok_or_else(|| "Некорректная дата".to_string())).transpose()
@@ -179,11 +229,7 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
             // Keep name, article, manufacturer, raw description and attributes in
             // identity. Never strip voltage, punctuation or model suffixes.
             // Separate invoice and request observations rather than guessing aliases.
-            let (identity_name,identity_article,identity_maker)=product_identity(name,article,maker);
-            let key=json!([kind,identity_name,identity_article,identity_maker,u,currency,vat,
-                if kind=="commercial_offer" && offer_price.is_some(){normalized(name)}else{normalized(field(item,"rawDescription"))},
-                if offer_price.is_some(){let mut attrs=item["attributes"].clone();if let Some(obj)=attrs.as_object_mut(){for k in ["price","unitPrice","currency","vatRate","vatBasis"]{obj.remove(k);}}attrs}else{item["attributes"].clone()},
-                if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
+            let key=observation_key(fact,item);
             let identity=crate::ocr::sha256_hex(key.as_bytes());
             let alias=aliases.get(&identity);
             if !query.is_empty() && (normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query)
@@ -353,7 +399,7 @@ pub(super) fn equipment_ai_report(filter:Option<EquipmentFilter>,app_handle:taur
 }
 
 const ALIAS_SETTING: &str = "equipment-manual-groups-v1";
-fn load_aliases(db:&Connection)->Result<BTreeMap<String,String>,String>{
+pub(super) fn load_aliases(db:&Connection)->Result<BTreeMap<String,String>,String>{
     use rusqlite::OptionalExtension;
     let raw:Option<String>=db.query_row("SELECT payload FROM settings WHERE key=?1",[ALIAS_SETTING],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
     raw.map(|s|serde_json::from_str(&s).map_err(|e|e.to_string())).unwrap_or_else(||Ok(BTreeMap::new()))
@@ -423,6 +469,17 @@ mod tests {
         assert_eq!(row["unknownQuantityLines"],1);
         assert_eq!(row["demand"][0]["requestCount"],3);
         assert_eq!(quantity_micros("1.1234567"),None);
+    }
+    #[test]
+    fn manual_group_expansion_uses_stable_observation_keys() {
+        let fact=json!({"included":true,"documentType":"request","direction":"incoming",
+            "items":[{"name":"Контактор","article":"КТ-6023","unit":"шт"},{"name":"Пускатель","article":"B2","unit":"шт"}]});
+        let items=fact["items"].as_array().unwrap();
+        let aliases:BTreeMap<String,String>=items.iter().map(|i|(crate::ocr::sha256_hex(observation_key(&fact,i).as_bytes()),"Связанные товары".into())).collect();
+        let groups=matched_manual_groups([&fact],"кт-6023",&aliases);
+        assert!(matches_manual_group(observation_alias(&fact,&items[1],&aliases),&groups));
+        assert!(matched_manual_groups([&fact],"чужой артикул",&aliases).is_empty());
+        assert!(!matches_manual_group(None,&groups));
     }
     #[test]
     fn saved_groups_expand_search_without_merging_prices() {
