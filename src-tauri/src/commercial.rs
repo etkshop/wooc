@@ -1235,6 +1235,14 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
 const SALES_DIGEST_KEY:&str="sales-opportunities-digest-v1";
 const SALES_DIGEST_VERSION:i64=3;
 const SALES_DIGEST_INTERVAL:i64=14*86400;
+// Bound background rebuilds even when unrelated mail keeps changing the
+// shared control revision. Explicit foreground requests remain immediate.
+const SALES_BACKGROUND_MIN_INTERVAL:i64=120;
+static SALES_BACKGROUND_ATTEMPT:std::sync::Mutex<Option<std::time::Instant>>=std::sync::Mutex::new(None);
+static SALES_DIGEST_BUILD:std::sync::Mutex<()>=std::sync::Mutex::new(());
+fn background_digest_due(last:Option<std::time::Instant>,now:std::time::Instant)->bool{
+    last.is_none_or(|previous|now.saturating_duration_since(previous)>=std::time::Duration::from_secs(SALES_BACKGROUND_MIN_INTERVAL as u64))
+}
 fn sales_now()->i64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)}
 fn sales_scope(db:&Connection)->Result<Vec<i64>,String>{
     let raw:Option<String>=db.query_row("SELECT payload FROM settings WHERE key='commercial-work-manager-ids'",[],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
@@ -1279,6 +1287,13 @@ pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
     // Canonical document facts are incrementally cached; only invalidated
     // facts need extraction when the summary is rebuilt.
     if sales_digest(&tx,&scope,now)?.is_some(){return Ok(false);}
+    let Ok(_build)=SALES_DIGEST_BUILD.try_lock() else{return Ok(false);};
+    {
+        let mut attempt=SALES_BACKGROUND_ATTEMPT.lock().map_err(|e|e.to_string())?;
+        let instant=std::time::Instant::now();
+        if !background_digest_due(*attempt,instant){return Ok(false);}
+        *attempt=Some(instant);
+    }
     let facts=sales_facts(&tx)?;
     if super::mail_sync::background_yield(){return Ok(false);}
     let revision=super::commercial_memory::control_revision(&tx)?;
@@ -1295,6 +1310,13 @@ pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<b
     let selected:Vec<i64>=manager_ids.into_iter().filter(|id|allowed.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
     let now=sales_now();
     if selected.is_empty(){return Ok(sales_opportunities(&[],&[],now));}
+    if !force.unwrap_or(false){if let Some(mut result)=sales_digest(&tx,&selected,now)?{result["cached"]=json!(true);return Ok(result);}}
+    // Do not hold a SQLite snapshot while waiting for another calculation.
+    tx.commit().map_err(|e|e.to_string())?;
+    let _build=SALES_DIGEST_BUILD.lock().map_err(|e|e.to_string())?;
+    let tx=db.unchecked_transaction().map_err(|e|e.to_string())?;
+    if sales_scope(&tx)?!=allowed{return Err("Рабочая область изменилась. Обновите подборку.".into());}
+    let now=sales_now();
     if !force.unwrap_or(false){if let Some(mut result)=sales_digest(&tx,&selected,now)?{result["cached"]=json!(true);return Ok(result);}}
     let facts=sales_facts(&tx)?;
     let revision=super::commercial_memory::control_revision(&tx)?;
@@ -1816,6 +1838,13 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    #[test]
+    fn background_digest_attempts_are_rate_limited(){
+        let start=std::time::Instant::now();
+        assert!(background_digest_due(None,start));
+        assert!(!background_digest_due(Some(start),start+std::time::Duration::from_secs(119)));
+        assert!(background_digest_due(Some(start),start+std::time::Duration::from_secs(120)));
+    }
     #[test]
     fn sales_digest_is_invalidated_by_changed_ownership_and_reused_when_unchanged(){
         let db=memory();
