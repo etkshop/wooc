@@ -1398,7 +1398,9 @@ fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let maker=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
             let key=super::equipment::product_variant(name,&article,&maker,item["rawDescription"].as_str().unwrap_or(""),&item["attributes"]);
-            if !key.0.contains(&q)&&!key.1.contains(&q){continue;}
+            if !key.0.contains(&q)&&!key.1.contains(&q)
+                && !super::equipment::alternate_model_spelling(&q,&key.1)
+                && !super::equipment::alternate_model_spelling(&q,&key.0){continue;}
             let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
             let buyer=entry.1.entry(org).or_insert_with(||(fact,BTreeSet::new()));
             buyer.1.insert(source.to_string());

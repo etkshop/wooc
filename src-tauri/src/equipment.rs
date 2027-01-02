@@ -37,6 +37,21 @@ pub(super) fn product_variant(name: &str, article: &str, manufacturer: &str, raw
     }
     (name,article,manufacturer,raw,Value::Object(technical).to_string())
 }
+// Search-only model spelling. Never use this as a product or price key:
+ // separators may be meaningful in a manufacturer's part numbering.
+fn model_search_key(s: &str) -> Option<String> {
+    let s=s.trim();
+    if s.chars().count()>80 || !s.chars().all(|c|c.is_alphanumeric() || c.is_whitespace() || matches!(c,'-'|'–'|'—'|'‐'|'‑')) {return None;}
+    let compact:String=s.chars().filter(|c|c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    if compact.chars().count()<4 || !compact.chars().any(char::is_alphabetic) || !compact.chars().any(|c|c.is_ascii_digit()) {return None;}
+    Some(compact)
+}
+pub(super) fn alternate_model_spelling(a: &str,b: &str) -> bool {
+    match (model_search_key(a),model_search_key(b)) {
+        (Some(a),Some(b))=>a==b,
+        _=>false,
+    }
+}
 fn unit(s: &str) -> String {
     match normalized(s).as_str() {
         "шт" | "шт." | "штука" | "штук" => "шт".into(),
@@ -168,7 +183,8 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
                 if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
             let identity=crate::ocr::sha256_hex(key.as_bytes());
             let alias=aliases.get(&identity);
-            if !query.is_empty() && !normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query) { continue; }
+            if !query.is_empty() && !normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query)
+                && !alternate_model_spelling(&query,article) && !alternate_model_spelling(&query,name) { continue; }
             // Manual labels are a non-destructive association, never a price merge.
             let entry=groups.entry(key.clone()).or_insert_with(|| Group {
                 name:name.into(),article:article.into(),manufacturer:maker.into(),unit:u.clone(),
@@ -274,11 +290,12 @@ fn request_history(db:&Connection,attachment_id:i64)->Result<Value,String>{
                 if row["priceCount"].as_u64().unwrap_or(0)==0 || field(row,"unit")!=u {continue;}
                 let name_match=normalized(name)==normalized(field(row,"name"));
                 let code_match=!article.trim().is_empty() && normalized(article)==normalized(field(row,"article"));
-                if !name_match && !code_match{continue;}
+                let alternate_code=!code_match && alternate_model_spelling(article,field(row,"article"));
+                if !name_match && !code_match && !alternate_code{continue;}
                 if !maker.is_empty() && !field(row,"manufacturer").is_empty() && normalized(maker)!=normalized(field(row,"manufacturer")){continue;}
                 let matching=name_match && code_match;
                 let mut candidate=row.clone();
-                candidate["matchKind"]=json!(if matching{"name_and_article"}else if name_match{"name_only"}else{"article_only"});
+                candidate["matchKind"]=json!(if matching{"name_and_article"}else if name_match{"name_only"}else if code_match{"article_only"}else{"alternate_article"});
                 candidates.push(candidate);
             }
         }
@@ -286,7 +303,7 @@ fn request_history(db:&Connection,attachment_id:i64)->Result<Value,String>{
         candidates.truncate(5);
         result.push(json!({"itemId":item["id"],"name":name,"candidates":candidates}));
     }
-    Ok(json!({"items":result,"organizationId":org,"note":if org.is_some(){"История по связанной организации до даты заявки. Сверьте исполнение, НДС и единицу; цена не является текущей."}else{"Клиент однозначно не связан: показаны общие исторические кандидаты, не цены этого клиента."}}))
+    Ok(json!({"items":result,"organizationId":org,"note":if org.is_some(){"История по связанной организации до даты заявки. Сверьте исполнение, НДС и единицу; совпадение написания артикула не подтверждает эквивалентность. Цена не является текущей."}else{"Клиент однозначно не связан: показаны общие исторические кандидаты, не цены этого клиента."}}))
 }
 
 #[tauri::command(async)]
@@ -436,5 +453,20 @@ mod variant_tests {
         assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор",&json!({"voltage":"220В"})));
         assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор 380В",&json!({"voltage":"380В"})));
         assert_ne!(a,product_variant("Контактор","КТ-6023","Завод","Контактор",&json!({})));
+    }
+}
+
+#[cfg(test)]
+mod model_search_tests {
+    use super::*;
+    #[test]
+    fn alternate_spelling_is_search_only_and_preserves_suffixes_and_symbols() {
+        assert!(alternate_model_spelling("КТ 6023","кт-6023"));
+        assert!(alternate_model_spelling("КТ6023","КТ‑6023"));
+        assert!(!alternate_model_spelling("КТ6023","КТ6023А"));
+        assert!(!alternate_model_spelling("КТ6023 380В","КТ6023 220В"));
+        assert!(!alternate_model_spelling("АБ12/3","АБ123"));
+        assert!(!alternate_model_spelling("6023","6023"));
+        assert_ne!(product_identity("КТ 6023","",""),product_identity("КТ-6023","",""));
     }
 }
