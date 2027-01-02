@@ -41,44 +41,37 @@ fn mail_stats(db: &Connection, organization_id: i64) -> Result<MailStats, String
             FROM candidates
         ), messages AS (
             SELECT message_id,local_id,account,payload,date_utc FROM ranked WHERE rn=1
-        ), classified AS (
-            SELECT message_id,local_id,account,payload,date_utc,
-                CASE
-                    WHEN payload IS NULL OR account IS NULL THEN 'unknown'
-                    WHEN lower(trim(coalesce(json_extract(payload,'$.address'),''))) = lower(coalesce(json_extract(account,'$[2]'),''))
-                      OR lower(trim(coalesce(json_extract(payload,'$.sender'),''))) = lower(coalesce(json_extract(account,'$[2]'),'')) THEN 'outgoing'
-                    WHEN trim(coalesce(json_extract(payload,'$.address'),json_extract(payload,'$.sender'),'')) <> '' THEN 'incoming'
-                    ELSE 'unknown'
-                END AS direction
-            FROM messages
         )");
-    let total: (i64, i64, i64, i64, i64, i64, i64) = db.query_row(
-        &format!("{sql} SELECT
-            (SELECT count(*) FROM classified),
-            (SELECT count(*) FROM classified WHERE direction='incoming'),
-            (SELECT count(*) FROM classified WHERE direction='outgoing'),
-            (SELECT count(*) FROM classified WHERE direction='unknown'),
-            (SELECT coalesce(min(date_utc),0) FROM classified WHERE date_utc>0),
-            (SELECT coalesce(max(date_utc),0) FROM classified WHERE date_utc>0),
-            (SELECT count(*) FROM classified WHERE date_utc<=0)"),
-        [organization_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
-    ).map_err(err)?;
-    let (total_messages, incoming, outgoing, unknown, min_date, max_date, undated) = total;
+    // Stream only the sender fields for older messages; use the same Rust
+    // classifier as recent messages and AI memory. Never load mail bodies.
     let mut stmt = db.prepare(&format!(
-        "{sql} SELECT message_id,local_id,account,payload,date_utc FROM classified WHERE payload IS NOT NULL ORDER BY date_utc DESC,message_id DESC LIMIT 8"
+        "{sql} SELECT message_id,local_id,account,date_utc,
+            CASE WHEN json_valid(payload) THEN json_extract(payload,'$.address') END,
+            CASE WHEN json_valid(payload) THEN json_extract(payload,'$.sender') END,
+            CASE WHEN json_valid(payload) THEN payload END
+         FROM messages ORDER BY date_utc DESC,message_id DESC"
     )).map_err(err)?;
-    let rows = stmt.query_map([organization_id], |r| Ok((
-        r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?,
-        r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
-    ))).map_err(err)?;
+    let mut rows = stmt.query([organization_id]).map_err(err)?;
+    let (mut total_messages, mut incoming, mut outgoing, mut unknown, mut min_date, mut max_date, mut undated) = (0_i64,0_i64,0_i64,0_i64,0_i64,0_i64,0_i64);
     let mut recent_messages = Vec::new();
-    for row in rows {
-        let (message_id, local_id, account_key, payload, date_utc) = row.map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let account_key = row.get::<_, Option<String>>(2).map_err(err)?.unwrap_or_default();
+        let date_utc: i64 = row.get(3).map_err(err)?;
+        let address: Option<String> = row.get(4).map_err(err)?;
+        let sender: Option<String> = row.get(5).map_err(err)?;
+        let direction = linked_direction(&json!({"address":address,"sender":sender}), &account_key);
+        total_messages += 1;
+        match direction { "incoming" => incoming += 1, "outgoing" => outgoing += 1, _ => unknown += 1 }
+        if date_utc > 0 {
+            if min_date == 0 || date_utc < min_date { min_date = date_utc; }
+            max_date = max_date.max(date_utc);
+        } else { undated += 1; }
+        if recent_messages.len() >= 8 { continue; }
+        let Some(payload) = row.get::<_, Option<String>>(6).map_err(err)? else { continue; };
         let Ok(mut payload_value) = serde_json::from_str::<Value>(&payload) else { continue; };
-        let account_key = account_key.unwrap_or_default();
+        let message_id: String = row.get(0).map_err(err)?;
+        let local_id: Option<i64> = row.get(1).map_err(err)?;
         let login = account_login(&account_key).unwrap_or_default();
-        let direction = linked_direction(&payload_value, &account_key);
         if let Some(obj) = payload_value.as_object_mut() {
             if local_id.is_some() && !obj.contains_key("local_id") { obj.insert("local_id".into(), json!(local_id)); }
             if !obj.contains_key("account") { obj.insert("account".into(), json!(login)); }
@@ -943,6 +936,26 @@ mod tests {
         assert!(empty["interests"].as_array().unwrap().is_empty());
         assert!(empty["limitations"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Подтверждённые товарные позиции")));
         assert_eq!(empty["counterparty"]["hasReport"], false);
+    }
+
+    #[test]
+    fn statistics_use_same_direction_as_recent_messages() {
+        let db=memory(); seed_orgs(&db);
+        let account=acct("manager@example.test");
+        seed_msg(&db,&account,1,"formatted","manager@example.test",1,"Formatted","<formatted>","Sent",Some(2));
+        seed_msg(&db,&account,2,"fallback","manager@example.test",2,"Fallback","<fallback>","Sent",Some(2));
+        seed_msg(&db,&account,3,"empty","secret@example.test",3,"Empty","<empty>","INBOX",Some(2));
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.address','Manager <manager@example.test>') WHERE uid=1",[]).unwrap();
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.address','') WHERE uid=2",[]).unwrap();
+        db.execute("UPDATE headers SET payload=json_set(payload,'$.address','', '$.sender','') WHERE uid=3",[]).unwrap();
+        let stats=mail_stats(&db,2).unwrap().value;
+        assert_eq!(stats["totalMessages"],3);
+        assert_eq!(stats["outgoingCount"],2);
+        assert_eq!(stats["incomingCount"],0);
+        assert_eq!(stats["unknownDirectionCount"],1);
+        assert_eq!(stats["recentMessages"][0]["direction"],"unknown");
+        assert_eq!(stats["recentMessages"][1]["direction"],"outgoing");
+        assert_eq!(stats["recentMessages"][2]["direction"],"outgoing");
     }
 
     #[test]
