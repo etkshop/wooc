@@ -148,6 +148,9 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
     let to = date(&filter.date_to)?.map(|v| v+86399);
     if matches!((from,to),(Some(a),Some(b)) if a>b) { return Err("Начало периода позже окончания".into()); }
     let query = normalized(&filter.query);
+    // Expand only explicitly saved groups, not inferred model equivalence.
+    // Discover group names before applying the query to individual observations.
+    let mut matched_aliases = BTreeSet::new();
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut skipped = 0usize;
     for fact in facts {
@@ -183,8 +186,10 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
                 if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
             let identity=crate::ocr::sha256_hex(key.as_bytes());
             let alias=aliases.get(&identity);
-            if !query.is_empty() && !normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query)
-                && !alternate_model_spelling(&query,article) && !alternate_model_spelling(&query,name) { continue; }
+            if !query.is_empty() && (normalized(&format!("{name} {article} {maker} {}",alias.map(String::as_str).unwrap_or(""))).contains(&query)
+                || alternate_model_spelling(&query,article) || alternate_model_spelling(&query,name)) {
+                if let Some(label)=alias { matched_aliases.insert(normalized(label)); }
+            }
             // Manual labels are a non-destructive association, never a price merge.
             let entry=groups.entry(key.clone()).or_insert_with(|| Group {
                 name:name.into(),article:article.into(),manufacturer:maker.into(),unit:u.clone(),
@@ -215,6 +220,11 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
                 "organizationName":fact["organizationName"],"quantity":item["quantity"],"priceMinor":price,
                 "evidence":item.get("evidence"),"documentType":kind}));
         }
+    }
+    if !query.is_empty() {
+        groups.retain(|_,g| normalized(&format!("{} {} {} {}",g.name,g.article,g.manufacturer,g.alias.as_deref().unwrap_or(""))).contains(&query)
+            || alternate_model_spelling(&query,&g.article) || alternate_model_spelling(&query,&g.name)
+            || g.alias.as_ref().is_some_and(|label|matched_aliases.contains(&normalized(label))));
     }
     let mut rows:Vec<Value>=groups.into_iter().map(|(key,mut g)|{
         g.prices.sort();
@@ -413,6 +423,23 @@ mod tests {
         assert_eq!(row["unknownQuantityLines"],1);
         assert_eq!(row["demand"][0]["requestCount"],3);
         assert_eq!(quantity_micros("1.1234567"),None);
+    }
+    #[test]
+    fn saved_groups_expand_search_without_merging_prices() {
+        let invoice=|reference:&str,name:&str,code:&str,price:&str|json!({
+            "included":true,"documentType":"payment_invoice","direction":"outgoing_confirmed","reference":reference,
+            "currency":"RUB","dateUtc":1700000000,"organizationId":1,
+            "items":[{"name":name,"code":code,"unit":"шт","vatRate":"20%","unitPrice":price,"ordinal":1}]
+        });
+        let facts=vec![invoice("1","Контактор КТ-6023","A1","10"),invoice("2","Пускатель","B2","20"),invoice("3","Мотор","C3","30")];
+        let all=collect(&facts,&EquipmentFilter::default()).unwrap();
+        let aliases:BTreeMap<String,String>=all["rows"].as_array().unwrap().iter()
+            .filter(|r|field(r,"article")!="C3")
+            .map(|r|(field(r,"key").to_string(),"Ручная группа".to_string())).collect();
+        let result=collect_with_aliases(&facts,&EquipmentFilter{query:"КТ-6023".into(),..Default::default()},&aliases).unwrap();
+        assert_eq!(result["total"],2);
+        let prices:BTreeSet<i64>=result["rows"].as_array().unwrap().iter().map(|r|r["medianMinor"].as_i64().unwrap()).collect();
+        assert_eq!(prices,BTreeSet::from([1000,2000]));
     }
     #[test]
     fn distinct_variants_currency_and_vat_are_not_merged() {
