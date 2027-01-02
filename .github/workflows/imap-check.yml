@@ -3,6 +3,17 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
+  frontend-unit:
+    # Pure Node tests do not require a macOS runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Mail state, hydration and pagination regression tests
+        run: node --experimental-strip-types --test tests/*.test.mjs
+
   check:
     runs-on: macos-latest
     steps:
@@ -14,13 +25,43 @@ jobs:
       - run: npm ci
       - run: npx next typegen
       - run: npx tsc --noEmit
-      - run: cargo check
+      - run: cargo check --locked
         if: always()
         working-directory: src-tauri
-      - run: cargo test --lib
+      - run: cargo test --lib --locked
         working-directory: src-tauri
+      - name: Synthetic mail performance benchmark (20k messages)
+        working-directory: src-tauri
+        timeout-minutes: 10
+        run: cargo test --lib --locked perf_bench_stage310 -- --ignored --nocapture
       - name: Production frontend build
         run: npm run build
       - name: Compile macOS desktop executable
         working-directory: src-tauri
-        run: cargo build --release
+        run: cargo build --release --locked
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx next typegen
+      - run: npm run typecheck
+      - run: cargo check --locked
+        working-directory: src-tauri
+      - run: cargo test --lib --locked
+        working-directory: src-tauri
+      - name: Build unsigned Windows x64 test installer
+        run: npm exec --yes --package=@tauri-apps/cli@2 -- tauri build --bundles nsis
+      - name: Upload Windows test installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Barabachka-windows-x64-test
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 14

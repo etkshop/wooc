@@ -1,8 +1,11 @@
 import type { NextConfig } from "next";
+import path from "node:path";
 
-const nextConfig = {
-  output: 'export',        // ← Включает статический экспорт
-  images: { unoptimized: true }, // ← Чтобы картинки работали в статике
+const nextConfig: NextConfig = {
+  output: 'export',
+  images: { unoptimized: true },
+  // Keep Turbopack root inside this repository (avoids parent lockfile discovery).
+  turbopack: { root: path.resolve(process.cwd()) },
 };
 
 export default nextConfig;

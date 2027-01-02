@@ -1,8 +1,8 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Taurin",
-  "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "productName": "Barabachka",
+  "version": "0.1.1",
+  "identifier": "com.etkshop.barabachka",
   "build": {
     "frontendDist": "../out",
     "devUrl": "http://localhost:3000",
@@ -12,16 +12,18 @@
   "app": {
     "windows": [
       {
-        "title": "Taurin",
-        "width": 800,
-        "height": 600,
+        "title": "Barabachka 0.1.1",
+        "width": 1120,
+        "height": 720,
         "resizable": true,
         "dragDropEnabled": false,
-        "fullscreen": false
+        "fullscreen": false,
+        "minWidth": 800,
+        "minHeight": 600
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; frame-src 'self' data: blob:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'"
     }
   },
   "bundle": {
@@ -36,6 +38,9 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
-    }
+    },
+    "resources": [
+      "resources/ocr/**/*"
+    ]
   }
 }
