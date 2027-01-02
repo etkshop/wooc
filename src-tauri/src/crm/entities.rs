@@ -1653,6 +1653,91 @@ const HISTORY_PARTICIPANT_MATCH: &str = "(lower(trim(json_extract(h.payload,'$.a
                  OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.cc') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>''))
                  OR EXISTS(SELECT 1 FROM json_each(h.payload,'$.reply_to') WHERE lower(CASE WHEN instr(value,'<')>0 AND instr(value,'>')>instr(value,'<') THEN trim(substr(value,instr(value,'<')+1,instr(value,'>')-instr(value,'<')-1)) ELSE trim(value) END) IN (SELECT email FROM related WHERE email<>'')))";
 
+// Keep organization conversation, statistics and AI evidence on one membership rule.
+// Only the account scope and pagination predicate differ between callers.
+fn organization_mail_cte(history: bool) -> String {
+    let (org, accounts, cursor) = if history {
+        ("?2", "SELECT value AS account_key FROM json_each(?1)", "AND (?3 IS NULL OR (l.date_utc,l.account,l.folder,l.validity,l.uid)<(?3,?4,?5,?6,?7))")
+    } else {
+        ("?1", "SELECT DISTINCT account AS account_key FROM local_mail", "")
+    };
+    format!("WITH eligible_contacts AS (
+                SELECT oc.contact_id FROM crm_verified_contact_links oc
+                JOIN contacts c ON c.id=oc.contact_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL
+                JOIN organizations o ON o.id=oc.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
+                WHERE oc.organization_id={org}
+                  AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)
+                  AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations x WHERE x.id=o.id)
+                  AND NOT EXISTS(SELECT 1 FROM organization_contacts other JOIN organizations oo ON oo.id=other.organization_id
+                     WHERE other.contact_id=c.id AND other.organization_id<>{org} AND oo.archived_at IS NULL AND oo.merged_into_id IS NULL)
+             ), candidate_addresses AS (
+                SELECT lower(trim(c.email)) AS email, c.id AS contact_id FROM eligible_contacts ec JOIN contacts c ON c.id=ec.contact_id
+                UNION
+                SELECT e.normalized,e.contact_id FROM eligible_contacts ec JOIN crm_contact_emails e ON e.contact_id=ec.contact_id
+             ), related AS (
+                SELECT DISTINCT a.email FROM candidate_addresses a WHERE a.email<>''
+                  AND NOT EXISTS(SELECT 1 FROM contacts other WHERE other.id<>a.contact_id AND other.archived_at IS NULL AND other.merged_into_id IS NULL
+                    AND (lower(trim(other.email))=a.email OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=other.id AND e.normalized=a.email)))
+                  AND NOT EXISTS(SELECT 1 FROM ({accounts}) k WHERE lower(trim(json_extract(k.account_key,'$[2]')))=a.email)
+             ), linked_messages AS (
+                SELECT message_id FROM crm_verified_message_links WHERE organization_id={org}
+                UNION
+                SELECT ml.message_id FROM crm_verified_mail_links lo
+                  JOIN local_mail l ON l.id=lo.local_id
+                  JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid
+                  WHERE lo.organization_id={org}
+             ), local_ids AS (
+                SELECT lo.local_id AS id FROM crm_verified_mail_links lo WHERE lo.organization_id={org}
+                UNION
+                SELECT l.id FROM linked_messages lm
+                  JOIN mail_locations ml ON ml.message_id=lm.message_id
+                  JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
+                UNION
+                SELECT l.id FROM local_mail l JOIN headers h USING(account,folder,validity,uid)
+                WHERE l.account IN ({accounts})
+                  {cursor}
+                  AND {HISTORY_PARTICIPANT_MATCH}
+                  AND NOT EXISTS(SELECT 1 FROM crm_mail_org_quarantine q WHERE q.local_id=l.id AND q.organization_id={org})
+                  AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo WHERE lo.local_id=l.id AND lo.organization_id<>{org})
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                      JOIN crm_message_org_quarantine q ON q.message_id=ml.message_id AND q.organization_id={org}
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                      JOIN crm_verified_message_links om ON om.message_id=ml.message_id AND om.organization_id<>{org}
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN mail_locations other ON other.message_id=ml.message_id
+                      JOIN local_mail ll ON ll.account=other.account AND ll.folder=other.folder AND ll.validity=other.validity AND ll.uid=other.uid
+                      JOIN crm_verified_mail_links lo ON lo.local_id=ll.id AND lo.organization_id<>{org}
+                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+             ), scoped_local_ids AS (
+                SELECT l.id FROM local_ids li JOIN local_mail l ON l.id=li.id
+                WHERE l.account IN ({accounts})
+                  AND NOT EXISTS(SELECT 1 FROM crm_mail_org_quarantine q WHERE q.local_id=l.id AND q.organization_id={org})
+                  AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo WHERE lo.local_id=l.id AND lo.organization_id<>{org})
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                    JOIN crm_message_org_quarantine q ON q.message_id=ml.message_id AND q.organization_id={org}
+                    WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
+                    JOIN crm_verified_message_links om ON om.message_id=ml.message_id AND om.organization_id<>{org}
+                    WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN mail_locations other ON other.message_id=ml.message_id
+                    JOIN local_mail ll ON ll.account=other.account AND ll.folder=other.folder AND ll.validity=other.validity AND ll.uid=other.uid
+                    JOIN crm_verified_mail_links lo ON lo.local_id=ll.id AND lo.organization_id<>{org}
+                    WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN mail_locations other ON other.message_id=ml.message_id
+                    JOIN local_mail ll ON ll.account=other.account AND ll.folder=other.folder AND ll.validity=other.validity AND ll.uid=other.uid
+                    JOIN crm_mail_org_quarantine q ON q.local_id=ll.id AND q.organization_id={org}
+                    WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
+             ), verified AS (
+                SELECT DISTINCT ml.message_id FROM scoped_local_ids li JOIN local_mail l ON l.id=li.id
+                JOIN mail_locations ml USING(account,folder,validity,uid)
+             )")
+}
+
+pub(crate) fn organization_archive_mail_cte() -> String {
+    organization_mail_cte(false)
+}
+
 pub(crate) fn organization_history_page(
     db: &Connection,
     accounts: &[MailPageAccount],
@@ -1671,59 +1756,12 @@ pub(crate) fn organization_history_page(
         .zip(accounts.iter().map(|a| a.login.clone()))
         .collect();
     let keys_json = serde_json::to_string(&keys).map_err(err)?;
+    let membership = organization_mail_cte(true);
     let mut stmt = db
         .prepare(&format!(
-            "WITH eligible_contacts AS (
-                SELECT oc.contact_id FROM crm_verified_contact_links oc
-                JOIN contacts c ON c.id=oc.contact_id AND c.archived_at IS NULL AND c.merged_into_id IS NULL
-                JOIN organizations o ON o.id=oc.organization_id AND o.archived_at IS NULL AND o.merged_into_id IS NULL
-                WHERE oc.organization_id=?2
-                  AND NOT EXISTS(SELECT 1 FROM own_organizations x WHERE x.organization_id=o.id)
-                  AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations x WHERE x.id=o.id)
-                  AND NOT EXISTS(SELECT 1 FROM organization_contacts other JOIN organizations oo ON oo.id=other.organization_id
-                     WHERE other.contact_id=c.id AND other.organization_id<>?2 AND oo.archived_at IS NULL AND oo.merged_into_id IS NULL)
-             ), candidate_addresses AS (
-                SELECT lower(trim(c.email)) AS email, c.id AS contact_id FROM eligible_contacts ec JOIN contacts c ON c.id=ec.contact_id
-                UNION
-                SELECT e.normalized,e.contact_id FROM eligible_contacts ec JOIN crm_contact_emails e ON e.contact_id=ec.contact_id
-             ), related AS (
-                SELECT DISTINCT a.email FROM candidate_addresses a WHERE a.email<>''
-                  AND NOT EXISTS(SELECT 1 FROM contacts other WHERE other.id<>a.contact_id AND other.archived_at IS NULL AND other.merged_into_id IS NULL
-                    AND (lower(trim(other.email))=a.email OR EXISTS(SELECT 1 FROM crm_contact_emails e WHERE e.contact_id=other.id AND e.normalized=a.email)))
-                  AND NOT EXISTS(SELECT 1 FROM json_each(?1) k WHERE lower(trim(json_extract(k.value,'$[2]')))=a.email)
-             ), linked_messages AS (
-                SELECT message_id FROM crm_verified_message_links WHERE organization_id=?2
-                UNION
-                SELECT ml.message_id FROM crm_verified_mail_links lo
-                  JOIN local_mail l ON l.id=lo.local_id
-                  JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid
-                  WHERE lo.organization_id=?2
-             ), local_ids AS (
-                SELECT lo.local_id AS id FROM crm_verified_mail_links lo WHERE lo.organization_id=?2
-                UNION
-                SELECT l.id FROM linked_messages lm
-                  JOIN mail_locations ml ON ml.message_id=lm.message_id
-                  JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
-                UNION
-                SELECT l.id FROM local_mail l JOIN headers h USING(account,folder,validity,uid)
-                WHERE l.account IN (SELECT value FROM json_each(?1))
-                  AND (?3 IS NULL OR (l.date_utc,l.account,l.folder,l.validity,l.uid)<(?3,?4,?5,?6,?7))
-                  AND {HISTORY_PARTICIPANT_MATCH}
-                  AND NOT EXISTS(SELECT 1 FROM crm_mail_org_quarantine q WHERE q.local_id=l.id AND q.organization_id=?2)
-                  AND NOT EXISTS(SELECT 1 FROM crm_verified_mail_links lo WHERE lo.local_id=l.id AND lo.organization_id<>?2)
-                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
-                      JOIN crm_message_org_quarantine q ON q.message_id=ml.message_id AND q.organization_id=?2
-                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
-                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml
-                      JOIN crm_verified_message_links om ON om.message_id=ml.message_id AND om.organization_id<>?2
-                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
-                  AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN mail_locations other ON other.message_id=ml.message_id
-                      JOIN local_mail ll ON ll.account=other.account AND ll.folder=other.folder AND ll.validity=other.validity AND ll.uid=other.uid
-                      JOIN crm_verified_mail_links lo ON lo.local_id=ll.id AND lo.organization_id<>?2
-                      WHERE ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid)
-             )
+            "{membership}
              SELECT h.payload,h.account,h.folder,h.validity,h.uid,0,h.date_utc
-             FROM local_headers h JOIN local_ids li ON li.id=h.id
+             FROM local_headers h JOIN scoped_local_ids li ON li.id=h.id
              WHERE h.account IN (SELECT value FROM json_each(?1))
                AND (?3 IS NULL OR (h.date_utc,h.account,h.folder,h.validity,h.uid)<(?3,?4,?5,?6,?7))
              ORDER BY h.date_utc DESC,h.account DESC,h.folder DESC,h.validity DESC,h.uid DESC

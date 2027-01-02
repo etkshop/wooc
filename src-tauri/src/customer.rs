@@ -29,21 +29,18 @@ struct MailStats {
 }
 
 fn mail_stats(db: &Connection, organization_id: i64) -> Result<MailStats, String> {
-    let sql = "WITH linked AS (
-            SELECT message_id FROM crm_verified_message_links WHERE organization_id=?1
-            UNION
-            SELECT ml.message_id FROM crm_verified_mail_links lo
-              JOIN local_mail l ON l.id=lo.local_id
-              JOIN mail_locations ml ON ml.account=l.account AND ml.folder=l.folder AND ml.validity=l.validity AND ml.uid=l.uid
-              WHERE lo.organization_id=?1
+    let membership = crate::crm::entities::organization_archive_mail_cte();
+    let sql = format!("{membership}, candidates AS (
+            SELECT coalesce(ml.message_id,'local:'||l.id) AS message_id, l.id AS local_id, h.account, h.payload,
+                   coalesce(h.date_utc,l.date_utc,0) AS date_utc
+            FROM scoped_local_ids li JOIN local_mail l ON l.id=li.id
+            LEFT JOIN mail_locations ml USING(account,folder,validity,uid)
+            LEFT JOIN headers h USING(account,folder,validity,uid)
+        ), ranked AS (
+            SELECT *, row_number() OVER (PARTITION BY message_id ORDER BY (payload IS NOT NULL) DESC,date_utc DESC,local_id) AS rn
+            FROM candidates
         ), messages AS (
-            SELECT ml.message_id AS message_id, MIN(l.id) AS local_id, MAX(h.account) AS account, MAX(h.payload) AS payload,
-                   MAX(coalesce(h.date_utc,l.date_utc,0)) AS date_utc
-            FROM linked lm
-            JOIN mail_locations ml ON ml.message_id=lm.message_id
-            LEFT JOIN local_mail l ON l.account=ml.account AND l.folder=ml.folder AND l.validity=ml.validity AND l.uid=ml.uid
-            LEFT JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid
-            GROUP BY ml.message_id
+            SELECT message_id,local_id,account,payload,date_utc FROM ranked WHERE rn=1
         ), classified AS (
             SELECT message_id,local_id,account,payload,date_utc,
                 CASE
@@ -54,7 +51,7 @@ fn mail_stats(db: &Connection, organization_id: i64) -> Result<MailStats, String
                     ELSE 'unknown'
                 END AS direction
             FROM messages
-        )";
+        )");
     let total: (i64, i64, i64, i64, i64, i64, i64) = db.query_row(
         &format!("{sql} SELECT
             (SELECT count(*) FROM classified),
@@ -122,7 +119,7 @@ fn mail_stats(db: &Connection, organization_id: i64) -> Result<MailStats, String
         },
         "lastContact": last_contact_brief,
         "recentMessages": recent_messages,
-        "limitations": "Учитываются только локально сохранённые письма, связанные с организацией через подтверждённые связи CRM (organization_messages/crm_verified_mail_links); неподтверждённые и несохранённые письма не входят в статистику.",
+        "limitations": "Учитываются только локально сохранённые письма, связанные с организацией через подтверждённые связи CRM или однозначные адреса подтверждённых контактов; конфликтующие и несохранённые письма не входят в статистику.",
     });
     Ok(MailStats { value })
 }
@@ -946,6 +943,23 @@ mod tests {
         assert!(empty["interests"].as_array().unwrap().is_empty());
         assert!(empty["limitations"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Подтверждённые товарные позиции")));
         assert_eq!(empty["counterparty"]["hasReport"], false);
+    }
+
+    #[test]
+    fn mail_stats_and_memory_share_verified_contact_membership() {
+        let db=memory(); seed_orgs(&db);
+        let account=acct("manager@example.test");
+        seed_msg(&db,&account,1,"contact-only","secret@example.test",1,"Contact","<contact>","INBOX",None);
+        seed_msg(&db,&account,2,"direct","other@example.test",2,"Direct","<direct>","INBOX",Some(2));
+        seed_msg(&db,&account,3,"conflict","secret@example.test",3,"Conflict","<conflict>","INBOX",Some(1));
+        assert_eq!(mail_stats(&db,2).unwrap().value["totalMessages"],2);
+        assert_eq!(super::super::customer_memory::snapshot(&db,2).unwrap()["total"],2);
+        db.execute("INSERT INTO organization_messages(organization_id,message_id) VALUES(1,'direct')",[]).unwrap();
+        assert_eq!(mail_stats(&db,2).unwrap().value["totalMessages"],1);
+        assert_eq!(super::super::customer_memory::snapshot(&db,2).unwrap()["total"],1);
+        db.execute("INSERT INTO crm_contact_org_exclusions(contact_id,organization_id) VALUES(1,2)",[]).unwrap();
+        assert_eq!(mail_stats(&db,2).unwrap().value["totalMessages"],0);
+        assert_eq!(super::super::customer_memory::snapshot(&db,2).unwrap()["total"],0);
     }
 
     #[test]

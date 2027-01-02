@@ -7,16 +7,6 @@ const VERSION:i64=1;
 const BATCH:usize=3;
 fn err(e:impl ToString)->String{e.to_string()}
 
-// Check all verified links for each identity, not just the chosen folder.
-// A disputed or reassigned message is never used in another customer's report.
-const LINKS:&str="WITH linked AS (
- SELECT message_id FROM crm_verified_message_links WHERE organization_id=?1
- UNION SELECT ml.message_id FROM crm_verified_mail_links v JOIN local_mail l ON l.id=v.local_id JOIN mail_locations ml USING(account,folder,validity,uid) WHERE v.organization_id=?1
-), verified AS (
- SELECT x.message_id FROM linked x
- WHERE NOT EXISTS(SELECT 1 FROM crm_verified_message_links v WHERE v.message_id=x.message_id AND v.organization_id<>?1)
- AND NOT EXISTS(SELECT 1 FROM mail_locations ml JOIN local_mail l USING(account,folder,validity,uid) JOIN crm_verified_mail_links v ON v.local_id=l.id WHERE ml.message_id=x.message_id AND v.organization_id<>?1)
-)";
 pub(super) fn install(db:&Connection)->Result<(),String>{
  db.execute_batch("CREATE TABLE IF NOT EXISTS customer_memory(
  organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -33,10 +23,11 @@ fn inn(db:&Connection,org:i64)->Result<String,String>{
 }
 const CURRENT:&str=" FROM customer_memory c JOIN verified v ON v.message_id=c.message_id JOIN mail_messages m ON m.id=c.message_id WHERE c.organization_id=?1 AND c.inn=?2 AND c.version=?3 AND c.content_hash=m.content_hash";
 pub(super) fn snapshot(db:&Connection,org:i64)->Result<Value,String>{
+ let links=crate::crm::entities::organization_archive_mail_cte();
  let identity=inn(db,org)?;
- let processed:i64=db.query_row(&format!("{LINKS} SELECT count(*){CURRENT}"),params![org,identity,VERSION],|r|r.get(0)).map_err(err)?;
- let total:i64=db.query_row(&format!("{LINKS} SELECT count(*) FROM verified"),[org],|r|r.get(0)).map_err(err)?;
- let sql=format!("{LINKS} SELECT c.message_id,c.date_utc,c.direction,c.subject,c.facts_json{CURRENT} AND c.facts_json<>'[]' ORDER BY c.date_utc DESC,c.message_id LIMIT 12");
+ let processed:i64=db.query_row(&format!("{links} SELECT count(*){CURRENT}"),params![org,identity,VERSION],|r|r.get(0)).map_err(err)?;
+ let total:i64=db.query_row(&format!("{links} SELECT count(*) FROM verified"),[org],|r|r.get(0)).map_err(err)?;
+ let sql=format!("{links} SELECT c.message_id,c.date_utc,c.direction,c.subject,c.facts_json{CURRENT} AND c.facts_json<>'[]' ORDER BY c.date_utc DESC,c.message_id LIMIT 12");
  let mut stmt=db.prepare(&sql).map_err(err)?;
  let rows=stmt.query_map(params![org,identity,VERSION],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).map_err(err)?;
  let mut sources=Vec::new();
@@ -51,7 +42,8 @@ pub(super) fn snapshot(db:&Connection,org:i64)->Result<Value,String>{
 }
 struct Source{message:String,hash:String,date:i64,direction:String,subject:String,text:String}
 fn pending(db:&Connection,org:i64,identity:&str)->Result<Vec<Source>,String>{
- let sql=format!("{LINKS} SELECT m.id,m.content_hash,h.date_utc,h.account,h.payload,substr(coalesce(json_extract(b.payload,'$.text'),''),1,6000),substr(coalesce(json_extract(b.payload,'$.html'),''),1,2000000)
+ let links=crate::crm::entities::organization_archive_mail_cte();
+ let sql=format!("{links} SELECT m.id,m.content_hash,h.date_utc,h.account,h.payload,substr(coalesce(json_extract(b.payload,'$.text'),''),1,6000),substr(coalesce(json_extract(b.payload,'$.html'),''),1,2000000)
  FROM verified v JOIN mail_messages m ON m.id=v.message_id JOIN mail_locations ml ON ml.message_id=m.id
  JOIN headers h ON h.account=ml.account AND h.folder=ml.folder AND h.validity=ml.validity AND h.uid=ml.uid
  JOIN bodies b ON b.account=ml.account AND b.folder=ml.folder AND b.validity=ml.validity AND b.uid=ml.uid
@@ -116,8 +108,9 @@ pub(super) fn refresh(db:&Connection,org:i64,transport:&dyn super::ai::AiTranspo
  let facts=validate(&response,&sources)?;
  let tx=rusqlite::Transaction::new_unchecked(db,rusqlite::TransactionBehavior::Immediate).map_err(err)?;
  if inn(&tx,org)?!=identity{return Err("Организация изменилась во время анализа".into());}
+ let links=crate::crm::entities::organization_archive_mail_cte();
  for (source,facts) in sources.iter().zip(facts){
-  let valid:bool=tx.query_row(&format!("{LINKS} SELECT EXISTS(SELECT 1 FROM verified v JOIN mail_messages m ON m.id=v.message_id WHERE m.id=?2 AND m.content_hash=?3)"),params![org,source.message,source.hash],|r|r.get(0)).map_err(err)?;
+  let valid:bool=tx.query_row(&format!("{links} SELECT EXISTS(SELECT 1 FROM verified v JOIN mail_messages m ON m.id=v.message_id WHERE m.id=?2 AND m.content_hash=?3)"),params![org,source.message,source.hash],|r|r.get(0)).map_err(err)?;
   if !valid{return Err("Связь письма с клиентом изменилась; результаты не сохранены".into());}
   tx.execute("INSERT INTO customer_memory(organization_id,message_id,inn,content_hash,version,date_utc,direction,subject,facts_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(organization_id,message_id) DO UPDATE SET inn=excluded.inn,content_hash=excluded.content_hash,version=excluded.version,date_utc=excluded.date_utc,direction=excluded.direction,subject=excluded.subject,facts_json=excluded.facts_json",params![org,source.message,identity,source.hash,VERSION,source.date,source.direction,source.subject,facts.to_string()]).map_err(err)?;
  }
