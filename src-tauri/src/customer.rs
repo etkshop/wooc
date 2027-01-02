@@ -203,7 +203,7 @@ fn interest_categories(items: &[Value]) -> Vec<Value> {
 
 fn collect_interests(db: &Connection, facts: &[Value]) -> Result<(Vec<Value>, Vec<Value>, Vec<String>), String> {
     struct InterestItem { name: String, article: Option<String>, manufacturer: Option<String>, unit: Option<String>, last_quantity: Option<String>, last_seen: i64, occurrences: i64, source_refs: BTreeSet<String>, kinds: BTreeSet<String> }
-    let mut grouped: BTreeMap<String, InterestItem> = BTreeMap::new();
+    let mut grouped: BTreeMap<(String,String,String), InterestItem> = BTreeMap::new();
     let mut limitations = Vec::new();
     let mut add_item = |name: &str, raw: Option<&str>, article: Option<&str>, manufacturer: Option<&str>, quantity: Option<&str>, unit: Option<&str>, kind: &str, reference: &str, date_utc: i64| {
         let clean_name = name.trim();
@@ -211,7 +211,7 @@ fn collect_interests(db: &Connection, facts: &[Value]) -> Result<(Vec<Value>, Ve
         let display = if clean_name.is_empty() { raw.unwrap_or("").trim().chars().take(300).collect::<String>() } else { clean_name.chars().take(300).collect::<String>() };
         let article = article.map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(120).collect::<String>());
         let manufacturer = manufacturer.map(str::trim).filter(|v| !v.is_empty()).map(|v| v.chars().take(160).collect::<String>());
-        let key = format!("{}|{}|{}", display.to_lowercase(), article.as_deref().unwrap_or("").to_lowercase(), manufacturer.as_deref().unwrap_or("").to_lowercase());
+        let key = super::equipment::product_identity(if clean_name.is_empty() { raw.unwrap_or("") } else { clean_name }, article.as_deref().unwrap_or(""), manufacturer.as_deref().unwrap_or(""));
         let entry = grouped.entry(key).or_insert_with(|| InterestItem { name: display, article, manufacturer, unit: None, last_quantity: None, last_seen: date_utc, occurrences: 0, source_refs: BTreeSet::new(), kinds: BTreeSet::new() });
         entry.occurrences += 1;
         if date_utc >= entry.last_seen {

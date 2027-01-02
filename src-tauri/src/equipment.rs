@@ -20,6 +20,11 @@ pub(super) struct EquipmentFilter {
 fn normalized(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
+// Common conservative identity: retain punctuation, suffixes and all
+// technical tokens. Missing article/manufacturer is not a wildcard.
+pub(super) fn product_identity(name: &str, article: &str, manufacturer: &str) -> (String,String,String) {
+    (normalized(name), normalized(article), normalized(manufacturer))
+}
 fn unit(s: &str) -> String {
     match normalized(s).as_str() {
         "шт" | "шт." | "штука" | "штук" => "шт".into(),
@@ -144,7 +149,8 @@ fn collect_with_aliases(facts: &[Value], filter: &EquipmentFilter, aliases: &BTr
             // Keep name, article, manufacturer, raw description and attributes in
             // identity. Never strip voltage, punctuation or model suffixes.
             // Separate invoice and request observations rather than guessing aliases.
-            let key=json!([kind,normalized(name),normalized(article),normalized(maker),u,currency,vat,
+            let (identity_name,identity_article,identity_maker)=product_identity(name,article,maker);
+            let key=json!([kind,identity_name,identity_article,identity_maker,u,currency,vat,
                 if kind=="commercial_offer" && offer_price.is_some(){normalized(name)}else{normalized(field(item,"rawDescription"))},
                 if offer_price.is_some(){let mut attrs=item["attributes"].clone();if let Some(obj)=attrs.as_object_mut(){for k in ["price","unitPrice","currency","vatRate","vatBasis"]{obj.remove(k);}}attrs}else{item["attributes"].clone()},
                 if invoice {fact.pointer("/supplier/inn")}else{None}]).to_string();
@@ -391,5 +397,19 @@ mod tests {
         assert_eq!(result["total"],4);
         assert_eq!(result["rows"][0]["medianMinor"],1500);
         assert_eq!(result["rows"][0]["documentCount"],2);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::product_identity;
+    #[test]
+    fn identity_normalizes_spacing_and_case_without_losing_specifications() {
+        let base=product_identity("Контактор  КТ-6023 380В", "КТ-6023", "Завод");
+        assert_eq!(base,product_identity(" контактор КТ-6023 380в ", " кт-6023 ", "завод"));
+        assert_ne!(base,product_identity("Контактор КТ-6023 220В","КТ-6023","Завод"));
+        assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023А","Завод"));
+        assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023","Другой завод"));
+        assert_ne!(base,product_identity("Контактор КТ-6023 380В","КТ-6023",""));
     }
 }

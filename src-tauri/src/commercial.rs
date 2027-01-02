@@ -1130,7 +1130,7 @@ fn demand_insights(facts:&[AnalyticsFact],scope:&[i64],now:i64)->Value{
             let Some(name)=item["name"].as_str().map(str::trim).filter(|v|!v.is_empty()&&v.chars().count()<=180)else{continue;};
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let manufacturer=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
-            let entry=products.entry((name.to_lowercase(),article,manufacturer)).or_insert_with(||(name.to_string(),std::array::from_fn(|_|BTreeMap::new())));
+            let entry=products.entry(super::equipment::product_identity(name,&article,&manufacturer)).or_insert_with(||(name.to_string(),std::array::from_fn(|_|BTreeMap::new())));
             entry.1[w].entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
         }
     }
@@ -1191,7 +1191,7 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
                 // Exact article and name, including letter suffixes; do not
                 // conflate models from different manufacturers.
                 let maker=item["manufacturer"].as_str().unwrap_or("").trim();
-                let key=(name.to_lowercase(),article.to_lowercase(),maker.to_lowercase());
+                let key=super::equipment::product_identity(name,article,maker);
                 let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
                 entry.1.entry((org,source.to_string())).or_insert((fact.date,fact.reference.clone()));
             }
@@ -1384,7 +1384,7 @@ pub(super) fn commercial_public_search(kind:String,query:String,region:String,ap
 }
 
 fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value{
-    let q=query.trim().to_lowercase();
+    let q=super::equipment::product_identity(query,"","").0;
     if q.is_empty()||q.chars().count()>180{return json!({"products":[]});}
     let mut products:BTreeMap<(String,String,String),(String,BTreeMap<i64,(&AnalyticsFact,BTreeSet<String>)>)>=BTreeMap::new();
     for fact in facts{
@@ -1397,9 +1397,8 @@ fn product_buyers(facts:&[AnalyticsFact],scope:&[i64],query:&str,now:i64)->Value
             let Some(name)=item["name"].as_str().map(str::trim).filter(|s|!s.is_empty()&&s.chars().count()<=180)else{continue;};
             let article=item["article"].as_str().unwrap_or("").trim().to_lowercase();
             let maker=item["manufacturer"].as_str().unwrap_or("").trim().to_lowercase();
-            let normalized=name.to_lowercase();
-            if !normalized.contains(&q)&&!article.contains(&q){continue;}
-            let key=(normalized,article,maker);
+            let key=super::equipment::product_identity(name,&article,&maker);
+            if !key.0.contains(&q)&&!key.1.contains(&q){continue;}
             let entry=products.entry(key).or_insert_with(||(name.to_string(),BTreeMap::new()));
             let buyer=entry.1.entry(org).or_insert_with(||(fact,BTreeSet::new()));
             buyer.1.insert(source.to_string());
