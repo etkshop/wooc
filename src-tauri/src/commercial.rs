@@ -788,7 +788,7 @@ fn load_org_catalog(db: &Connection) -> (BTreeMap<i64, OrgInfo>, BTreeMap<String
     let mut orgs = BTreeMap::new();
     let mut by_inn = BTreeMap::new();
     let mut options = Vec::new();
-    if let Ok(mut stmt) = db.prepare("SELECT o.id,o.inn,o.name,o.manager_id,m.name FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id) ORDER BY o.name,o.id") {
+    if let Ok(mut stmt) = db.prepare("SELECT o.id,o.inn,o.name,m.id,m.name FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id AND m.active=1 WHERE o.archived_at IS NULL AND o.merged_into_id IS NULL AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) ORDER BY o.name,o.id") {
         if let Ok(rows) = stmt.query_map([], |r| Ok((
             r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<i64>>(3)?, r.get::<_,Option<String>>(4)?,
         ))) {
@@ -1233,7 +1233,7 @@ fn sales_opportunities(facts:&[AnalyticsFact],manager_ids:&[i64],now:i64)->Value
 }
 
 const SALES_DIGEST_KEY:&str="sales-opportunities-digest-v1";
-const SALES_DIGEST_VERSION:i64=2;
+const SALES_DIGEST_VERSION:i64=3;
 const SALES_DIGEST_INTERVAL:i64=14*86400;
 fn sales_now()->i64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)}
 fn sales_scope(db:&Connection)->Result<Vec<i64>,String>{
@@ -1819,6 +1819,17 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    #[test]
+    fn commercial_catalog_excludes_inactive_managers_without_losing_customer(){
+        let db=memory();
+        db.execute("INSERT INTO crm_managers(id,name,active) VALUES(777,'Inactive',0)",[]).unwrap();
+        db.execute("INSERT INTO organizations(id,inn,name,manager_id) VALUES(777,'7707083893','Buyer',777)",[]).unwrap();
+        let (orgs,_,_)=load_org_catalog(&db);
+        assert!(orgs.contains_key(&777));
+        assert_eq!(orgs[&777].manager_id,None);
+        db.execute("UPDATE crm_managers SET active=1 WHERE id=777",[]).unwrap();
+        assert_eq!(load_org_catalog(&db).0[&777].manager_id,Some(777));
+    }
     #[test]
     fn demand_insights_deduplicates_and_keeps_scope_and_variants(){
         fn fact(id:&str,day:i64,org:i64,manager:i64,name:&str)->AnalyticsFact{

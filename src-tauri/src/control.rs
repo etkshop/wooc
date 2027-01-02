@@ -52,8 +52,8 @@ fn load_org_catalog(db: &Connection) -> Result<OrgCatalog, String> {
     let mut by_id = BTreeMap::new();
     let mut by_inn = BTreeMap::new();
     let mut stmt = db.prepare(
-        "SELECT o.id,o.inn,o.name,o.manager_id,m.name,coalesce(o.archived_at,0),coalesce(o.merged_into_id,0)
-         FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id ORDER BY o.name,o.id",
+        "SELECT o.id,o.inn,o.name,CASE WHEN o.archived_at IS NULL AND o.merged_into_id IS NULL AND o.inn<>'0000000000' AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) THEN m.id END,CASE WHEN o.archived_at IS NULL AND o.merged_into_id IS NULL AND o.inn<>'0000000000' AND NOT EXISTS(SELECT 1 FROM own_organizations own WHERE own.organization_id=o.id) AND NOT EXISTS(SELECT 1 FROM crm_suspect_organizations s WHERE s.id=o.id) THEN m.name END,coalesce(o.archived_at,0),coalesce(o.merged_into_id,0)
+         FROM organizations o LEFT JOIN crm_managers m ON m.id=o.manager_id AND m.active=1 ORDER BY o.name,o.id",
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], |r| Ok((
         r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
