@@ -1275,13 +1275,10 @@ pub(super) fn refresh_sales_digest(db:&mut Connection)->Result<bool,String>{
     let scope=sales_scope(&tx)?;
     let now=sales_now();
     if scope.is_empty(){return Ok(false);}
-    // Do not rebuild after every incoming message: the saved digest is
-    // replaced on schedule, or explicitly when opened and invalidated.
-    let raw:Option<String>=tx.query_row("SELECT payload FROM settings WHERE key=?1",[SALES_DIGEST_KEY],|row|row.get(0)).optional().map_err(|e|e.to_string())?;
-    if let Some(old)=raw.as_deref().and_then(|v|serde_json::from_str::<Value>(v).ok()){
-        let generated=old["result"]["generatedAt"].as_i64().unwrap_or(0);
-        if old["version"]==json!(SALES_DIGEST_VERSION)&&old["scope"]==json!(scope)&&generated>0&&generated<=now&&now-generated<SALES_DIGEST_INTERVAL{return Ok(false);}
-    }
+    // Use the same freshness predicate in background and foreground.
+    // Canonical document facts are incrementally cached; only invalidated
+    // facts need extraction when the summary is rebuilt.
+    if sales_digest(&tx,&scope,now)?.is_some(){return Ok(false);}
     let facts=sales_facts(&tx)?;
     if super::mail_sync::background_yield(){return Ok(false);}
     let revision=super::commercial_memory::control_revision(&tx)?;
@@ -1306,7 +1303,7 @@ pub(super) fn commercial_sales_opportunities(manager_ids:Vec<i64>,force:Option<b
     result["cached"]=json!(false);
     // Never lose a valid calculated result because optional cache persistence failed.
     if selected==allowed{result["cacheSaved"]=json!(save_sales_digest(&db,&selected,&revision,&result).unwrap_or(false));}
-    if sales_scope(&db)?!=allowed{return Err("Рабочая область изменилась. Обновите подборку.".into());}
+    if sales_scope(&db)?!=allowed||super::commercial_memory::control_revision(&db)?!=revision{return Err("Данные или рабочая область изменились. Обновите подборку.".into());}
     Ok(result)
 }
 #[tauri::command(async)]
@@ -1819,6 +1816,21 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
+    #[test]
+    fn sales_digest_is_invalidated_by_changed_ownership_and_reused_when_unchanged(){
+        let db=memory();
+        db.execute("INSERT INTO crm_managers(id,name,active) VALUES(777,'Manager',1)",[]).unwrap();
+        db.execute("INSERT INTO organizations(id,inn,name,manager_id) VALUES(777,'7707083893','Buyer',777)",[]).unwrap();
+        db.execute("INSERT OR REPLACE INTO settings(key,payload) VALUES('commercial-work-manager-ids','[777]')",[]).unwrap();
+        let now=1000*86400;
+        let revision=super::super::commercial_memory::control_revision(&db).unwrap();
+        let result=sales_opportunities(&[],&[777],now);
+        assert!(save_sales_digest(&db,&[777],&revision,&result).unwrap());
+        assert!(sales_digest(&db,&[777],now).unwrap().is_some());
+        db.execute("UPDATE organizations SET manager_id=NULL WHERE id=777",[]).unwrap();
+        assert!(sales_digest(&db,&[777],now).unwrap().is_none());
+        assert!(!save_sales_digest(&db,&[777],&revision,&result).unwrap());
+    }
     #[test]
     fn commercial_catalog_excludes_inactive_managers_without_losing_customer(){
         let db=memory();
