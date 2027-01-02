@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { initialWorkManagerIds, normalizeWorkManagerIds, managerFilter, savedManagerFilter, PERSONAL_MANAGERS, indexMailMarkers } from "../src/app/workManagerScope.ts";
+import { initialWorkManagerIds, normalizeWorkManagerIds, activeWorkManagerIds, managerFilter, savedManagerFilter, PERSONAL_MANAGERS, indexMailMarkers } from "../src/app/workManagerScope.ts";
 
 test("initial scope migrates legacy names once and thereafter uses stable CRM IDs",()=>{
   const managers=[{id:1,name:"Шевченко",active:true},{id:2,name:"Общие",active:true},{id:3,name:"Другой",active:true},{id:4,name:"Шевченко",active:false}];
   assert.deepEqual(initialWorkManagerIds(null,managers),[1,2]);
   assert.deepEqual(initialWorkManagerIds("[1,2]",managers.map(m=>({...m,name:"Новое имя"}))),[1,2]);
+  assert.deepEqual(initialWorkManagerIds("[1,4,99]",managers),[1]);
+  assert.deepEqual(initialWorkManagerIds("[4,99]",managers),[]);
+  assert.deepEqual(activeWorkManagerIds([2,4,99,2],managers),[2]);
   assert.deepEqual(initialWorkManagerIds("[]",managers),[]);
   assert.deepEqual(initialWorkManagerIds("invalid",managers),[]);
   assert.deepEqual(initialWorkManagerIds(null,[]),[]);

@@ -7,7 +7,7 @@ import AiSearchPanel from "./components/AiSearchPanel";
 import AnalyticsWorkspace, {type AnalyticsNavigationState} from "./components/AnalyticsWorkspace";
 import ControlWorkspace, {type ControlNavigationState} from "./components/ControlWorkspace";
 import {mailOrigin,originMatches,sourceWorkspace,SOURCE_LABEL,type MailOrigin} from "./sourceNavigation";
-import { WORK_SCOPE_KEY, initialWorkManagerIds, normalizeWorkManagerIds, managerFilter, savedManagerFilter, indexMailMarkers, type WorkManager, type MailControlMarker } from "./workManagerScope";
+import { WORK_SCOPE_KEY, initialWorkManagerIds, activeWorkManagerIds, managerFilter, savedManagerFilter, indexMailMarkers, type WorkManager, type MailControlMarker } from "./workManagerScope";
 import { TaskModal, type TaskSeed } from "./components/TasksPanel";
 import { fetchFolderCounts, fetchFolderPage, fetchInboxPage } from "./mailPages";
 import type { FolderCursor, InboxCursor, Page } from "./mailPages";
@@ -284,7 +284,7 @@ export default function MailPage() {
     const load=async()=>{
       try{
         const raw=await invoke<string|null>("load_setting",{key:WORK_SCOPE_KEY});
-        const managers=raw===null?await invoke<WorkManager[]>("crm_list_managers"):[];
+        const managers=await invoke<WorkManager[]>("crm_list_managers");
         const ids=initialWorkManagerIds(raw,managers);
         if(!active)return;
         if(raw===null&&ids.length)await saveSettingQueued(WORK_SCOPE_KEY,JSON.stringify(ids));
@@ -295,7 +295,8 @@ export default function MailPage() {
     return()=>{active=false;};
   },[initializing,connected,saveSettingQueued]);
   const saveWorkManagerIds=useCallback(async(ids:number[])=>{
-    const normalized=normalizeWorkManagerIds(ids);
+    const managers=await invoke<WorkManager[]>("crm_list_managers");
+    const normalized=activeWorkManagerIds(ids,managers);
     await saveSettingQueued(WORK_SCOPE_KEY,JSON.stringify(normalized));
     setWorkManagerIds(normalized);
     setWorkScopeReady(true);

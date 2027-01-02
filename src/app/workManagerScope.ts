@@ -7,8 +7,12 @@ export function normalizeWorkManagerIds(value:unknown):number[]{
   if(!Array.isArray(value))return [];
   return [...new Set(value.filter((id):id is number=>typeof id==="number"&&Number.isSafeInteger(id)&&id>0))].sort((a,b)=>a-b);
 }
+export function activeWorkManagerIds(value:unknown,managers:WorkManager[]):number[]{
+  const active=new Set(managers.filter(m=>m.active).map(m=>m.id));
+  return normalizeWorkManagerIds(value).filter(id=>active.has(id));
+}
 export function initialWorkManagerIds(raw:string|null,managers:WorkManager[]):number[]{
-  if(raw!==null){try{return normalizeWorkManagerIds(JSON.parse(raw));}catch{return [];}}
+  if(raw!==null){try{return activeWorkManagerIds(JSON.parse(raw),managers);}catch{return [];}}
   return normalizeWorkManagerIds(managers.filter(m=>m.active&&["шевченко","общие"].includes(m.name.trim().toLowerCase())).map(m=>m.id));
 }
 export function managerFilter(selection:string,ids:number[]){
